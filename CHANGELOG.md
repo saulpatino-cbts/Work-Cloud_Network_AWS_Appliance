@@ -62,6 +62,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `update-available` issue template are byte-identical in the Azure appliance.
 
 ### Security
+- **The customer-managed KMS key declares an explicit key policy** (board AWS ARCH-02). The key had
+  none, so AWS applied the default — account root with `kms:*`, which only enables IAM-based access —
+  while the same key is passed to four CloudWatch log groups and to the alarm SNS topic. Both of those
+  services use a key under their own service principal and read the KEY policy, so an IAM policy on a
+  role cannot grant them anything; the associations were unsupported. `aws_kms_key_policy.this` in the
+  identity module now grants the account root `kms:*` (keeping S3, RDS, Secrets Manager and the ECS and
+  deploy roles working, and keeping the key manageable), the regional `logs.<region>.amazonaws.com`
+  principal `kms:Encrypt`, `kms:Decrypt`, `kms:ReEncrypt*`, `kms:GenerateDataKey*` and `kms:Describe*`
+  conditioned on `kms:EncryptionContext:aws:logs:arn` for this account and Region, and
+  `cloudwatch.amazonaws.com` `kms:GenerateDataKey*` and `kms:Decrypt` conditioned on
+  `aws:SourceAccount`. `scripts/ci/test_kms_key_policy.py`, run by `300-validate`, fails if a module
+  encrypts a log group or an SNS topic with a CMK whose key policy omits those service grants. Static
+  Terraform evidence only: no plan or apply was run and no AWS account was touched.
 - **`230-image-update.yml` is byte-identical in both appliances** (AWS `TODO.md` → T-117). The two
   copies had drifted by about 40 lines while enforcing the same policy. The upstream-source check is now
   its own first step, `Validate upstream source independently of client repository`, and runs **before**
