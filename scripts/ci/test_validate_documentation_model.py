@@ -51,6 +51,10 @@ class DocumentationModelTests(unittest.TestCase):
         passed, _ = self.run_validator(("README.md", "CHANGELOG.md"))
         self.assertTrue(passed)
 
+    def test_issue_templates_are_allowed(self):
+        passed, _ = self.run_validator(BASELINE + (".github/ISSUE_TEMPLATE/bug.md",))
+        self.assertTrue(passed)
+
     def test_tracked_todo_md_fails(self):
         passed, stderr = self.run_validator(BASELINE + ("TODO.md",))
         self.assertFalse(passed)
