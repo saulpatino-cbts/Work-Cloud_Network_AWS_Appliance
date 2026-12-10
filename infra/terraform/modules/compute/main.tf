@@ -169,6 +169,12 @@ resource "aws_lb_target_group" "web" {
 }
 
 # ─── Listeners ────────────────────────────────────────────────────────────────
+# Unreachable under the platform root's default: with
+# restrict_alb_ingress_to_cloudfront = true the ALB security group opens no port
+# 80 at all, and CloudFront reaches this origin with origin_protocol_policy
+# "https-only", so nothing ever connects to this listener. It exists only for
+# the restrict_alb_ingress_to_cloudfront = false case, where 80 is open to
+# 0.0.0.0/0 again and viewers arriving on 80 need the redirect to 443.
 resource "aws_lb_listener" "http" {
   load_balancer_arn = aws_lb.this.arn
   port              = 80

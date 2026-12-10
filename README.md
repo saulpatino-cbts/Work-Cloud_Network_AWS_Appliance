@@ -126,19 +126,45 @@ or files.
   requires a matching CloudFront certificate in `us-east-1`. Without the ALB certificate the
   HTTPS-only CloudFront-to-ALB origin cannot serve requests (502); obtain and validate certificates
   before a deploy. Domain and DNS ownership remain the customer's.
-- Security-group rule headroom on the ALB. By default the platform root admits ALB traffic only
-  from CloudFront: `restrict_alb_ingress_to_cloudfront = true` allows TCP 443 from the AWS-managed
-  prefix list `com.amazonaws.global.cloudfront.origin-facing` and opens no other port, so the ALB's
-  own DNS name is not a path around the CloudFront WAF web ACL. A rule referencing a managed prefix
-  list consumes that list's weight against the inbound rules-per-security-group quota: the
-  CloudFront list weighs 55 against a default quota of 60, so the ALB security group has only 5
-  spare inbound rules. The default configuration fits; adding further ALB ingress rules needs a
-  Service Quotas increase for "Inbound or outbound rules per security group" (`L-0EA8095F`) in the
-  deployment account and Region, requested before the deploy that needs it. See the [AWS-managed
-  prefix list documentation](https://docs.aws.amazon.com/vpc/latest/userguide/working-with-aws-managed-prefix-lists.html).
-  Set the variable to `false` only for a deployment that intentionally runs without CloudFront, or
-  for direct origin access while debugging; that restores open 80 and 443 from `0.0.0.0/0` and
-  removes the bypass protection.
+- CloudFront-only ALB ingress, and what it does and does not stop. By default the platform root
+  admits ALB traffic only from CloudFront: `restrict_alb_ingress_to_cloudfront = true` allows TCP
+  443 from the AWS-managed prefix list `com.amazonaws.global.cloudfront.origin-facing` and opens no
+  other port. The ALB then answers **only from CloudFront edge servers (any distribution)**, so its
+  own DNS name is no longer reachable from an arbitrary client.
+  This is a narrowing, not the complete control. The managed prefix list covers the origin-facing
+  ranges of *every* CloudFront distribution worldwide, and the WAF web ACL here is `CLOUDFRONT`-scoped
+  and attached to this deployment's distribution only — so someone who creates their own distribution
+  pointing at this ALB's DNS name still reaches the app with no WAF in front of it. Closing that
+  additionally requires a secret origin header enforced at the ALB. It is **tracked separately and
+  not implemented here**, because it collides with AWS ARCH-03
+  ([#72](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/72)), which
+  rewrites the CloudFront origin configuration.
+  Expect a direct `curl` of the ALB's own DNS name to **time out** under the default. That is the
+  restriction working, not a fault: the security group drops the connection, so the client sees a
+  hang rather than a refusal or an HTTP error. Verify the application through the CloudFront domain.
+- Deploy-role IAM for the prefix list. `data "aws_ec2_managed_prefix_list"` resolves at **plan**
+  time, so the deploy role needs **both** `ec2:DescribeManagedPrefixLists` and
+  `ec2:GetManagedPrefixListEntries` in the deployment account and Region. Missing either fails the
+  plan hard — `210`'s plan and its apply job's re-plan, the `350`/`360` drift plans, and `330`'s
+  destroy, which would leave an environment that cannot be torn down.
+  `100 · Validate Prerequisites` probes both read-only and reports them before a prod plan.
+- Security-group rule headroom on the ALB. A rule referencing a managed prefix list consumes that
+  list's weight against the rules-per-security-group quota. The CloudFront origin-facing list weighs
+  55 against a default quota of 60, so after this one rule you may add **up to five more** rules
+  before needing an increase. The 60-rule quota is enforced separately for IPv4 and IPv6, and
+  separately for inbound and outbound, so this rule's 55 is charged only against *inbound IPv4*.
+  A Service Quotas increase for "Inbound or outbound rules per security group" (`L-0EA8095F`)
+  applies to both directions at once, and is capped by the relationship
+  rules-per-security-group x security-groups-per-network-interface <= 1000. Request it in the
+  deployment account and Region before the deploy that needs it. See the [AWS-managed prefix list
+  documentation](https://docs.aws.amazon.com/vpc/latest/userguide/working-with-aws-managed-prefix-lists.html).
+- The escape hatch is a repository variable, not a Terraform edit. Set `ALLOW_DIRECT_ALB_INGRESS` to
+  the literal `true` (repository or environment variable) only for a deployment that intentionally
+  runs without CloudFront, or for direct origin access while debugging. Every workflow that plans or
+  destroys the platform root resolves it to `-var="restrict_alb_ingress_to_cloudfront=false"`;
+  unset, empty, or any other value means restricted. That setting restores the open 80 and 443 rules
+  from `0.0.0.0/0` and removes the narrowing entirely — the WAF web ACL then covers no path to the
+  app. Unset it and re-run the deploy to restore the restriction.
 
 For each target environment, verify the AWS profile/account yourself and preview the initializer
 with explicit targets:
@@ -343,6 +369,7 @@ Configuration comes from three places, in this order of authority:
 | Variable | `IMAGE_SIGNING_IDENTITY` | The upstream core signing identity, `https://github.com/<core-owner>/<core-repo>/.github/workflows/200-build-images.yml@refs/heads/main` — `210` and `220` verify against this trust anchor |
 | Variable | `DOCKERHUB_NAMESPACE` | Docker Hub namespace of the `cna` images |
 | Variable | `AUTO_UPDATE_DEV` | `false` freezes dev; anything else lets `230` redeploy it |
+| Variable | `ALLOW_DIRECT_ALB_INGRESS` | Optional escape hatch. The literal `true` reopens 80 and 443 to `0.0.0.0/0` on the ALB; unset, empty or anything else keeps the CloudFront-only restriction. Resolved to `-var="restrict_alb_ingress_to_cloudfront=..."` on every platform plan and destroy (`210`, `330`, `350`, `360`) |
 | Repository variables | `CNA_AWS_TARGET_ACCOUNT_ID_DEV`, `CNA_AWS_TARGET_ACCOUNT_ID_PROD` | Required exact account IDs; all AWS workflows fail before credentials if either is missing, malformed, mismatched, or shared |
 | Repository variables | `CNA_TFSTATE_LOCK_TABLE_DEV`, `CNA_TFSTATE_LOCK_TABLE_PROD` | Required distinct lock-table registrations; teardown refuses backend deletion unless the selected table matches its environment and differs from the other |
 | Environment variables | `AWS_TARGET_ACCOUNT_ID`, `TFSTATE_BUCKET`, `TFSTATE_LOCK_TABLE`, `AWS_REGION`, `AWS_REGION_SHORT` | Required per `dev` and `hub` environment; `hub` carries prod's separate account, region and isolated backend |

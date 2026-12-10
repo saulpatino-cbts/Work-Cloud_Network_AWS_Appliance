@@ -77,8 +77,14 @@ variable "restrict_alb_ingress_to_cloudfront" {
     com.amazonaws.global.cloudfront.origin-facing and nothing else, and port 80
     is not opened at all: CloudFront reaches the origin with
     origin_protocol_policy "https-only" and no viewer talks to the ALB directly.
-    This is what stops anyone who learns the ALB's DNS name from reaching the
-    app around the CloudFront WAF web ACL.
+    The ALB then answers only from CloudFront edge servers (any distribution),
+    so its DNS name is no longer reachable from an arbitrary client. It is a
+    narrowing, not a complete control: the managed prefix list covers the
+    origin-facing ranges of every CloudFront distribution worldwide, and the WAF
+    web ACL is attached to this distribution only, so a distribution someone else
+    creates against this ALB still reaches the app with no WAF in front of it.
+    The complete control additionally needs a secret origin header enforced at
+    the ALB, tracked separately.
 
     Quota cost, not free: a security group rule that references a managed prefix
     list consumes that list's weight against the inbound rules-per-security-group
@@ -91,8 +97,11 @@ variable "restrict_alb_ingress_to_cloudfront" {
 
     Set false only for a deployment that intentionally runs without CloudFront,
     or that needs direct origin access while debugging. That restores the open
-    80 and 443 rules from 0.0.0.0/0 and removes the bypass protection: the WAF
-    web ACL attached to the distribution no longer covers every path to the app.
+    80 and 443 rules from 0.0.0.0/0 and removes the narrowing entirely: the WAF
+    web ACL attached to the distribution no longer covers any path to the app.
+    The supported way to set it is the ALLOW_DIRECT_ALB_INGRESS repository (or
+    environment) variable, which every workflow that plans or destroys the
+    platform root resolves to this -var; unset means restricted.
   EOT
   type        = bool
   default     = true

@@ -12,6 +12,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **ALB ingress regression guard** (`scripts/ci/test_alb_ingress_restricted.py`, wired into
+  `300-validate`'s `repository-guardrails` job). It walks every `infra/terraform/**/*.tf` document and
+  fails if an ALB ingress rule admits the open internet without being gated on
+  `var.restrict_alb_ingress_to_cloudfront`. It is form-insensitive on purpose: whitespace is
+  normalised before matching, the security group is matched by any reference containing `alb`
+  (resource, `local.`, `var.` or module output), and it covers `aws_vpc_security_group_ingress_rule`,
+  the legacy `aws_security_group_rule` and inline `ingress {}` blocks. A CIDR that arrives through a
+  variable is resolved to that variable's declared default, and a set of rules that between them
+  cover `0.0.0.0/0` (the `0.0.0.0/1` + `128.0.0.0/1` split) is a finding; IPv6 counts as open only
+  for `::/0`, so a narrow IPv6 range is not a false positive. It also asserts the prefix-list rule is
+  TCP 443, that the toggle's *declared default* is `true` (the literal `false` is not forbidden —
+  the escape hatch has to stay reachable), and that every workflow which plans or destroys the
+  platform root passes the toggle and resolves an unset repository variable to restricted. Each
+  evasion listed here has its own negative self-test.
+- **Managed prefix-list permission probe in `100-validate-prereqs`.** The AWS access check now
+  resolves `com.amazonaws.global.cloudfront.origin-facing` and reads one of its entries, read-only,
+  so a deploy role missing `ec2:DescribeManagedPrefixLists` or `ec2:GetManagedPrefixListEntries`
+  surfaces before a prod plan instead of failing the plan — or `330`'s destroy — in flight.
 - **Workflow regression tests in `300-validate`** (`scripts/ci/test_workflow_regressions.py`,
   `scripts/ci/test_refuse_destructive_plan.py`). They fail on a duplicate key in any workflow file (the
   defect that invalidated `100-validate-prereqs`), on a GitHub App token without `repositories:`,
@@ -20,6 +38,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Client installation and deployment guidance** (`README.md` → Client installation and first deployment). Documents explicit customer account/Region inputs, per-environment backend bootstrap, client-deploy versus upstream-image-publisher identity, required GitHub environment protection, deploy/verify/rollback/cleanup order, secret rotation, certificate prerequisites, and remaining owner-gated actions. Credential-encryption-key rotation is called out separately because existing encrypted values require the Core owner's supported re-encryption procedure.
 
 ### Changed
+- **The ALB admits traffic only from CloudFront** (AWS ARCH-01,
+  [#70](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/70)). Both platform
+  roots replaced the ALB security group's open 80 and 443 rules with a single TCP 443 rule sourced
+  from the AWS-managed `com.amazonaws.global.cloudfront.origin-facing` prefix list, behind the new
+  `restrict_alb_ingress_to_cloudfront` bool (default `true`, `nullable = false`); `moved` blocks take
+  the two old unindexed rule addresses to `[0]`. The ALB security group's `description` changed to
+  match, which forces its replacement — safe now because it carries `name_prefix` with
+  `create_before_destroy`, is referenced only by the ALB and `app_from_alb`, and no AWS account has
+  been provisioned. The escape hatch is the `ALLOW_DIRECT_ALB_INGRESS` repository (or environment)
+  variable: `210` (plan and the apply job's re-plan), `330-teardown` and the `350`/`360` drift
+  workflows all resolve it to `-var="restrict_alb_ingress_to_cloudfront=..."`, and an unset variable
+  resolves explicitly to restricted. It is not exposed as a `workflow_dispatch` input, so the
+  pipeline stays the way it is changed. `220-fast-redeploy` runs no Terraform and needed no change.
+  Scope, stated plainly: this admits CloudFront edge servers of *any* distribution, so it narrows the
+  path rather than closing it — the complete control additionally needs a secret origin header
+  enforced at the ALB, which is deliberately left to AWS ARCH-03
+  ([#72](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/72)) because that
+  issue rewrites the CloudFront origin configuration. No CloudFront origin, certificate, WAF or
+  listener configuration changed here. The prefix-list resolution, the two required IAM permissions
+  and the `moved` blocks are unverified against a live account: no `terraform plan` has been run.
 - **Client AWS targets and Terraform state are environment-scoped.** The initializer requires the expected 12-digit account, Region, Region short code, and client repository; it verifies the active AWS account before writes and derives isolated state bucket/lock-table names per repository, account, Region, and environment unless existing names are supplied. Workflows read target variables from the selected GitHub environment and verify the account/Region before Terraform plans, re-plans, applies, destroys, drift plans, and teardown cleanup. No live account or GitHub setting was changed.
 - **BYO-AI provider configuration fails closed.** Workload Terraform requires a non-empty, unique Anthropic/OpenAI allowlist for `byo-api`, requires the default engine to be allowed, and injects the same `CNA_BYO_AI_PROVIDERS` JSON into both `api` and `web`. A shared workflow helper validates the JSON before BYO plan/apply, teardown, or drift operations; SaaS remains configured for Bedrock. The application allowlist is not a network-egress control. Existing BYO deployments fail closed until the allowlist is configured and applied.
 - **The upstream image publisher is distinct from the client deploy repository.** `230 · Image Update` and prerequisite validation use required `CORE_OWNER`/`CORE_REPO` values to identify the actual publisher and compare `IMAGE_SIGNING_IDENTITY` to that Core workflow. The client repository owner is not used as a fallback.

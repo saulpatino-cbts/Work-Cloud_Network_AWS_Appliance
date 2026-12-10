@@ -126,7 +126,7 @@ resource "aws_route_table_association" "database" {
 resource "aws_security_group" "alb" {
   name_prefix = "${local.name_prefix}-alb-"
   vpc_id      = aws_vpc.this.id
-  description = "ALB - allow HTTP/HTTPS inbound from the internet"
+  description = "ALB - inbound from CloudFront origin-facing edge servers only (see restrict_alb_ingress_to_cloudfront)"
 
   tags = { Name = "${local.name_prefix}-sg-alb" }
 
@@ -163,12 +163,28 @@ resource "aws_security_group" "database" {
 # AWS-managed CloudFront origin-facing prefix list only, and port 80 not opened
 # at all — the distribution reaches this origin with origin_protocol_policy
 # "https-only" and no viewer ever talks to the ALB directly, so the listener's
-# 80->443 redirect has no caller. This is what keeps the ALB's own DNS name from
-# being a way around the CloudFront WAF web ACL.
+# 80->443 redirect has no caller. The ALB then answers only from CloudFront edge
+# servers (any distribution), so its DNS name is no longer reachable from an
+# arbitrary client.
+#
+# This narrows the path; it is not the complete control. The managed prefix list
+# covers the origin-facing ranges of EVERY CloudFront distribution worldwide, and
+# the WAF web ACL here is CLOUDFRONT-scoped and attached to this distribution
+# only, so someone who creates their own distribution pointing at this ALB's DNS
+# name still reaches the app with no WAF in front of it. Closing that needs a
+# secret origin header enforced at the ALB. It is tracked separately and
+# deliberately not implemented here: it collides with AWS ARCH-03 (issue #72),
+# which rewrites the CloudFront origin configuration.
 #
 # Quota: a rule referencing a managed prefix list consumes that list's weight
 # against the inbound rules-per-security-group quota. The CloudFront list weighs
 # 55 against a default quota of 60, so this group has 5 inbound rules spare.
+#
+# IPv4 only today: aws_lb.this sets no ip_address_type, so the ALB has no IPv6
+# listeners and this IPv4 prefix list is the whole ingress path. Setting
+# ip_address_type = "dualstack" later would ALSO require an ingress rule for
+# com.amazonaws.global.ipv6.cloudfront.origin-facing (weight 55, counted against
+# the separate IPv6 inbound quota) or the IPv6 path would be silently dead.
 data "aws_ec2_managed_prefix_list" "cloudfront_origin_facing" {
   count = var.restrict_alb_ingress_to_cloudfront ? 1 : 0
   name  = "com.amazonaws.global.cloudfront.origin-facing"
