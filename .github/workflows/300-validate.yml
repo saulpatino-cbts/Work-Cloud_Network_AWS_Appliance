@@ -56,6 +56,8 @@ jobs:
         run: python3 scripts/ci/test_refuse_destructive_plan.py
       - name: Rollback target resolver regression tests
         run: python3 scripts/ci/test_resolve_rollback_target.py
+      - name: ALB ingress restriction regression tests (ARCH-01)
+        run: python3 scripts/ci/test_alb_ingress_restricted.py
       - name: Workflow regression tests (duplicate keys, scoped App tokens, preflight secrets)
         run: |
           pip install "pyyaml==6.0.3"

@@ -159,8 +159,46 @@ resource "aws_security_group" "database" {
   }
 }
 
-# ALB ingress: HTTP + HTTPS from the internet.
+# ALB ingress. Default (restrict_alb_ingress_to_cloudfront = true): 443 from the
+# AWS-managed CloudFront origin-facing prefix list only, and port 80 not opened
+# at all — the distribution reaches this origin with origin_protocol_policy
+# "https-only" and no viewer ever talks to the ALB directly, so the listener's
+# 80->443 redirect has no caller. This is what keeps the ALB's own DNS name from
+# being a way around the CloudFront WAF web ACL.
+#
+# Quota: a rule referencing a managed prefix list consumes that list's weight
+# against the inbound rules-per-security-group quota. The CloudFront list weighs
+# 55 against a default quota of 60, so this group has 5 inbound rules spare.
+data "aws_ec2_managed_prefix_list" "cloudfront_origin_facing" {
+  count = var.restrict_alb_ingress_to_cloudfront ? 1 : 0
+  name  = "com.amazonaws.global.cloudfront.origin-facing"
+}
+
+resource "aws_vpc_security_group_ingress_rule" "alb_https_cloudfront" {
+  count             = var.restrict_alb_ingress_to_cloudfront ? 1 : 0
+  security_group_id = aws_security_group.alb.id
+  description       = "HTTPS from CloudFront origin-facing edge servers only"
+  prefix_list_id    = data.aws_ec2_managed_prefix_list.cloudfront_origin_facing[0].id
+  from_port         = 443
+  to_port           = 443
+  ip_protocol       = "tcp"
+}
+
+# The open pair below exists only when the restriction is deliberately turned
+# off: a deployment that runs without CloudFront, or direct origin access while
+# debugging. The moved blocks keep the pre-restriction state addresses.
+moved {
+  from = aws_vpc_security_group_ingress_rule.alb_https
+  to   = aws_vpc_security_group_ingress_rule.alb_https[0]
+}
+
+moved {
+  from = aws_vpc_security_group_ingress_rule.alb_http
+  to   = aws_vpc_security_group_ingress_rule.alb_http[0]
+}
+
 resource "aws_vpc_security_group_ingress_rule" "alb_https" {
+  count             = var.restrict_alb_ingress_to_cloudfront ? 0 : 1
   security_group_id = aws_security_group.alb.id
   description       = "HTTPS from the internet"
   cidr_ipv4         = "0.0.0.0/0"
@@ -170,6 +208,7 @@ resource "aws_vpc_security_group_ingress_rule" "alb_https" {
 }
 
 resource "aws_vpc_security_group_ingress_rule" "alb_http" {
+  count             = var.restrict_alb_ingress_to_cloudfront ? 0 : 1
   security_group_id = aws_security_group.alb.id
   description       = "HTTP from the internet (redirected to HTTPS)"
   cidr_ipv4         = "0.0.0.0/0"

@@ -70,6 +70,35 @@ variable "single_nat_gateway" {
   default     = true
 }
 
+variable "restrict_alb_ingress_to_cloudfront" {
+  description = <<-EOT
+    Admit ALB traffic only from CloudFront (default, recommended). When true the
+    ALB security group allows TCP 443 from the AWS-managed prefix list
+    com.amazonaws.global.cloudfront.origin-facing and nothing else, and port 80
+    is not opened at all: CloudFront reaches the origin with
+    origin_protocol_policy "https-only" and no viewer talks to the ALB directly.
+    This is what stops anyone who learns the ALB's DNS name from reaching the
+    app around the CloudFront WAF web ACL.
+
+    Quota cost, not free: a security group rule that references a managed prefix
+    list consumes that list's weight against the inbound rules-per-security-group
+    quota. The CloudFront origin-facing list has a weight of 55 against a default
+    quota of 60 inbound rules, so this one rule leaves the ALB security group
+    only 5 spare inbound rules. Any further ALB ingress rule needs a Service
+    Quotas increase for "Inbound or outbound rules per security group"
+    (L-0EA8095F). See
+    https://docs.aws.amazon.com/vpc/latest/userguide/working-with-aws-managed-prefix-lists.html
+
+    Set false only for a deployment that intentionally runs without CloudFront,
+    or that needs direct origin access while debugging. That restores the open
+    80 and 443 rules from 0.0.0.0/0 and removes the bypass protection: the WAF
+    web ACL attached to the distribution no longer covers every path to the app.
+  EOT
+  type        = bool
+  default     = true
+  nullable    = false
+}
+
 variable "flow_log_retention_days" {
   description = "Retention, in days, for the VPC flow-log CloudWatch log group."
   type        = number

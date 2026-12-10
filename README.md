@@ -126,6 +126,19 @@ or files.
   requires a matching CloudFront certificate in `us-east-1`. Without the ALB certificate the
   HTTPS-only CloudFront-to-ALB origin cannot serve requests (502); obtain and validate certificates
   before a deploy. Domain and DNS ownership remain the customer's.
+- Security-group rule headroom on the ALB. By default the platform root admits ALB traffic only
+  from CloudFront: `restrict_alb_ingress_to_cloudfront = true` allows TCP 443 from the AWS-managed
+  prefix list `com.amazonaws.global.cloudfront.origin-facing` and opens no other port, so the ALB's
+  own DNS name is not a path around the CloudFront WAF web ACL. A rule referencing a managed prefix
+  list consumes that list's weight against the inbound rules-per-security-group quota: the
+  CloudFront list weighs 55 against a default quota of 60, so the ALB security group has only 5
+  spare inbound rules. The default configuration fits; adding further ALB ingress rules needs a
+  Service Quotas increase for "Inbound or outbound rules per security group" (`L-0EA8095F`) in the
+  deployment account and Region, requested before the deploy that needs it. See the [AWS-managed
+  prefix list documentation](https://docs.aws.amazon.com/vpc/latest/userguide/working-with-aws-managed-prefix-lists.html).
+  Set the variable to `false` only for a deployment that intentionally runs without CloudFront, or
+  for direct origin access while debugging; that restores open 80 and 443 from `0.0.0.0/0` and
+  removes the bypass protection.
 
 For each target environment, verify the AWS profile/account yourself and preview the initializer
 with explicit targets:
