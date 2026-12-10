@@ -1,0 +1,809 @@
+"""Offline guard on the customer assessment-role script; no AWS, no execution.
+
+`scripts/New-CnaAwsAssessmentRole.ps1` is run by a customer against their own
+production AWS account, so a regression here widens a grant inside someone
+else's estate (board issue AWS ARCH-12). The guard is written to fail on a
+*property* rather than a spelling, because the first version of it passed a
+mutant that reached a wildcard account through a variable and another that
+simply appended a statement outside the sentinels.
+
+What it holds:
+
+  1. No broad AWS managed policy is attached; the three legacy ones are still
+     detached on re-run. `ReadOnlyAccess` in particular grants data reads, not
+     just configuration reads — AWS documents that such a principal "will also
+     have access to read data in storage services like Amazon S3 buckets and
+     Amazon DynamoDB tables".
+  2. The action inventory is an EXACT set, base and optional separately, parsed
+     from the whole of `New-ScannerPolicyDocument` rather than from between the
+     sentinels, so an action added anywhere in that function fails — including
+     outside the sentinels. Every service prefix is on an allowlist, and any
+     mutating verb that is not in the expected inventory fails.
+  3. No IAM policy statement is written anywhere in the script except in the
+     four known places (the policy-document function, the role trust policy,
+     the scanner user's inline policy, and the StackSet template).
+  4. Every `sts:AssumeRole` resource ARN names a 12-digit account or a variable
+     whose value is validated to 12 digits — not a literal or constructed `*`.
+  5. Both trust policies — the PowerShell document and the StackSet template —
+     trust exactly the principal parameter, never `*` and never an account
+     root, and both carry the `sts:ExternalId` condition.
+  6. `-RoleName` and `-ScannerPrincipalArn` carry `ValidatePattern`, so neither
+     can smuggle a wildcard into a resource ARN or a trust principal.
+  7. The grant that reads log *content* (`logs:StartQuery`,
+     `logs:GetQueryResults`) is behind a switch and is never granted on `*`.
+  8. The StackSet template parses as YAML and its embedded policy parses as
+     JSON, so a template defect surfaces here and not in a customer's
+     management account during a StackSet operation.
+
+Requires PyYAML (installed by the workflow step that runs this file).
+
+Set CNA_ASSESSMENT_ROLE_SCRIPT to check a different copy of the script.
+"""
+
+import json
+import os
+import re
+import unittest
+from pathlib import Path
+
+import yaml
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_SCRIPT = REPO_ROOT / "scripts" / "New-CnaAwsAssessmentRole.ps1"
+SCRIPT = Path(os.environ.get("CNA_ASSESSMENT_ROLE_SCRIPT") or DEFAULT_SCRIPT)
+
+POLICY_FUNCTION = "New-ScannerPolicyDocument"
+
+# AWS managed policies that are too broad for a read-only network assessment.
+BROAD_MANAGED_POLICIES = (
+    "ReadOnlyAccess",
+    "SecurityAudit",
+    "AWSBillingReadOnlyAccess",
+    "PowerUserAccess",
+    "AdministratorAccess",
+)
+
+# Every IAM action CNA network discovery calls unconditionally, mapped to the
+# call site in the core repository that justifies it. The base policy must grant
+# all of these and NOTHING else.
+EXPECTED_BASE_ACTIONS = {
+    "ec2:DescribeRegions": "aws_discovery.AWSDiscovery._get_enabled_regions",
+    "ec2:DescribeVpcs": "aws_discovery.AWSDiscovery._collect_vpcs",
+    "ec2:DescribeSubnets": "aws_discovery.AWSDiscovery._collect_subnets",
+    "ec2:DescribeRouteTables": "aws_discovery.AWSDiscovery._collect_route_tables",
+    "ec2:DescribeInternetGateways": "aws_discovery.AWSDiscovery._collect_igws",
+    "ec2:DescribeNatGateways": "aws_discovery.AWSDiscovery._collect_nats",
+    "ec2:DescribeVpcPeeringConnections": "aws_discovery.AWSDiscovery._collect_peering",
+    "ec2:DescribeSecurityGroups": "aws_discovery.AWSDiscovery._collect_security_groups",
+    "ec2:DescribeNetworkAcls": "aws_discovery.AWSDiscovery._collect_nacls",
+    "ec2:DescribeTransitGateways": "aws_discovery.AWSDiscovery._collect_tgws",
+    "ec2:DescribeTransitGatewayAttachments": "aws_discovery.AWSDiscovery._collect_tgw_attachments",
+    "ec2:DescribeVpnGateways": "aws_discovery.AWSDiscovery._collect_vpn_gateways",
+    "ec2:SearchTransitGatewayRoutes": "aws_network_depth.TransitGatewayRouteAnalyzer._one",
+    "ec2:DescribeFlowLogs": "aws_network_depth.FlowLogAnalyzer._one",
+    "directconnect:DescribeConnections": "aws_discovery.AWSDiscovery._collect_dx",
+    "network-firewall:ListFirewalls": "aws_discovery.AWSDiscovery._collect_network_firewalls",
+    "network-firewall:DescribeFirewall": "aws_discovery.AWSDiscovery._collect_network_firewalls",
+    "network-firewall:DescribeLoggingConfiguration": "aws_discovery.AWSDiscovery._collect_network_firewalls",
+    "wafv2:ListWebACLs": "aws_discovery.AWSDiscovery._collect_waf_web_acls",
+    "wafv2:GetWebACL": "aws_discovery.AWSDiscovery._collect_waf_web_acls",
+    "wafv2:ListResourcesForWebACL": "aws_discovery.AWSDiscovery._collect_waf_web_acls",
+    "cloudwatch:GetMetricStatistics": "aws_metrics.AWSMetricsCollector._one",
+}
+
+# Actions that belong to a collector that is off by default. They may appear
+# only in the optional block, never in the base grant, and the optional block
+# must hold these and nothing else.
+EXPECTED_OPTIONAL_ACTIONS = {
+    # -IncludeFlowLogSummary: the only grant in the policy that reads log
+    # content, so it is optional and scoped to named log groups.
+    "logs:StartQuery": "aws_network_depth.FlowLogAnalyzer._summarize_cw",
+    "logs:GetQueryResults": "aws_network_depth.FlowLogAnalyzer._summarize_cw",
+    # -IncludeCostCollection
+    "ce:GetCostAndUsage": "aws_cost.AWSCostCollector",
+    # -IncludeSecurityCollection
+    "securityhub:GetFindings": "aws_security.AWSSecurityDiscovery",
+    "guardduty:ListDetectors": "aws_security.AWSSecurityDiscovery",
+    "guardduty:ListFindings": "aws_security.AWSSecurityDiscovery",
+    "guardduty:GetFindings": "aws_security.AWSSecurityDiscovery",
+    "config:DescribeComplianceByConfigRule": "aws_security.AWSSecurityDiscovery",
+}
+
+ALL_EXPECTED_ACTIONS = set(EXPECTED_BASE_ACTIONS) | set(EXPECTED_OPTIONAL_ACTIONS)
+
+# The only AWS services this role may touch at all. A prefix off this list is a
+# new data domain — S3 objects, DynamoDB items, Secrets Manager values, SSM
+# parameters, KMS plaintext, Lambda configuration — and fails here even before
+# the exact-set check reports it.
+ALLOWED_SERVICE_PREFIXES = frozenset(
+    {
+        "ec2",
+        "directconnect",
+        "network-firewall",
+        "wafv2",
+        "cloudwatch",
+        "logs",
+        "ce",
+        "securityhub",
+        "guardduty",
+        "config",
+    }
+)
+
+# Verbs that mutate, escalate or move data. Any action in the policy function
+# whose verb is one of these and which is not in the expected inventory fails.
+MUTATING_VERBS = (
+    "Accept",
+    "Add",
+    "Apply",
+    "Assign",
+    "Associate",
+    "Assume",
+    "Attach",
+    "Authorize",
+    "Cancel",
+    "Copy",
+    "Create",
+    "Decrypt",
+    "Delete",
+    "Deregister",
+    "Disable",
+    "Disassociate",
+    "Enable",
+    "Encrypt",
+    "Execute",
+    "Export",
+    "Import",
+    "Invoke",
+    "Modify",
+    "Move",
+    "Pass",
+    "Put",
+    "Register",
+    "Reject",
+    "Release",
+    "Replace",
+    "Reset",
+    "Restore",
+    "Revoke",
+    "Run",
+    "Send",
+    "Set",
+    "Share",
+    "Start",
+    "Stop",
+    "Tag",
+    "Terminate",
+    "Untag",
+    "Update",
+    "Upload",
+    "Write",
+)
+
+# A quoted "<service>:<Action>" token.
+ACTION_TOKEN = re.compile(r'"([a-z0-9][a-z0-9-]*:[A-Za-z0-9*]+)"')
+
+# An `Action = @( ... )` list, however it is spelled. Every element inside one
+# is checked, so a bare "*" — which carries no service prefix and so matches no
+# action token — cannot slip past the inventory check.
+ACTION_LIST = re.compile(r"Action\s*=\s*@\(([^)]*)\)", re.S)
+QUOTED = re.compile(r"""["']([^"']*)["']""")
+
+# The optional block's statements are each gated on their own switch. Nothing
+# else may act as the gate — `if ($true)` would make a switch-gated grant
+# unconditional while leaving it inside the optional sentinels.
+EXPECTED_OPTIONAL_GATES = frozenset(
+    {"WithFlowLogSummary", "WithCostCollection", "WithSecurityCollection"}
+)
+
+# The account field of an sts:AssumeRole resource ARN, as written in the script.
+ASSUME_ROLE_ACCOUNT_FIELD = re.compile(r"iam::([^:\"']*):role/")
+
+# Account fields that are acceptable because their value is validated to be a
+# 12-digit account id before it reaches the ARN:
+#   ${_}         - an element of Resolve-AssumeRoleAccountIds' output, which
+#                  rejects anything not matching ^\d{12}$
+#   ${accountId} - sts:get-caller-identity's Account field
+VALIDATED_ACCOUNT_VARIABLES = frozenset({"${_}", "${accountId}"})
+
+
+def read_script():
+    if not SCRIPT.is_file():
+        raise AssertionError(f"assessment-role script not found: {SCRIPT}")
+    return SCRIPT.read_text(encoding="utf-8")
+
+
+def span(text, name):
+    """(start, stop) character offsets of the body between guard sentinels."""
+    begin = f"# --- guard:{name}-begin ---"
+    end = f"# --- guard:{name}-end ---"
+    start = text.find(begin)
+    stop = text.find(end)
+    if start < 0 or stop < 0 or stop < start:
+        raise AssertionError(
+            f"{SCRIPT.name} is missing the guard:{name} sentinels "
+            f"({begin!r} ... {end!r}); the guard cannot verify this change."
+        )
+    return start + len(begin), stop
+
+
+def block(text, name):
+    start, stop = span(text, name)
+    return text[start:stop]
+
+
+def balanced_span(text, open_at, opener="{", closer="}"):
+    """(start, stop) of the balanced bracket run starting at/after `open_at`."""
+    start = text.find(opener, open_at)
+    if start < 0:
+        raise AssertionError(f"{SCRIPT.name}: no {opener!r} after offset {open_at}")
+    depth = 0
+    for i in range(start, len(text)):
+        if text[i] == opener:
+            depth += 1
+        elif text[i] == closer:
+            depth -= 1
+            if depth == 0:
+                return start, i + 1
+    raise AssertionError(f"{SCRIPT.name}: unbalanced {opener!r} from offset {start}")
+
+
+def function_span(text, name):
+    marker = f"function {name}"
+    at = text.find(marker)
+    if at < 0:
+        raise AssertionError(f"{SCRIPT.name} no longer defines `function {name}`.")
+    return balanced_span(text, at + len(marker))
+
+
+def assignment_span(text, name):
+    """(start, stop) of a `$name = [ordered]@{ ... }` hashtable literal."""
+    marker = f"${name} = "
+    at = text.find(marker)
+    if at < 0:
+        raise AssertionError(f"{SCRIPT.name} no longer assigns ${name}.")
+    return balanced_span(text, at + len(marker))
+
+
+def herestring_span(text, name):
+    """(start, stop) of a `$name = @"` ... `"@` here-string body."""
+    marker = f"${name} = @\""
+    at = text.find(marker)
+    if at < 0:
+        raise AssertionError(f"{SCRIPT.name} no longer assigns ${name} from a here-string.")
+    start = at + len(marker)
+    stop = text.find('"@', start)
+    if stop < 0:
+        raise AssertionError(f"{SCRIPT.name}: unterminated here-string for ${name}.")
+    return start, stop
+
+
+def actions(fragment):
+    return set(ACTION_TOKEN.findall(fragment))
+
+
+def action_list_elements(fragment):
+    """Every element of every `Action = @(...)` list, verbatim."""
+    found = set()
+    for body in ACTION_LIST.findall(fragment):
+        found.update(e for e in QUOTED.findall(body) if e)
+    return found
+
+
+class AssessmentRoleLeastPrivilegeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.text = read_script()
+        cls.fn_start, cls.fn_stop = function_span(cls.text, POLICY_FUNCTION)
+        cls.fn = cls.text[cls.fn_start : cls.fn_stop]
+        cls.base = block(cls.text, "base-actions")
+        cls.optional = block(cls.text, "optional-actions")
+        cls.trust_start, cls.trust_stop = assignment_span(cls.text, "trustPolicy")
+        cls.trust = cls.text[cls.trust_start : cls.trust_stop]
+        cls.user_start, cls.user_stop = assignment_span(cls.text, "userPolicy")
+        cls.user_policy = cls.text[cls.user_start : cls.user_stop]
+        cls.tpl_start, cls.tpl_stop = herestring_span(cls.text, "template")
+        cls.template = cls.text[cls.tpl_start : cls.tpl_stop]
+
+    # ---------------------------------------------------- no broad managed policy
+
+    def test_no_managed_policy_is_attached(self):
+        self.assertFalse(
+            "attach-role-policy" in self.text,
+            f"{SCRIPT.name} attaches a managed policy to the scanner role. The role "
+            "carries one inline least-privilege policy and nothing else.",
+        )
+
+    def test_cloudformation_template_attaches_no_managed_policy(self):
+        self.assertFalse(
+            "ManagedPolicyArns" in self.text,
+            f"{SCRIPT.name}'s StackSet template attaches managed policies to the "
+            "member-account role. Use the inline Policies: block so every account "
+            "gets the same least-privilege grant.",
+        )
+
+    def test_broad_managed_policies_are_named_only_in_the_detach_helper(self):
+        allowed = block(self.text, "legacy-detach")
+        for policy in BROAD_MANAGED_POLICIES:
+            with self.subTest(policy=policy):
+                quoted = f'"{policy}"'
+                self.assertEqual(
+                    self.text.count(quoted),
+                    allowed.count(quoted),
+                    f"{SCRIPT.name} names {quoted} as a value outside the "
+                    "legacy-detach helper; the only thing this script may do with a "
+                    "broad AWS managed policy is detach it.",
+                )
+                self.assertFalse(
+                    f"iam::aws:policy/{policy}" in self.text,
+                    f"{SCRIPT.name} contains a literal ARN for the AWS managed "
+                    f"policy {policy}.",
+                )
+
+    def test_detach_helper_detaches_every_broad_policy(self):
+        allowed = block(self.text, "legacy-detach")
+        for policy in ("ReadOnlyAccess", "SecurityAudit", "AWSBillingReadOnlyAccess"):
+            with self.subTest(policy=policy):
+                self.assertTrue(
+                    policy in allowed,
+                    f"re-running the script must detach {policy} from an existing role, "
+                    "otherwise an upgraded role keeps the old over-broad grant.",
+                )
+        self.assertTrue("detach-role-policy" in self.text, "nothing detaches the legacy policies.")
+
+    # -------------------------------------------------- assume-role account scope
+
+    def test_every_assume_role_arn_names_a_validated_account(self):
+        """A property, not a spelling: the account field is 12 digits or a
+        variable whose value was validated to be 12 digits.
+
+        The previous literal `iam::\\*:role` regex tested how a wildcard was
+        spelled, so `$anyAccount = "*"` interpolated into the ARN passed it.
+        """
+        fields = ASSUME_ROLE_ACCOUNT_FIELD.findall(self.text)
+        self.assertTrue(fields, "no sts:AssumeRole resource ARN found; has the shape changed?")
+        bad = [
+            f
+            for f in fields
+            if not re.fullmatch(r"\d{12}", f) and f not in VALIDATED_ACCOUNT_VARIABLES
+        ]
+        self.assertEqual(
+            bad,
+            [],
+            f"{SCRIPT.name} builds an assume-role ARN whose account field is "
+            f"{bad}. It must be a 12-digit account id or one of "
+            f"{sorted(VALIDATED_ACCOUNT_VARIABLES)} — a wildcard, literal or "
+            "interpolated, lets the scanner principal into any account carrying a "
+            "role of that name.",
+        )
+
+    def test_the_account_list_is_validated_to_twelve_digits(self):
+        resolver_start, resolver_stop = function_span(self.text, "Resolve-AssumeRoleAccountIds")
+        resolver = self.text[resolver_start:resolver_stop]
+        self.assertTrue(
+            r"'^\d{12}$'" in resolver,
+            "Resolve-AssumeRoleAccountIds must reject anything that is not a "
+            "12-digit account id; the assume-role ARN check relies on it.",
+        )
+
+    def test_assume_role_accounts_are_a_runtime_resolved_parameter(self):
+        self.assertTrue(
+            "[string[]]$AssumeRoleAccountIds" in self.text,
+            "the account list must be a script parameter, not a value fixed at a call site.",
+        )
+        self.assertTrue(
+            "function Resolve-AssumeRoleAccountIds" in self.text,
+            "the account list must be resolved at runtime.",
+        )
+        self.assertTrue(
+            "Resource = $assumeRoleResources" in self.text,
+            "the scanner user's sts:AssumeRole statement must use the resolved "
+            "per-account resource list.",
+        )
+
+    # ------------------------------------------------- parameter input validation
+
+    def test_role_name_is_validated(self):
+        self.assertRegex(
+            self.text,
+            r"\[ValidatePattern\('\^\[A-Za-z0-9\+=,\.@_-\]\{1,64\}\$'\)\]\s*\r?\n\s*\[string\]\$RoleName",
+            "-RoleName must carry a ValidatePattern of the IAM entity-name charset. "
+            "Without it, -RoleName '*' produces arn:aws:iam::<acct>:role/* and lets "
+            "the scanner user assume any role, including administrative ones.",
+        )
+
+    def test_scanner_principal_arn_is_validated(self):
+        match = re.search(
+            r"\[ValidatePattern\('([^']+)'\)\]\s*\r?\n\s*\[string\]\$ScannerPrincipalArn",
+            self.text,
+        )
+        self.assertIsNotNone(
+            match,
+            "-ScannerPrincipalArn must carry a ValidatePattern. Without it "
+            "arn:aws:iam::123456789012:root is accepted, which trusts every "
+            "principal in that account while the synopsis promises one principal.",
+        )
+        pattern = match.group(1)
+        self.assertTrue(
+            r"\d{12}" in pattern and "user|role" in pattern,
+            "-ScannerPrincipalArn's pattern must require a 12-digit account and a "
+            f"user or role (so ':root' is rejected); got {pattern!r}.",
+        )
+        compiled = re.compile(pattern)
+        for rejected in (
+            "arn:aws:iam::123456789012:root",
+            "arn:aws:iam::123456789012:role/*",
+            "*",
+            "arn:aws:iam::*:user/cna-scanner",
+        ):
+            with self.subTest(rejected=rejected):
+                self.assertIsNone(
+                    compiled.match(rejected),
+                    f"-ScannerPrincipalArn's pattern accepts {rejected!r}.",
+                )
+        for accepted in ("", "arn:aws:iam::123456789012:user/cna-scanner"):
+            with self.subTest(accepted=accepted):
+                self.assertIsNotNone(
+                    compiled.match(accepted),
+                    f"-ScannerPrincipalArn's pattern rejects the legitimate {accepted!r}.",
+                )
+
+    # ------------------------------------------------------- the action inventory
+
+    def test_the_policy_function_grants_exactly_the_expected_actions(self):
+        """The whole function, not just between the sentinels.
+
+        A statement appended after the optional block but still inside
+        New-ScannerPolicyDocument is invisible to a sentinel-scoped check, so
+        the inventory is asserted over the function body as a set.
+        """
+        found = actions(self.fn)
+        unexpected = sorted(found - ALL_EXPECTED_ACTIONS)
+        missing = sorted(ALL_EXPECTED_ACTIONS - found)
+        self.assertEqual(
+            (unexpected, missing),
+            ([], []),
+            f"{POLICY_FUNCTION} grants {unexpected or 'nothing'} that is not in the "
+            f"inventory and is missing {missing or 'nothing'} that is. The inventory "
+            "is exact: an action a customer grants must be traceable to a call site "
+            "in the core's discovery surface.",
+        )
+
+    def test_every_action_list_element_is_in_the_inventory(self):
+        """Checked element by element, not by pattern.
+
+        `Action = @("*")` carries no service prefix, so an action-token regex
+        never sees it. Reading the list elements catches it.
+        """
+        found = action_list_elements(self.fn)
+        bad = sorted(found - ALL_EXPECTED_ACTIONS)
+        self.assertEqual(
+            bad,
+            [],
+            f"{POLICY_FUNCTION} lists {bad} in an Action element. Every element must "
+            "be an action in the inventory; '*' and '<service>:*' are not.",
+        )
+
+    def test_base_block_grants_exactly_the_base_actions(self):
+        found = actions(self.base)
+        self.assertEqual(
+            found,
+            set(EXPECTED_BASE_ACTIONS),
+            "the unconditional grant is not exactly the base inventory. Extra: "
+            f"{sorted(found - set(EXPECTED_BASE_ACTIONS))}; missing: "
+            f"{sorted(set(EXPECTED_BASE_ACTIONS) - found)}.",
+        )
+
+    def test_optional_block_grants_exactly_the_optional_actions(self):
+        found = actions(self.optional)
+        self.assertEqual(
+            found,
+            set(EXPECTED_OPTIONAL_ACTIONS),
+            "the switch-gated grant is not exactly the optional inventory. Extra: "
+            f"{sorted(found - set(EXPECTED_OPTIONAL_ACTIONS))}; missing: "
+            f"{sorted(set(EXPECTED_OPTIONAL_ACTIONS) - found)}.",
+        )
+
+    def test_every_action_belongs_to_an_allowed_service(self):
+        bad = sorted(a for a in actions(self.fn) if a.split(":", 1)[0] not in ALLOWED_SERVICE_PREFIXES)
+        self.assertEqual(
+            bad,
+            [],
+            f"{POLICY_FUNCTION} names actions in services this role may not touch: "
+            f"{bad}. Allowed service prefixes: {sorted(ALLOWED_SERVICE_PREFIXES)}.",
+        )
+
+    def test_no_mutating_or_unexpected_action_is_granted(self):
+        verbs = "|".join(MUTATING_VERBS)
+        found = {
+            a
+            for a in actions(self.fn)
+            if re.match(rf"[a-z0-9-]+:(?:{verbs})", a) or a.endswith(":*") or a == "*"
+        }
+        bad = sorted(found - ALL_EXPECTED_ACTIONS)
+        self.assertEqual(
+            bad,
+            [],
+            f"the assessment role grants a mutating or wildcard action: {bad}. The "
+            "role is read-only; the Reachability Analyzer collector, which creates "
+            "billable resources, is deliberately not covered by it.",
+        )
+
+    def test_no_statement_sits_outside_the_two_sentinel_blocks(self):
+        base_span = span(self.text, "base-actions")
+        opt_span = span(self.text, "optional-actions")
+        in_function = [m.start() for m in re.finditer(r"^\s*Sid\s*=", self.fn, re.M)]
+        inside = [
+            off
+            for off in in_function
+            if base_span[0] <= off + self.fn_start < base_span[1]
+            or opt_span[0] <= off + self.fn_start < opt_span[1]
+        ]
+        self.assertEqual(
+            len(in_function),
+            len(inside),
+            f"{POLICY_FUNCTION} defines {len(in_function) - len(inside)} statement(s) "
+            "outside the guard sentinels, where the base/optional split cannot see "
+            "them. Every statement belongs in one of the two blocks.",
+        )
+
+    def test_no_policy_statement_is_written_anywhere_else(self):
+        """Statements exist only in the four places this guard inspects."""
+        regions = [
+            (self.fn_start, self.fn_stop),
+            (self.trust_start, self.trust_stop),
+            (self.user_start, self.user_stop),
+            (self.tpl_start, self.tpl_stop),
+        ]
+        stray = [
+            m.start()
+            for m in re.finditer(r"^\s*Sid\s*[:=]", self.text, re.M)
+            if not any(lo <= m.start() < hi for lo, hi in regions)
+        ]
+        lines = sorted(self.text.count("\n", 0, off) + 1 for off in stray)
+        self.assertEqual(
+            lines,
+            [],
+            f"{SCRIPT.name} defines an IAM statement at line(s) {lines}, outside the "
+            f"four places this guard inspects ({POLICY_FUNCTION}, $trustPolicy, "
+            "$userPolicy, $template). The guard cannot see it, so it is not allowed.",
+        )
+
+    # ---------------------------------------------------- the log-content boundary
+
+    def test_each_optional_statement_is_gated_on_its_own_switch(self):
+        """Being inside the optional sentinels is not the same as being optional.
+
+        `if ($true) { $statements += ... }` sits in the optional block and is
+        granted to every customer, so the gate expression itself is checked.
+        """
+        gates = re.findall(r"if\s*\(\s*\$(\w+)\s*\)\s*\{", self.optional)
+        self.assertEqual(
+            set(gates),
+            EXPECTED_OPTIONAL_GATES,
+            f"the optional grants are gated on {sorted(set(gates))}; expected exactly "
+            f"{sorted(EXPECTED_OPTIONAL_GATES)}. A gate that is not one of the "
+            "function's switch parameters makes an optional grant unconditional.",
+        )
+        self.assertEqual(
+            len(gates),
+            self.optional.count("$statements +="),
+            "the optional block adds a statement that is not inside one of its "
+            "switch gates.",
+        )
+
+    def test_log_reads_are_optional_and_scoped(self):
+        for action in ("logs:StartQuery", "logs:GetQueryResults"):
+            with self.subTest(action=action):
+                self.assertFalse(
+                    f'"{action}"' in self.base,
+                    f"{action} reads log CONTENT. It must stay behind "
+                    "-IncludeFlowLogSummary, not in the unconditional grant.",
+                )
+        self.assertTrue(
+            "[switch]$IncludeFlowLogSummary" in self.text,
+            "-IncludeFlowLogSummary must be a switch parameter.",
+        )
+        # The statement's Resource is the caller-supplied log-group list, never "*".
+        match = re.search(
+            r'Sid\s*=\s*"QueryVpcFlowLogs".*?Resource\s*=\s*(.+)',
+            self.fn,
+            re.S,
+        )
+        self.assertIsNotNone(match, "the QueryVpcFlowLogs statement is gone or was renamed.")
+        resource = match.group(1).splitlines()[0].strip()
+        self.assertEqual(
+            resource,
+            "$FlowLogGroupResources",
+            "the flow-log query must be granted over the resolved log-group ARNs, "
+            f'not {resource}. On Resource "*" it authorises a Logs Insights query '
+            "against every log group in the account — application, Lambda, API "
+            "Gateway, RDS and CloudTrail logs included.",
+        )
+
+    def test_the_flow_log_resource_arn_is_a_scoped_log_group(self):
+        arns = re.findall(r'"(arn:[^"]*:logs:[^"]*)"', self.text)
+        arns += re.findall(r"'(arn:[^']*:logs:[^']*)'", self.text)
+        self.assertTrue(arns, "no CloudWatch Logs resource ARN is built; has the shape changed?")
+        for arn in arns:
+            with self.subTest(arn=arn):
+                self.assertIn(
+                    ":log-group:",
+                    arn,
+                    f"{arn} is not scoped to a log-group resource type.",
+                )
+                tail = arn.split(":log-group:", 1)[1]
+                self.assertNotEqual(
+                    tail,
+                    "*",
+                    f"{arn} matches every log group in the account; scope it with "
+                    "-FlowLogGroupNamePrefix.",
+                )
+                self.assertTrue(
+                    "${FlowLogGroupNamePrefix}" in arn or "$FlowLogGroupNamePrefix" in tail or tail != "*",
+                    f"{arn} does not use the caller's prefix.",
+                )
+
+    def test_optional_collectors_are_switches_and_default_off(self):
+        for switch in (
+            "[switch]$IncludeFlowLogSummary",
+            "[switch]$IncludeCostCollection",
+            "[switch]$IncludeSecurityCollection",
+        ):
+            with self.subTest(switch=switch):
+                self.assertTrue(
+                    switch in self.text,
+                    f"{switch} must be a switch parameter; a switch is off unless passed.",
+                )
+        self.assertFalse(
+            re.search(r"\[switch\]\$Include\w+\s*=\s*\$true", self.text),
+            "an optional collector switch defaults to $true; it must be off unless passed.",
+        )
+
+    # ------------------------------------------------------------- trust policies
+
+    def test_powershell_trust_policy_trusts_exactly_the_parameter(self):
+        self.assertRegex(
+            self.trust,
+            r"Principal\s*=\s*@\{\s*AWS\s*=\s*\$ScannerPrincipalArn\s*\}",
+            "the role's trust policy must name exactly $ScannerPrincipalArn as its "
+            f"principal; got:\n{self.trust}",
+        )
+        self.assertNotIn(
+            ":root",
+            self.trust,
+            "the trust policy names an account root, which trusts every principal "
+            "in that account, not the one scanner principal.",
+        )
+        self.assertNotRegex(
+            self.trust,
+            r"AWS\s*=\s*[\"']\*[\"']",
+            "the trust policy trusts '*' — any AWS principal anywhere.",
+        )
+
+    def test_powershell_trust_policy_requires_the_external_id(self):
+        self.assertIn(
+            '"sts:ExternalId"',
+            self.trust,
+            "the role's trust policy has no sts:ExternalId condition. Without it the "
+            "role is exposed to the confused-deputy problem the external ID exists "
+            "to prevent.",
+        )
+
+    def test_template_trust_policy_trusts_exactly_the_parameter(self):
+        self.assertIn(
+            "AWS: !Ref ScannerPrincipalArn",
+            self.template,
+            "the StackSet template's trust policy must name exactly the "
+            "ScannerPrincipalArn parameter as its principal.",
+        )
+        self.assertNotIn(
+            ":root",
+            self.template,
+            "the StackSet template trusts an account root in every member account.",
+        )
+        self.assertNotRegex(
+            self.template,
+            r"AWS:\s*[\"']?\*[\"']?\s*$",
+            "the StackSet template trusts '*' in every member account.",
+        )
+
+    def test_template_trust_policy_requires_the_external_id(self):
+        self.assertIn(
+            "sts:ExternalId: !Ref ExternalId",
+            self.template,
+            "the StackSet template's trust policy has no sts:ExternalId condition, so "
+            "the member-account roles are weaker than the management-account one.",
+        )
+
+    # ------------------------------------------------------- the StackSet template
+
+    def test_the_stackset_template_parses_as_yaml_and_json(self):
+        """A template defect would otherwise surface only during a customer's
+        StackSet operation, in their management account."""
+        rendered = self.template
+        # Substitute the PowerShell interpolations the template carries, with
+        # values of the same shape the script produces.
+        rendered = rendered.replace("$script:ScannerPolicyName", "cna-assessment-discovery")
+        rendered = rendered.replace(
+            "$policyJson",
+            json.dumps(
+                {
+                    "Version": "2012-10-17",
+                    "Statement": [
+                        {
+                            "Sid": "QueryVpcFlowLogs",
+                            "Effect": "Allow",
+                            "Action": sorted(EXPECTED_OPTIONAL_ACTIONS)[:1],
+                            "Resource": [
+                                "arn:${AWS::Partition}:logs:*:${AWS::AccountId}"
+                                ":log-group:/aws/vpc/flow-logs*"
+                            ],
+                        }
+                    ],
+                },
+                separators=(",", ":"),
+            ),
+        )
+        leftover = re.findall(r"\$[A-Za-z_][\w:]*", rendered)
+        self.assertEqual(
+            leftover,
+            [],
+            f"the template carries PowerShell interpolations this guard does not "
+            f"substitute ({leftover}); extend the substitution so the YAML check "
+            "stays honest.",
+        )
+
+        class CfnLoader(yaml.SafeLoader):
+            pass
+
+        def multi(loader, tag_suffix, node):
+            if isinstance(node, yaml.ScalarNode):
+                return {"Fn::" + tag_suffix: loader.construct_scalar(node)}
+            if isinstance(node, yaml.SequenceNode):
+                return {"Fn::" + tag_suffix: loader.construct_sequence(node)}
+            return {"Fn::" + tag_suffix: loader.construct_mapping(node)}
+
+        CfnLoader.add_multi_constructor("!", multi)
+
+        try:
+            doc = yaml.load(rendered, Loader=CfnLoader)
+        except yaml.YAMLError as exc:  # pragma: no cover - the failure path
+            raise AssertionError(f"the StackSet template is not valid YAML: {exc}") from exc
+
+        props = doc["Resources"]["ScannerRole"]["Properties"]
+        policy = props["Policies"][0]["PolicyDocument"]
+        self.assertIsInstance(
+            policy,
+            dict,
+            "the inline PolicyDocument did not survive the YAML round trip.",
+        )
+        body = policy.get("Fn::Sub", policy)
+        if isinstance(body, str):
+            try:
+                body = json.loads(body)
+            except json.JSONDecodeError as exc:  # pragma: no cover - the failure path
+                raise AssertionError(
+                    f"the embedded inline policy is not valid JSON: {exc}"
+                ) from exc
+        self.assertEqual(body["Version"], "2012-10-17")
+        self.assertTrue(body["Statement"], "the embedded inline policy has no statements.")
+
+    def test_the_external_id_never_travels_on_a_command_line(self):
+        self.assertNotIn(
+            "ParameterValue=$ExternalId",
+            self.text,
+            "the external ID is passed as a CLI argument, where it lands in shell "
+            "history and process listings. Pass --parameters file://… instead.",
+        )
+        self.assertIn(
+            '$parameters = @("--parameters", "file://$parameterFile")',
+            self.text,
+            "StackSet parameters must be passed through a temp file, like the "
+            "policy and trust documents.",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
