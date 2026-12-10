@@ -12,11 +12,11 @@ appliance picks them up.
 Its sibling, [`Work-Cloud_Network_Azure_Appliance`](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance), does the same
 for Azure. The appliances are intended to share workflow numbers, inputs, release-catalog
 contracts and documentation structure, with cloud-specific implementation where needed. Current
-parity for the AWS client-target and BYO-AI hardening changes is not verified; `TODO.md` T-115
+parity for the AWS client-target and BYO-AI hardening changes is not verified; board issue AWS T-115 ([#52](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/52))
 tracks the Azure/Core contract follow-up. Do not assume the appliance inputs or files are currently
 identical.
 
-> **Status:** the AWS Terraform and workflows are authored; local formatting and backend-disabled validation pass. No AWS workflow has been verified against a live customer account. Account/backend/OIDC setup (R-001 – R-003), the required ALB certificate (R-004/R-013), and account-backed permission, approval, and security gates remain in [`REVIEW.md`](REVIEW.md). The initializer prepares client-specific bootstrap resources, but does not establish that GitHub environment protections or effective AWS permissions are correct. Some client deployment inputs and guards are AWS-specific; parity with the Azure appliance is not claimed while T-115 remains open.
+> **Status:** the AWS Terraform and workflows are authored; local formatting and backend-disabled validation pass. No AWS workflow has been verified against a live customer account. Account/backend/OIDC setup (AWS R-001 – R-003: [#54](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/54), [#55](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/55), [#56](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/56)), the required ALB certificate (AWS R-004, [#57](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/57); R-013 is resolved, see CHANGELOG), and account-backed permission, approval, and security gates remain open on the [CNA Total Workboard](https://github.com/users/saulpatino-cbts/projects/1). The initializer prepares client-specific bootstrap resources, but does not establish that GitHub environment protections or effective AWS permissions are correct. Some client deployment inputs and guards are AWS-specific; parity with the Azure appliance is not claimed while AWS T-115 ([#52](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/52)) remains open.
 
 ---
 
@@ -43,7 +43,7 @@ identical.
 
 The shared contract is intended to cover workflow numbers and names, `210-deploy`'s release
 contract, `230-image-update` behavior, the catalog schema, and `README.md`/`CLAUDE.md` structure.
-Treat byte identity and matching client-specific inputs as unverified until T-115 is closed.
+Treat byte identity and matching client-specific inputs as unverified until board issue AWS T-115 ([#52](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/52)) is closed.
 
 ---
 
@@ -55,8 +55,7 @@ Four documents plus `CLAUDE.md`; everything long-form is in the core's Wiki.
 |---|---|
 | `README.md` (this file) | What this appliance is, how to operate it, configuration, conventions |
 | [`CHANGELOG.md`](CHANGELOG.md) | Completed work in this repository, by release |
-| [`REVIEW.md`](REVIEW.md) | Blockers that require a human decision, approval, or access grant |
-| [`TODO.md`](TODO.md) | The engineering work queue for this appliance |
+| [CNA Total Workboard](https://github.com/users/saulpatino-cbts/projects/1) | The backlog and the human decisions for all three repositories |
 | [`CLAUDE.md`](CLAUDE.md) | Rules for AI coding agents — above all: app code lives in the core, and every structural change is mirrored to the sibling |
 
 ---
@@ -75,7 +74,7 @@ Four documents plus `CLAUDE.md`; everything long-form is in the core's Wiki.
 ├── 330-teardown.yml            Destroy an environment (typed confirmation required)
 ├── 350-drift-dev.yml           Daily drift detection against the dev release catalog
 ├── 360-drift-prod.yml          Drift detection for prod (manual until prod exists)
-└── 380-project-board.yml       Adds new issues and PRs to the shared project board (inert until core R-012)
+└── 380-project-board.yml       Adds new issues and PRs to the shared project board (inert until core R-012; see the `PROJECT_BOARD_TOKEN` row under Secrets)
 .github/ISSUE_TEMPLATE/update-available.md   The prod update request 230 opens
 .deployment-catalog/{dev,prod}/              Release catalog: latest.json + one archive per run
 infra/terraform/
@@ -168,7 +167,7 @@ deployment-branch restrictions on GitHub's `hub` environment. The workflow's `hu
 is a technical boundary, not a substitute for those GitHub protections. The deploy role trust is
 restricted to this deployment repository and its `dev` or `hub` environment, but the live
 least-privilege policy still needs account-backed verification; its remaining broad service
-actions are listed in `REVIEW.md` R-011. Do not treat the initializer's bootstrap policy as a
+actions are listed in board issue AWS R-011 ([#64](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/64)). Do not treat the initializer's bootstrap policy as a
 production approval.
 
 Repository-level release protections are a separate owner gate. A read-only settings check found
@@ -176,7 +175,7 @@ secret scanning and push protection disabled, no repository rulesets, and no bra
 record for `main`; organization rulesets and effective organization permissions were not visible
 to that query. Do not assume secret scanning, push protection, or direct-push restrictions are
 active from these observations. The repository/security admin must confirm inherited policy,
-configure the required controls, and verify the effective settings (see `REVIEW.md` R-015).
+configure the required controls, and verify the effective settings (see board issue AWS R-015 ([#67](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/67))).
 
 ### Deploy, verify, rollback and cleanup
 
@@ -191,7 +190,7 @@ configure the required controls, and verify the effective settings (see `REVIEW.
    signature producer is the core's `200-build-images` workflow, not this client deployment repo.
    Prod applies currently wait on `hub` reviewers, but that approval precedes the post-platform
    workload re-plan; it is not bound to the exact workload plan applied. Production readiness
-   remains blocked until this is redesigned and verified (`REVIEW.md` R-017).
+   remains blocked until this is redesigned and verified (board issue AWS R-017 ([#68](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/68))).
 3. Confirm the successful run's health/evidence checks and release catalog under
    `.deployment-catalog/<env>/latest.json`; this local evidence is not proof of client live
    readiness until the customer executes it in the target account. After deploying, perform the
@@ -214,13 +213,13 @@ or AWS Secrets Manager value using the customer's approved secret-management pro
 retrieve or print existing secret values. Coordinate a Terraform apply/task restart where a changed
 runtime secret must reach ECS, and verify the resulting application health. Historical uploaded
 Terraform plan artifacts may contain secret values: deletion and rotation are still explicit
-owner actions in `REVIEW.md` R-010; this repository change does not claim either was completed.
+owner actions in board issue AWS R-010 ([#63](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/63)); this repository change does not claim either was completed.
 `CNA_CREDENTIAL_ENCRYPTION_KEY` is not an ordinary independent rotation: changing it can make
 previously encrypted database credentials and BYO-AI keys unreadable. Obtain and follow the Core
 owner's supported re-encryption/rotation procedure before changing it; do not rotate it as a
 routine response to another secret's rotation.
 
-`byo-api` remains blocked on the security decision in `REVIEW.md` R-006. When approved, configure
+`byo-api` remains blocked on the security decision in board issue AWS R-006 ([#59](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/59)). When approved, configure
 `CNA_BYO_AI_PROVIDERS` as a non-empty JSON allowlist such as `["anthropic"]` or
 `["anthropic","openai"]`, and set `CNA_AI_ENGINE_DEFAULT` to one of the listed providers. Missing,
 malformed, unsupported, duplicate, or inconsistent settings fail Terraform/workflow preflight;
@@ -238,7 +237,7 @@ the application's AI Engine page, never GitHub or Terraform.
    This script    creates the OIDC provider and environment-specific deploy role, state bucket and lock table, the
    `dev`/`prod`/`hub` environments, and writes the secrets/variables the workflows need. `000` is
    then an idempotent confirm-and-converge pass over what the script made — not the true bootstrap.
-   (Without this step, `000` fails immediately on "could not assume role". See `REVIEW.md` R-001 – R-003.)
+   (Without this step, `000` fails immediately on "could not assume role". See board issues AWS R-001 ([#54](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/54)), R-002 ([#55](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/55)) and R-003 ([#56](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/56)).)
 1. **`000 · Bootstrap Backend`** — confirms the isolated Terraform state backend for the environment.
 2. **`100 · Validate Prerequisites`** — read-only check that every secret, variable and identity
    the deploy needs is in place. Fix what it reports before going on.
@@ -251,7 +250,7 @@ the application's AI Engine page, never GitHub or Terraform.
      repository. Review current [model and inference-profile Region support](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-support.html)
      and [inference-profile invocation requirements](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-use.html)
      before configuring. Account model access is still an owner prerequisite.
-   - **`byo-api`** — only after Security resolves `REVIEW.md` R-006 and the required non-empty
+   - **`byo-api`** — only after Security resolves board issue AWS R-006 ([#59](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/59)) and the required non-empty
      `CNA_BYO_AI_PROVIDERS` allowlist includes `CNA_AI_ENGINE_DEFAULT`. **No cloud AI resources
      are provisioned.** After the deploy, an admin opens **AI Engine** in the app and enters keys
      only for the allowlisted Anthropic/OpenAI providers; the core stores them encrypted in the
@@ -279,7 +278,7 @@ one task; `210` rolls both to pick up updated secrets (waking either one to a si
 scaled to zero by hand), then waits for service stability.
 
 Flipping `ai_mode` on a live environment destroys or creates the cloud AI resources — record the
-decision in `REVIEW.md` first.
+decision in a board issue first.
 
 ### Staying current
 
@@ -339,7 +338,7 @@ Configuration comes from three places, in this order of authority:
 | Variable | `CNA_AZURE_MCP_ENDPOINT`, `CNA_AZURE_MCP_TRANSPORT`, `CNA_AWS_MCP_ENDPOINT`, `CNA_AWS_MCP_TRANSPORT`, `CNA_DRAWIO_MCP_URL` | Optional MCP integrations (transports default to `streamable-http`) |
 | Environment variables | `CNA_AI_ENGINE_DEFAULT`, `CNA_BYO_AI_PROVIDERS` | Set in `dev` and `hub` when using BYO; the default engine must be in the non-empty JSON allowlist (e.g. `["anthropic"]`). Empty `[]` is the fail-closed placeholder and is rejected for a BYO plan |
 | Environment variable | `CNA_BEDROCK_MODEL_ID` | Required for `ai_mode: saas` in each environment; choose a current Region-supported on-demand model ID or exact system-defined inference-profile ARN. No product/model default is assumed; Terraform validates the input shape and the deployment probe checks live invocation |
-| Secret | `PROJECT_BOARD_TOKEN` | Optional: token `380` adds issues and PRs to the shared project board with — the core's `REVIEW.md` R-012 decides which kind; until then `380` is inert |
+| Secret | `PROJECT_BOARD_TOKEN` | Optional: token `380` adds issues and PRs to the shared project board with — board issue CORE R-012 ([#162](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/162)) decides which kind; until then `380` is inert |
 | Variable | `PROJECT_BOARD_URL` | Optional: the shared GitHub Project, `https://github.com/users/<owner>/projects/<n>`; unset skips `380` entirely |
 | Environments | `dev`, `hub` (the script also creates `prod`) | Prod workflows use the protected `hub` environment for its variables, OIDC subject, and required-reviewer gate |
 
@@ -349,8 +348,9 @@ The core's `.env.example` is the complete inventory of every runtime variable th
 
 ## Repository conventions
 
-- **Four documents plus `CLAUDE.md`, one wiki.** `scripts/validate_documentation_model.py`
-  enforces it in `300`. Long-form documentation lives in the core's Wiki.
+- **Three documents, one wiki, one board.** `README.md`, `CHANGELOG.md` and `CLAUDE.md`;
+  `scripts/validate_documentation_model.py` enforces it in `300`. Long-form documentation lives in
+  the core's Wiki; the backlog lives on the CNA Total Workboard.
 - **Mirror the sibling.** Any change outside the cloud-specific table above is made in
   [`Work-Cloud_Network_Azure_Appliance`](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance) in the same change set.
   Never introduce Azure content here.
