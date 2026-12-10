@@ -91,7 +91,7 @@ jobs:
 
           if [[ "$FAILED" -eq 1 ]]; then
             echo ""
-            echo "::error::One or more required secrets are missing. Run scripts/Initialize-CnaAwsGitHubSecrets.ps1 for the AWS-side ones; the others are entered by hand (REVIEW.md R-008)."
+            echo "::error::One or more required secrets are missing. Run scripts/Initialize-CnaAwsGitHubSecrets.ps1 for the AWS-side ones; the others are entered by hand (CNA Total Workboard, issue AWS R-008)."
             exit 1
           fi
           echo "All secrets present ✅"
@@ -320,7 +320,7 @@ jobs:
             echo "| Deploy-write policy | Present | ✅ |" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "| Deploy-write policy | ❌ Not found | |" >> "$GITHUB_STEP_SUMMARY"
-            echo "::error::No deploy-write policy (managed or inline bootstrap copy) on $ROLE_NAME — Terraform apply will be denied. Run scripts/Initialize-CnaAwsGitHubSecrets.ps1 (REVIEW.md R-003)."
+            echo "::error::No deploy-write policy (managed or inline bootstrap copy) on $ROLE_NAME — Terraform apply will be denied. Run scripts/Initialize-CnaAwsGitHubSecrets.ps1 (CNA Total Workboard, issue AWS R-003)."
           fi
           for POLICY in ReadOnlyAccess SecurityAudit AWSBillingReadOnlyAccess; do
             if grep -qw "$POLICY" <<<"$ATTACHED"; then
@@ -359,7 +359,7 @@ jobs:
               ;;
             0)
               echo "| Bedrock model access | No Anthropic models listed | ⚠️ Enable for saas (R-005) |" >> "$GITHUB_STEP_SUMMARY"
-              echo "::warning::No Anthropic foundation models are available in $REGION. Enable model access in the Bedrock console before deploying with ai_mode=saas (REVIEW.md R-005)."
+              echo "::warning::No Anthropic foundation models are available in $REGION. Enable model access in the Bedrock console before deploying with ai_mode=saas (CNA Total Workboard, issue AWS R-005)."
               ;;
             *)
               echo "| Bedrock model access | $COUNT Anthropic model(s) | ✅ |" >> "$GITHUB_STEP_SUMMARY"

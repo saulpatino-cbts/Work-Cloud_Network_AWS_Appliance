@@ -389,7 +389,7 @@ jobs:
           VAR_TFSTATE_LOCK_TABLE: ${{ vars.TFSTATE_LOCK_TABLE }}
         run: |
           if [[ -z "$VAR_TFSTATE_BUCKET" || -z "$VAR_TFSTATE_LOCK_TABLE" ]]; then
-            echo "::error::TFSTATE_BUCKET and TFSTATE_LOCK_TABLE repository variables are required (REVIEW.md R-002)."
+            echo "::error::TFSTATE_BUCKET and TFSTATE_LOCK_TABLE repository variables are required (CNA Total Workboard, issue AWS R-002)."
             exit 1
           fi
           echo "TFSTATE_BUCKET=$VAR_TFSTATE_BUCKET" >> "$GITHUB_ENV"
