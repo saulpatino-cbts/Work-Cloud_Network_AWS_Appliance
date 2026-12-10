@@ -175,8 +175,55 @@ class ServiceConnectOrderingTests(unittest.TestCase):
         self.assertIn("aws_ecs_service.api", depends_on.group(1))
 
 
+class BedrockRuntimeContractTests(unittest.TestCase):
+    def test_workload_uses_application_profile_as_primary_bedrock_model_id(self):
+        for environment in ("dev", "prod"):
+            with self.subTest(environment=environment):
+                text = (
+                    TERRAFORM / "environments" / environment / "workload" / "locals.tf"
+                ).read_text(encoding="utf-8")
+                self.assertIn(
+                    "CNA_BEDROCK_MODEL_ID              = "
+                    "local.bedrock_inference_profile_arn != null "
+                    "? local.bedrock_inference_profile_arn : "
+                    "one(module.ai[*].chat_model_arn)",
+                    text,
+                )
+                self.assertIn(
+                    "CNA_BEDROCK_INFERENCE_PROFILE_ARN = "
+                    "local.bedrock_inference_profile_arn != null "
+                    "? local.bedrock_inference_profile_arn : \"\"",
+                    text,
+                )
+
+
 class RetiredWorkerTests(unittest.TestCase):
     """The cna-worker image is retired (core REVIEW.md R-016); nothing may deploy one again."""
+
+    def test_deploy_wakes_every_service_without_asserting_replica_counts_during_verify(self):
+        workflow = yaml.safe_load((WORKFLOWS / "210-deploy.yml").read_text(encoding="utf-8"))
+        roll = next(
+            step["run"]
+            for step in workflow["jobs"]["apply"]["steps"]
+            if step.get("name") == "Roll ECS services to pick up updated secrets"
+        )
+        services = ("web", "api")
+        for service in services:
+            self.assertIn(f'"${{NAME_PREFIX}}-{service}"', roll)
+        self.assertIn('if [ "$DESIRED" = "0" ]; then', roll)
+        self.assertIn("--desired-count 1 --force-new-deployment", roll)
+        self.assertIn(
+            'aws ecs wait services-stable --cluster "$CLUSTER" --services '
+            '"${NAME_PREFIX}-web" "${NAME_PREFIX}-api"',
+            roll,
+        )
+
+        verify_scripts = "\n".join(
+            step["run"] for step in workflow["jobs"]["verify"]["steps"] if "run" in step
+        )
+        self.assertNotIn("desiredCount", verify_scripts)
+        self.assertNotIn("runningCount", verify_scripts)
+        self.assertIsNone(WORKER.search(verify_scripts))
 
     def compare_step(self):
         workflow = yaml.safe_load((WORKFLOWS / "230-image-update.yml").read_text(encoding="utf-8"))

@@ -50,6 +50,8 @@ jobs:
           bash -n scripts/ci/verify_image_signature.sh
           bash -n scripts/ci/test_verify_image_signature.sh
           bash scripts/ci/test_verify_image_signature.sh
+      - name: Documentation model regression tests
+        run: python3 scripts/ci/test_validate_documentation_model.py
       - name: Destructive plan guard regression tests
         run: python3 scripts/ci/test_refuse_destructive_plan.py
       - name: Rollback target resolver regression tests

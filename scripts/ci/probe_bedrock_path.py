@@ -72,7 +72,7 @@ def main() -> int:
                 if code in ("AccessDeniedException", "ResourceNotFoundException") and (
                     "access to the model" in message.lower() or "model with the specified model id" in message.lower()
                 ):
-                    print("model-access: the model is not enabled for this account and region (REVIEW.md R-005).")
+                    print("model-access: the model is not enabled for this account and region (CNA Total Workboard, issue AWS R-005).")
                     results["BEDROCK_MODEL_ACCESS"] = "failed"
                 elif code == "AccessDeniedException":
                     print("model-access: denied by IAM (the task role cannot invoke this model) — model opt-in unverified.")
