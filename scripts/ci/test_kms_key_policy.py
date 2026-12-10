@@ -1,21 +1,47 @@
-"""Offline guard: the customer-managed KMS key must carry the service grants its
-consumers need (board AWS ARCH-02).
+"""Offline guard: every `aws_kms_key` declared in this repository's Terraform
+modules must carry a key policy granting the two service principals that use a
+CMK under their own identity (board AWS ARCH-02).
 
-CloudWatch Logs and SNS use a KMS key under their OWN service principal, so they
-read the KEY policy; an IAM policy on a role cannot grant them anything. A key
-with no explicit policy gets the AWS default — account root with `kms:*` — which
-grants no service principal at all, and associating it with a log group or an
-encrypted topic is then unsupported. This test fails if a module encrypts a
-CloudWatch log group or an SNS topic with the module-supplied CMK while the
-module that declares that CMK has no key policy naming the required principals.
+CloudWatch Logs and CloudWatch alarms publishing to an encrypted SNS topic use a
+KMS key as a SERVICE PRINCIPAL, so they read the KEY policy; an IAM policy on a
+role cannot grant them anything. A key with no explicit policy gets the AWS
+default — account root with `kms:*` — which names no service principal at all,
+and associating it with a log group or an encrypted topic is then unsupported.
 
-Text checks over the module files, not a Terraform parser: no cloud, no init.
+WHAT THIS GUARD PROVES, exactly:
+
+  For each `aws_kms_key` block declared in `infra/terraform/modules/*/*.tf`,
+  resolve the key policy attached to THAT key (inline `policy`, or an
+  `aws_kms_key_policy` resource whose `key_id` names it), follow it to a literal
+  `data "aws_iam_policy_document"` in the same module, and assert that the
+  document contains an `Allow` statement for a regional
+  `logs.<interpolated region>.amazonaws.com` principal and one for
+  `cloudwatch.amazonaws.com`, each carrying the required actions, and neither
+  contradicted by a `Deny` statement for the same principal.
+
+WHAT IT DOES NOT PROVE:
+
+  * It does not read conditions, resources, or sids, so it says nothing about
+    how tightly a grant is scoped.
+  * It does not evaluate IAM semantics, policy size, or what AWS would accept.
+  * It cannot see a key declared outside `infra/terraform/modules` or supplied
+    from outside the repository. Modules that only CONSUME a CMK through a
+    variable (observability does) are listed by the inventory tripwire below so
+    a new consumer is visible in review, but the guard cannot check the key
+    behind the variable.
+  * It parses literal HCL only. A policy attached as `jsonencode(...)`, a
+    variable or a local, or an `actions`/`identifiers` list that is not a
+    literal list of strings, is reported as CANNOT VERIFY and FAILS — loudly and
+    by that name. It is never reported as "no key policy attached", and it never
+    passes silently.
+
+Text checks over the module files, not a Terraform parser: no cloud, no init,
+standard library only.
 """
 
-from pathlib import Path
 import re
 import unittest
-
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 MODULES = ROOT / "infra" / "terraform" / "modules"
@@ -26,29 +52,53 @@ KMS_ATTRIBUTES = {
     "aws_sns_topic": "kms_master_key_id",
 }
 
-# Service principal -> actions its key-policy grant must contain. The logs
-# principal is regional (logs.<region>.amazonaws.com), hence the pattern.
-REQUIRED_GRANTS = {
-    re.compile(r"^logs\.[^.\s]+\.amazonaws\.com$"): {
-        "kms:Encrypt",
-        "kms:Decrypt",
-        "kms:ReEncrypt*",
-        "kms:GenerateDataKey*",
-        "kms:Describe*",
-    },
-    re.compile(r"^cloudwatch\.amazonaws\.com$"): {
-        "kms:GenerateDataKey*",
-        "kms:Decrypt",
-    },
+# Consumers that encrypt with a CMK supplied from OUTSIDE their own module.
+# The guard cannot verify the key behind the variable, so this inventory is a
+# tripwire: adding or renaming one fails the test and forces a human to confirm
+# that the supplying key's policy still covers it.
+EXTERNAL_CMK_CONSUMERS = {
+    ("observability", "aws_cloudwatch_log_group", "api"),
+    ("observability", "aws_cloudwatch_log_group", "web"),
+    ("observability", "aws_cloudwatch_log_group", "xray"),
+    ("observability", "aws_cloudwatch_log_group", "contributor_insights"),
+    ("observability", "aws_sns_topic", "alarms"),
 }
 
-RESOURCE = re.compile(r'^resource\s+"([^"]+)"\s+"([^"]+)"\s*\{', re.MULTILINE)
-POLICY_DOCUMENT = re.compile(r'^data\s+"aws_iam_policy_document"\s+"([^"]+)"\s*\{', re.MULTILINE)
-LIST_VALUES = re.compile(r'"([^"]+)"')
-# A Terraform interpolation collapses to a single token so the regional logs
-# principal written as "logs.${data.aws_region...name}.amazonaws.com" still
-# matches the pattern above.
+LOGS_ACTIONS = {
+    "kms:Encrypt",
+    "kms:Decrypt",
+    "kms:ReEncrypt*",
+    "kms:GenerateDataKey*",
+    "kms:Describe*",
+}
+CLOUDWATCH_ACTIONS = {
+    "kms:GenerateDataKey*",
+    "kms:Decrypt",
+}
+
+# Terraform interpolations collapse to this token before a principal is matched,
+# so "logs.${data.aws_region.current.name}.amazonaws.com" is recognised while a
+# hardcoded "logs.ap-south-1.amazonaws.com" is not.
 INTERPOLATION = re.compile(r"\$\{[^}]*\}")
+INTERPOLATED = "INTERPOLATED"
+
+LOGS_PRINCIPAL = re.compile(r"^logs\.([^.]+)\.amazonaws\.com$")
+CLOUDWATCH_PRINCIPAL = "cloudwatch.amazonaws.com"
+
+RESOURCE = re.compile(r'^resource\s+"([^"]+)"\s+"([^"]+)"\s*\{', re.MULTILINE)
+POLICY_DOCUMENT = re.compile(
+    r'^data\s+"aws_iam_policy_document"\s+"([^"]+)"\s*\{', re.MULTILINE
+)
+STATEMENT = re.compile(r"^\s*statement\s*\{", re.MULTILINE)
+PRINCIPALS = re.compile(r"^\s*principals\s*\{", re.MULTILINE)
+STRING = re.compile(r'"((?:[^"\\]|\\.)*)"')
+POLICY_DOCUMENT_REFERENCE = re.compile(r"^data\.aws_iam_policy_document\.(\w+)\.json$")
+KEY_REFERENCE = re.compile(r"\baws_kms_key\.(\w+)\b")
+
+NON_LITERAL = object()
+
+
+# ─── HCL text helpers ────────────────────────────────────────────────────────
 
 
 def module_names():
@@ -57,7 +107,8 @@ def module_names():
 
 def module_source(module):
     return "\n".join(
-        path.read_text(encoding="utf-8") for path in sorted((MODULES / module).glob("*.tf"))
+        path.read_text(encoding="utf-8")
+        for path in sorted((MODULES / module).glob("*.tf"))
     )
 
 
@@ -79,6 +130,64 @@ def blocks(text, header):
         yield match.groups(), block_body(text, match.end() - 1)
 
 
+def _rhs_start(body, attribute):
+    match = re.search(rf"^[ \t]*{attribute}[ \t]*=[ \t]*", body, re.MULTILINE)
+    return None if match is None else match.end()
+
+
+def literal_scalar(body, attribute):
+    """The quoted value of `attribute`, None if absent, NON_LITERAL otherwise."""
+    start = _rhs_start(body, attribute)
+    if start is None:
+        return None
+    line = body[start:].split("\n", 1)[0].strip()
+    match = re.fullmatch(r'"((?:[^"\\]|\\.)*)"', line)
+    return match.group(1) if match else NON_LITERAL
+
+
+def literal_string_list(body, attribute):
+    """The strings of a literal `attribute = [...]`, None if absent, NON_LITERAL
+    for any other form (a variable, a local, a function call, a splat)."""
+    start = _rhs_start(body, attribute)
+    if start is None:
+        return None
+    if start >= len(body) or body[start] != "[":
+        return NON_LITERAL
+    depth = 0
+    inner = None
+    for index in range(start, len(body)):
+        if body[index] == "[":
+            depth += 1
+        elif body[index] == "]":
+            depth -= 1
+            if depth == 0:
+                inner = body[start + 1 : index]
+                break
+    if inner is None:
+        return NON_LITERAL
+    # Everything between the brackets must be string literals and separators;
+    # anything else (an identifier, a function call) is not literal.
+    remainder = STRING.sub("", inner).replace(",", "")
+    if re.search(r"\S", remainder):
+        return NON_LITERAL
+    return [match.group(1) for match in STRING.finditer(inner)]
+
+
+def expression(body, attribute):
+    """The raw right-hand side of `attribute`, to the end of its line."""
+    start = _rhs_start(body, attribute)
+    if start is None:
+        return None
+    return body[start:].split("\n", 1)[0].strip()
+
+
+def normalize(identifier):
+    return INTERPOLATION.sub(INTERPOLATED, identifier)
+
+
+# ─── Terraform shapes this guard reasons about ───────────────────────────────
+
+
 def cmk_consumers(text):
     """(resource type, name, kms expression) for each log group / topic encrypted here."""
     found = []
@@ -86,144 +195,468 @@ def cmk_consumers(text):
         attribute = KMS_ATTRIBUTES.get(resource_type)
         if attribute is None:
             continue
-        assignment = re.search(rf"^\s*{attribute}\s*=\s*(.+)$", body, re.MULTILINE)
-        if assignment and assignment.group(1).strip() != "null":
-            found.append((resource_type, name, assignment.group(1).strip()))
+        value = expression(body, attribute)
+        if value is not None and value != "null":
+            found.append((resource_type, name, value))
     return found
 
 
+def kms_keys(text):
+    """name -> body, for every aws_kms_key declared in this module."""
+    return {
+        name: body
+        for (resource_type, name), body in blocks(text, RESOURCE)
+        if resource_type == "aws_kms_key"
+    }
+
+
 def declares_kms_key(text):
-    return any(resource_type == "aws_kms_key" for (resource_type, _), _ in blocks(text, RESOURCE))
+    return bool(kms_keys(text))
 
 
-def attached_policy_documents(text):
-    """Names of the policy documents attached to a KMS key in this module."""
-    names = set()
-    for (resource_type, _), body in blocks(text, RESOURCE):
-        if resource_type == "aws_kms_key":
-            inline = re.search(r"^\s*policy\s*=\s*(.+)$", body, re.MULTILINE)
-            if inline:
-                names.update(re.findall(r"aws_iam_policy_document\.(\w+)", inline.group(1)))
-        elif resource_type == "aws_kms_key_policy":
-            policy = re.search(r"^\s*policy\s*=\s*(.+)$", body, re.MULTILINE)
-            if policy:
-                names.update(re.findall(r"aws_iam_policy_document\.(\w+)", policy.group(1)))
-    return names
-
-
-def granted_actions(text, document_names):
-    """principal identifier -> set of actions, across the named policy documents."""
-    grants = {}
-    for (name,), document in blocks(text, POLICY_DOCUMENT):
-        if name not in document_names:
+def policy_attachments(text):
+    """key name -> list of (source, policy expression). An aws_kms_key_policy
+    whose key_id does not name a key declared here is attributed to None, which
+    is reported rather than ignored."""
+    attachments = {}
+    for name, body in kms_keys(text).items():
+        inline = expression(body, "policy")
+        if inline is not None:
+            attachments.setdefault(name, []).append(("aws_kms_key.policy", inline))
+    for (resource_type, resource_name), body in blocks(text, RESOURCE):
+        if resource_type != "aws_kms_key_policy":
             continue
-        for _, statement in blocks(document, re.compile(r"^\s*statement\s*\{", re.MULTILINE)):
-            actions_match = re.search(r"actions\s*=\s*\[(.*?)\]", statement, re.DOTALL)
-            actions = set(LIST_VALUES.findall(actions_match.group(1))) if actions_match else set()
-            for _, principal in blocks(statement, re.compile(r"^\s*principals\s*\{", re.MULTILINE)):
-                identifiers = re.search(r"identifiers\s*=\s*\[(.*?)\]", principal, re.DOTALL)
-                if not identifiers:
-                    continue
-                for identifier in LIST_VALUES.findall(identifiers.group(1)):
-                    key = INTERPOLATION.sub("REGION", identifier)
-                    grants.setdefault(key, set()).update(actions)
-    return grants
+        key_id = expression(body, "key_id") or ""
+        reference = KEY_REFERENCE.search(key_id)
+        target = reference.group(1) if reference else None
+        policy = expression(body, "policy")
+        attachments.setdefault(target, []).append(
+            (f"aws_kms_key_policy.{resource_name}", policy)
+        )
+    return attachments
 
 
-def missing_grants(text):
-    """Required service grants the module's KMS key policy does not provide."""
-    documents = attached_policy_documents(text)
-    if not documents:
-        return ["no key policy is attached to the KMS key (AWS applies the default: account root only)"]
-    grants = granted_actions(text, documents)
-    missing = []
-    for pattern, required in REQUIRED_GRANTS.items():
-        matched = [
-            actions for identifier, actions in grants.items() if pattern.match(identifier)
-        ]
-        if not matched:
-            missing.append(f"no statement for a principal matching {pattern.pattern}")
+def statement_grants(document_body):
+    """(allow, deny, raw identifiers, cannot-verify reasons) for one policy document.
+
+    allow/deny map a normalized principal identifier to the set of actions the
+    statement grants or denies."""
+    allow, deny, raw, unverifiable = {}, {}, set(), []
+    for _, statement in blocks(document_body, STATEMENT):
+        effect = literal_scalar(statement, "effect")
+        if effect is NON_LITERAL:
+            unverifiable.append("a statement's `effect` is not a literal string")
             continue
-        granted = set().union(*matched)
-        absent = sorted(required - granted)
-        if absent:
-            missing.append(f"{pattern.pattern} is missing {', '.join(absent)}")
-    return missing
+        actions = literal_string_list(statement, "actions")
+        if actions is NON_LITERAL:
+            unverifiable.append(
+                "a statement's `actions` is not a literal list of strings"
+            )
+            continue
+        actions = set(actions or [])
+        target = deny if (effect or "Allow").lower() == "deny" else allow
+        for _, principal in blocks(statement, PRINCIPALS):
+            identifiers = literal_string_list(principal, "identifiers")
+            if identifiers is NON_LITERAL:
+                unverifiable.append(
+                    "a principals block's `identifiers` is not a literal list of strings"
+                )
+                continue
+            for identifier in identifiers or []:
+                raw.add(identifier)
+                target.setdefault(normalize(identifier), set()).update(actions)
+    return allow, deny, raw, unverifiable
+
+
+def _requirement_problems(prefix, label, matches, allow, deny, required):
+    problems = []
+    denied = sorted(identifier for identifier in deny if matches(identifier))
+    if denied:
+        problems.append(
+            f"{prefix}: {label} is contradicted by a Deny statement ({', '.join(denied)})"
+        )
+    allowed = [actions for identifier, actions in allow.items() if matches(identifier)]
+    if not allowed:
+        problems.append(
+            f"{prefix}: no Allow statement for a principal matching {label}"
+        )
+        return problems
+    absent = sorted(required - set().union(*allowed))
+    if absent:
+        problems.append(f"{prefix}: {label} is missing {', '.join(absent)}")
+    return problems
+
+
+def key_policy_problems(text):
+    """Every problem with the key policies of the aws_kms_key blocks in `text`.
+
+    One message per problem, each prefixed with the key it belongs to. A message
+    containing CANNOT VERIFY means the guard could not read the configuration,
+    not that the configuration is wrong — a human has to check that one."""
+    documents = {name: body for (name,), body in blocks(text, POLICY_DOCUMENT)}
+    attachments = policy_attachments(text)
+    problems = []
+
+    for orphan_source, _ in attachments.get(None, []):
+        problems.append(
+            f"{orphan_source}: `key_id` does not reference an aws_kms_key declared in this "
+            "module, so CANNOT VERIFY which key it applies to"
+        )
+
+    for name in sorted(kms_keys(text)):
+        prefix = f"aws_kms_key.{name}"
+        attached = attachments.get(name, [])
+        if not attached:
+            problems.append(
+                f"{prefix}: no key policy is attached (AWS applies the default: account root only)"
+            )
+            continue
+        if len(attached) > 1:
+            sources = ", ".join(source for source, _ in attached)
+            problems.append(
+                f"{prefix}: a key policy is attached more than once ({sources}); the AWS provider "
+                "documents configuring both aws_kms_key.policy and aws_kms_key_policy as causing "
+                "inconsistency"
+            )
+            continue
+
+        source, policy = attached[0]
+        reference = POLICY_DOCUMENT_REFERENCE.match(policy or "")
+        if reference is None:
+            problems.append(
+                f"{prefix}: CANNOT VERIFY — {source} is `{policy}`, not a reference to a "
+                "data.aws_iam_policy_document in this module; this guard parses literal HCL only, "
+                "so a human must confirm the CloudWatch Logs and CloudWatch alarm grants"
+            )
+            continue
+        document = documents.get(reference.group(1))
+        if document is None:
+            problems.append(
+                f"{prefix}: CANNOT VERIFY — {source} references "
+                f"data.aws_iam_policy_document.{reference.group(1)}, which is not declared in this "
+                "module"
+            )
+            continue
+
+        allow, deny, raw, unverifiable = statement_grants(document)
+        if unverifiable:
+            problems.extend(
+                f"{prefix}: CANNOT VERIFY — in "
+                f"data.aws_iam_policy_document.{reference.group(1)}, {reason}; this guard parses "
+                "literal HCL only, so a human must confirm the grants"
+                for reason in sorted(set(unverifiable))
+            )
+            continue
+
+        for identifier in sorted(raw):
+            match = LOGS_PRINCIPAL.match(normalize(identifier))
+            if match and match.group(1) != INTERPOLATED:
+                problems.append(
+                    f'{prefix}: the CloudWatch Logs principal "{identifier}" hardcodes a Region; '
+                    "it must interpolate data.aws_region so the grant follows the deployment"
+                )
+
+        problems.extend(
+            _requirement_problems(
+                prefix,
+                "logs.<region>.amazonaws.com",
+                lambda identifier: bool(LOGS_PRINCIPAL.match(identifier)),
+                allow,
+                deny,
+                LOGS_ACTIONS,
+            )
+        )
+        problems.extend(
+            _requirement_problems(
+                prefix,
+                CLOUDWATCH_PRINCIPAL,
+                lambda identifier: identifier == CLOUDWATCH_PRINCIPAL,
+                allow,
+                deny,
+                CLOUDWATCH_ACTIONS,
+            )
+        )
+    return problems
+
+
+# ─── Test fixtures ───────────────────────────────────────────────────────────
+
+KEY = 'resource "aws_kms_key" "this" {\n  policy = data.aws_iam_policy_document.kms_key.json\n}\n'
+
+
+def document(statements):
+    return 'data "aws_iam_policy_document" "kms_key" {\n' + statements + "}\n"
+
+
+def statement(actions, identifiers, principal_type="Service", effect=None):
+    body = "  statement {\n"
+    if effect is not None:
+        body += f'    effect = "{effect}"\n'
+    body += f"    actions = {actions}\n"
+    body += "    principals {\n"
+    body += f'      type        = "{principal_type}"\n'
+    body += f"      identifiers = {identifiers}\n"
+    body += "    }\n"
+    body += "  }\n"
+    return body
+
+
+LOGS_STATEMENT = statement(
+    '["kms:Encrypt", "kms:Decrypt", "kms:ReEncrypt*", "kms:GenerateDataKey*", "kms:Describe*"]',
+    '["logs.${data.aws_region.current.name}.amazonaws.com"]',
+)
+CLOUDWATCH_STATEMENT = statement(
+    '["kms:GenerateDataKey*", "kms:Decrypt"]',
+    '["cloudwatch.amazonaws.com"]',
+)
+GOOD_POLICY = KEY + document(LOGS_STATEMENT + CLOUDWATCH_STATEMENT)
+
+# Expected messages, spelled out here rather than reusing the production
+# strings, so a change to either side is visible.
+NO_POLICY = "no key policy is attached (AWS applies the default: account root only)"
+NO_ALLOW_LOGS = (
+    "no Allow statement for a principal matching logs.<region>.amazonaws.com"
+)
+NO_ALLOW_CLOUDWATCH = (
+    "no Allow statement for a principal matching cloudwatch.amazonaws.com"
+)
+DENY_LOGS = (
+    "logs.<region>.amazonaws.com is contradicted by a Deny statement"
+    " (logs.INTERPOLATED.amazonaws.com)"
+)
+DENY_CLOUDWATCH = (
+    "cloudwatch.amazonaws.com is contradicted by a Deny statement"
+    " (cloudwatch.amazonaws.com)"
+)
+LOGS_MISSING_ACTIONS = (
+    "logs.<region>.amazonaws.com is missing"
+    " kms:Describe*, kms:GenerateDataKey*, kms:ReEncrypt*"
+)
 
 
 class KmsKeyPolicyGuardTests(unittest.TestCase):
-    def test_a_module_encrypts_log_groups_and_a_topic_with_the_cmk(self):
-        # Keeps the guard honest: if these consumers are renamed or removed the
-        # test below would pass vacuously, so assert they are still there.
-        consumers = {
-            resource_type
+    # ─── the repository itself ───────────────────────────────────────────────
+
+    def test_the_external_cmk_consumer_inventory_is_unchanged(self):
+        # The guard cannot verify a key supplied through a variable, so every
+        # consumer of one is pinned here: a new or renamed consumer fails this
+        # test and has to be confirmed against the supplying key's policy.
+        found = {
+            (module, resource_type, name)
             for module in module_names()
-            for resource_type, _, _ in cmk_consumers(module_source(module))
+            for resource_type, name, value in cmk_consumers(module_source(module))
+            if not KEY_REFERENCE.search(value)
         }
-        self.assertEqual(consumers, set(KMS_ATTRIBUTES))
+        self.assertEqual(found, EXTERNAL_CMK_CONSUMERS)
 
     def test_every_module_declaring_a_cmk_grants_the_required_service_principals(self):
-        declaring = [module for module in module_names() if declares_kms_key(module_source(module))]
+        declaring = [
+            module
+            for module in module_names()
+            if declares_kms_key(module_source(module))
+        ]
         self.assertTrue(declaring, "no module declares an aws_kms_key")
         for module in declaring:
             with self.subTest(module=module):
-                self.assertEqual(missing_grants(module_source(module)), [])
+                self.assertEqual(key_policy_problems(module_source(module)), [])
 
-    def test_guard_fails_a_key_with_no_policy(self):
-        self.assertEqual(
-            missing_grants('resource "aws_kms_key" "this" {\n  description = "x"\n}\n'),
-            ["no key policy is attached to the KMS key (AWS applies the default: account root only)"],
-        )
+    # ─── accepted forms ──────────────────────────────────────────────────────
 
-    def test_guard_fails_a_policy_without_the_service_principals(self):
+    def test_guard_accepts_the_inline_policy_form(self):
+        self.assertEqual(key_policy_problems(GOOD_POLICY), [])
+
+    def test_guard_accepts_the_separate_key_policy_resource_form(self):
         source = (
             'resource "aws_kms_key" "this" {\n  description = "x"\n}\n'
             'resource "aws_kms_key_policy" "this" {\n'
             "  key_id = aws_kms_key.this.id\n"
             "  policy = data.aws_iam_policy_document.kms_key.json\n"
             "}\n"
-            'data "aws_iam_policy_document" "kms_key" {\n'
-            "  statement {\n"
-            '    actions   = ["kms:*"]\n'
-            '    resources = ["*"]\n'
-            "    principals {\n"
-            '      type        = "AWS"\n'
-            '      identifiers = ["arn:aws:iam::111122223333:root"]\n'
-            "    }\n"
-            "  }\n"
-            "}\n"
+        ) + document(LOGS_STATEMENT + CLOUDWATCH_STATEMENT)
+        self.assertEqual(key_policy_problems(source), [])
+
+    # ─── missing or wrong grants ─────────────────────────────────────────────
+
+    def test_guard_fails_a_key_with_no_policy(self):
+        self.assertEqual(
+            key_policy_problems(
+                'resource "aws_kms_key" "this" {\n  description = "x"\n}\n'
+            ),
+            [f"aws_kms_key.this: {NO_POLICY}"],
+        )
+
+    def test_guard_fails_a_policy_without_the_service_principals(self):
+        source = KEY + document(
+            statement(
+                '["kms:*"]', '["arn:aws:iam::111122223333:root"]', principal_type="AWS"
+            )
         )
         self.assertEqual(
-            missing_grants(source),
-            [f"no statement for a principal matching {pattern.pattern}" for pattern in REQUIRED_GRANTS],
+            key_policy_problems(source),
+            [
+                f"aws_kms_key.this: {NO_ALLOW_LOGS}",
+                f"aws_kms_key.this: {NO_ALLOW_CLOUDWATCH}",
+            ],
         )
 
     def test_guard_fails_a_logs_grant_missing_an_action(self):
-        source = (
-            'resource "aws_kms_key" "this" {\n  description = "x"\n}\n'
-            'resource "aws_kms_key_policy" "this" {\n'
-            "  policy = data.aws_iam_policy_document.kms_key.json\n"
-            "}\n"
-            'data "aws_iam_policy_document" "kms_key" {\n'
-            "  statement {\n"
-            '    actions = ["kms:Encrypt", "kms:Decrypt"]\n'
-            "    principals {\n"
-            '      type        = "Service"\n'
-            '      identifiers = ["logs.${data.aws_region.current.name}.amazonaws.com"]\n'
-            "    }\n"
-            "  }\n"
-            "  statement {\n"
-            '    actions = ["kms:GenerateDataKey*", "kms:Decrypt"]\n'
-            "    principals {\n"
-            '      type        = "Service"\n'
-            '      identifiers = ["cloudwatch.amazonaws.com"]\n'
-            "    }\n"
-            "  }\n"
-            "}\n"
+        source = KEY + document(
+            statement(
+                '["kms:Encrypt", "kms:Decrypt"]',
+                '["logs.${data.aws_region.current.name}.amazonaws.com"]',
+            )
+            + CLOUDWATCH_STATEMENT
         )
         self.assertEqual(
-            missing_grants(source),
-            [r"^logs\.[^.\s]+\.amazonaws\.com$ is missing kms:Describe*, kms:GenerateDataKey*, kms:ReEncrypt*"],
+            key_policy_problems(source),
+            [f"aws_kms_key.this: {LOGS_MISSING_ACTIONS}"],
+        )
+
+    def test_guard_fails_service_statements_written_as_deny(self):
+        source = KEY + document(
+            statement(
+                '["kms:Encrypt", "kms:Decrypt", "kms:ReEncrypt*", "kms:GenerateDataKey*",'
+                ' "kms:Describe*"]',
+                '["logs.${data.aws_region.current.name}.amazonaws.com"]',
+                effect="Deny",
+            )
+            + statement(
+                '["kms:GenerateDataKey*", "kms:Decrypt"]',
+                '["cloudwatch.amazonaws.com"]',
+                effect="Deny",
+            )
+        )
+        self.assertEqual(
+            key_policy_problems(source),
+            [
+                f"aws_kms_key.this: {DENY_LOGS}",
+                f"aws_kms_key.this: {NO_ALLOW_LOGS}",
+                f"aws_kms_key.this: {DENY_CLOUDWATCH}",
+                f"aws_kms_key.this: {NO_ALLOW_CLOUDWATCH}",
+            ],
+        )
+
+    def test_guard_fails_a_second_key_in_the_module_with_no_policy(self):
+        source = (
+            GOOD_POLICY + 'resource "aws_kms_key" "other" {\n  description = "x"\n}\n'
+        )
+        self.assertEqual(
+            key_policy_problems(source),
+            [f"aws_kms_key.other: {NO_POLICY}"],
+        )
+
+    def test_guard_fails_a_key_policy_attached_to_a_different_key(self):
+        source = (
+            'resource "aws_kms_key" "this" {\n  description = "x"\n}\n'
+            'resource "aws_kms_key" "other" {\n  description = "x"\n}\n'
+            'resource "aws_kms_key_policy" "misdirected" {\n'
+            "  key_id = aws_kms_key.other.id\n"
+            "  policy = data.aws_iam_policy_document.kms_key.json\n"
+            "}\n"
+        ) + document(LOGS_STATEMENT + CLOUDWATCH_STATEMENT)
+        self.assertEqual(
+            key_policy_problems(source),
+            [f"aws_kms_key.this: {NO_POLICY}"],
+        )
+
+    def test_guard_fails_a_key_policy_whose_key_id_names_no_key(self):
+        source = (
+            KEY + 'resource "aws_kms_key_policy" "stray" {\n'
+            "  key_id = var.some_other_key_id\n"
+            "  policy = data.aws_iam_policy_document.kms_key.json\n"
+            "}\n" + document(LOGS_STATEMENT + CLOUDWATCH_STATEMENT)
+        )
+        problems = key_policy_problems(source)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("CANNOT VERIFY which key it applies to", problems[0])
+
+    def test_guard_fails_a_hardcoded_region_in_the_logs_principal(self):
+        source = KEY + document(
+            statement(
+                '["kms:Encrypt", "kms:Decrypt", "kms:ReEncrypt*", "kms:GenerateDataKey*",'
+                ' "kms:Describe*"]',
+                '["logs.ap-south-1.amazonaws.com"]',
+            )
+            + CLOUDWATCH_STATEMENT
+        )
+        problems = key_policy_problems(source)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("hardcodes a Region", problems[0])
+
+    def test_guard_fails_both_an_inline_policy_and_a_key_policy_resource(self):
+        source = (
+            KEY + 'resource "aws_kms_key_policy" "this" {\n'
+            "  key_id = aws_kms_key.this.id\n"
+            "  policy = data.aws_iam_policy_document.kms_key.json\n"
+            "}\n" + document(LOGS_STATEMENT + CLOUDWATCH_STATEMENT)
+        )
+        problems = key_policy_problems(source)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("attached more than once", problems[0])
+
+    # ─── forms the guard cannot read: loud failure, never a silent pass ──────
+
+    def test_guard_cannot_verify_a_jsonencode_policy(self):
+        source = (
+            'resource "aws_kms_key" "this" {\n'
+            '  policy = jsonencode({ Version = "2012-10-17", Statement = [] })\n'
+            "}\n"
+        )
+        problems = key_policy_problems(source)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("CANNOT VERIFY", problems[0])
+        self.assertNotIn("no key policy is attached", problems[0])
+
+    def test_guard_cannot_verify_a_policy_supplied_by_a_variable(self):
+        source = 'resource "aws_kms_key" "this" {\n  policy = var.kms_policy_json\n}\n'
+        problems = key_policy_problems(source)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("CANNOT VERIFY", problems[0])
+        self.assertNotIn("no key policy is attached", problems[0])
+
+    def test_guard_cannot_verify_a_non_literal_actions_list(self):
+        source = KEY + document(
+            statement(
+                "local.logs_actions",
+                '["logs.${data.aws_region.current.name}.amazonaws.com"]',
+            )
+            + CLOUDWATCH_STATEMENT
+        )
+        problems = key_policy_problems(source)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("CANNOT VERIFY", problems[0])
+        self.assertIn("`actions` is not a literal list of strings", problems[0])
+
+    def test_guard_cannot_verify_a_non_literal_identifiers_list(self):
+        source = KEY + document(
+            statement('["kms:Decrypt"]', "local.logs_principals") + CLOUDWATCH_STATEMENT
+        )
+        problems = key_policy_problems(source)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("`identifiers` is not a literal list of strings", problems[0])
+
+    def test_guard_cannot_verify_a_missing_policy_document(self):
+        source = KEY
+        problems = key_policy_problems(source)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("which is not declared in this module", problems[0])
+
+    # ─── documented limit: a module that declares no key is not checked ──────
+
+    def test_a_module_that_only_consumes_an_external_cmk_is_out_of_scope(self):
+        # The most realistic regression shape — a log group encrypted with a CMK
+        # the module does not declare. The guard has nothing to read here; the
+        # inventory tripwire above is what makes it visible.
+        source = (
+            'resource "aws_cloudwatch_log_group" "api" {\n'
+            "  kms_key_id = var.kms_key_arn\n"
+            "}\n"
+        )
+        self.assertFalse(declares_kms_key(source))
+        self.assertEqual(key_policy_problems(source), [])
+        self.assertEqual(
+            cmk_consumers(source),
+            [("aws_cloudwatch_log_group", "api", "var.kms_key_arn")],
         )
 
 
