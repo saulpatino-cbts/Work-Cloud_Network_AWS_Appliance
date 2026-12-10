@@ -12,19 +12,56 @@ NAME in each one (the name is taken from the role ARN on the form), passing the
 external ID. This script builds exactly that shape:
 
   1. The scanner role in the current (management) account, trusting one
-     principal — the scanner principal — with an sts:ExternalId condition and
-     the three managed policies the platform's reader roles carry:
-     ReadOnlyAccess, SecurityAudit, AWSBillingReadOnlyAccess.
+     principal — the scanner principal — with an sts:ExternalId condition, and
+     carrying ONE policy this script writes: the exact read actions CNA network
+     discovery calls, and nothing else.
   2. With -OrganizationWide: a CloudFormation StackSet (service-managed
      permissions, auto-deployment on) that creates the identical role in every
      member account under the given organizational units, so new accounts are
      covered as they join.
   3. With -CreateScannerUser: the scanner principal itself — an IAM user whose
-     only permissions are to assume the scanner role, list the organization's
-     accounts and enumerate regions — plus one access key, shown once. The
-     form needs an access key because the API container has no ambient AWS
-     credential chain; a long-lived key is the trade-off, so rotate it (re-run
-     the script) and delete the user when the engagement ends.
+     only permissions are to assume the scanner role IN NAMED ACCOUNTS, list the
+     organization's accounts and enumerate regions — plus one access key, shown
+     once. The form needs an access key because the API container has no ambient
+     AWS credential chain; a long-lived key is the trade-off, so rotate it
+     (re-run the script) and delete the user when the engagement ends.
+
+What the role may do
+--------------------
+By default, configuration reads only: EC2 network describes (VPCs, subnets,
+route tables, gateways, peering, security groups, NACLs, transit gateways, VPN
+gateways, flow log *configuration*), Direct Connect connections, Network
+Firewall, WAFv2 and CloudWatch network metrics. The default grant reads no log
+or object content at all: no S3 object, no DynamoDB item, no secret, no
+parameter value, no log event. It cannot change anything.
+
+Three groups of permission are off unless asked for, and each one widens what
+the role can see:
+
+  * -IncludeFlowLogSummary adds a CloudWatch Logs Insights query
+    (logs:StartQuery, logs:GetQueryResults) over VPC flow-log groups. Both
+    actions take a log-group resource
+    (https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazoncloudwatchlogs.html,
+    checked 2026-12-10), so the grant is written against
+    arn:<partition>:logs:*:<account>:log-group:<prefix>* and needs
+    -FlowLogGroupNamePrefix. It is still a read of log *content*: flow records
+    (source, destination, ports, counts). Grant it only over log groups that
+    hold flow logs — a prefix that also matches application, Lambda, API
+    Gateway, RDS or CloudTrail log groups would let this role read those
+    groups' records too.
+  * -IncludeCostCollection adds Cost Explorer reads.
+  * -IncludeSecurityCollection adds Security Hub, GuardDuty and Config finding
+    reads.
+
+It deliberately does NOT carry the AWS managed policies this script used to
+attach. `ReadOnlyAccess` in particular is not configuration-only: AWS documents
+that it "will also have access to read data in storage services like Amazon S3
+buckets and Amazon DynamoDB tables"
+(https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies_job-functions.html,
+checked 2026-12-10). A network assessment never needs that. Re-running this
+script detaches those three policies from an existing role. It does NOT remove
+any other policy someone attached to the role by hand; it lists what it finds
+and warns, because deleting a grant this script never wrote is not its call.
 
 Idempotent: re-running reuses the role, StackSet and user, refreshes the trust
 policy and, unless -SkipAccessKey, mints a fresh access key.
@@ -54,6 +91,33 @@ IAM user name used with -CreateScannerUser.
 .PARAMETER SkipAccessKey
 With -CreateScannerUser: do not mint a new access key (re-runs that only
 extend the role to more accounts).
+
+.PARAMETER AssumeRoleAccountIds
+The accounts the scanner principal may assume the role in. The current account
+is always included. Omit it and the script resolves the list at runtime: every
+ACTIVE account in the organization with -OrganizationWide, otherwise this
+account alone. The permission is never written against a wildcard account.
+
+.PARAMETER IncludeFlowLogSummary
+Also allow one bounded CloudWatch Logs Insights query (logs:StartQuery,
+logs:GetQueryResults) over the VPC flow-log groups matched by
+-FlowLogGroupNamePrefix, used by the optional flow-log summary collector. Off by
+default: it is the only grant that reads log content.
+
+.PARAMETER FlowLogGroupNamePrefix
+Log-group name prefix the flow-log summary query is scoped to, e.g.
+"/aws/vpc/flow-logs". Required with -IncludeFlowLogSummary; there is no default,
+because a guessed prefix would silently widen the grant. Find the real names
+with:
+  aws ec2 describe-flow-logs --query "FlowLogs[?LogDestinationType=='cloud-watch-logs'].LogGroupName"
+
+.PARAMETER IncludeCostCollection
+Also allow Cost Explorer reads (ce:GetCostAndUsage), used by the optional
+network-spend collector. Off by default.
+
+.PARAMETER IncludeSecurityCollection
+Also allow Security Hub, GuardDuty and AWS Config finding reads, used by the
+optional security-posture collector. Off by default.
 
 .PARAMETER OrganizationWide
 Also deploy the role to every member account through a service-managed
@@ -85,20 +149,50 @@ ids only — never the external ID or a key.
 .EXAMPLE
 # Extend to new OUs later without rotating the key:
 ./scripts/New-CnaAwsAssessmentRole.ps1 -CreateScannerUser -SkipAccessKey -OrganizationWide -OrganizationalUnitIds ou-abcd-11111111
+
+.EXAMPLE
+# Two named accounts only, with the optional cost collector enabled:
+./scripts/New-CnaAwsAssessmentRole.ps1 -CreateScannerUser -AssumeRoleAccountIds 111111111111,222222222222 -IncludeCostCollection
+
+.EXAMPLE
+# Add the flow-log summary, scoped to the log groups that hold flow logs:
+./scripts/New-CnaAwsAssessmentRole.ps1 -CreateScannerUser -IncludeFlowLogSummary -FlowLogGroupNamePrefix /aws/vpc/flow-logs
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
+    # The IAM role-name charset (AWS: IAM entity names allow [\w+=,.@-], 1-64
+    # characters). It excludes '*' and '?', so -RoleName can never widen the
+    # scanner user's sts:AssumeRole resource ARN into a wildcard.
+    [ValidatePattern('^[A-Za-z0-9+=,.@_-]{1,64}$')]
     [string]$RoleName = "CNA-Assessment-Scanner",
 
+    # A user or role in a named 12-digit account. ':root' is rejected on
+    # purpose: it is an account, not "one principal", and trusting it would
+    # trust every principal in that account.
+    [ValidatePattern('^$|^arn:aws[a-z-]*:iam::\d{12}:(user|role)/[A-Za-z0-9+=,.@_/-]{1,512}$')]
     [string]$ScannerPrincipalArn = "",
 
     [string]$ExternalId = "",
 
     [switch]$CreateScannerUser,
 
+    [ValidatePattern('^[A-Za-z0-9+=,.@_-]{1,64}$')]
     [string]$ScannerUserName = "cna-assessment-scanner",
 
     [switch]$SkipAccessKey,
+
+    [string[]]$AssumeRoleAccountIds = @(),
+
+    [switch]$IncludeFlowLogSummary,
+
+    # CloudWatch log-group names allow [\.\-_/#A-Za-z0-9]; a prefix of those
+    # characters cannot escape into another resource type.
+    [ValidatePattern('^$|^[A-Za-z0-9._/#-]{1,512}$')]
+    [string]$FlowLogGroupNamePrefix = "",
+
+    [switch]$IncludeCostCollection,
+
+    [switch]$IncludeSecurityCollection,
 
     [switch]$OrganizationWide,
 
@@ -156,20 +250,264 @@ function New-ExternalId {
     return ([Convert]::ToBase64String($bytes)).Replace("+", "-").Replace("/", "_").TrimEnd("=")
 }
 
-function Confirm-ManagedPolicyAttachments {
+$script:ScannerPolicyName = "cna-assessment-discovery"
+
+function New-ScannerPolicyDocument {
+    <#
+    The complete IAM action inventory CNA network discovery calls, and nothing
+    beyond it. Every action below is justified by a call site in the core
+    repository's `cna/modules/network/discovery/` (and, for the optional groups,
+    `cna/modules/network/discovery/aws_cost.py` and
+    `cna/modules/security/discovery/aws_security.py`). Resources are "*" where
+    the action has no resource form (the EC2 Describe family) or the resource is
+    unknown until it is discovered; the narrow action list is what bounds those
+    statements. The one statement that reads log *content* is the exception: it
+    is scoped to named log groups through -FlowLogGroupResources.
+    #>
+    param(
+        [switch]$WithFlowLogSummary,
+        [string[]]$FlowLogGroupResources = @(),
+        [switch]$WithCostCollection,
+        [switch]$WithSecurityCollection
+    )
+
+    # --- guard:base-actions-begin ---
+    $statements = @(
+        [ordered]@{
+            # Discovery asks EC2 which regions are enabled before it knows the
+            # region list (aws_discovery.AWSDiscovery._get_enabled_regions).
+            Sid      = "EnumerateEnabledRegions"
+            Effect   = "Allow"
+            Action   = @("ec2:DescribeRegions")
+            Resource = @("*")
+        },
+        [ordered]@{
+            # The topology itself: one describe per resource kind collected by
+            # aws_discovery.AWSDiscovery._discover_region and its _collect_*
+            # helpers. Configuration and tags only — no instance, volume, image
+            # or object content.
+            Sid      = "ReadNetworkTopology"
+            Effect   = "Allow"
+            Action   = @(
+                "ec2:DescribeVpcs",
+                "ec2:DescribeSubnets",
+                "ec2:DescribeRouteTables",
+                "ec2:DescribeInternetGateways",
+                "ec2:DescribeNatGateways",
+                "ec2:DescribeVpcPeeringConnections",
+                "ec2:DescribeSecurityGroups",
+                "ec2:DescribeNetworkAcls",
+                "ec2:DescribeTransitGateways",
+                "ec2:DescribeTransitGatewayAttachments",
+                "ec2:DescribeVpnGateways"
+            )
+            Resource = @("*")
+        },
+        [ordered]@{
+            # Hybrid connectivity: aws_discovery.AWSDiscovery._collect_dx.
+            Sid      = "ReadHybridConnectivity"
+            Effect   = "Allow"
+            Action   = @("directconnect:DescribeConnections")
+            Resource = @("*")
+        },
+        [ordered]@{
+            # Inline inspection appliances: _collect_network_firewalls and
+            # _collect_waf_web_acls. The WAF calls read rule *counts* and
+            # associations, never sampled requests or logged request bodies.
+            Sid      = "ReadNetworkSecurityAppliances"
+            Effect   = "Allow"
+            Action   = @(
+                "network-firewall:ListFirewalls",
+                "network-firewall:DescribeFirewall",
+                "network-firewall:DescribeLoggingConfiguration",
+                "wafv2:ListWebACLs",
+                "wafv2:GetWebACL",
+                "wafv2:ListResourcesForWebACL"
+            )
+            Resource = @("*")
+        },
+        [ordered]@{
+            # Depth collectors, reachable whenever a caller sets
+            # DiscoveryOptions.collect_surpass_depth: TGW route analysis
+            # (aws_network_depth.TransitGatewayRouteAnalyzer), flow-log
+            # configuration lookup (aws_network_depth.FlowLogAnalyzer) and NAT /
+            # TGW CloudWatch metrics (aws_metrics.AWSMetricsCollector). Granted
+            # in the base policy because the flag is a runtime option on the
+            # caller's side, not a property of the role.
+            Sid      = "ReadNetworkTelemetryConfiguration"
+            Effect   = "Allow"
+            Action   = @(
+                "ec2:SearchTransitGatewayRoutes",
+                "ec2:DescribeFlowLogs",
+                "cloudwatch:GetMetricStatistics"
+            )
+            Resource = @("*")
+        }
+    )
+    # --- guard:base-actions-end ---
+
+    # --- guard:optional-actions-begin ---
+    if ($WithFlowLogSummary) {
+        $statements += [ordered]@{
+            # One bounded Logs Insights query summarising VPC flow logs
+            # (aws_network_depth.FlowLogAnalyzer._summarize_cw). This is the only
+            # statement in the whole policy that reads log *content*, so it is
+            # off unless asked for and is never written against "*": both
+            # actions take a log-group resource, so the caller supplies the
+            # flow-log group ARNs and nothing else is readable.
+            Sid      = "QueryVpcFlowLogs"
+            Effect   = "Allow"
+            Action   = @(
+                "logs:StartQuery",
+                "logs:GetQueryResults"
+            )
+            Resource = $FlowLogGroupResources
+        }
+    }
+    if ($WithCostCollection) {
+        $statements += [ordered]@{
+            # aws_cost.AWSCostCollector — three bounded, monthly-granularity
+            # Cost Explorer calls per account. Off unless asked for: billing
+            # data is commercially sensitive and discovery does not need it.
+            Sid      = "ReadNetworkSpend"
+            Effect   = "Allow"
+            Action   = @("ce:GetCostAndUsage")
+            Resource = @("*")
+        }
+    }
+    if ($WithSecurityCollection) {
+        $statements += [ordered]@{
+            # aws_security.AWSSecurityDiscovery — existing findings from the
+            # customer's own security services. Off unless asked for: findings
+            # can name hosts, users and vulnerabilities outside the network
+            # scope of the assessment.
+            Sid      = "ReadSecurityFindings"
+            Effect   = "Allow"
+            Action   = @(
+                "securityhub:GetFindings",
+                "guardduty:ListDetectors",
+                "guardduty:ListFindings",
+                "guardduty:GetFindings",
+                "config:DescribeComplianceByConfigRule"
+            )
+            Resource = @("*")
+        }
+    }
+    # --- guard:optional-actions-end ---
+
+    return [ordered]@{ Version = "2012-10-17"; Statement = $statements }
+}
+
+function Remove-LegacyManagedPolicyAttachments {
+    <#
+    Earlier versions of this script attached three AWS managed policies; detach
+    them, so a role this script created before is not left broader than a fresh
+    one. These names appear nowhere else in this script, and nothing here
+    attaches a managed policy — scripts/ci/test_assessment_role_least_privilege.py
+    enforces both.
+
+    What this does NOT do: remove a policy this script never wrote. An operator
+    who attached something else by hand keeps it; the script lists what it found
+    and warns, because revoking an unknown grant is the role owner's decision,
+    not this script's. So re-running guarantees "none of the three legacy
+    managed policies, plus exactly the inline policy below" — not "no broader
+    than a fresh role".
+    #>
+    [CmdletBinding(SupportsShouldProcess = $true)]
     param([string]$Role, [string]$Partition)
-    foreach ($policyName in @("ReadOnlyAccess", "SecurityAudit", "AWSBillingReadOnlyAccess")) {
+    # --- guard:legacy-detach-begin ---
+    $legacyPolicyNames = @("ReadOnlyAccess", "SecurityAudit", "AWSBillingReadOnlyAccess")
+    # --- guard:legacy-detach-end ---
+    $attached = Invoke-Aws -Arguments @("iam", "list-attached-role-policies", "--role-name", $Role) -AllowFailure
+    if (-not $attached) { return }
+    $legacyArns = @($legacyPolicyNames | ForEach-Object { "arn:${Partition}:iam::aws:policy/$_" })
+    foreach ($policyName in $legacyPolicyNames) {
         $policyArn = "arn:${Partition}:iam::aws:policy/$policyName"
-        $attached = Invoke-Aws -Arguments @("iam", "list-attached-role-policies", "--role-name", $Role)
-        if (@($attached.AttachedPolicies | Where-Object { $_.PolicyArn -eq $policyArn }).Count -gt 0) {
-            Write-Ok "Attached already: $policyName"
+        if (@($attached.AttachedPolicies | Where-Object { $_.PolicyArn -eq $policyArn }).Count -eq 0) {
             continue
         }
-        if ($PSCmdlet.ShouldProcess($Role, "attach $policyName")) {
-            Invoke-Aws -Arguments @("iam", "attach-role-policy", "--role-name", $Role, "--policy-arn", $policyArn) -NoOutput | Out-Null
+        if ($PSCmdlet.ShouldProcess($Role, "detach $policyName")) {
+            Invoke-Aws -Arguments @("iam", "detach-role-policy", "--role-name", $Role, "--policy-arn", $policyArn) -NoOutput | Out-Null
+            Write-Warn "Detached the over-broad $policyName from $Role (it granted data reads this assessment never needs)."
+        } else {
+            Write-Warn "Would detach the over-broad $policyName from $Role."
         }
-        Write-Ok "Attached: $policyName"
     }
+
+    # Read-only reconciliation report: anything else on the role stays, and the
+    # operator is told about it by name.
+    $otherAttached = @($attached.AttachedPolicies |
+        Where-Object { $legacyArns -notcontains $_.PolicyArn } |
+        ForEach-Object { [string]$_.PolicyArn })
+    $inline = Invoke-Aws -Arguments @("iam", "list-role-policies", "--role-name", $Role) -AllowFailure
+    $otherInline = @()
+    if ($inline) {
+        $otherInline = @($inline.PolicyNames | Where-Object { $_ -ne $script:ScannerPolicyName } | ForEach-Object { [string]$_ })
+    }
+    if ($otherAttached.Count -gt 0 -or $otherInline.Count -gt 0) {
+        Write-Warn "$Role carries permissions this script did not write and does not remove:"
+        foreach ($p in $otherAttached) { Write-Warn "  attached policy $p" }
+        foreach ($p in $otherInline) { Write-Warn "  inline policy $p" }
+        Write-Warn "  Review them; the least-privilege claim below covers only what this script wrote."
+    }
+}
+
+function Set-ScannerRolePolicy {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param([string]$Role, [object]$PolicyDocument)
+    $policyFile = Write-TempJson -Document $PolicyDocument
+    $actionCount = ($PolicyDocument.Statement | ForEach-Object { $_.Action.Count } | Measure-Object -Sum).Sum
+    try {
+        if ($PSCmdlet.ShouldProcess($Role, "put inline policy $script:ScannerPolicyName")) {
+            Invoke-Aws -Arguments @(
+                "iam", "put-role-policy",
+                "--role-name", $Role,
+                "--policy-name", $script:ScannerPolicyName,
+                "--policy-document", "file://$policyFile"
+            ) -NoOutput | Out-Null
+            Write-Ok "Least-privilege policy $script:ScannerPolicyName in place ($actionCount read actions)"
+        } else {
+            Write-Ok "Would put least-privilege policy $script:ScannerPolicyName ($actionCount read actions); nothing was written."
+        }
+    } finally {
+        Remove-Item -Path $policyFile -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Resolve-AssumeRoleAccountIds {
+    <#
+    The accounts the scanner principal may assume the role in. Always a concrete
+    list — never a wildcard account — and always including the account the role
+    was created in, because the app's "Test connection" assumes that one.
+    #>
+    param([string]$CurrentAccountId, [string[]]$Requested, [switch]$FromOrganization)
+
+    $resolved = [System.Collections.Generic.List[string]]::new()
+    $resolved.Add($CurrentAccountId)
+
+    if ($Requested.Count -gt 0) {
+        foreach ($id in $Requested) {
+            $trimmed = ([string]$id).Trim()
+            if ($trimmed -notmatch '^\d{12}$') {
+                throw "-AssumeRoleAccountIds expects 12-digit AWS account ids; got '$trimmed'."
+            }
+            if (-not $resolved.Contains($trimmed)) { $resolved.Add($trimmed) }
+        }
+        return $resolved.ToArray()
+    }
+
+    if ($FromOrganization) {
+        $accounts = Invoke-Aws -Arguments @("organizations", "list-accounts") -AllowFailure
+        if (-not $accounts) {
+            throw "Could not list the organization's accounts, so the assume-role permission cannot be scoped. Re-run with -AssumeRoleAccountIds listing the accounts to assess."
+        }
+        foreach ($a in @($accounts.Accounts | Where-Object { $_.Status -eq "ACTIVE" })) {
+            $id = [string]$a.Id
+            if (-not $resolved.Contains($id)) { $resolved.Add($id) }
+        }
+    }
+
+    return $resolved.ToArray()
 }
 
 # ─── Preflight ────────────────────────────────────────────────────────────────
@@ -183,6 +521,44 @@ Write-Ok "AWS account $accountId ($partition), caller $($identity.Arn)"
 if (-not $CreateScannerUser -and [string]::IsNullOrWhiteSpace($ScannerPrincipalArn)) {
     throw "Pass -ScannerPrincipalArn (the principal that will assume $RoleName) or -CreateScannerUser."
 }
+
+# Resolved before anything is written, because the scanner user's policy names
+# these accounts explicitly.
+$assumeRoleAccountIds = Resolve-AssumeRoleAccountIds `
+    -CurrentAccountId $accountId `
+    -Requested $AssumeRoleAccountIds `
+    -FromOrganization:$OrganizationWide
+Write-Ok "Assume-role scope: $($assumeRoleAccountIds.Count) account(s) — $($assumeRoleAccountIds -join ', ')"
+
+# The flow-log summary is the only grant that reads log content, so its scope is
+# settled before anything is written and is never a wildcard. Two forms of the
+# same resource: one resolved here for this account, one left for CloudFormation
+# to resolve per member account.
+if ($IncludeFlowLogSummary -and [string]::IsNullOrWhiteSpace($FlowLogGroupNamePrefix)) {
+    throw "-IncludeFlowLogSummary needs -FlowLogGroupNamePrefix: the query reads log content, so it is granted over named flow-log groups only. List yours with: aws ec2 describe-flow-logs --query ""FlowLogs[?LogDestinationType=='cloud-watch-logs'].LogGroupName"""
+}
+if (-not $IncludeFlowLogSummary -and -not [string]::IsNullOrWhiteSpace($FlowLogGroupNamePrefix)) {
+    Write-Warn "-FlowLogGroupNamePrefix was given without -IncludeFlowLogSummary; no log-read permission is granted."
+}
+$flowLogResourcesLocal = @()
+$flowLogResourcesTemplate = @()
+if ($IncludeFlowLogSummary) {
+    $flowLogResourcesLocal = @("arn:${partition}:logs:*:${accountId}:log-group:${FlowLogGroupNamePrefix}*")
+    # CloudFormation pseudo-parameters, substituted per member account by !Sub.
+    $flowLogResourcesTemplate = @('arn:${AWS::Partition}:logs:*:${AWS::AccountId}:log-group:' + $FlowLogGroupNamePrefix + '*')
+}
+
+$scannerPolicyDocument = New-ScannerPolicyDocument `
+    -WithFlowLogSummary:$IncludeFlowLogSummary `
+    -FlowLogGroupResources $flowLogResourcesLocal `
+    -WithCostCollection:$IncludeCostCollection `
+    -WithSecurityCollection:$IncludeSecurityCollection
+
+$scannerPolicyDocumentForTemplate = New-ScannerPolicyDocument `
+    -WithFlowLogSummary:$IncludeFlowLogSummary `
+    -FlowLogGroupResources $flowLogResourcesTemplate `
+    -WithCostCollection:$IncludeCostCollection `
+    -WithSecurityCollection:$IncludeSecurityCollection
 
 $externalIdGenerated = $false
 if ([string]::IsNullOrWhiteSpace($ExternalId)) {
@@ -201,27 +577,36 @@ if ($CreateScannerUser) {
     } else {
         if ($PSCmdlet.ShouldProcess($ScannerUserName, "create IAM user")) {
             $user = Invoke-Aws -Arguments @("iam", "create-user", "--user-name", $ScannerUserName, "--tags", "Key=Project,Value=cna", "Key=Purpose,Value=assessment-scanner")
+            Write-Ok "Created user"
+        } else {
+            Write-Ok "Would create user $ScannerUserName; nothing was written."
         }
-        Write-Ok "Created user"
     }
     $ScannerPrincipalArn = "arn:${partition}:iam::${accountId}:user/${ScannerUserName}"
 
-    # The user can do three things: assume the scanner role anywhere in the
-    # organization, list the accounts to assume it in, and enumerate regions
-    # (discovery calls DescribeRegions before it knows the region list).
+    # The user can do three things: assume the scanner role in the accounts
+    # resolved above — named one by one, never a wildcard account — list the
+    # accounts to assume it in, and enumerate regions (discovery calls
+    # DescribeRegions before it knows the region list).
+    $assumeRoleResources = @($assumeRoleAccountIds | ForEach-Object {
+        "arn:${partition}:iam::${_}:role/${RoleName}"
+    })
     $userPolicy = [ordered]@{
         Version   = "2012-10-17"
         Statement = @(
             [ordered]@{
-                Sid      = "AssumeScannerRole"
+                Sid      = "AssumeScannerRoleInScopedAccounts"
                 Effect   = "Allow"
                 Action   = @("sts:AssumeRole")
-                Resource = @("arn:${partition}:iam::*:role/${RoleName}")
+                Resource = $assumeRoleResources
             },
             [ordered]@{
                 Sid      = "EnumerateOrganizationAndRegions"
                 Effect   = "Allow"
-                Action   = @("organizations:ListAccounts", "organizations:DescribeOrganization", "sts:GetCallerIdentity", "ec2:DescribeRegions")
+                # organizations:DescribeOrganization is deliberately absent: no
+                # code path in the core calls it with this user's credentials.
+                # This script calls it itself, as the operator's own identity.
+                Action   = @("organizations:ListAccounts", "sts:GetCallerIdentity", "ec2:DescribeRegions")
                 Resource = @("*")
             }
         )
@@ -230,8 +615,10 @@ if ($CreateScannerUser) {
     try {
         if ($PSCmdlet.ShouldProcess($ScannerUserName, "put inline policy cna-assessment-scanner")) {
             Invoke-Aws -Arguments @("iam", "put-user-policy", "--user-name", $ScannerUserName, "--policy-name", "cna-assessment-scanner", "--policy-document", "file://$userPolicyFile") -NoOutput | Out-Null
+            Write-Ok "Inline policy in place (assume $RoleName in $($assumeRoleAccountIds.Count) named account(s), list accounts, describe regions)"
+        } else {
+            Write-Ok "Would put inline policy (assume $RoleName in $($assumeRoleAccountIds.Count) named account(s), list accounts, describe regions); nothing was written."
         }
-        Write-Ok "Inline policy in place (assume $RoleName, list accounts, describe regions)"
     } finally {
         Remove-Item -Path $userPolicyFile -Force -ErrorAction SilentlyContinue
     }
@@ -247,8 +634,10 @@ if ($CreateScannerUser) {
             $created = Invoke-Aws -Arguments @("iam", "create-access-key", "--user-name", $ScannerUserName)
             $accessKeyId = [string]$created.AccessKey.AccessKeyId
             $secretAccessKey = [string]$created.AccessKey.SecretAccessKey
+            Write-Ok "Minted a new access key (shown once below)"
+        } else {
+            Write-Ok "Would mint a new access key for $ScannerUserName; nothing was written."
         }
-        Write-Ok "Minted a new access key (shown once below)"
         if (@($keys.AccessKeyMetadata).Count -eq 1) {
             Write-Warn "The user's previous key $($keys.AccessKeyMetadata[0].AccessKeyId) is still active. Delete it once the app's connection has been updated."
         }
@@ -275,8 +664,10 @@ try {
     if ($role) {
         if ($PSCmdlet.ShouldProcess($RoleName, "update trust policy")) {
             Invoke-Aws -Arguments @("iam", "update-assume-role-policy", "--role-name", $RoleName, "--policy-document", "file://$trustFile") -NoOutput | Out-Null
+            Write-Ok "Role exists; trust policy refreshed for $ScannerPrincipalArn"
+        } else {
+            Write-Ok "Role exists; would refresh its trust policy for $ScannerPrincipalArn; nothing was written."
         }
-        Write-Ok "Role exists; trust policy refreshed for $ScannerPrincipalArn"
     } else {
         if ($PSCmdlet.ShouldProcess($RoleName, "create role")) {
             Invoke-Aws -Arguments @(
@@ -287,13 +678,16 @@ try {
                 "--max-session-duration", "3600",
                 "--tags", "Key=Project,Value=cna", "Key=Purpose,Value=assessment-scanner"
             ) | Out-Null
+            Write-Ok "Created role"
+        } else {
+            Write-Ok "Would create role $RoleName; nothing was written."
         }
-        Write-Ok "Created role"
     }
 } finally {
     Remove-Item -Path $trustFile -Force -ErrorAction SilentlyContinue
 }
-Confirm-ManagedPolicyAttachments -Role $RoleName -Partition $partition
+Remove-LegacyManagedPolicyAttachments -Role $RoleName -Partition $partition
+Set-ScannerRolePolicy -Role $RoleName -PolicyDocument $scannerPolicyDocument
 $roleArn = "arn:${partition}:iam::${accountId}:role/${RoleName}"
 
 # ─── 3. Every member account via a StackSet (optional) ────────────────────────
@@ -321,8 +715,14 @@ if ($OrganizationWide) {
         Write-Ok "Targeting the organization root: $($OrganizationalUnitIds -join ', ')"
     }
 
-    # Same role, same trust, same three policies — parameterised so the
-    # external ID never lives in the template body.
+    # Same role, same trust, same single least-privilege policy — the document
+    # is serialised from New-ScannerPolicyDocument so the member accounts can
+    # never drift from the management account's grant. It is embedded as a YAML
+    # block scalar under !Sub rather than as a flow mapping: a block scalar needs
+    # no quote escaping, and !Sub resolves ${AWS::Partition}/${AWS::AccountId} in
+    # the flow-log resource ARN to each member account's own values. The
+    # external ID stays a parameter and never lives in the template body.
+    $policyJson = $scannerPolicyDocumentForTemplate | ConvertTo-Json -Depth 10 -Compress
     $template = @"
 AWSTemplateFormatVersion: "2010-09-09"
 Description: Read-only role assumed by the CNA assessment scanner (deployed by the CNA AWS appliance's New-CnaAwsAssessmentRole.ps1).
@@ -352,10 +752,10 @@ Resources:
             Condition:
               StringEquals:
                 sts:ExternalId: !Ref ExternalId
-      ManagedPolicyArns:
-        - !Sub arn:`${AWS::Partition}:iam::aws:policy/ReadOnlyAccess
-        - !Sub arn:`${AWS::Partition}:iam::aws:policy/SecurityAudit
-        - !Sub arn:`${AWS::Partition}:iam::aws:policy/AWSBillingReadOnlyAccess
+      Policies:
+        - PolicyName: $script:ScannerPolicyName
+          PolicyDocument: !Sub |
+            $policyJson
       Tags:
         - Key: Project
           Value: cna
@@ -364,11 +764,16 @@ Resources:
 "@
     $templateFile = [System.IO.Path]::GetTempFileName() + ".yaml"
     Set-Content -Path $templateFile -Value $template -Encoding UTF8
-    $parameters = @(
-        "ParameterKey=RoleName,ParameterValue=$RoleName",
-        "ParameterKey=ScannerPrincipalArn,ParameterValue=$ScannerPrincipalArn",
-        "ParameterKey=ExternalId,ParameterValue=$ExternalId"
+    # The external ID is treated as a credential, so it never travels on a
+    # command line (where it would land in shell history, ps output and process
+    # listings). It goes through a temp file, like the policy and trust
+    # documents, and the file is removed in the finally below.
+    $parameterFile = Write-TempJson -Document @(
+        [ordered]@{ ParameterKey = "RoleName"; ParameterValue = $RoleName },
+        [ordered]@{ ParameterKey = "ScannerPrincipalArn"; ParameterValue = $ScannerPrincipalArn },
+        [ordered]@{ ParameterKey = "ExternalId"; ParameterValue = $ExternalId }
     )
+    $parameters = @("--parameters", "file://$parameterFile")
     try {
         $existing = Invoke-Aws -Arguments @("cloudformation", "describe-stack-set", "--stack-set-name", $stackSetName, "--call-as", "SELF") -AllowFailure
         $operationId = $null
@@ -387,8 +792,10 @@ Resources:
                     "--operation-preferences", "FailureTolerancePercentage=100,MaxConcurrentPercentage=100"
                 ))
                 $operationId = [string]$op.OperationId
+                Write-Ok "StackSet exists; update submitted"
+            } else {
+                Write-Ok "StackSet exists; would submit an update; nothing was written."
             }
-            Write-Ok "StackSet exists; update submitted"
         } else {
             if ($PSCmdlet.ShouldProcess($stackSetName, "create StackSet")) {
                 Invoke-Aws -Arguments (@(
@@ -410,8 +817,10 @@ Resources:
                     "--operation-preferences", "FailureTolerancePercentage=100,MaxConcurrentPercentage=100"
                 )
                 $operationId = [string]$op.OperationId
+                Write-Ok "StackSet created; instance creation submitted"
+            } else {
+                Write-Ok "Would create StackSet $stackSetName and its instances; nothing was written."
             }
-            Write-Ok "StackSet created; instance creation submitted"
         }
 
         if ($operationId) {
@@ -431,6 +840,7 @@ Resources:
         }
     } finally {
         Remove-Item -Path $templateFile -Force -ErrorAction SilentlyContinue
+        Remove-Item -Path $parameterFile -Force -ErrorAction SilentlyContinue
     }
 
     $accounts = Invoke-Aws -Arguments @("organizations", "list-accounts")
@@ -463,7 +873,17 @@ if ($CreateScannerUser) {
 }
 Write-Host ""
 Write-Host "  Accounts covered : $($coveredAccounts.Count)$(if (-not $OrganizationWide) { ' — re-run with -OrganizationWide to cover every member account' })"
+Write-Host "  Assume-role scope: $($assumeRoleAccountIds.Count) named account(s); no wildcard account is granted."
+Write-Host "  Role grant       : read-only, $script:ScannerPolicyName$(if ($IncludeFlowLogSummary) { ' +flow-log summary' })$(if ($IncludeCostCollection) { ' +cost' })$(if ($IncludeSecurityCollection) { ' +security findings' })"
+if ($IncludeFlowLogSummary) {
+    Write-Warn "The flow-log summary reads log CONTENT, limited to log groups matching '$FlowLogGroupNamePrefix*'. Confirm that prefix matches only flow-log groups."
+} else {
+    Write-Host "  Log content      : none. No logs:* action is granted (pass -IncludeFlowLogSummary to add the flow-log query)."
+}
+Write-Host "  Not removed      : any policy attached to an existing role that this script did not write — it warns about those above but leaves them in place."
 Write-Host "  New IAM principals can take a minute to propagate before 'Test connection' passes."
+Write-Host "  An account that joins the organization later is covered by the StackSet, but the"
+Write-Host "  scanner user's account list is not — re-run this script with -SkipAccessKey to refresh it."
 
 New-Item -ItemType Directory -Path $ReportDirectory -Force | Out-Null
 $reportPath = Join-Path $ReportDirectory "$((Get-Date).ToString('yyyyMMdd-HHmmss'))-aws-scanner.json"
@@ -474,6 +894,13 @@ $reportStackSet = if ($OrganizationWide) { $stackSetName } else { $null }
     partition             = $partition
     role_name             = $RoleName
     role_arn              = $roleArn
+    role_policy_name      = $script:ScannerPolicyName
+    role_policy_actions   = @($scannerPolicyDocument.Statement | ForEach-Object { $_.Action } | Sort-Object)
+    assume_role_accounts  = $assumeRoleAccountIds
+    flow_log_summary      = [bool]$IncludeFlowLogSummary
+    flow_log_group_prefix = $(if ($IncludeFlowLogSummary) { $FlowLogGroupNamePrefix } else { $null })
+    cost_collection       = [bool]$IncludeCostCollection
+    security_collection   = [bool]$IncludeSecurityCollection
     scanner_principal_arn = $ScannerPrincipalArn
     access_key_id         = $accessKeyId
     organization_wide     = [bool]$OrganizationWide
