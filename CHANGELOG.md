@@ -12,6 +12,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **A guard over this appliance's `COSIGN_VERSION` pins, and the real count in `CLAUDE.md`**
+  (board AWS ARCH-28). `CLAUDE.md` said the cosign release is "pinned identically here and in the
+  core", which reads as two places. It is in **six** workflow files: `210-deploy.yml` and
+  `220-fast-redeploy.yml` here, the same two in the Azure appliance (https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/61), and the core's
+  `200-build-images.yml` (signs) and `390-scan-images.yml` (re-verifies). Bumping only what that
+  sentence described would have left workflows verifying with a different cosign release than the
+  one that signed the image. All six currently read `v3.1.3`, so no deploy was at risk — the
+  instruction was wrong, and it is the only thing a person bumping the pin reads. `CLAUDE.md` and
+  the `210`/`220` comments now name all six. `CosignPinInventoryTests` in
+  `scripts/ci/test_workflow_regressions.py` fails if a workflow here gains or loses a pin, if `210`
+  and `220` disagree, or if `CLAUDE.md` stops naming the count and the files. **Not covered:**
+  nothing compares the three repositories — no repository can read another's tree in CI — so
+  keeping the six equal is still a human job.
 - **Least-privilege guard for the customer assessment role in `300-validate`**
   (`scripts/ci/test_assessment_role_least_privilege.py`, board AWS ARCH-12). 27 assertions over
   `New-CnaAwsAssessmentRole.ps1`, written to fail on a *property* rather than a spelling. It fails
