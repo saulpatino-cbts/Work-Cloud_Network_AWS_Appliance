@@ -12,6 +12,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Least-privilege guard for the customer assessment role in `300-validate`**
+  (`scripts/ci/test_assessment_role_least_privilege.py`, board AWS ARCH-12). 27 assertions over
+  `New-CnaAwsAssessmentRole.ps1`, written to fail on a *property* rather than a spelling. It fails
+  on an `attach-role-policy` call or a `ManagedPolicyArns` key; on an `sts:AssumeRole` resource ARN
+  whose account field is neither 12 digits nor a variable validated to 12 digits (so a wildcard
+  reached through a variable fails too); on an action inventory that is not EXACTLY the expected
+  base set and EXACTLY the expected optional set, parsed from the whole of
+  `New-ScannerPolicyDocument` rather than between sentinels; on a service prefix outside the
+  allowlist, a mutating verb, or a `"*"` element in any `Action` list; on an IAM statement written
+  anywhere the guard does not inspect; on an optional grant gated on anything but its own switch;
+  on a trust policy — in the PowerShell document or the StackSet template — that does not name
+  exactly the principal parameter, that names an account root or `*`, or that drops the
+  `sts:ExternalId` condition; on a missing `ValidatePattern` for `-RoleName` or
+  `-ScannerPrincipalArn`; on a `logs:` grant in the base policy or on `Resource "*"`; and on the
+  external ID travelling as an `aws` CLI argument. It also parses the StackSet template as YAML and
+  its embedded inline policy as JSON, so a template defect surfaces in CI instead of in a
+  customer's management account during a StackSet operation. Standard library plus PyYAML, which
+  the workflow step installs. Run against the pre-change script it aborts in `setUpClass` and exits
+  1 — that script defines none of the structures the guard inspects. Its assertions were proved
+  non-vacuous against 22 mutants of the current script, each applied to a throwaway copy; the guard
+  catches all 22.
+- **Customer-facing documentation for the assessment role** (`README.md` → Giving CNA read-only
+  access to an AWS account): what the script does, the exact actions the customer grants and why,
+  that the default grant reads no object, record, secret or log content, what the one switch that
+  does read log content costs and how it is scoped, that the Reachability Analyzer collector is
+  deliberately not covered, which accounts the role can be assumed in, what a re-run does and does
+  not remove, and how to rotate and remove the access afterwards.
+- **ALB ingress regression guard** (`scripts/ci/test_alb_ingress_restricted.py`, wired into
+  `300-validate`'s `repository-guardrails` job). It walks every `infra/terraform/**/*.tf` document and
+  fails if an ALB ingress rule admits the open internet without being gated on
+  `var.restrict_alb_ingress_to_cloudfront`. It is form-insensitive on purpose: whitespace is
+  normalised before matching, the security group is matched by any reference containing `alb`
+  (resource, `local.`, `var.` or module output), and it covers `aws_vpc_security_group_ingress_rule`,
+  the legacy `aws_security_group_rule` and inline `ingress {}` blocks. A CIDR that arrives through a
+  variable is resolved to that variable's declared default, and a set of rules that between them
+  cover `0.0.0.0/0` (the `0.0.0.0/1` + `128.0.0.0/1` split) is a finding; IPv6 counts as open only
+  for `::/0`, so a narrow IPv6 range is not a false positive. It also asserts the prefix-list rule is
+  TCP 443, that the toggle's *declared default* is `true` (the literal `false` is not forbidden —
+  the escape hatch has to stay reachable), and that every workflow which plans or destroys the
+  platform root passes the toggle and resolves an unset repository variable to restricted. Each
+  evasion listed here has its own negative self-test.
+- **Managed prefix-list permission probe in `100-validate-prereqs`.** The AWS access check now
+  resolves `com.amazonaws.global.cloudfront.origin-facing` and reads one of its entries, read-only,
+  so a deploy role missing `ec2:DescribeManagedPrefixLists` or `ec2:GetManagedPrefixListEntries`
+  surfaces before a prod plan instead of failing the plan — or `330`'s destroy — in flight.
 - **Workflow regression tests in `300-validate`** (`scripts/ci/test_workflow_regressions.py`,
   `scripts/ci/test_refuse_destructive_plan.py`). They fail on a duplicate key in any workflow file (the
   defect that invalidated `100-validate-prereqs`), on a GitHub App token without `repositories:`,
@@ -20,6 +65,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Client installation and deployment guidance** (`README.md` → Client installation and first deployment). Documents explicit customer account/Region inputs, per-environment backend bootstrap, client-deploy versus upstream-image-publisher identity, required GitHub environment protection, deploy/verify/rollback/cleanup order, secret rotation, certificate prerequisites, and remaining owner-gated actions. Credential-encryption-key rotation is called out separately because existing encrypted values require the Core owner's supported re-encryption procedure.
 
 ### Changed
+- **The customer assessment role is least privilege, and can be assumed only in named accounts**
+  (board AWS ARCH-12). `New-CnaAwsAssessmentRole.ps1` no longer attaches `ReadOnlyAccess`,
+  `SecurityAudit` and `AWSBillingReadOnlyAccess`; it writes one inline policy holding the 22
+  configuration-read actions CNA network discovery calls unconditionally, each traced to its call
+  site in the core's `cna/modules/network/discovery/`, and detaches those three managed policies
+  from an existing role on re-run. It does not remove any other policy attached to the role by
+  hand — it lists them and warns — so the guarantee is "none of those three, plus exactly the
+  inline policy", not "no broader than a fresh role". `ReadOnlyAccess` was the material problem:
+  AWS documents that it also reads *data* in storage services, which a network assessment never
+  needs. **The default grant now reads no log content.** `logs:StartQuery` and
+  `logs:GetQueryResults` were granted on `Resource: "*"`, which authorises a CloudWatch Logs
+  Insights query against *every* log group in the account — application, Lambda, API Gateway, RDS
+  and CloudTrail logs included — while the script header and README claimed the role could not read
+  record contents. They now sit behind `-IncludeFlowLogSummary`, off by default, and are written
+  against `arn:<partition>:logs:*:<account>:log-group:<prefix>*` from a required
+  `-FlowLogGroupNamePrefix`; both actions take a log-group resource
+  ([CloudWatch Logs actions and resources](https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazoncloudwatchlogs.html),
+  checked 2026-12-10). The header and README claims were corrected to match the policy. Cost
+  Explorer and security-finding reads stay behind `-IncludeCostCollection` and
+  `-IncludeSecurityCollection`, both off by default. `organizations:DescribeOrganization` is gone
+  from the scanner user's inline policy: no core code path calls it with that user's credentials.
+  `-RoleName` and `-ScannerPrincipalArn` now carry `ValidatePattern`, so `-RoleName '*'` can no
+  longer produce `arn:aws:iam::<acct>:role/*` and an `…:root` principal is rejected rather than
+  silently trusting every principal in an account. The StackSet parameters, including the external
+  ID, travel through a temp file instead of the `aws` command line, and the template's inline
+  policy is embedded as a `!Sub` block scalar so member accounts resolve their own partition and
+  account id. Success messages now sit inside their `ShouldProcess` branches, so `-WhatIf` reports
+  "Would …" instead of claiming a role was created. The
+  scanner user's `sts:AssumeRole` permission is written against one ARN per account instead of
+  `arn:…:iam::*:role/<name>`; the account list comes from `-AssumeRoleAccountIds`, or from the
+  organization's ACTIVE accounts with `-OrganizationWide`, or is this account alone, resolved at
+  runtime and never fixed at a call site. The StackSet template carries the same policy inline, so
+  member accounts cannot drift from the management account's grant. **Not verified against a live
+  AWS account:** the first assessment run after this change must be watched for `AccessDenied`.
+- **The ALB admits traffic only from CloudFront** (AWS ARCH-01,
+  [#70](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/70)). Both platform
+  roots replaced the ALB security group's open 80 and 443 rules with a single TCP 443 rule sourced
+  from the AWS-managed `com.amazonaws.global.cloudfront.origin-facing` prefix list, behind the new
+  `restrict_alb_ingress_to_cloudfront` bool (default `true`, `nullable = false`); `moved` blocks take
+  the two old unindexed rule addresses to `[0]`. The ALB security group's `description` changed to
+  match, which forces its replacement — safe now because it carries `name_prefix` with
+  `create_before_destroy`, is referenced only by the ALB and `app_from_alb`, and no AWS account has
+  been provisioned. The escape hatch is the `ALLOW_DIRECT_ALB_INGRESS` repository (or environment)
+  variable: `210` (plan and the apply job's re-plan), `330-teardown` and the `350`/`360` drift
+  workflows all resolve it to `-var="restrict_alb_ingress_to_cloudfront=..."`, and an unset variable
+  resolves explicitly to restricted. It is not exposed as a `workflow_dispatch` input, so the
+  pipeline stays the way it is changed. `220-fast-redeploy` runs no Terraform and needed no change.
+  Scope, stated plainly: this admits CloudFront edge servers of *any* distribution, so it narrows the
+  path rather than closing it — the complete control additionally needs a secret origin header
+  enforced at the ALB, which is deliberately left to AWS ARCH-03
+  ([#72](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/72)) because that
+  issue rewrites the CloudFront origin configuration. No CloudFront origin, certificate, WAF or
+  listener configuration changed here. The prefix-list resolution, the two required IAM permissions
+  and the `moved` blocks are unverified against a live account: no `terraform plan` has been run.
 - **Client AWS targets and Terraform state are environment-scoped.** The initializer requires the expected 12-digit account, Region, Region short code, and client repository; it verifies the active AWS account before writes and derives isolated state bucket/lock-table names per repository, account, Region, and environment unless existing names are supplied. Workflows read target variables from the selected GitHub environment and verify the account/Region before Terraform plans, re-plans, applies, destroys, drift plans, and teardown cleanup. No live account or GitHub setting was changed.
 - **BYO-AI provider configuration fails closed.** Workload Terraform requires a non-empty, unique Anthropic/OpenAI allowlist for `byo-api`, requires the default engine to be allowed, and injects the same `CNA_BYO_AI_PROVIDERS` JSON into both `api` and `web`. A shared workflow helper validates the JSON before BYO plan/apply, teardown, or drift operations; SaaS remains configured for Bedrock. The application allowlist is not a network-egress control. Existing BYO deployments fail closed until the allowlist is configured and applied.
 - **The upstream image publisher is distinct from the client deploy repository.** `230 · Image Update` and prerequisite validation use required `CORE_OWNER`/`CORE_REPO` values to identify the actual publisher and compare `IMAGE_SIGNING_IDENTITY` to that Core workflow. The client repository owner is not used as a fallback.
@@ -62,6 +161,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Shared change: `230-image-update.yml`, `resolve_rollback_target.py`, its test and the
   `update-available` issue template are byte-identical in the Azure appliance.
 
+### Fixed
+- **`380 · Project Board` no longer fails an issue or a pull request** (board issue #162).
+  The board is user-owned, and a GitHub App installation token cannot write a user-owned
+  Projects v2 board: `gh project item-add` exits non-zero with `unknown owner type`. The add
+  step let that exit propagate, so every newly opened issue and pull request got a red
+  `380 · Project Board` run that said nothing about the item. Every run that reached the add has failed: 38 of 38 here, the other 74 skipped for an unset board variable. 380 is bookkeeping and
+  gates nothing, so a board that will not accept the item is now a `::warning::` carrying
+  `gh`'s own message, and the run succeeds. The entitlement gap is unchanged and board issue
+  #162 stays open; this stops it reporting as a build failure, and it does not file the items.
+  A failure that is *not* that gap says so instead of citing #162, a malformed
+  `PROJECT_BOARD_URL` still fails the run, and a credential pasted into that variable is
+  redacted before it reaches the log (a repository variable is never masked the way a secret
+  is). The success line also reported nothing useful: it read `.content.url`, which belongs to
+  `item-list`'s shape, while `item-add` exports `{id, title, body, type, url}` — so jq returned
+  null and the item URL was silently dropped. Eight cases in `scripts/ci/test_workflow_regressions.py` (`ProjectBoardShellTests`) run the step's own shell
+  body against a mocked `gh`; reverting the step fails two of them, and the field set is pinned
+  separately. Mirrored byte-identical in the Azure appliance and the core, which gains its own copy of 380.
 ### Security
 - **`230-image-update.yml` is byte-identical in both appliances** (AWS `TODO.md` → T-117). The two
   copies had drifted by about 40 lines while enforcing the same policy. The upstream-source check is now

@@ -126,6 +126,45 @@ or files.
   requires a matching CloudFront certificate in `us-east-1`. Without the ALB certificate the
   HTTPS-only CloudFront-to-ALB origin cannot serve requests (502); obtain and validate certificates
   before a deploy. Domain and DNS ownership remain the customer's.
+- CloudFront-only ALB ingress, and what it does and does not stop. By default the platform root
+  admits ALB traffic only from CloudFront: `restrict_alb_ingress_to_cloudfront = true` allows TCP
+  443 from the AWS-managed prefix list `com.amazonaws.global.cloudfront.origin-facing` and opens no
+  other port. The ALB then answers **only from CloudFront edge servers (any distribution)**, so its
+  own DNS name is no longer reachable from an arbitrary client.
+  This is a narrowing, not the complete control. The managed prefix list covers the origin-facing
+  ranges of *every* CloudFront distribution worldwide, and the WAF web ACL here is `CLOUDFRONT`-scoped
+  and attached to this deployment's distribution only — so someone who creates their own distribution
+  pointing at this ALB's DNS name still reaches the app with no WAF in front of it. Closing that
+  additionally requires a secret origin header enforced at the ALB. It is **tracked separately and
+  not implemented here**, because it collides with AWS ARCH-03
+  ([#72](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/72)), which
+  rewrites the CloudFront origin configuration.
+  Expect a direct `curl` of the ALB's own DNS name to **time out** under the default. That is the
+  restriction working, not a fault: the security group drops the connection, so the client sees a
+  hang rather than a refusal or an HTTP error. Verify the application through the CloudFront domain.
+- Deploy-role IAM for the prefix list. `data "aws_ec2_managed_prefix_list"` resolves at **plan**
+  time, so the deploy role needs **both** `ec2:DescribeManagedPrefixLists` and
+  `ec2:GetManagedPrefixListEntries` in the deployment account and Region. Missing either fails the
+  plan hard — `210`'s plan and its apply job's re-plan, the `350`/`360` drift plans, and `330`'s
+  destroy, which would leave an environment that cannot be torn down.
+  `100 · Validate Prerequisites` probes both read-only and reports them before a prod plan.
+- Security-group rule headroom on the ALB. A rule referencing a managed prefix list consumes that
+  list's weight against the rules-per-security-group quota. The CloudFront origin-facing list weighs
+  55 against a default quota of 60, so after this one rule you may add **up to five more** rules
+  before needing an increase. The 60-rule quota is enforced separately for IPv4 and IPv6, and
+  separately for inbound and outbound, so this rule's 55 is charged only against *inbound IPv4*.
+  A Service Quotas increase for "Inbound or outbound rules per security group" (`L-0EA8095F`)
+  applies to both directions at once, and is capped by the relationship
+  rules-per-security-group x security-groups-per-network-interface <= 1000. Request it in the
+  deployment account and Region before the deploy that needs it. See the [AWS-managed prefix list
+  documentation](https://docs.aws.amazon.com/vpc/latest/userguide/working-with-aws-managed-prefix-lists.html).
+- The escape hatch is a repository variable, not a Terraform edit. Set `ALLOW_DIRECT_ALB_INGRESS` to
+  the literal `true` (repository or environment variable) only for a deployment that intentionally
+  runs without CloudFront, or for direct origin access while debugging. Every workflow that plans or
+  destroys the platform root resolves it to `-var="restrict_alb_ingress_to_cloudfront=false"`;
+  unset, empty, or any other value means restricted. That setting restores the open 80 and 443 rules
+  from `0.0.0.0/0` and removes the narrowing entirely — the WAF web ACL then covers no path to the
+  app. Unset it and re-run the deploy to restore the restriction.
 
 For each target environment, verify the AWS profile/account yourself and preview the initializer
 with explicit targets:
@@ -308,6 +347,124 @@ An environment that has never been deployed is never touched by `230`.
 
 ---
 
+## Giving CNA read-only access to an AWS account
+
+`scripts/New-CnaAwsAssessmentRole.ps1` is the script **the customer runs in their
+own AWS account**, before the assessment starts. It produces the three values the
+app's *Add Cloud Connection* form asks for: a role ARN, an external ID, and an
+access key. Nothing in this repository ever holds the customer's AWS credentials.
+
+```powershell
+# One account, you supply the principal that will assume the role:
+./scripts/New-CnaAwsAssessmentRole.ps1 -ScannerPrincipalArn arn:aws:iam::111111111111:user/cna-scanner
+
+# Whole organization, and create the scanner user and access key for the form:
+./scripts/New-CnaAwsAssessmentRole.ps1 -CreateScannerUser -OrganizationWide
+
+# Two named accounts only:
+./scripts/New-CnaAwsAssessmentRole.ps1 -CreateScannerUser -AssumeRoleAccountIds 111111111111,222222222222
+
+# Add the flow-log summary, scoped to the log groups that hold flow logs:
+./scripts/New-CnaAwsAssessmentRole.ps1 -CreateScannerUser -IncludeFlowLogSummary -FlowLogGroupNamePrefix /aws/vpc/flow-logs
+```
+
+Preview any of these with `-WhatIf` first: nothing is written, and every line
+the script prints for a step it did not take begins with "Would".
+
+Run it from the account you want assessed, or from the organization's management
+account with `-OrganizationWide`. It is idempotent: re-running refreshes the
+trust policy, the permissions and (unless `-SkipAccessKey`) the access key.
+
+### What the customer is being asked to grant
+
+**Read-only, and narrower than "read-only" usually means in AWS.** The role
+carries one policy, written by this script, listing the individual API actions
+CNA's network discovery calls and no others:
+
+| Group | Actions | Why |
+|---|---|---|
+| Regions | `ec2:DescribeRegions` | Discovery asks which regions are enabled before it scans |
+| Network topology | `ec2:Describe*` for VPCs, subnets, route tables, internet and NAT gateways, VPC peering, security groups, network ACLs, transit gateways and their attachments, VPN gateways | The topology the assessment is about |
+| Hybrid connectivity | `directconnect:DescribeConnections` | Direct Connect circuits |
+| Inspection appliances | `network-firewall:ListFirewalls`, `DescribeFirewall`, `DescribeLoggingConfiguration`; `wafv2:ListWebACLs`, `GetWebACL`, `ListResourcesForWebACL` | Whether traffic is inspected, and where |
+| Telemetry configuration | `ec2:SearchTransitGatewayRoutes`, `ec2:DescribeFlowLogs`, `cloudwatch:GetMetricStatistics` | Transit gateway routes, whether flow logs exist, NAT and transit gateway throughput |
+
+By default the role reads **configuration only**. It cannot create, change or
+delete any resource, and it reads the contents of nothing — no S3 object, no
+DynamoDB item, no secret, no parameter value, no database record, **and no log
+event**: the default grant contains no `logs:*` action at all.
+
+Three collectors are **off unless asked for**, and their permissions are not
+granted unless you pass the switch:
+
+- `-IncludeFlowLogSummary` (with `-FlowLogGroupNamePrefix`) adds
+  `logs:StartQuery` and `logs:GetQueryResults` for one bounded CloudWatch Logs
+  Insights query that counts source/destination pairs in VPC flow logs.
+- `-IncludeCostCollection` adds `ce:GetCostAndUsage` for network-attributable spend.
+- `-IncludeSecurityCollection` adds Security Hub, GuardDuty and AWS Config
+  finding reads.
+
+> **`-IncludeFlowLogSummary` is the one switch that grants a read of log
+> *content*.** Both actions take a log-group resource
+> ([CloudWatch Logs actions and resources](https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazoncloudwatchlogs.html),
+> checked 2026-12-10), so the grant is written against
+> `arn:<partition>:logs:*:<account>:log-group:<prefix>*` and never against `*`.
+> You must supply `-FlowLogGroupNamePrefix`; there is no default, because a
+> guessed prefix would silently widen the grant. Choose a prefix that matches
+> **only** flow-log groups: a Logs Insights query authorised over an
+> application, Lambda, API Gateway, RDS or CloudTrail log group can read those
+> groups' records, which routinely carry request bodies, tokens and personal
+> data. List your flow-log groups with:
+>
+> ```bash
+> aws ec2 describe-flow-logs \
+>   --query "FlowLogs[?LogDestinationType=='cloud-watch-logs'].LogGroupName"
+> ```
+
+Not granted, by design: the Reachability Analyzer collector in the core's
+`aws_network_depth.py` uses the `ec2:*NetworkInsights*` family, which creates
+billable resources rather than reading configuration. This role does not grant
+it — and neither did `ReadOnlyAccess` — so that collector does not work with
+this role, deliberately.
+
+> Earlier versions of this script attached the AWS managed policies
+> `ReadOnlyAccess`, `SecurityAudit` and `AWSBillingReadOnlyAccess`. That was more
+> access than the product needs: AWS states that a principal with `ReadOnlyAccess`
+> "will also have access to read data in storage services like Amazon S3 buckets
+> and Amazon DynamoDB tables"
+> ([AWS managed policies for job functions](https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies_job-functions.html),
+> checked 2026-12-10). Re-running the script detaches those three from an
+> existing role. It does **not** remove any other policy someone attached to the
+> role by hand: it lists what it finds and warns, leaving the decision to the
+> role's owner. So a re-run guarantees "none of those three, plus exactly the
+> inline policy above" — not "no broader than a fresh role".
+
+### Where the role can be assumed
+
+The scanner principal may assume the role only in accounts named explicitly in
+its policy — never "any account with a role of this name". The list is resolved
+when the script runs:
+
+- `-AssumeRoleAccountIds 1111…,2222…` — exactly these accounts.
+- `-OrganizationWide` with no list — every ACTIVE account in the organization at
+  that moment.
+- Neither — the account the script ran in, alone.
+
+The account the role was created in is always included, because the app's
+*Test connection* assumes that one. An account that **joins the organization
+later** gets the role from the StackSet, but it is not added to the scanner
+principal's list: re-run the script with `-SkipAccessKey` to refresh the list
+without rotating the key.
+
+### After the engagement
+
+Delete the scanner user and the role. The access key is long-lived — the API
+container runs outside AWS and has no ambient credential chain, so the form needs
+one — which is exactly why it should not outlive the assessment. Rotate it by
+re-running the script; the previous key stays active until you delete it.
+
+---
+
 ## Configuration
 
 Configuration comes from three places, in this order of authority:
@@ -330,6 +487,7 @@ Configuration comes from three places, in this order of authority:
 | Variable | `IMAGE_SIGNING_IDENTITY` | The upstream core signing identity, `https://github.com/<core-owner>/<core-repo>/.github/workflows/200-build-images.yml@refs/heads/main` — `210` and `220` verify against this trust anchor |
 | Variable | `DOCKERHUB_NAMESPACE` | Docker Hub namespace of the `cna` images |
 | Variable | `AUTO_UPDATE_DEV` | `false` freezes dev; anything else lets `230` redeploy it |
+| Variable | `ALLOW_DIRECT_ALB_INGRESS` | Optional escape hatch. The literal `true` reopens 80 and 443 to `0.0.0.0/0` on the ALB; unset, empty or anything else keeps the CloudFront-only restriction. Resolved to `-var="restrict_alb_ingress_to_cloudfront=..."` on every platform plan and destroy (`210`, `330`, `350`, `360`) |
 | Repository variables | `CNA_AWS_TARGET_ACCOUNT_ID_DEV`, `CNA_AWS_TARGET_ACCOUNT_ID_PROD` | Required exact account IDs; all AWS workflows fail before credentials if either is missing, malformed, mismatched, or shared |
 | Repository variables | `CNA_TFSTATE_LOCK_TABLE_DEV`, `CNA_TFSTATE_LOCK_TABLE_PROD` | Required distinct lock-table registrations; teardown refuses backend deletion unless the selected table matches its environment and differs from the other |
 | Environment variables | `AWS_TARGET_ACCOUNT_ID`, `TFSTATE_BUCKET`, `TFSTATE_LOCK_TABLE`, `AWS_REGION`, `AWS_REGION_SHORT` | Required per `dev` and `hub` environment; `hub` carries prod's separate account, region and isolated backend |
