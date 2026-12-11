@@ -179,6 +179,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   body against a mocked `gh`; reverting the step fails two of them, and the field set is pinned
   separately. Mirrored byte-identical in the Azure appliance and the core, which gains its own copy of 380.
 ### Security
+- **The customer-managed KMS key declares an explicit key policy** (board AWS ARCH-02). The key had
+  none, so AWS applied the default — account root with `kms:*`, which only enables IAM-based access —
+  while the same key is passed to four CloudWatch log groups and to the alarm SNS topic. Both of those
+  services use a key under their own service principal and read the KEY policy, so an IAM policy on a
+  role cannot grant them anything; the associations were unsupported. `aws_kms_key.this` in the
+  identity module now sets `policy` inline — not through a separate `aws_kms_key_policy` resource,
+  which nothing downstream references and which Terraform would therefore be free to create *after* a
+  log group or the alarm topic — granting the account root `kms:*` (keeping S3, RDS and the ECS and
+  deploy roles working, and keeping the key manageable), the regional `logs.<region>.amazonaws.com`
+  principal `kms:Encrypt`, `kms:Decrypt`, `kms:ReEncrypt*`, `kms:GenerateDataKey*` and `kms:Describe*`
+  conditioned on `kms:EncryptionContext:aws:logs:arn` for this deployment's `/ecs/<name_prefix>/*` log
+  groups, and `cloudwatch.amazonaws.com` `kms:GenerateDataKey*` and `kms:Decrypt` conditioned on
+  `aws:SourceAccount`. (Secrets Manager is deliberately absent from that list: `modules/runtime` sets no
+  `kms_key_id` on any secret, so the secrets still use the AWS-managed `aws/secretsmanager` key — board
+  AWS issue #74.) `scripts/ci/test_kms_key_policy.py`, run by `300-validate`, fails if a module
+  *declares* an `aws_kms_key` whose attached key policy omits those service grants, denies them, or
+  hardcodes a Region in the logs principal — and fails just as loudly, naming itself, when the policy is
+  written in a form it cannot parse (`jsonencode`, a variable, a non-literal list). It cannot see a key
+  supplied from outside the module, so the modules that consume one are pinned in an inventory that
+  fails the test when it changes. This also clears the key-policy blocker on the alarm notification path
+  of board AWS ARCH-08 (issue #77); the missing SNS subscription and the ALB alarms remain open there.
+  Static Terraform evidence only: no plan or apply was run and no AWS account was touched, so the apply
+  ordering is reasoned from the dependency graph and AWS documentation, not observed.
 - **`230-image-update.yml` is byte-identical in both appliances** (AWS `TODO.md` → T-117). The two
   copies had drifted by about 40 lines while enforcing the same policy. The upstream-source check is now
   its own first step, `Validate upstream source independently of client repository`, and runs **before**
