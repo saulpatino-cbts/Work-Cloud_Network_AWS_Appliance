@@ -22,6 +22,11 @@ APP_TOKEN_ACTION = "actions/create-github-app-token@"
 CHECKOUT_ACTION = re.compile(r"actions/checkout@([0-9a-f]{40})")
 # A step whose shell reads a file out of the checkout needs the checkout.
 WORKSPACE_READ = re.compile(r"\$GITHUB_WORKSPACE|(?<![\w/.-])scripts/[\w.-]+/")
+# A credential on a command line is visible in /proc/<pid>/cmdline to every
+# process in the job; CLAUDE.md forbids it. Both forms below put one there.
+# The `(` lets the guard see a header built inside a bash array: H=(-H "...").
+CURL_HEADER_ARGUMENT = re.compile(r"(?:^|[\s(])(?:-H|--header)\s+[\"']?Authorization:")
+CURL_USER_ARGUMENT = re.compile(r"(?:^|[\s(])(?:-u|--user)\s+[\"']?[^\s\"']*\$")
 # `RE_NAME='...'` declarations inside a workflow's shell body.
 SHELL_PATTERN_DECLARATION = re.compile(r"^\s*(RE_[A-Z0-9_]+)=(.+)$", re.MULTILINE)
 INTERPOLATED_NAMESPACE = "${DOCKERHUB_NAMESPACE}"
@@ -44,6 +49,12 @@ def top_level_alternatives(pattern):
     return parts
 
 
+def step_scripts(workflow):
+    """Every shell body in a parsed workflow, as (job, step name, script)."""
+    for job_name, job in (workflow.get("jobs") or {}).items():
+        for step in job.get("steps") or []:
+            if "run" in step:
+                yield job_name, step.get("name", step.get("id", "")), step["run"]
 
 
 class _NoDuplicateKeysLoader(yaml.SafeLoader):
@@ -192,6 +203,20 @@ class WorkflowRegressionTests(unittest.TestCase):
                             "before relaxing this guard",
                         )
         self.assertGreaterEqual(found, 4)
+
+    def test_no_workflow_puts_a_credential_on_a_curl_command_line(self):
+        # AWS ARCH-22: argv is readable by every process in the job through
+        # /proc. Credentials reach curl through a config file instead.
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+            for job_name, step_name, script in step_scripts(workflow):
+                for number, line in enumerate(script.splitlines(), 1):
+                    if line.lstrip().startswith("#"):
+                        continue
+                    where = f"{path.name} / {job_name} / {step_name} line {number}"
+                    with self.subTest(where=where):
+                        self.assertIsNone(CURL_HEADER_ARGUMENT.search(line), line.strip())
+                        self.assertIsNone(CURL_USER_ARGUMENT.search(line), line.strip())
 
     def test_app_tokens_are_scoped_to_one_repository(self):
         # An unscoped App token spans every repository the App is installed on.
