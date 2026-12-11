@@ -15,6 +15,13 @@ locals {
   logs_bucket_arn       = "arn:${data.aws_partition.current.partition}:s3:::${var.name_prefix}-logs-*"
   logs_objects_arn      = "${local.logs_bucket_arn}/*"
 
+  # The log groups encrypted with this key are named /ecs/${name_prefix}/*
+  # (observability/locals.tf and observability/main.tf). Building the wildcard
+  # from name_prefix is the same technique as the secret and bucket wildcards
+  # above, and keeps the key policy's logs grant scoped to this deployment's
+  # log groups instead of every log group in the account and Region.
+  cmk_log_group_arn_wildcard = "arn:${data.aws_partition.current.partition}:logs:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:log-group:/ecs/${var.name_prefix}/*"
+
   # OIDC trust subjects for the GitHub deploy role (review AWS-F-03 / R-011).
   # Each environment role trusts only the protected GitHub environment that
   # selects it. Production operations use the separately protected hub gate.
