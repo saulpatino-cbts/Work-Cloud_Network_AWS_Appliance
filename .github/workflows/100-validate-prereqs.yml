@@ -366,6 +366,28 @@ jobs:
               ;;
           esac
 
+          # AWS ARCH-01: the platform root resolves the CloudFront origin-facing
+          # managed prefix list at PLAN time (data "aws_ec2_managed_prefix_list",
+          # gated only on a variable, so it reads under the default). That needs
+          # BOTH ec2:DescribeManagedPrefixLists and ec2:GetManagedPrefixListEntries;
+          # missing either fails the plan hard — 210's plan and its apply-job
+          # re-plan, the 350/360 drift plans, and 330's destroy, which would leave
+          # an environment un-tearable. Probe both read-only here so the denial
+          # surfaces before a prod plan rather than during one.
+          PREFIX_LIST_NAME="com.amazonaws.global.cloudfront.origin-facing"
+          PREFIX_LIST_ID=$(aws ec2 describe-managed-prefix-lists \
+            --filters "Name=prefix-list-name,Values=${PREFIX_LIST_NAME}" \
+            --query 'PrefixLists[0].PrefixListId' --output text 2>/dev/null || echo "")
+          if [[ -z "$PREFIX_LIST_ID" || "$PREFIX_LIST_ID" == "None" ]]; then
+            echo "| CloudFront prefix list | \`$PREFIX_LIST_NAME\` not resolvable | ❌ |" >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::Could not resolve $PREFIX_LIST_NAME in $REGION with this identity. The deploy role needs ec2:DescribeManagedPrefixLists — without it every platform plan, re-plan, drift plan and teardown destroy fails (AWS ARCH-01)."
+          elif aws ec2 get-managed-prefix-list-entries --prefix-list-id "$PREFIX_LIST_ID" --max-results 1 >/dev/null 2>&1; then
+            echo "| CloudFront prefix list | \`$PREFIX_LIST_ID\` readable | ✅ |" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "| CloudFront prefix list | \`$PREFIX_LIST_ID\` found, entries unreadable | ❌ |" >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::ec2:GetManagedPrefixListEntries is denied for $PREFIX_LIST_ID. The platform plan reads this managed prefix list and needs both ec2:DescribeManagedPrefixLists and ec2:GetManagedPrefixListEntries (AWS ARCH-01)."
+          fi
+
           echo ""
           echo "AWS access verified ✅"
 
