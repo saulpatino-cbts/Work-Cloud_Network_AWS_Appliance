@@ -484,6 +484,12 @@ jobs:
       ENVIRONMENT: ${{ inputs.environment }}
       AWS_REGION: ${{ vars.AWS_REGION }}
       AWS_REGION_SHORT: ${{ vars.AWS_REGION_SHORT }}
+      # ARCH-01: the ALB ingress restriction travels as a repository (or
+      # environment) variable, never a workflow_dispatch input, so the pipeline
+      # stays the only way to change it. Only the literal "true" opens the ALB
+      # to 0.0.0.0/0 again; unset, empty or any other value resolves to the
+      # restricted configuration, which is also the Terraform default.
+      RESTRICT_ALB_INGRESS_TO_CLOUDFRONT: ${{ vars.ALLOW_DIRECT_ALB_INGRESS == 'true' && 'false' || 'true' }}
     defaults:
       run:
         working-directory: infra/terraform/environments/${{ inputs.environment }}/platform
@@ -675,7 +681,8 @@ jobs:
         run: |
           terraform plan -out=tfplan \
             -var="region=$AWS_REGION" \
-            -var="region_short=$AWS_REGION_SHORT"
+            -var="region_short=$AWS_REGION_SHORT" \
+            -var="restrict_alb_ingress_to_cloudfront=$RESTRICT_ALB_INGRESS_TO_CLOUDFRONT"
 
       # Workload = compute, database, identity, AI, CloudFront. It owns every app
       # variable and secret. Secrets are passed via TF_VAR_* env (never -var on the
@@ -895,6 +902,12 @@ jobs:
       ENVIRONMENT: ${{ inputs.environment }}
       AWS_REGION: ${{ vars.AWS_REGION }}
       AWS_REGION_SHORT: ${{ vars.AWS_REGION_SHORT }}
+      # ARCH-01: the ALB ingress restriction travels as a repository (or
+      # environment) variable, never a workflow_dispatch input, so the pipeline
+      # stays the only way to change it. Only the literal "true" opens the ALB
+      # to 0.0.0.0/0 again; unset, empty or any other value resolves to the
+      # restricted configuration, which is also the Terraform default.
+      RESTRICT_ALB_INGRESS_TO_CLOUDFRONT: ${{ vars.ALLOW_DIRECT_ALB_INGRESS == 'true' && 'false' || 'true' }}
       EFFECTIVE_API_IMAGE: ${{ needs.plan.outputs.api_image }}
       EFFECTIVE_WEB_IMAGE: ${{ needs.plan.outputs.web_image }}
       EFFECTIVE_MIGRATOR_IMAGE: ${{ needs.plan.outputs.migrator_image }}
@@ -975,7 +988,8 @@ jobs:
         run: |
           terraform plan -out=tfplan \
             -var="region=$AWS_REGION" \
-            -var="region_short=$AWS_REGION_SHORT"
+            -var="region_short=$AWS_REGION_SHORT" \
+            -var="restrict_alb_ingress_to_cloudfront=$RESTRICT_ALB_INGRESS_TO_CLOUDFRONT"
 
       - name: Generate GitHub App Token
         id: app-token
