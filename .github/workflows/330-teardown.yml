@@ -94,6 +94,12 @@ jobs:
     env:
       AWS_REGION: ${{ vars.AWS_REGION }}
       AWS_REGION_SHORT: ${{ vars.AWS_REGION_SHORT }}
+      # ARCH-01: the ALB ingress restriction travels as a repository (or
+      # environment) variable, never a workflow_dispatch input, so the pipeline
+      # stays the only way to change it. Only the literal "true" opens the ALB
+      # to 0.0.0.0/0 again; unset, empty or any other value resolves to the
+      # restricted configuration, which is also the Terraform default.
+      RESTRICT_ALB_INGRESS_TO_CLOUDFRONT: ${{ vars.ALLOW_DIRECT_ALB_INGRESS == 'true' && 'false' || 'true' }}
     outputs:
       name_prefix: ${{ steps.names.outputs.name_prefix }}
 
@@ -338,7 +344,8 @@ jobs:
           fi
           terraform destroy -auto-approve \
             -var="region=$AWS_REGION" \
-            -var="region_short=$AWS_REGION_SHORT"
+            -var="region_short=$AWS_REGION_SHORT" \
+            -var="restrict_alb_ingress_to_cloudfront=$RESTRICT_ALB_INGRESS_TO_CLOUDFRONT"
 
       - name: Clear Terraform state objects (platform + workload)
         run: |
