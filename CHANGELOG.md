@@ -122,6 +122,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Shared change: `230-image-update.yml`, `resolve_rollback_target.py`, its test and the
   `update-available` issue template are byte-identical in the Azure appliance.
 
+### Fixed
+- **`380 · Project Board` no longer fails an issue or a pull request** (board issue #162).
+  The board is user-owned, and a GitHub App installation token cannot write a user-owned
+  Projects v2 board: `gh project item-add` exits non-zero with `unknown owner type`. The add
+  step let that exit propagate, so every newly opened issue and pull request got a red
+  `380 · Project Board` run that said nothing about the item. Every run that reached the add has failed: 38 of 38 here, the other 74 skipped for an unset board variable. 380 is bookkeeping and
+  gates nothing, so a board that will not accept the item is now a `::warning::` carrying
+  `gh`'s own message, and the run succeeds. The entitlement gap is unchanged and board issue
+  #162 stays open; this stops it reporting as a build failure, and it does not file the items.
+  A failure that is *not* that gap says so instead of citing #162, a malformed
+  `PROJECT_BOARD_URL` still fails the run, and a credential pasted into that variable is
+  redacted before it reaches the log (a repository variable is never masked the way a secret
+  is). The success line also reported nothing useful: it read `.content.url`, which belongs to
+  `item-list`'s shape, while `item-add` exports `{id, title, body, type, url}` — so jq returned
+  null and the item URL was silently dropped. Eight cases in `scripts/ci/test_workflow_regressions.py` (`ProjectBoardShellTests`) run the step's own shell
+  body against a mocked `gh`; reverting the step fails two of them, and the field set is pinned
+  separately. Mirrored byte-identical in the Azure appliance and the core, which gains its own copy of 380.
 ### Security
 - **`230-image-update.yml` is byte-identical in both appliances** (AWS `TODO.md` → T-117). The two
   copies had drifted by about 40 lines while enforcing the same policy. The upstream-source check is now
