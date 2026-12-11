@@ -123,6 +123,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `update-available` issue template are byte-identical in the Azure appliance.
 
 ### Security
+- **A manifest value can no longer forge a workflow output in `230-image-update`** (board AWS
+  ARCH-15). Every value taken out of the core's `.deployment-catalog/latest-build.json` was checked
+  with `printf '%s' "$VAR" | grep -Eq '^...$'`. `grep` matches one *line*, so a value whose first
+  line was well formed passed the check and carried its remaining lines into `$GITHUB_OUTPUT`, each
+  becoming its own `KEY=VALUE` — in a job that goes on to call `210-deploy`. Reproduced locally:
+  `printf 'sha-abcdef1\nINJECTED=yes'` gives `grep -Eq '^sha-[0-9a-f]{7}$'` exit 0, and the
+  whole-value form `[[ =~ ]]` exit 1. The compare step now declares each expected form once
+  (`RE_SHA_TAG`, `RE_COMMIT`, `RE_RUN_ID`, `RE_IMAGE`, `RE_DIGEST`, `RE_IMAGE_REF`,
+  `RE_SOURCE_REPO`, `RE_AI_MODE`, `RE_BEHIND`, `RE_NAMESPACE`) and resolves it at the call site;
+  matches with bash's `[[ =~ ]]`, which tests the whole value; and writes through one `emit` helper
+  that refuses any value containing `\n` or `\r`, re-checks it against its form, and writes it as a
+  heredoc whose delimiter is `cna_$(openssl rand -hex 16)`. `run_id` was previously written with no
+  validation at all; it is now digits-only. `commit` is checked as a 40-hex SHA when the manifest
+  carries one. Error messages no longer echo an unvalidated value back into the log. Four new
+  assertions in `scripts/ci/test_workflow_regressions.py` (`ManifestValueInjectionTests`) fail
+  against the pre-fix file. **Not verified:** no `230` run against a live core manifest — the
+  change is proved statically and by running the `emit` helper and the two matching forms in bash
+  locally, not by a workflow run.
+- **Every GitHub App token says which permissions it needs** (board AWS ARCH-21). `actions/create-github-app-token`
+  mints a token carrying *every* permission the App installation holds unless a `permission-*` input
+  narrows it; none of the four call sites set one, so a full-permission token lived for the length
+  of jobs that also hold the AWS deployment session. `230`'s token reads one file from the core
+  repository and now asks for `permission-contents: read`. The `210` plan, `210` apply and `330`
+  tokens exist only to configure Terraform's `github` provider, and this appliance declares no
+  `github_*` resource or data source (`grep -rn 'resource "github_\|data "github_' infra/` returns
+  nothing), so each asks for `permission-metadata: read` and carries a comment saying to widen it
+  deliberately if a `github_*` resource is ever added. `permission-metadata` was confirmed to be a
+  real input of the pinned action SHA. The new guard fails any call site with no `permission-*`
+  input, or with one granting `write`. **Not verified:** no live run — whether the `github`
+  provider tolerates a metadata-only token in `210`/`330` has not been observed, and no workflow in
+  this repository has yet run against a live AWS account.
+- **No credential reaches `curl` on a command line** (board AWS ARCH-22). `CLAUDE.md` says secrets
+  travel "never on a command line", and four call sites did exactly that, where `argv` is readable
+  through `/proc` by every process in the job: `230`'s manifest fetch and its prod-request array
+  (`-H "Authorization: Bearer $GH_TOKEN"`), and `100`'s Docker Hub token request
+  (`-u "${DOCKERHUB_NAMESPACE}:${DOCKERHUB_TOKEN}"`) and registry call
+  (`-H "Authorization: Bearer ${TOKEN}"`). Each now writes its credential into a `curl --config`
+  file that `mktemp` creates mode 600 under `$RUNNER_TEMP` and an `EXIT` trap removes, and passes
+  `--config "$CURL_CONFIG"` instead. The new guard fails on `-H`/`--header` with an `Authorization:`
+  header or on `-u`/`--user` with an interpolated value anywhere in a workflow's shell, including
+  inside a bash array. **Not verified:** no live run; the config-file form has not been exercised
+  against api.github.com or auth.docker.io from a runner. **Found and not changed:** the Entra
+  probe in `100` still passes `client_secret=probe` in a `-d` argument — a deliberately bogus
+  literal, not a secret, so the guard deliberately ignores a `-d` value with no interpolation.
 - **`230-image-update.yml` is byte-identical in both appliances** (AWS `TODO.md` → T-117). The two
   copies had drifted by about 40 lines while enforcing the same policy. The upstream-source check is now
   its own first step, `Validate upstream source independently of client repository`, and runs **before**
@@ -155,6 +199,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The deploy role's new Cloud Map permission is scoped to the namespace and service lifecycle actions Terraform and ECS Service Connect use, not `servicediscovery:*`.
 
 ### Fixed
+- **`100-validate-prereqs` never checked the repository out** (board AWS ARCH-16). Its one job
+  runs `source "$GITHUB_WORKSPACE/scripts/ci/assert_distinct_aws_accounts.sh"`, and the file
+  contained no `actions/checkout` at all, so on a fresh runner that path is an empty directory and
+  the assertion that stops dev and prod resolving to the same AWS account either never ran or
+  failed the preflight for the wrong reason. The job now starts with the same SHA-pinned
+  `actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0` every other job in the
+  repository uses. The new guard walks every job in every workflow, and fails when a step's shell
+  reads `$GITHUB_WORKSPACE` or a `scripts/…/` path with no checkout earlier in that job; it also
+  fails if the repository ever carries two different checkout pins. **Not verified:** which of the
+  two runtime behaviours the preflight had is still unknown — no live run was observed before or
+  after, so the fix is proved statically only.
 - **`scripts/ci/test_verify_image_signature.sh` is byte-identical to the Azure copy again.** It had
   drifted by two lines (digest fixtures built with `printf` instead of literals); behaviour is the same.
 - **`100-validate-prereqs.yml` was an invalid workflow file.** The "Check required GitHub Variables"
