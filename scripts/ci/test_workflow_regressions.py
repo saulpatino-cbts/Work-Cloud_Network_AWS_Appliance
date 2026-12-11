@@ -32,6 +32,42 @@ SHELL_PATTERN_DECLARATION = re.compile(r"^\s*(RE_[A-Z0-9_]+)=(.+)$", re.MULTILIN
 INTERPOLATED_NAMESPACE = "${DOCKERHUB_NAMESPACE}"
 
 
+def github_output(text):
+    """Parse a $GITHUB_OUTPUT file the way the Actions runner does.
+
+    Two forms are legal and 230 writes the second: `KEY=VALUE` on one line, and
+    a heredoc `KEY<<DELIMITER` whose value runs until a line equal to DELIMITER.
+    230's `emit` helper uses the heredoc with a random delimiter so a value can
+    neither forge a second key nor close its own block (AWS ARCH-15); a parser
+    that only understood `KEY=VALUE` would read the delimiter line as a key and
+    miss the value entirely, which is how this parser came to exist.
+    """
+    values = {}
+    lines = text.splitlines()
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        index += 1
+        if not line:
+            continue
+        if "<<" in line and ("=" not in line or line.index("<<") < line.index("=")):
+            key, delimiter = line.split("<<", 1)
+            body = []
+            while index < len(lines) and lines[index] != delimiter:
+                body.append(lines[index])
+                index += 1
+            if index >= len(lines):
+                raise AssertionError(f"heredoc for {key!r} is never closed by {delimiter!r}")
+            index += 1
+            values[key] = "\n".join(body)
+        elif "=" in line:
+            key, value = line.split("=", 1)
+            values[key] = value
+        else:
+            raise AssertionError(f"line is neither KEY=VALUE nor KEY<<DELIMITER: {line!r}")
+    return values
+
+
 def top_level_alternatives(pattern):
     """Split an ERE on its top-level `|`, leaving groups and classes intact."""
     parts, depth, current = [], 0, ""
@@ -518,7 +554,7 @@ class RetiredWorkerTests(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
                 if expected == 0:
-                    outputs = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
+                    outputs = github_output(output.read_text(encoding="utf-8"))
                     self.assertEqual(outputs["api_image"], image("api") + "@sha256:" + "1" * 64)
                     self.assertEqual(outputs["web_image"], image("web") + "@sha256:" + "2" * 64)
                     self.assertEqual(outputs["migrator_image"], image("migrator") + "@sha256:" + "3" * 64)
