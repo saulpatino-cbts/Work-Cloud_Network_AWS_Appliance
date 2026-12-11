@@ -113,13 +113,22 @@ jobs:
           private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
           owner: ${{ vars.CORE_OWNER }}
           repositories: ${{ vars.CORE_REPO }}
+          # Without this the token carries every permission the App holds on
+          # the core. This step reads one file from the deployment catalog.
+          permission-contents: read
 
       - name: Fetch the image manifest from the core repository
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           set -euo pipefail
-          curl -sSf -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github.raw" \
+          # A secret never travels on a command line: argv is world-readable
+          # through /proc on the runner. The Authorization header goes into a
+          # curl config file that mktemp creates mode 600 and the trap removes.
+          CURL_CONFIG=$(mktemp "${RUNNER_TEMP}/curl-headers-XXXXXXXX.conf")
+          trap 'rm -f "$CURL_CONFIG"' EXIT
+          printf 'header = "Authorization: Bearer %s"\n' "$GH_TOKEN" > "$CURL_CONFIG"
+          curl -sSf --config "$CURL_CONFIG" -H "Accept: application/vnd.github.raw" \
             -H "X-GitHub-Api-Version: 2022-11-28" \
             "https://api.github.com/repos/${CORE_OWNER}/${CORE_REPO}/contents/.deployment-catalog/latest-build.json?ref=main" \
             -o "$MANIFEST_PATH"

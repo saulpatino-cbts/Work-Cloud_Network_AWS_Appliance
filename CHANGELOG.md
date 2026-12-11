@@ -11,6 +11,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **320's core-manifest fetch: a token with every permission, and the credential on the**
+  **command line** (follow-up to `AWS ARCH-11`, `AWS ARCH-21` and `AWS ARCH-22`). `320` gained a
+  step that reads `.deployment-catalog/latest-build.json` from the core with a GitHub App token.
+  The token declared no `permission-*`, so it carried every permission the App holds on the core
+  rather than `contents: read`; and the Authorization header was a `curl -H` argument, where it
+  is readable by any process on the runner through `/proc`.
+
+  Both rules already existed and the guards that enforce them already existed. They landed in a
+  different pull request in the same merge window, so each branch was green against its own
+  merge base and `main` was red once both were in. The fix is the one `230` already uses: a
+  `permission-contents: read` on the token step and a mode-600 curl config file removed by a
+  trap.
+
+  **Not covered:** nothing stops the next instance. CI validates a pull request against its own
+  merge base, not against the `main` it will produce. Requiring branches to be up to date before
+  merging is a repository setting, and a human decision.
+
 ### Added
 - **A guard over this appliance's `COSIGN_VERSION` pins, and the real count in `CLAUDE.md`**
   (board AWS ARCH-28). `CLAUDE.md` said the cosign release is "pinned identically here and in the
