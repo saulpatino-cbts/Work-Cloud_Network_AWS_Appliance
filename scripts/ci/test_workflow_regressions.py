@@ -18,6 +18,29 @@ TERRAFORM = ROOT / "infra" / "terraform"
 WORKER = re.compile(r"\bworker", re.IGNORECASE)
 RETIRED_LOG_GROUP = "module.observability.aws_cloudwatch_log_group.worker"
 
+# `RE_NAME='...'` declarations inside a workflow's shell body.
+SHELL_PATTERN_DECLARATION = re.compile(r"^\s*(RE_[A-Z0-9_]+)=(.+)$", re.MULTILINE)
+INTERPOLATED_NAMESPACE = "${DOCKERHUB_NAMESPACE}"
+
+
+def top_level_alternatives(pattern):
+    """Split an ERE on its top-level `|`, leaving groups and classes intact."""
+    parts, depth, current = [], 0, ""
+    for character in pattern:
+        if character in "([":
+            depth += 1
+        elif character in ")]":
+            depth -= 1
+        if character == "|" and depth == 0:
+            parts.append(current)
+            current = ""
+        else:
+            current += character
+    parts.append(current)
+    return parts
+
+
+
 
 class _NoDuplicateKeysLoader(yaml.SafeLoader):
     """SafeLoader that records a repeated mapping key instead of silently keeping the last."""
@@ -148,6 +171,126 @@ class WorkflowRegressionTests(unittest.TestCase):
                     with self.subTest(workflow=path.name, job=job_name):
                         self.assertTrue(str((step.get("with") or {}).get("repositories", "")).strip())
         self.assertGreaterEqual(found, 4)
+
+
+
+
+class ManifestValueInjectionTests(unittest.TestCase):
+    """AWS ARCH-15: no value out of the core's manifest may forge a workflow key."""
+
+    #: The environments the compare step loops over when it emits per-environment outputs.
+    LOOPED_ENVIRONMENTS = ("dev", "prod")
+    #: The per-environment output suffixes that loop writes.
+    LOOPED_SUFFIXES = ("_behind", "_ai_mode")
+    #: The outputs written once, by name.
+    DIRECT_OUTPUTS = (
+        "sha_tag",
+        "api_image",
+        "web_image",
+        "migrator_image",
+        "source_repo",
+        "source_run_id",
+    )
+
+    def setUp(self):
+        self.workflow = yaml.safe_load(
+            (WORKFLOWS / "230-image-update.yml").read_text(encoding="utf-8")
+        )
+        self.script = next(
+            step for step in self.workflow["jobs"]["detect"]["steps"] if step.get("id") == "compare"
+        )["run"]
+        self.code = [
+            line for line in self.script.splitlines() if not line.lstrip().startswith("#")
+        ]
+
+    def test_manifest_values_are_matched_whole_not_line_by_line(self):
+        # `printf '%s' "$V" | grep -Eq '^...$'` matches one LINE: a value whose
+        # first line is well formed passed, carrying its remaining lines into
+        # $GITHUB_OUTPUT as extra keys. Bash's [[ =~ ]] matches the whole value.
+        code = "\n".join(self.code)
+        self.assertNotIn("grep -Eq", code)
+        self.assertNotIn("grep -q", code)
+        self.assertIn('if [[ ! "$VALUE" =~ $PATTERN ]]; then', code)
+
+    def test_every_workflow_file_write_in_the_compare_step_goes_through_emit(self):
+        writes = [
+            line.strip()
+            for line in self.code
+            if "GITHUB_OUTPUT" in line or "GITHUB_ENV" in line
+        ]
+        self.assertTrue(writes)
+        for line in writes:
+            with self.subTest(line=line):
+                self.assertTrue(line.startswith('emit "$GITHUB_OUTPUT"'), line)
+        for key in self.DIRECT_OUTPUTS:
+            with self.subTest(key=key):
+                self.assertIn(f'emit "$GITHUB_OUTPUT" {key}', self.script)
+        for suffix in self.LOOPED_SUFFIXES:
+            with self.subTest(key=suffix):
+                self.assertIn(f'emit "$GITHUB_OUTPUT" "${{ENV_NAME}}{suffix}"', self.script)
+        loop = "for ENV_NAME in " + " ".join(self.LOOPED_ENVIRONMENTS) + "; do"
+        self.assertIn(loop, self.script)
+        # Every declared job output is written, and nothing else is.
+        emitted = {
+            *self.DIRECT_OUTPUTS,
+            *(
+                environment + suffix
+                for environment in self.LOOPED_ENVIRONMENTS
+                for suffix in self.LOOPED_SUFFIXES
+            ),
+        }
+        self.assertEqual(emitted, set(self.workflow["jobs"]["detect"]["outputs"]))
+        self.assertEqual(len(writes), len(self.DIRECT_OUTPUTS) + len(self.LOOPED_SUFFIXES))
+
+    def test_emit_refuses_a_line_break_and_writes_a_random_delimited_heredoc(self):
+        self.assertIn("*$'\\n'* | *$'\\r'*", self.script)
+        self.assertIn("refusing to write it to a workflow file", self.script)
+        self.assertIn('DELIMITER="cna_$(openssl rand -hex 16)"', self.script)
+        self.assertIn(
+            """printf '%s<<%s\\n%s\\n%s\\n' "$KEY" "$DELIMITER" "$VALUE" "$DELIMITER" >> "$FILE\"""",
+            self.script,
+        )
+
+    def test_every_expected_form_is_declared_once_and_anchored_end_to_end(self):
+        code = "\n".join(self.code)
+        declared = {}
+        for name, raw in SHELL_PATTERN_DECLARATION.findall(code):
+            self.assertNotIn(name, declared, f"{name} is declared twice")
+            declared[name] = raw.strip().strip('"').strip("'")
+        self.assertTrue(declared, "the expected forms must be declared, not spelled out inline")
+        # The one shell variable a pattern may interpolate is the namespace,
+        # and only after it has been matched against its own declared form.
+        namespace_check = 'if [[ ! "$DOCKERHUB_NAMESPACE" =~ $RE_NAMESPACE ]]; then'
+        self.assertIn(namespace_check, code)
+        interpolating = [
+            index
+            for index, line in enumerate(self.code)
+            if SHELL_PATTERN_DECLARATION.match(line) and INTERPOLATED_NAMESPACE in line
+        ]
+        self.assertTrue(interpolating)
+        self.assertLess(
+            next(index for index, line in enumerate(self.code) if namespace_check in line),
+            min(interpolating),
+            "the namespace must be validated before a pattern interpolates it",
+        )
+        for name, pattern in declared.items():
+            with self.subTest(pattern=name):
+                resolved = pattern.replace(INTERPOLATED_NAMESPACE, "namespace")
+                for other, value in declared.items():
+                    resolved = resolved.replace(
+                        "${" + other + "}", value.replace(INTERPOLATED_NAMESPACE, "namespace")
+                    )
+                self.assertNotIn("${", resolved, "unresolved reference in a pattern")
+                for branch in top_level_alternatives(resolved):
+                    self.assertTrue(branch.startswith("^"), branch)
+                    self.assertTrue(branch.endswith("$"), branch)
+        # Every emit call must name one of the declared forms; no call site
+        # spells a pattern out again (CLAUDE.md: never hardcode at a call site).
+        used = re.findall(r'emit "\$GITHUB_OUTPUT"[^\n]*"(\$RE_[A-Z0-9_]+)"\s*$', self.script, re.MULTILINE)
+        self.assertTrue(used)
+        for reference in used:
+            with self.subTest(reference=reference):
+                self.assertIn(reference.lstrip("$"), declared)
 
 
 class ServiceConnectOrderingTests(unittest.TestCase):
