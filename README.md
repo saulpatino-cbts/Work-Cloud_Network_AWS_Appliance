@@ -347,6 +347,124 @@ An environment that has never been deployed is never touched by `230`.
 
 ---
 
+## Giving CNA read-only access to an AWS account
+
+`scripts/New-CnaAwsAssessmentRole.ps1` is the script **the customer runs in their
+own AWS account**, before the assessment starts. It produces the three values the
+app's *Add Cloud Connection* form asks for: a role ARN, an external ID, and an
+access key. Nothing in this repository ever holds the customer's AWS credentials.
+
+```powershell
+# One account, you supply the principal that will assume the role:
+./scripts/New-CnaAwsAssessmentRole.ps1 -ScannerPrincipalArn arn:aws:iam::111111111111:user/cna-scanner
+
+# Whole organization, and create the scanner user and access key for the form:
+./scripts/New-CnaAwsAssessmentRole.ps1 -CreateScannerUser -OrganizationWide
+
+# Two named accounts only:
+./scripts/New-CnaAwsAssessmentRole.ps1 -CreateScannerUser -AssumeRoleAccountIds 111111111111,222222222222
+
+# Add the flow-log summary, scoped to the log groups that hold flow logs:
+./scripts/New-CnaAwsAssessmentRole.ps1 -CreateScannerUser -IncludeFlowLogSummary -FlowLogGroupNamePrefix /aws/vpc/flow-logs
+```
+
+Preview any of these with `-WhatIf` first: nothing is written, and every line
+the script prints for a step it did not take begins with "Would".
+
+Run it from the account you want assessed, or from the organization's management
+account with `-OrganizationWide`. It is idempotent: re-running refreshes the
+trust policy, the permissions and (unless `-SkipAccessKey`) the access key.
+
+### What the customer is being asked to grant
+
+**Read-only, and narrower than "read-only" usually means in AWS.** The role
+carries one policy, written by this script, listing the individual API actions
+CNA's network discovery calls and no others:
+
+| Group | Actions | Why |
+|---|---|---|
+| Regions | `ec2:DescribeRegions` | Discovery asks which regions are enabled before it scans |
+| Network topology | `ec2:Describe*` for VPCs, subnets, route tables, internet and NAT gateways, VPC peering, security groups, network ACLs, transit gateways and their attachments, VPN gateways | The topology the assessment is about |
+| Hybrid connectivity | `directconnect:DescribeConnections` | Direct Connect circuits |
+| Inspection appliances | `network-firewall:ListFirewalls`, `DescribeFirewall`, `DescribeLoggingConfiguration`; `wafv2:ListWebACLs`, `GetWebACL`, `ListResourcesForWebACL` | Whether traffic is inspected, and where |
+| Telemetry configuration | `ec2:SearchTransitGatewayRoutes`, `ec2:DescribeFlowLogs`, `cloudwatch:GetMetricStatistics` | Transit gateway routes, whether flow logs exist, NAT and transit gateway throughput |
+
+By default the role reads **configuration only**. It cannot create, change or
+delete any resource, and it reads the contents of nothing — no S3 object, no
+DynamoDB item, no secret, no parameter value, no database record, **and no log
+event**: the default grant contains no `logs:*` action at all.
+
+Three collectors are **off unless asked for**, and their permissions are not
+granted unless you pass the switch:
+
+- `-IncludeFlowLogSummary` (with `-FlowLogGroupNamePrefix`) adds
+  `logs:StartQuery` and `logs:GetQueryResults` for one bounded CloudWatch Logs
+  Insights query that counts source/destination pairs in VPC flow logs.
+- `-IncludeCostCollection` adds `ce:GetCostAndUsage` for network-attributable spend.
+- `-IncludeSecurityCollection` adds Security Hub, GuardDuty and AWS Config
+  finding reads.
+
+> **`-IncludeFlowLogSummary` is the one switch that grants a read of log
+> *content*.** Both actions take a log-group resource
+> ([CloudWatch Logs actions and resources](https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazoncloudwatchlogs.html),
+> checked 2026-12-10), so the grant is written against
+> `arn:<partition>:logs:*:<account>:log-group:<prefix>*` and never against `*`.
+> You must supply `-FlowLogGroupNamePrefix`; there is no default, because a
+> guessed prefix would silently widen the grant. Choose a prefix that matches
+> **only** flow-log groups: a Logs Insights query authorised over an
+> application, Lambda, API Gateway, RDS or CloudTrail log group can read those
+> groups' records, which routinely carry request bodies, tokens and personal
+> data. List your flow-log groups with:
+>
+> ```bash
+> aws ec2 describe-flow-logs \
+>   --query "FlowLogs[?LogDestinationType=='cloud-watch-logs'].LogGroupName"
+> ```
+
+Not granted, by design: the Reachability Analyzer collector in the core's
+`aws_network_depth.py` uses the `ec2:*NetworkInsights*` family, which creates
+billable resources rather than reading configuration. This role does not grant
+it — and neither did `ReadOnlyAccess` — so that collector does not work with
+this role, deliberately.
+
+> Earlier versions of this script attached the AWS managed policies
+> `ReadOnlyAccess`, `SecurityAudit` and `AWSBillingReadOnlyAccess`. That was more
+> access than the product needs: AWS states that a principal with `ReadOnlyAccess`
+> "will also have access to read data in storage services like Amazon S3 buckets
+> and Amazon DynamoDB tables"
+> ([AWS managed policies for job functions](https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies_job-functions.html),
+> checked 2026-12-10). Re-running the script detaches those three from an
+> existing role. It does **not** remove any other policy someone attached to the
+> role by hand: it lists what it finds and warns, leaving the decision to the
+> role's owner. So a re-run guarantees "none of those three, plus exactly the
+> inline policy above" — not "no broader than a fresh role".
+
+### Where the role can be assumed
+
+The scanner principal may assume the role only in accounts named explicitly in
+its policy — never "any account with a role of this name". The list is resolved
+when the script runs:
+
+- `-AssumeRoleAccountIds 1111…,2222…` — exactly these accounts.
+- `-OrganizationWide` with no list — every ACTIVE account in the organization at
+  that moment.
+- Neither — the account the script ran in, alone.
+
+The account the role was created in is always included, because the app's
+*Test connection* assumes that one. An account that **joins the organization
+later** gets the role from the StackSet, but it is not added to the scanner
+principal's list: re-run the script with `-SkipAccessKey` to refresh the list
+without rotating the key.
+
+### After the engagement
+
+Delete the scanner user and the role. The access key is long-lived — the API
+container runs outside AWS and has no ambient credential chain, so the form needs
+one — which is exactly why it should not outlive the assessment. Rotate it by
+re-running the script; the previous key stays active until you delete it.
+
+---
+
 ## Configuration
 
 Configuration comes from three places, in this order of authority:
