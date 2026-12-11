@@ -18,6 +18,7 @@ TERRAFORM = ROOT / "infra" / "terraform"
 WORKER = re.compile(r"\bworker", re.IGNORECASE)
 RETIRED_LOG_GROUP = "module.observability.aws_cloudwatch_log_group.worker"
 
+APP_TOKEN_ACTION = "actions/create-github-app-token@"
 CHECKOUT_ACTION = re.compile(r"actions/checkout@([0-9a-f]{40})")
 # A step whose shell reads a file out of the checkout needs the checkout.
 WORKSPACE_READ = re.compile(r"\$GITHUB_WORKSPACE|(?<![\w/.-])scripts/[\w.-]+/")
@@ -158,6 +159,39 @@ class WorkflowRegressionTests(unittest.TestCase):
                     },
                 )
                 self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+
+    def test_app_tokens_narrow_their_permissions(self):
+        # AWS ARCH-21: without a `permission-*` input create-github-app-token
+        # mints a token holding every permission the App installation has, for
+        # the whole job — in 210 and 330 that job also holds the AWS session.
+        # Today no call site needs a write: 230 reads one file from the core,
+        # and 210/330 only configure a `github` provider that owns nothing.
+        found = 0
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+            for job_name, job in (workflow.get("jobs") or {}).items():
+                for step in job.get("steps") or []:
+                    if not str(step.get("uses", "")).startswith(APP_TOKEN_ACTION):
+                        continue
+                    found += 1
+                    with self.subTest(workflow=path.name, job=job_name, step=step.get("name", "")):
+                        inputs = step.get("with") or {}
+                        granted = {
+                            key: value
+                            for key, value in inputs.items()
+                            if key.startswith("permission-")
+                        }
+                        self.assertTrue(
+                            granted,
+                            "declare the permissions this token needs; the default is all of them",
+                        )
+                        self.assertEqual(
+                            sorted({str(value) for value in granted.values()}),
+                            ["read"],
+                            f"{granted} grants a write: say in a comment why the step needs it "
+                            "before relaxing this guard",
+                        )
+        self.assertGreaterEqual(found, 4)
 
     def test_app_tokens_are_scoped_to_one_repository(self):
         # An unscoped App token spans every repository the App is installed on.

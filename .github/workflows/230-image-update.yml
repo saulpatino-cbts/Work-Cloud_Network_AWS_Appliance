@@ -89,6 +89,10 @@ jobs:
           printf '%s' "$PAYLOAD" > /tmp/latest-build.json
           echo "source=dispatch" >> "$GITHUB_ENV"
 
+      # The only thing this token does is read one file out of the core
+      # repository, so it asks for one permission. Without a `permission-*`
+      # input the action mints a token carrying every permission the App
+      # installation holds, for the life of the job.
       - name: Generate GitHub App token (core repository, read)
         if: github.event_name != 'repository_dispatch'
         id: app-token
@@ -98,6 +102,7 @@ jobs:
           private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
           owner: ${{ vars.CORE_OWNER }}
           repositories: ${{ vars.CORE_REPO }}
+          permission-contents: read
 
       - name: Fetch the manifest from the core repository
         if: github.event_name != 'repository_dispatch'

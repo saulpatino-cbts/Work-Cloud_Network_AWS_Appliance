@@ -244,6 +244,13 @@ jobs:
             fi
           done
 
+      # The token is handed to Terraform's `github` provider (TF_VAR_github_token)
+      # only so the provider can be configured. This appliance declares no
+      # `github_*` resource or data source, so the provider calls nothing and
+      # metadata read is all it needs; without a `permission-*` input the action
+      # mints a token carrying every permission the App installation holds,
+      # inside a job that also holds the AWS deployment session. Widen this
+      # deliberately, one permission at a time, if a `github_*` resource is added.
       - name: Generate GitHub App Token
         id: app-token
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
@@ -252,6 +259,7 @@ jobs:
           private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: ${{ github.event.repository.name }}
+          permission-metadata: read
 
       # Terraform requires every variable without a default even to destroy, so
       # the workload is fed what 210 planned with: images and ai_mode from the
