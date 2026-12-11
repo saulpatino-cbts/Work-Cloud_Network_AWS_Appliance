@@ -207,6 +207,115 @@ class WorkflowRegressionTests(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
 
+    def test_publish_portal_runs_a_verified_digest_not_a_floating_tag(self):
+        # 320 hands the CNA CLI container this workflow's AWS session credentials.
+        # Pulling it by `latest` would hand them to whatever that tag points at
+        # today, against the platform rule that floating tags are never deployed
+        # (board ARCH-11). The image must be resolved to an immutable digest from
+        # the core manifest and verified against IMAGE_SIGNING_IDENTITY before it
+        # is pulled or run.
+        workflow = yaml.safe_load((WORKFLOWS / "320-publish-portal.yml").read_text(encoding="utf-8"))
+        # PyYAML reads YAML 1.1, where the bare key `on` is the boolean True.
+        triggers = workflow.get("on") or workflow[True]
+        image_tag = triggers["workflow_dispatch"]["inputs"]["image_tag"]
+        self.assertEqual(image_tag.get("default", ""), "", "image_tag must not default to a tag at all")
+        self.assertNotIn("latest", str(image_tag.get("default", "")))
+
+        job = workflow["jobs"]["publish"]
+        self.assertEqual(
+            (job.get("env") or {}).get("IMAGE_SIGNING_IDENTITY"),
+            "${{ vars.IMAGE_SIGNING_IDENTITY }}",
+            "the trusted signing identity must come from the repository variable",
+        )
+
+        resolve = next((step for step in job["steps"] if step.get("id") == "resolve"), None)
+        self.assertIsNotNone(resolve, "the CLI image must be resolved to a digest before it is used")
+        self.assertIn("digests.cli", resolve["run"])
+        self.assertIn("@sha256:", resolve["run"])
+        self.assertIn("CLI_IMAGE=${IMG}@${DIG##*@}", resolve["run"])
+        self.assertIn("sha-[0-9a-f]{7}", resolve["run"], "an explicit tag must be held to the immutable form")
+
+        names = [step.get("name", "") for step in job["steps"]]
+        for label in ("Resolve the CLI image to an immutable digest", "Verify image signature and provenance"):
+            self.assertIn(label, names)
+        index = {label: names.index(label) for label in names}
+        verify = index["Verify image signature and provenance"]
+        pull = index["Pull CNA image"]
+        run = index["Run cna publish"]
+        self.assertLess(index["Resolve the CLI image to an immutable digest"], verify)
+        self.assertLess(verify, pull, "the signature must be verified before the image is pulled")
+        self.assertLess(verify, run, "the signature must be verified before the image is run")
+        self.assertIn("scripts/ci/verify_image_signature.sh", job["steps"][verify]["run"])
+
+        for label in ("Pull CNA image", "Run cna publish"):
+            with self.subTest(step=label):
+                step = job["steps"][index[label]]
+                self.assertIn('"$CLI_IMAGE"', step["run"])
+                self.assertNotIn("IMAGE_TAG", step["run"])
+                self.assertNotIn("IMAGE_TAG", step.get("env") or {})
+
+    def publish_portal_resolve_step(self):
+        workflow = yaml.safe_load((WORKFLOWS / "320-publish-portal.yml").read_text(encoding="utf-8"))
+        return next(step for step in workflow["jobs"]["publish"]["steps"] if step.get("id") == "resolve")["run"]
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is not installed (GitHub-hosted runners have it)")
+    def test_publish_portal_resolve_step_refuses_every_reference_it_must_not_publish(self):
+        # The manifest is untrusted input and CLI_IMAGE goes into $GITHUB_ENV,
+        # so the step's refusals are run, not read: a floating tag, a tag the
+        # manifest cannot resolve, a foreign namespace, a missing digest, and a
+        # value carrying a newline (which a line-wise `grep` would accept and
+        # which would then append extra KEY=VALUE lines to $GITHUB_ENV).
+        namespace = "example"
+        image = f"docker.io/{namespace}/cna:sha-abcdef1"
+        digest = "docker.io/" + namespace + "/cna@sha256:" + "1" * 64
+        good = {"sha_tag": "sha-abcdef1", "images": {"cli": image}, "digests": {"cli": digest}}
+
+        def altered(**changes):
+            manifest = json.loads(json.dumps(good))
+            for dotted, value in changes.items():
+                section, key = dotted.split("__")
+                manifest[section][key] = value
+            return manifest
+
+        cases = (
+            ("good manifest, no pin", good, "", 0),
+            ("good manifest, matching pin", good, "sha-abcdef1", 0),
+            ("floating pin", good, "latest", 1),
+            ("floating role pin", good, "cli-latest", 1),
+            ("unresolvable pin", good, "sha-0000000", 1),
+            ("foreign namespace", altered(images__cli="docker.io/attacker/cna:sha-abcdef1"), "", 1),
+            ("digest of another namespace", altered(digests__cli="docker.io/attacker/cna@sha256:" + "2" * 64), "", 1),
+            ("digest carrying a newline", altered(digests__cli=digest + "\nINJECTED=yes"), "", 1),
+            ("image carrying a newline", altered(images__cli=image + "\nINJECTED=yes"), "", 1),
+        )
+        script = self.publish_portal_resolve_step()
+        for label, manifest, requested, expected in cases:
+            with self.subTest(manifest=label), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "latest-build.json"
+                path.write_text(json.dumps(manifest), encoding="utf-8")
+                github_env = Path(directory) / "github_env"
+                github_env.touch()
+                result = subprocess.run(
+                    ["bash", "-e", "-o", "pipefail", "-c", script],
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                    env={
+                        **os.environ,
+                        "MANIFEST_PATH": path.as_posix(),
+                        "DOCKERHUB_NAMESPACE": namespace,
+                        "IMAGE_REPOSITORY": "cna",
+                        "REQUESTED_TAG": requested,
+                        "GITHUB_ENV": str(github_env),
+                    },
+                )
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                written = github_env.read_text(encoding="utf-8").splitlines()
+                self.assertNotIn("INJECTED=yes", written, "a manifest value must never add a line to $GITHUB_ENV")
+                if expected == 0:
+                    self.assertEqual(written, [f"CLI_IMAGE={image}@sha256:" + "1" * 64])
+                else:
+                    self.assertEqual(written, [])
     def test_app_tokens_narrow_their_permissions(self):
         # AWS ARCH-21: without a `permission-*` input create-github-app-token
         # mints a token holding every permission the App installation has, for
@@ -757,6 +866,68 @@ class ProjectBoardShellTests(unittest.TestCase):
         self.assertNotIn(pasted_value, result.stderr)
         self.assertIn("<redacted>", result.stdout)
 
+
+class CosignPinInventoryTests(unittest.TestCase):
+    """Board AWS ARCH-28 / AZURE ARCH-18.
+
+    The cosign release is pinned in six workflow files across three repositories
+    and only a human keeps them equal. Both appliances' CLAUDE.md said it was
+    "pinned identically here and in the core", which reads as two places; this
+    appliance alone holds two, and the core holds two more. Someone bumping what
+    the sentence described would have left workflows verifying with a different
+    cosign release than the one that signed the image.
+
+    Nothing here can read the other two repositories. These assertions cover what
+    this one can prove: which of its own workflows carry a pin, that they agree,
+    and that CLAUDE.md still names the right number.
+    """
+
+    PINNED_WORKFLOWS = {"210-deploy.yml", "220-fast-redeploy.yml"}
+    # Two here, two in the sibling appliance, two in the core.
+    TOTAL_PINS_ACROSS_THE_PLATFORM = 6
+
+    def _pins(self):
+        found = {}
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            document = yaml.safe_load(path.read_text(encoding="utf-8"))
+            version = (document.get("env") or {}).get("COSIGN_VERSION")
+            if version is not None:
+                found[path.name] = version
+        return found
+
+    def test_exactly_the_documented_workflows_carry_a_pin(self):
+        self.assertEqual(
+            set(self._pins()),
+            self.PINNED_WORKFLOWS,
+            "a workflow gained or lost a COSIGN_VERSION pin; update CLAUDE.md and "
+            "this test together, and tell the sibling appliance and the core",
+        )
+
+    def test_the_pins_in_this_repository_agree(self):
+        versions = set(self._pins().values())
+        self.assertEqual(
+            len(versions),
+            1,
+            f"210 and 220 verify with different cosign releases: {self._pins()}",
+        )
+
+    def test_claude_md_states_the_real_count_and_names_the_files(self):
+        contract = (ROOT / "CLAUDE.md").read_text(encoding="utf-8")
+        self.assertIn(
+            "**six**",
+            contract,
+            "CLAUDE.md must state how many files carry the COSIGN_VERSION pin",
+        )
+        for name in self.PINNED_WORKFLOWS | {"200-build-images.yml", "390-scan-images.yml"}:
+            self.assertIn(
+                name.removesuffix(".yml"),
+                contract,
+                f"CLAUDE.md does not name {name}",
+            )
+        self.assertEqual(
+            len(self.PINNED_WORKFLOWS) * 2 + 2,
+            self.TOTAL_PINS_ACROSS_THE_PLATFORM,
+        )
 
 if __name__ == "__main__":
     unittest.main()
