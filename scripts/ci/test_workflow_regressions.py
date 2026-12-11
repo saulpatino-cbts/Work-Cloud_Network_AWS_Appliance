@@ -18,6 +18,9 @@ TERRAFORM = ROOT / "infra" / "terraform"
 WORKER = re.compile(r"\bworker", re.IGNORECASE)
 RETIRED_LOG_GROUP = "module.observability.aws_cloudwatch_log_group.worker"
 
+CHECKOUT_ACTION = re.compile(r"actions/checkout@([0-9a-f]{40})")
+# A step whose shell reads a file out of the checkout needs the checkout.
+WORKSPACE_READ = re.compile(r"\$GITHUB_WORKSPACE|(?<![\w/.-])scripts/[\w.-]+/")
 # `RE_NAME='...'` declarations inside a workflow's shell body.
 SHELL_PATTERN_DECLARATION = re.compile(r"^\s*(RE_[A-Z0-9_]+)=(.+)$", re.MULTILINE)
 INTERPOLATED_NAMESPACE = "${DOCKERHUB_NAMESPACE}"
@@ -173,6 +176,35 @@ class WorkflowRegressionTests(unittest.TestCase):
         self.assertGreaterEqual(found, 4)
 
 
+class WorkspaceCheckoutTests(unittest.TestCase):
+    """AWS ARCH-16: a job that reads the checkout must check the repository out."""
+
+    def test_every_job_that_reads_the_workspace_checks_it_out_first(self):
+        pins = set()
+        checked = 0
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+            for job_name, job in (workflow.get("jobs") or {}).items():
+                seen_checkout = False
+                for step in job.get("steps") or []:
+                    pin = CHECKOUT_ACTION.search(str(step.get("uses", "")))
+                    if pin:
+                        seen_checkout = True
+                        pins.add(pin.group(1))
+                        continue
+                    script = step.get("run")
+                    if not script or not WORKSPACE_READ.search(script):
+                        continue
+                    checked += 1
+                    with self.subTest(workflow=path.name, job=job_name, step=step.get("name", "")):
+                        self.assertTrue(
+                            seen_checkout,
+                            "this step reads a file from the checkout, but no "
+                            "actions/checkout step runs before it in this job",
+                        )
+        self.assertTrue(checked)
+        # One pin for the whole repository: a second one is an unreviewed bump.
+        self.assertEqual(len(pins), 1, sorted(pins))
 
 
 class ManifestValueInjectionTests(unittest.TestCase):
