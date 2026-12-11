@@ -10,9 +10,17 @@ data "aws_region" "current" {}
 
 # ─── Customer-managed KMS key ─────────────────────────────────────────────────
 resource "aws_kms_key" "this" {
-  description             = "${var.name_prefix} customer-managed key (S3, RDS, Secrets Manager, CloudWatch Logs)"
+  description             = "${var.name_prefix} customer-managed key (S3, RDS, CloudWatch Logs, SNS)"
   enable_key_rotation     = true
   deletion_window_in_days = var.kms_deletion_window_days
+
+  # Set inline, not through a separate aws_kms_key_policy resource: inline, the
+  # policy is applied atomically at CreateKey, so the key never exists with the
+  # default policy while a log group or the alarm topic is being created against
+  # it. `policy` is updated in place (PutKeyPolicy) and does not replace the key.
+  # Never configure both this argument and an aws_kms_key_policy resource for the
+  # same key — the provider documents that combination as causing inconsistency.
+  policy = data.aws_iam_policy_document.kms_key.json
 
   tags = merge(var.tags, { Name = "${var.name_prefix}-key" })
 }
@@ -20,6 +28,102 @@ resource "aws_kms_key" "this" {
 resource "aws_kms_alias" "this" {
   name          = "alias/${var.name_prefix}-key"
   target_key_id = aws_kms_key.this.key_id
+}
+
+# ─── Key policy (board AWS ARCH-02) ───────────────────────────────────────────
+# Declared explicitly. With no policy AWS applies the default one — a single
+# statement giving the account root `kms:*`, which only enables IAM policies to
+# grant access. That covers S3 and RDS, which use the key as the caller, but not
+# a service that uses the key under its own service principal: CloudWatch Logs
+# and SNS read the KEY policy, and an IAM policy on a role cannot substitute.
+# Without the two service statements below, associating this key with a log group
+# or with the alarm topic is unsupported. (Secrets Manager is NOT in that list:
+# modules/runtime sets no kms_key_id on any secret, so the secrets use the
+# AWS-managed aws/secretsmanager key — board AWS issue #74.)
+#
+# If this policy is ever removed from the configuration, AWS reverts the key to
+# the default policy (account root only), which silently breaks every
+# CMK-encrypted log group and the alarm topic. Do not delete it to "simplify".
+data "aws_iam_policy_document" "kms_key" {
+  # Keeps every IAM-based grant working (S3, RDS, the ECS roles, the deploy
+  # role) and keeps the key manageable — dropping it would trip the
+  # policy-lockout safety check and leave nobody able to administer the key.
+  # Byte-equivalent to the default policy statement, so
+  # bypass_policy_lockout_safety_check stays unset.
+  statement {
+    sid       = "EnableIamUserPermissions"
+    effect    = "Allow"
+    actions   = ["kms:*"]
+    resources = ["*"]
+
+    principals {
+      type        = "AWS"
+      identifiers = ["arn:${data.aws_partition.current.partition}:iam::${data.aws_caller_identity.current.account_id}:root"]
+    }
+  }
+
+  # CloudWatch Logs encrypts log data as the REGIONAL service principal, so the
+  # grant must name logs.<region>.amazonaws.com. The encryption-context
+  # condition pins it to the log groups this deployment creates: their names are
+  # deterministic from name_prefix, so the ARN wildcard is built in locals.tf the
+  # same way the secret and bucket wildcards are, with no need to import the
+  # concrete ARNs from the observability module.
+  statement {
+    sid    = "AllowCloudWatchLogs"
+    effect = "Allow"
+    actions = [
+      "kms:Encrypt",
+      "kms:Decrypt",
+      "kms:ReEncrypt*",
+      "kms:GenerateDataKey*",
+      "kms:Describe*",
+    ]
+    resources = ["*"]
+
+    principals {
+      type        = "Service"
+      identifiers = ["logs.${data.aws_region.current.name}.amazonaws.com"]
+    }
+
+    condition {
+      test     = "ArnLike"
+      variable = "kms:EncryptionContext:aws:logs:arn"
+      values   = [local.cmk_log_group_arn_wildcard]
+    }
+  }
+
+  # CloudWatch alarms publish to the CMK-encrypted alarm topic as
+  # cloudwatch.amazonaws.com and need their own data key to encrypt the message.
+  # aws:SourceAccount stops another account's alarms from reaching this key
+  # through the shared service principal (the confused-deputy problem).
+  #
+  # AWS's generic confused-deputy guidance also recommends aws:SourceArn, which
+  # would pin the grant to the alarm topic itself. It is deliberately NOT set
+  # here: the CloudWatch-specific documentation does not confirm that CloudWatch
+  # populates aws:SourceArn on this call, and a condition key the caller does not
+  # send evaluates false and would silently stop every alarm notification.
+  # Confirm during the first apply whether the key is populated, and add the
+  # condition once that is observed rather than on the generic guidance alone.
+  statement {
+    sid    = "AllowCloudWatchAlarmsToPublish"
+    effect = "Allow"
+    actions = [
+      "kms:GenerateDataKey*",
+      "kms:Decrypt",
+    ]
+    resources = ["*"]
+
+    principals {
+      type        = "Service"
+      identifiers = ["cloudwatch.amazonaws.com"]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [data.aws_caller_identity.current.account_id]
+    }
+  }
 }
 
 # ─── ECS trust policy (shared by execution + task roles) ──────────────────────
