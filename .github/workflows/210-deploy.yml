@@ -725,6 +725,7 @@ jobs:
           ALB_CERTIFICATE_ARN: ${{ vars.CNA_ALB_CERTIFICATE_ARN }}
           CUSTOM_DOMAIN_NAME: ${{ vars.CNA_CUSTOM_DOMAIN_NAME }}
           CLOUDFRONT_CERTIFICATE_ARN: ${{ vars.CNA_CLOUDFRONT_CERTIFICATE_ARN }}
+          ALARM_NOTIFICATION_EMAIL: ${{ vars.CNA_ALARM_NOTIFICATION_EMAIL }}
           TFSTATE_BUCKET: ${{ vars.TFSTATE_BUCKET }}
           TFSTATE_LOCK_TABLE: ${{ vars.TFSTATE_LOCK_TABLE }}
           ENTRA_TENANT_ID: ${{ vars.CNA_ENTRA_TENANT_ID }}
@@ -748,6 +749,7 @@ jobs:
           AWS_MCP_TRANSPORT=$(optional_var "$VAR_AWS_MCP_TRANSPORT")
           DRAWIO_MCP_URL=$(optional_var "$VAR_DRAWIO_MCP_URL")
           CUSTOM_DOMAIN_NAME=$(optional_var "$CUSTOM_DOMAIN_NAME")
+          ALARM_NOTIFICATION_EMAIL=$(optional_var "$ALARM_NOTIFICATION_EMAIL")
           CLOUDFRONT_CERTIFICATE_ARN=$(optional_var "$CLOUDFRONT_CERTIFICATE_ARN")
 
           # Platform outputs → workload variables. Missing state (greenfield) makes
@@ -791,6 +793,7 @@ jobs:
             -var="drawio_mcp_url=${DRAWIO_MCP_URL}" \
             -var="alb_certificate_arn=${ALB_CERTIFICATE_ARN}" \
             -var="custom_domain_name=${CUSTOM_DOMAIN_NAME}" \
+            -var="alarm_notification_email=${ALARM_NOTIFICATION_EMAIL}" \
             "${OPTIONAL_TERRAFORM_ARGS[@]}"
 
       # Built with jq so every value is JSON-escaped: the images and the
@@ -1060,6 +1063,7 @@ jobs:
           ALB_CERTIFICATE_ARN: ${{ vars.CNA_ALB_CERTIFICATE_ARN }}
           CUSTOM_DOMAIN_NAME: ${{ vars.CNA_CUSTOM_DOMAIN_NAME }}
           CLOUDFRONT_CERTIFICATE_ARN: ${{ vars.CNA_CLOUDFRONT_CERTIFICATE_ARN }}
+          ALARM_NOTIFICATION_EMAIL: ${{ vars.CNA_ALARM_NOTIFICATION_EMAIL }}
           ENTRA_TENANT_ID: ${{ vars.CNA_ENTRA_TENANT_ID }}
           ENTRA_CLIENT_ID: ${{ vars.CNA_ENTRA_CLIENT_ID }}
           NEXTAUTH_URL: ${{ vars.CNA_NEXTAUTH_URL }}
@@ -1081,6 +1085,7 @@ jobs:
           AWS_MCP_TRANSPORT=$(optional_var "$VAR_AWS_MCP_TRANSPORT")
           DRAWIO_MCP_URL=$(optional_var "$VAR_DRAWIO_MCP_URL")
           CUSTOM_DOMAIN_NAME=$(optional_var "$CUSTOM_DOMAIN_NAME")
+          ALARM_NOTIFICATION_EMAIL=$(optional_var "$ALARM_NOTIFICATION_EMAIL")
           CLOUDFRONT_CERTIFICATE_ARN=$(optional_var "$CLOUDFRONT_CERTIFICATE_ARN")
 
           PLATFORM_OUT=$(terraform -chdir=../platform output -json)
@@ -1126,6 +1131,7 @@ jobs:
             -var="drawio_mcp_url=${DRAWIO_MCP_URL}" \
             -var="alb_certificate_arn=${ALB_CERTIFICATE_ARN}" \
             -var="custom_domain_name=${CUSTOM_DOMAIN_NAME}" \
+            -var="alarm_notification_email=${ALARM_NOTIFICATION_EMAIL}" \
             "${OPTIONAL_TERRAFORM_ARGS[@]}"
 
       - name: Refuse a workload plan that destroys protected data

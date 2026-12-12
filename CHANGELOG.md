@@ -11,7 +11,146 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **The three AWS-managed WAF rule-group names are now cited and guarded (AWS ARCH-27).**
+  Unlike ARCH-26, **nothing was wrong**: all three names in
+  `infra/terraform/modules/security/locals.tf` —
+  `AWSManagedRulesCommonRuleSet`, `AWSManagedRulesKnownBadInputsRuleSet` and
+  `AWSManagedRulesSQLiRuleSet` — were read off the AWS managed-rule-group pages on
+  2026-12-12 and all three match the published strings character for character. No
+  defect was found and none is claimed. What was missing was the citation and the check:
+  AWS publishes these names, the repository does not choose them, nothing resolved them,
+  and WAF rejects an unknown one only at `CreateWebACL` — so the *next* one added could
+  have been wrong with nothing to see it, exactly as happened in ARCH-26.
+  1. Each name now carries, on the comment line directly above it, the AWS page it was
+     quoted from, and a note that the value is verbatim and not inferred from the
+     group's human-readable title. The guard checks that comment per entry rather than
+     per file, so a fourth group from an already-cited page still has to cite it.
+  2. New guard `scripts/ci/test_waf_managed_rule_groups.py`, wired into
+     `300-validate.yml` beside the ARCH-26 guard. Same deny-by-value discipline: every
+     `AWSManagedRules*` token anywhere under `infra/terraform/` must be one the
+     repository has verified against a named AWS page, plus a near-miss sweep that also
+     catches a mangled prefix (`AWSManagedRuleCommonRuleSet`,
+     `awsmanagedrulescommonruleset`, `AWS_ManagedRules…`). A real-but-uncited group such
+     as `AWSManagedRulesLinuxRuleSet` fails too — the rule is "cited", not "plausible".
+     The sweep also reads `.github/workflows/*.yml`, because `210-deploy.yml` passes
+     around thirty `-var=` arguments and a name could reach a variable that has no
+     default without ever appearing in a `.tf` file.
+  3. **No plan-time validation was added, because none is available at this repository's
+     provider version.** `aws_wafv2_rule_group` has no `vendor_name` and so does not
+     appear to cover AWS-published groups (an inference from the argument list; its page
+     does not discuss ownership). The right data source,
+     `aws_wafv2_managed_rule_group`, first shipped in `hashicorp/aws` v6.29.0; every
+     root pins `~> 5.0`, and adding the data source and running `terraform validate` on
+     `environments/dev/workload` on 2026-12-12 was rejected with "the provider
+     hashicorp/aws does not support data source aws_wafv2_managed_rule_group" — observed
+     locally, not assumed. The names therefore remain apply-time values and the offline
+     guard is the whole of the protection. So the gap cannot outlive its reason, the
+     guard parses the provider constraint in every root: while none can resolve a
+     provider carrying the data source it requires the explanation in the module; as
+     soon as one can, it requires the data source instead.
+  Known limits, stated rather than implied: rule names inside a group
+  (`rule_action_override`, e.g. `SizeRestrictions_BODY`) are an adjacent class of
+  AWS-published literal with the same apply-time failure mode and are **not** covered —
+  none exists in the tree today, and the checks deliberately step over nested blocks so
+  that adding one does not raise a finding that cannot be satisfied. A managed rule
+  group's `version` pin and `managed_rule_group_configs` are likewise uncovered, and a
+  name assembled by `join`/`format` from fragments, or originating entirely outside the
+  repository, is beyond any offline check.
+  Nothing was planned or applied against AWS, and no AWS account was contacted: the
+  names are verified against documentation, not against the service.
+  The Azure appliance has the same class of uncited literal, tracked there as issue #75;
+  it is not touched here.
 ### Security
+- **`320`'s publish container is no longer handed a session wider than the upload it performs
+  (AWS ARCH-19).** `320-publish-portal` assumes the client's publishing role and passes the
+  resulting session into the CNA CLI container. The role's policy is written by the client and
+  is not managed from this repository, so nothing here bounded what that session could do once
+  inside the container — the cosign and SLSA verification added by ARCH-11 bounds *which* image
+  receives the credentials, not *what they can do*. The role is now assumed with an inline
+  session policy, which STS intersects with the role's own identity-based policy
+  (`AssumeRoleWithWebIdentity`, `Policy`: "the resulting session's permissions are the
+  intersection of the role's identity-based policy and the session policies"), cut to exactly
+  the S3 calls `cna publish run --cloud aws` makes: `s3:PutObject`, `s3:GetObject`,
+  `s3:AbortMultipartUpload` and `s3:ListMultipartUploadParts` on
+  `arn:aws:s3:::<bucket>/<engagement_id>/*`, and `s3:PutBucketCORS` on the bucket. No
+  `s3:DeleteObject`, no `s3:ListBucket`, no second prefix, no other service. Each statement
+  traces to a call in the core's `cna/delivery_portal/s3_deployer.py`; the `Verify target
+  account` step still works because `sts:GetCallerIdentity` requires no permissions.
+  Pre-signing the upload outside the container — the stronger end state the finding asks for —
+  is not reachable from this repository: the CLI mints the portal's pre-signed `GET` URLs
+  itself and embeds them in the HTML it generates, chooses the object keys from the deliverable
+  manifest inside the container, and calls the bucket-level `PutBucketCors`, none of which a
+  pre-signed object URL can do. That is a core change; see the pull request for the detail.
+  `engagement_id` is a `workflow_dispatch` input and is now interpolated into a policy
+  document, so it is matched whole against `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$` and
+  `CNA_PUBLISH_BUCKET` against an S3 bucket name before either is used; a hostile value fails
+  before the role is assumed. The AWS credentials still reach the container by name-only
+  `docker run -e` passthrough, so no value is on a command line.
+  `scripts/ci/test_workflow_regressions.py` builds the policy by running the workflow's own
+  shell and asserts the exact action-to-resource map, so widening it fails the build. Three
+  mutations were run: removing the `inline-session-policy` input, adding `s3:DeleteObject`, and
+  widening the resource to the whole bucket each make a named test fail. Nothing was planned,
+  assumed or applied against an AWS account.
+- **`320` names the missing GitHub App secret instead of dying inside the token action
+  (AWS ARCH-25 gap 2).** `320` hard-requires `GH_APP_ID` and `GH_APP_PRIVATE_KEY` to read the
+  core's build manifest, and without them failed inside `actions/create-github-app-token` with
+  a message naming neither secret nor the reason. A preflight step before the token step now
+  checks both and emits an `::error::` naming both and pointing at README → Configuration.
+  Mutation run: deleting the step makes the named tests fail.
+- **`320` re-asserts the verified digest immediately before `docker run` (AWS ARCH-25 gap 3).**
+  Steps between the cosign verification and the container run can append to `$GITHUB_ENV`, and
+  `CLI_IMAGE` is read from the environment at every use. The run step now refuses to start the
+  container unless the reference still ends in `@sha256:<64 hex>`. The cosign verification,
+  `COSIGN_VERSION` and the `IMAGE_SIGNING_IDENTITY` check are untouched — they are core ↔
+  appliance contract item 5. Mutation run: deleting the re-assertion makes the named test fail.
+  Gap 1 of ARCH-25, `permission-contents: read` on the App-token step, was already in place on
+  `main` and was left alone.
+- **The database tier is now a closed tier: no default route, no egress, and the
+  DynamoDB gateway endpoint is gone (AWS ARCH-07 and AWS ARCH-09, issues #76 and
+  #78).** Both platform roots previously associated the database subnets with the
+  shared private route tables, so the database tier carried a default route to the
+  NAT gateway, and `aws_vpc_security_group_egress_rule.database_all` allowed all
+  outbound traffic to `0.0.0.0/0`. The database subnets now have their own
+  `aws_route_table.database` with no routes beyond the VPC's implicit local route,
+  the egress rule is removed (`aws_security_group.database` declares no inline
+  `egress` block, so Terraform revokes the default allow-all rule and the group has
+  no outbound rule at all), and the endpoint group's `vpce_https_from_db` rule — a
+  443 path for a caller that cannot exist — is removed with it. Every capability the
+  instance has was checked for a client-side call before the path was closed:
+  Enhanced Monitoring, Performance Insights, automated backups and snapshots, KMS
+  encryption at rest, the `postgresql` CloudWatch Logs export and Multi-AZ standby
+  replication are all carried out by the RDS service, not by the instance; no
+  Secrets Manager rotation Lambda exists here; and IAM database authentication is
+  off and is the client's call in any case. AWS states the rule directly — "the
+  outbound traffic rules typically don't apply to DB instances. Outbound traffic
+  rules apply only if the DB instance acts as a client" — and the documented cases
+  where a DB instance *is* a client (RDS Custom, Oracle outbound database links, the
+  Aurora `aws_s3` / `aws_lambda` extensions) do not apply to a plain
+  `aws_db_instance` with engine `postgres`, no parameter group and no extension.
+  Separately, the DynamoDB gateway endpoint is removed from both roots and from the
+  `enable_vpc_endpoints` description: the only DynamoDB client is Terraform's state
+  lock, reached by `terraform init -backend-config=dynamodb_table=` from
+  GitHub-hosted runners in `000`, `210`, `330`, `350` and `360`; the only principal
+  with DynamoDB actions is the GitHub deploy role in `modules/identity` (the ECS
+  task role has none); and `320-publish-portal` runs the CLI image with `docker run`
+  on `ubuntu-latest`, outside the VPC. A gateway endpoint installs prefix-list
+  routes in every table it is attached to, so it was not inert.
+  A new guard, `scripts/ci/test_database_tier_network.py`, is wired into
+  `300-validate` and fails the build if a database-tier security group declares
+  unrestricted egress (including through a variable whose default is open, and
+  including the `0.0.0.0/1` + `128.0.0.0/1` split), if a route table a database
+  subnet is associated with gains a default route to any next hop, if the database
+  subnets stop using their dedicated table, if the set of VPC endpoints differs from
+  the pinned set (DynamoDB is named separately so the specific regression reports
+  itself), or if the endpoint group admits the database tier. It reports what it
+  cannot resolve offline rather than passing it, and it reuses the HCL lexer in
+  `test_alb_ingress_restricted.py`. All three mutations were run against the
+  pre-fix text and each makes the matching test fail.
+  **Nothing has ever been applied from this repository**, so no live behaviour
+  changes: this removes paths from a configuration that has not yet been deployed,
+  and the first `210` run is where it is proven against an account. The AWS
+  documentation behind the claims above was read on 2026-12-12.
 - **The ALB's X-Forwarded-For processing mode is now pinned to `append` (AWS ARCH-27).**
   The core's break-glass admin rate limiter derives its bucket key from `X-Forwarded-For`,
   second element from the right — the viewer IP CloudFront appended. That selection is sound
@@ -84,6 +223,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   codes rather than text; reverting the workflow to its pre-fix body fails 8 of its 12 tests.
   Nothing was dispatched and nothing ran against an AWS account: this is declared behaviour,
   not observed behaviour.
+- **CloudWatch alarms were declared so that they could notify nobody, and three of the
+  nine resources were declared so that no root could create them (AWS ARCH-08,
+  [#77](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/77)).**
+  Nothing has ever been applied, so this describes declared configuration, not observed
+  behaviour. Four things were wrong in the declaration. The alarm topic had no
+  subscription, so even a delivered notification reached no address.
+  `local.alarm_actions` in `infra/terraform/modules/observability/locals.tf` was
+  `local.alarms_topic_arn != null ? [local.alarms_topic_arn] : []`, an empty-action branch
+  in the configuration. The two ALB alarms (`alb_5xx`, `alb_latency_p99`) are gated on
+  `var.alb_arn_suffix`, which defaults to null and which neither workload root passed, so
+  neither alarm would have been created. The dashboard was gated on `var.enable_dashboard`,
+  which defaulted to `false` and which neither root passed, so it would never have been
+  created either.
+  Now: `aws_sns_topic_subscription.alarms_email` subscribes the address in the new
+  `alarm_notification_email` variable, which is declared with an empty default in the module
+  and in both workload roots and supplied through the `CNA_ALARM_NOTIFICATION_EMAIL`
+  repository variable by `210-deploy`, `350-drift-dev` and `360-drift-prod` — never as a
+  literal at a call site. The deliberate choice for an appliance deployed without an address
+  is that the topic is still created and every alarm still points at it: the alarms fire and
+  stay visible in CloudWatch, and nobody is emailed. `local.alarm_actions` is now
+  unconditionally `[local.alarms_topic_arn]`, which is never null because the topic is created
+  whenever no external topic ARN is supplied. Both workload roots now pass
+  `alb_arn_suffix = module.compute.alb_arn_suffix`, `enable_dashboard` and
+  `alarm_notification_email`, and the module's `enable_dashboard` default is `true`.
+  The topic was already encrypted with the customer-managed key from `modules/identity`
+  (falling back to `alias/aws/sns` when none is supplied), and that key's policy already
+  grants `cloudwatch.amazonaws.com` — the extra blocker the issue raised was closed by
+  AWS ARCH-02 and is asserted by `scripts/ci/test_kms_key_policy.py`.
+  The new guard `scripts/ci/test_alarm_delivery.py`, wired into `300-validate`, fails the
+  build if any `aws_cloudwatch_metric_alarm` in the tree omits `alarm_actions` or `ok_actions`
+  or can resolve either to an empty list, if any alarm or the dashboard is unreachable under
+  a workload root's defaults, if a root stops passing one of the three arguments, or if the
+  subscription endpoint becomes a literal address. An expression outside its grammar is
+  reported as CANNOT RESOLVE OFFLINE and fails, never passes quietly. It was run against the
+  pre-fix tree and failed on all four defects.
+  Costs: one SNS topic and its email deliveries (the first 1,000 email notifications a month
+  are free), two more alarms, and one dashboard (the first three dashboards are free). Nothing
+  was planned or applied against an AWS account, and no SNS confirmation has been accepted, so
+  delivery itself is unverified.
 - **The `CORE_REPO` guard in `100-validate-prereqs` accepted `.` and `..`, which `230` and
   `320` rejected (AWS ARCH-17).** The same value was validated in three workflows by three
   hand-written copies of one pattern, and one copy fell behind: `100` tested only
