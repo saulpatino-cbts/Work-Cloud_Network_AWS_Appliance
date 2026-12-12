@@ -77,6 +77,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   merging is a repository setting, and a human decision.
 
 ### Added
+- **A guard that every workflow number a tracked file names resolves to a real workflow file**
+  (`WorkflowNumberReferenceTests` in `scripts/ci/test_workflow_regressions.py`, run by
+  `300-validate`). Ported from the sibling Azure appliance, where `100-validate-prereqs` told
+  the operator in its step summary to run "workflow 211 · Deploy Azure Platform (Split)" — a
+  workflow that has not existed in either appliance since the import from the core, so the one
+  instruction a preflight exists to give pointed at nothing. This repository has no such stale
+  reference today; the guard is what keeps it that way through the next rename or retirement.
+  It reads every tracked text file except `CHANGELOG.md` (a history must be allowed to name
+  retired workflows) and the test file itself (it is the detector, and spells retired numbers
+  out in its own fixtures). Six shapes decide what counts as a workflow reference — a filename,
+  an `NNN-slug`, the word "workflow" before a number, the `·` display form, a backticked bare
+  number, a possessive — so ports, HTTP statuses and version strings are not mistaken for one.
+  The core's `200-build-images` and `390-scan-images` are excused **by full slug, never by bare
+  number**: `CLAUDE.md` names both in the six-pin cosign inventory, and excusing `200` or `390`
+  outright would hide a real dangling reference behind the allowance. Verified by mutation: a
+  planted `workflow 211` and a planted `` `340-sync-keys` `` were each reported with file and
+  line, and the whole file still runs clean afterwards.
 - **A guard over this appliance's `COSIGN_VERSION` pins, and the real count in `CLAUDE.md`**
   (board AWS ARCH-28). `CLAUDE.md` said the cosign release is "pinned identically here and in the
   core", which reads as two places. It is in **six** workflow files: `210-deploy.yml` and
