@@ -33,6 +33,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   2026-12-12.
 
 ### Fixed
+- **CloudWatch alarms were declared so that they could notify nobody, and three of the
+  nine resources were declared so that no root could create them (AWS ARCH-08,
+  [#77](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/77)).**
+  Nothing has ever been applied, so this describes declared configuration, not observed
+  behaviour. Four things were wrong in the declaration. The alarm topic had no
+  subscription, so even a delivered notification reached no address.
+  `local.alarm_actions` in `infra/terraform/modules/observability/locals.tf` was
+  `local.alarms_topic_arn != null ? [local.alarms_topic_arn] : []`, an empty-action branch
+  in the configuration. The two ALB alarms (`alb_5xx`, `alb_latency_p99`) are gated on
+  `var.alb_arn_suffix`, which defaults to null and which neither workload root passed, so
+  neither alarm would have been created. The dashboard was gated on `var.enable_dashboard`,
+  which defaulted to `false` and which neither root passed, so it would never have been
+  created either.
+  Now: `aws_sns_topic_subscription.alarms_email` subscribes the address in the new
+  `alarm_notification_email` variable, which is declared with an empty default in the module
+  and in both workload roots and supplied through the `CNA_ALARM_NOTIFICATION_EMAIL`
+  repository variable by `210-deploy`, `350-drift-dev` and `360-drift-prod` — never as a
+  literal at a call site. The deliberate choice for an appliance deployed without an address
+  is that the topic is still created and every alarm still points at it: the alarms fire and
+  stay visible in CloudWatch, and nobody is emailed. `local.alarm_actions` is now
+  unconditionally `[local.alarms_topic_arn]`, which is never null because the topic is created
+  whenever no external topic ARN is supplied. Both workload roots now pass
+  `alb_arn_suffix = module.compute.alb_arn_suffix`, `enable_dashboard` and
+  `alarm_notification_email`, and the module's `enable_dashboard` default is `true`.
+  The topic was already encrypted with the customer-managed key from `modules/identity`
+  (falling back to `alias/aws/sns` when none is supplied), and that key's policy already
+  grants `cloudwatch.amazonaws.com` — the extra blocker the issue raised was closed by
+  AWS ARCH-02 and is asserted by `scripts/ci/test_kms_key_policy.py`.
+  The new guard `scripts/ci/test_alarm_delivery.py`, wired into `300-validate`, fails the
+  build if any `aws_cloudwatch_metric_alarm` in the tree omits `alarm_actions` or `ok_actions`
+  or can resolve either to an empty list, if any alarm or the dashboard is unreachable under
+  a workload root's defaults, if a root stops passing one of the three arguments, or if the
+  subscription endpoint becomes a literal address. An expression outside its grammar is
+  reported as CANNOT RESOLVE OFFLINE and fails, never passes quietly. It was run against the
+  pre-fix tree and failed on all four defects.
+  Costs: one SNS topic and its email deliveries (the first 1,000 email notifications a month
+  are free), two more alarms, and one dashboard (the first three dashboards are free). Nothing
+  was planned or applied against an AWS account, and no SNS confirmation has been accepted, so
+  delivery itself is unverified.
 - **Both AWS-managed CloudFront policy IDs were wrong, and the first `terraform apply`
   of the appliance would have failed because of it (AWS ARCH-26).** `CachingDisabled` was
   `4135ea2d-6724-…` where AWS documents `4135ea2d-6df8-44a3-9df3-4b5a84be39ad`, and

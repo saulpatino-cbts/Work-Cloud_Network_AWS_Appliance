@@ -185,6 +185,27 @@ resource "aws_sns_topic" "alarms" {
   tags = merge(var.tags, { Name = "${var.name_prefix}-alarms" })
 }
 
+# ─── Alarm delivery (board AWS ARCH-08, #77) ──────────────────────────────────
+# The topic alone delivers nothing. This subscription is what puts an alarm in
+# front of a person. It is created only when an address is supplied, and the
+# topic is created either way — see the decision recorded in the variable's
+# description: an appliance deployed without an address still raises alarms and
+# still shows them in CloudWatch, it just emails nobody. The alternative
+# (gating the topic and the alarm actions off) would leave alarms with no
+# action at all, which is the defect this fixes.
+#
+# SNS email subscriptions are CONFIRMED BY THE RECIPIENT: after the apply the
+# address receives an AWS confirmation mail and the subscription stays
+# "PendingConfirmation" until someone clicks it. Terraform reports the
+# subscription as created regardless, so a green apply is not proof of
+# delivery; confirm the first one by hand.
+resource "aws_sns_topic_subscription" "alarms_email" {
+  count     = var.alarm_notification_email != "" ? 1 : 0
+  topic_arn = local.alarms_topic_arn
+  protocol  = "email"
+  endpoint  = var.alarm_notification_email
+}
+
 # ─── ECS alarms (per service) ─────────────────────────────────────────────────
 resource "aws_cloudwatch_metric_alarm" "ecs_cpu" {
   for_each = local.alarm_services
@@ -278,8 +299,11 @@ resource "aws_cloudwatch_metric_alarm" "rds_free_storage" {
 }
 
 # ─── ALB alarm ────────────────────────────────────────────────────────────────
-# Gated on alb_arn_suffix because the ALB lives in the compute module (deployed
-# after observability); wire the suffix back in once compute has applied.
+# Gated on alb_arn_suffix because the ALB lives in the compute module. The
+# workload roots now pass module.compute.alb_arn_suffix, so this alarm and the
+# p99-latency one above are created. Terraform orders this after aws_lb; the
+# reverse edge (compute reading the log-group names) is to different resources,
+# so the two directions do not form a cycle.
 resource "aws_cloudwatch_metric_alarm" "alb_5xx" {
   count = var.enable_alarms && var.alb_arn_suffix != null ? 1 : 0
 
