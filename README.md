@@ -261,6 +261,55 @@ condition, the denies, the `iam:PassRole` service condition or the Terraform
 variable, if a managed policy grows past AWS's 6144-character limit, or if the
 script's inline copy and the Terraform-managed policy drift apart.
 
+#### The two copies of the deploy-write policy (AWS #129)
+
+The deploy-write permissions exist in **two** places that must agree: the inline
+bootstrap policy in `scripts/Initialize-CnaAwsGitHubSecrets.ps1`, which is the
+role's only grant until the first `210` apply, and `aws_iam_policy.deploy_write`
+/ `.deploy_iam` in `infra/terraform/modules/identity/main.tf`, which replaces it.
+Two copies of one security policy that can silently diverge is a defect in its
+own right, and it bit once: the Terraform copy granted twelve
+`servicediscovery:*` actions the PowerShell copy did not, so a fresh-account
+first apply would have failed with `AccessDenied` on the Cloud Map namespace
+`modules/compute/main.tf` creates. The drift check added with ARCH-10 compared
+the IAM statements only, and `InfraManagement` names no `iam:` action, so it
+passed.
+
+The guard now compares the whole document: every statement's name, effect,
+actions, resources (after canonicalising the two copies' different spellings of
+the same ARN) and condition keys, operators and values. Because it reads the two
+files statically, it imposes three rules on how they may be written, and fails
+rather than guess when one is broken:
+
+- **Every statement carries a `Sid` on a line of its own.** An unnamed statement
+  cannot be paired with its counterpart; it used to be skipped entirely, which
+  made an unnamed `iam:*` on `Resource: "*"` invisible to the whole file.
+- **`Action` and `Resource` are a single literal list.** `@(...) + @(...)`,
+  `concat(...)` and a bare variable are rejected: the reader captures one
+  balanced bracket, so anything beyond it would be unchecked.
+- **The deploy role carries only `deploy_write` and `deploy_iam`.** A third
+  attached policy, or an inline one, is unreviewed permission; the guard
+  enumerates the attachments and the bootstrap's `put-role-policy` calls.
+
+One comparison gap is left and is deliberate: the **values** of
+`DeleteEnvironmentStateBackend`'s `aws:PrincipalTag/Environment` condition, which
+Terraform selects with an HCL ternary and the script with a PowerShell `if`. No
+static comparison equates those two, so that one pair is excluded by name and
+both lists must be changed by hand, together. Every other condition value is
+compared.
+
+`servicediscovery:UpdateService` was added to **both** copies at the same time,
+and is the one action here not derived from a resource this repository declares.
+AWS's own `AmazonECS_FullAccess` — the policy the Service Connect "create a
+service" prerequisite points the *caller* at — lists `servicediscovery`
+`CreateService`, `DeleteService` and `UpdateService`, and every `210` redeploy
+calls `ecs:UpdateService` on a Service Connect service. No AWS page states which
+of these the caller needs and which `AWSServiceRoleForECS` performs, so this
+follows AWS's documented caller policy rather than a guess. If a first apply
+fails with `AccessDenied` on a `servicediscovery:` action, compare against
+[AmazonECS_FullAccess](https://docs.aws.amazon.com/aws-managed-policy/latest/reference/AmazonECS_FullAccess.html)
+and add it to both copies.
+
 **What this caps, and what it does not close.** The boundary ends the
 escalation to *account administrator*: a role the deploy role creates is capped
 by the boundary, and the boundary grants no `iam:` beyond the same scoped set
@@ -595,6 +644,17 @@ The core's `.env.example` is the complete inventory of every runtime variable th
   default.
 - **Every GitHub Action is pinned to a SHA digest.** `detect-secrets` fails `300` on any finding not
   in `.secrets.baseline`.
+- **No credential on a command line.** A secret reaches a workflow step through `env:` and is read
+  as a variable; it is never interpolated into a `run:` body and never passed as a flag value.
+  `${{ }}` is substituted before the shell runs, so an interpolated secret lands in the runner's
+  script file and in `argv`, where world-readable `/proc/<pid>/cmdline` exposes it to every uid on
+  the host for the life of the process — and that is what a `ps` snapshot or a process-auditing
+  agent captures. `scripts/ci/test_no_secrets_on_command_lines.py` fails `300` on either shape;
+  `--password-stdin` and the AWS CLI's `file://` / `fileb://` indirection are the accepted forms.
+  The guard is **preventive**: this repository had no instance of the pattern when it was added
+  (board [#127](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/127),
+  a port of the Azure appliance's AZURE ARCH-19). Binding to `env:` does not hide the value from a
+  process running as the same uid, which can read the environment too.
 
 ---
 

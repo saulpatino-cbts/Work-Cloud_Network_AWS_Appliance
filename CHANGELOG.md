@@ -12,6 +12,166 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- **The two copies of the deploy-write policy agreed only by habit; now a guard
+  enforces it ([#129](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/129)).**
+  The deploy-write permissions exist twice — the inline bootstrap policy in
+  `scripts/Initialize-CnaAwsGitHubSecrets.ps1`, which is the deploy role's only
+  grant until the first `210` apply, and `aws_iam_policy.deploy_write` /
+  `.deploy_iam` in `infra/terraform/modules/identity/main.tf`, which replaces it.
+  They had drifted: the Terraform copy's `InfraManagement` statement granted
+  twelve `servicediscovery:*` actions the PowerShell copy did not, so on a fresh
+  account the first apply would have failed with `AccessDenied` on the Cloud Map
+  HTTP namespace that `modules/compute/main.tf` declares and both ECS services
+  reference through `service_connect_configuration`. The drift check added with
+  AWS ARCH-10 compared the IAM statements only — `InfraManagement` names no
+  `iam:` action — so it passed while the policies disagreed.
+  1. **The PowerShell copy gains the servicediscovery actions.** The Terraform
+     copy was the correct one: this repository declares
+     `aws_service_discovery_http_namespace`, the PowerShell copy declared nothing
+     to match it. A full statement-by-statement diff of both documents found no
+     other difference, in either direction.
+  2. **`servicediscovery:UpdateService` is added to both copies.** It is the one
+     action here not derived from a resource this repository declares. AWS's own
+     `AmazonECS_FullAccess` (v22, read 2026-12-12) — the policy the Service
+     Connect "create a service" prerequisite points the *caller* at — lists
+     `servicediscovery` `CreateService`, `DeleteService` **and** `UpdateService`,
+     and every `210` redeploy calls `ecs:UpdateService` on a Service Connect
+     service. No AWS page states which of these the caller needs and which
+     `AWSServiceRoleForECS` performs on its behalf, so this follows AWS's
+     documented caller policy rather than a guess. Recorded in `README.md` with
+     the fallback if a first apply still fails on a `servicediscovery:` action.
+  3. **The guard now compares the whole document.**
+     `scripts/ci/test_deploy_role_least_privilege.py` matches the two copies
+     statement by statement on name, `Effect`, actions, resources and condition
+     keys, operators and values — every statement, not only those that mention
+     `iam:`. Resources and condition values are compared after canonicalisation,
+     because the copies reach the same ARN by different spellings
+     (`local.artifacts_bucket_arn` against
+     `arn:${partition}:s3:::${ProjectName}-${Environment}-${RegionShort}-artifacts-*`)
+     and reach the same list through differently-named variables
+     (`$passRoleServices`, `local.deploy_pass_role_services`); a reference the
+     guard cannot resolve is reported as a failure, never waved through.
+     **One comparison gap remains, named rather than categorical:** the values of
+     `DeleteEnvironmentStateBackend`'s `aws:PrincipalTag/Environment` condition,
+     which Terraform selects with an HCL ternary and the script with a PowerShell
+     `if`. That one pair is excluded by name in `CONDITION_VALUES_NOT_COMPARED`;
+     every other condition value is compared.
+  4. **Three ways the reader could still be blind were closed**, found by an
+     independent review of this change and each reproduced before being fixed:
+     - A statement with **no `Sid`** was skipped by the collector entirely, so an
+       unnamed `iam:*` on `Resource: "*"` added to both copies passed all 21
+       tests. Statements are now collected positionally and an unnamed one fails
+       the build.
+     - A value could **extend past the bracket the reader captured**:
+       `Action = @(...) + @("iam:*")` — PowerShell array concatenation, the idiom
+       the script itself uses two lines away — and `Action = concat(...)` both
+       passed. `Action`, `Resource` and `Condition` must now be a single literal
+       list or map, and anything else fails with the reason.
+     - The guard read **two named policies** and never asked what else the deploy
+       role carries, so a third `aws_iam_policy` attached to it, an
+       `aws_iam_role_policy` on it, or a second `iam put-role-policy` in the
+       bootstrap was unreviewed permission. All three are now enumerated.
+     `iam:AWSServiceName` values also gained an allow-list, the treatment
+     `iam:PassedToService` already had: a service added to **both** copies used to
+     pass the drift comparison unexamined.
+  5. **Mutation-proved, fifteen ways**, against scratch copies through the
+     guard's env-var overrides; both source files verified byte-identical by
+     SHA-256 before and after. Caught: the original drift reproduced exactly; a
+     non-IAM action in the Terraform copy only; the same in the PowerShell copy
+     only (the other direction); a non-IAM `Resource` widened to a wildcard on one
+     side; a `Condition` dropped on one side; a whole non-IAM statement deleted
+     from one copy; a `Resource` the guard cannot resolve; an unnamed `iam:*`
+     statement in both copies; PowerShell array concatenation; Terraform
+     `concat()`; a third managed policy attached to the deploy role; an inline
+     policy on it; a second bootstrap `put-role-policy`; a condition value widened
+     on one side; an extra `iam:AWSServiceName` service in both copies; and a
+     stale spelled-out statement count. No `git stash` was used.
+  6. **Policy sizes re-measured and now asserted for all four documents.**
+     `terraform console` on the rendered JSON (prod prefix, worst case):
+     `deploy_write` 3183 characters (was 3150), `deploy_iam` 3690, against AWS's
+     6144-character limit for a customer-managed policy. Issue #129 item 5 asked
+     for **both** documents, and the bootstrap script's two had no assertion at
+     all: the inline policy is capped at 10240 and the boundary, a customer-managed
+     policy, at 6144 (IAM quotas, read 2026-12-12). PowerShell renders at runtime,
+     so there is no `terraform console` equivalent; the guard now estimates every
+     document's rendered size from its parsed content — each action, each
+     resource with its placeholders counted at a realistic width, each condition —
+     and a self-check asserts that estimator does not understate the two
+     Terraform documents whose true sizes are known. It puts them at 3400 and
+     3736 against measured 3183 and 3690 (errs high, as it must), the inline
+     policy at 7041/10240 and the boundary at 4024/6144. A stale "roughly 6650"
+     in a comment, and two stale spelled-out statement counts ("nine", "eleven",
+     for twelve statements), are corrected and the counts are now guarded.
+  7. **A comment that claimed a scope the policy does not have is corrected.**
+     The `servicediscovery` actions were described as "scoped to the
+     namespace/service lifecycle"; the statement is `Resource = ["*"]` with no
+     condition, exactly like the `ec2:*` and `rds:*` grants beside it, so
+     `DeleteNamespace`, `DeleteService` and `UpdateService` reach every Cloud Map
+     namespace and service in the account. Tag-scoping them the way `ECSTagScoped`
+     scopes ECS is possible and is deliberately not attempted here; the comment
+     now says so instead of implying a control that does not exist.
+- **A credential cannot be put on a command line in a workflow
+  ([#127](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/127);
+  port of AZURE ARCH-19, [Azure #62](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/62) / [Azure PR #89](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/pull/89)).**
+  **This guard is preventive and fixed nothing: there was no instance of the
+  pattern in this repository when it was added.** Every `${{ secrets.* }}`
+  reference in `.github/workflows/` was already an `env:` or `with:` binding, and
+  no command line carried a credential-bearing flag with a value. Do not read
+  this entry as the record of a defect here. `${{ }}` is substituted before the
+  shell runs, so an interpolated secret lands in the runner's script file and in
+  `argv`, where world-readable `/proc/<pid>/cmdline` exposes it to every uid on
+  the host for the life of the process; log masking does not help, because the
+  exposure is the process table and the on-disk script, not the log. The new
+  `scripts/ci/test_no_secrets_on_command_lines.py` rejects a credential-shaped
+  `${{ secrets.NAME }}` inside a `run:` body (matching TOKEN, PASSWORD, PASSWD,
+  SECRET, KEY, CREDENTIAL, PAT, HASH — so `AWS_DEPLOY_ROLE_ARN`, `GH_APP_ID` and
+  `CNA_PUBLISH_BUCKET` are identifiers, not credentials), and rejects
+  `--secret-string`, `--secret-binary`, `--master-user-password`,
+  `--new-master-user-password`, `--password`, `--auth-token`,
+  `--authentication-token`, `--token`, `--client-secret`, and `--value` on
+  `aws ssm put-parameter`, accepting `--password-stdin` and the AWS CLI's
+  `file://` / `fileb://` indirection and a Secrets Manager ARN reference.
+  Azure's migration-manifest assertions are not ported: there is no Container
+  Apps job here, and no AWS workflow writes a secret-bearing manifest to disk.
+  Three corrections came from an independent review of the port:
+  the safe-value exemption is tested against **the flag's own value**, not the
+  rest of the command — `--secret-string "$V" --secret-id arn:aws:secretsmanager:…`
+  is the ordinary shape of a Secrets Manager write, and under the Azure
+  original's whole-remainder search the ARN excuses the plaintext value beside
+  it; `--auth-token` is ElastiCache's real flag and only the longer
+  `--authentication-token` had been listed, so the flag that exists was the one
+  not covered; and `--value` **is** carried over after all, scoped by
+  `VALUE_FLAG_COMMANDS` to `aws ssm put-parameter` (the AWS counterpart of
+  `az keyvault secret set --value`) rather than dropped on the mistaken
+  reasoning that AWS has no equivalent — scoping is what keeps
+  `210-deploy.yml`'s legitimate `pipx environment --value PIPX_BIN_DIR` from
+  being a false positive. The exemption over-reach exists verbatim in the Azure
+  copy and is filed back there as
+  [Azure #90](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/90).
+  Wired into `300-validate.yml` as its own `python3` step so a failure names the
+  guard. 42 tests, including negative fixtures for every pattern and a count
+  check so the guard cannot pass on an empty set. Mutation-proved against the
+  real tree:
+  `220-fast-redeploy.yml`'s `DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}`
+  `env:` binding was reverted to `docker login --password "${{ secrets.DOCKERHUB_TOKEN }}"`,
+  the guard reported both findings located at
+  `220-fast-redeploy.yml:refresh:step[3]`, and the file was restored to its exact
+  SHA-256. Binding to `env:` does not hide a value from a process running as the
+  same uid, which can read the environment too.
+
+### Notified
+- **[Azure #90](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/90)**
+  — the safe-value exemption fix above must travel back to the Azure appliance's
+  copy of the guard, where `az containerapp update --secrets "db-url=$DB_URL"`
+  beside a `keyvaultref:` on another flag is the equivalent shape. Numbered
+  steps in the issue; on the CNA Total Workboard.
+- **[Core #225](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/225)**
+  — record only. No core/appliance contract item changes (image tags,
+  `latest-build.json`, the `cna-image-published` dispatch, the runtime
+  environment contract, the signing identity, `COSIGN_VERSION`). It carries one
+  open question for the core: whether the same guard belongs in
+  `200-build-images` / `300-test-codebase`, which handle a Docker Hub token.
+  On the CNA Total Workboard.
 - **The deploy role no longer grants `iam:*` on `Resource: "*"` (AWS ARCH-10,
   [#120](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/120); sibling of Azure ARCH-10,
   [Azure #53](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/53) / [Azure PR #81](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/pull/81)).**

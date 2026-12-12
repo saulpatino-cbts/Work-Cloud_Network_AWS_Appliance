@@ -400,7 +400,7 @@ resource "aws_iam_policy" "deploy_write" {
           "cloudfront:*",
           "wafv2:*",
           "logs:*",
-          # `iam:*` was here. It is now the nine scoped IAM statements below
+          # `iam:*` was here. It is now the twelve scoped IAM statements below
           # (board AWS ARCH-10): on Resource "*" with no condition it let this
           # role create a role, attach AdministratorAccess and assume it —
           # account-wide self-elevation.
@@ -408,8 +408,41 @@ resource "aws_iam_policy" "deploy_write" {
           "cloudwatch:*",
           "application-autoscaling:*",
           # ECS Service Connect registers the api in a Cloud Map HTTP namespace
-          # the compute module creates (web -> api private path). Scoped to
-          # the namespace/service lifecycle Terraform and ECS actually drive.
+          # the compute module creates (web -> api private path). These are an
+          # ACTION allow-list, not a resource scope: this statement is
+          # `Resource = ["*"]` with no condition, so DeleteNamespace,
+          # DeleteService and UpdateService reach every Cloud Map namespace and
+          # service in the account — exactly like the ec2:*, rds:* and
+          # cloudfront:* grants beside them. A previous version of this comment
+          # claimed the actions were "scoped to the namespace/service
+          # lifecycle", which they are not; do not restore that wording.
+          # Tag-scoping them the way ECSTagScoped scopes ECS is possible —
+          # DeleteNamespace, DeleteService, GetNamespace, GetService and
+          # UpdateService all take resource-level ARNs and support
+          # aws:ResourceTag, and modules/compute/main.tf tags the namespace —
+          # and is deliberately not attempted here, because CreateHttpNamespace
+          # and the List* calls carry no resource and would need their own
+          # statement in two documents already at the size limit. Board item.
+          #
+          # Every name below was read verbatim from the AWS Service
+          # Authorization Reference, "Actions, resources, and condition keys for
+          # AWS Cloud Map" (service prefix `servicediscovery`), 2026-12-12:
+          # https://docs.aws.amazon.com/service-authorization/latest/reference/list_awscloudmap.html
+          #
+          # The namespace half is this repository's own:
+          # modules/compute/main.tf declares aws_service_discovery_http_namespace
+          # and both ECS services reference its ARN in service_connect_configuration.
+          # The service half is ECS's: AWS's own AmazonECS_FullAccess — the policy
+          # the Service Connect "create a service" prerequisite points the CALLER
+          # at — carries servicediscovery CreateService, DeleteService, UpdateService,
+          # GetNamespace, GetOperation, GetService, ListNamespaces and ListServices
+          # (AWS Managed Policy Reference, AmazonECS_FullAccess v22, read 2026-12-12:
+          # https://docs.aws.amazon.com/aws-managed-policy/latest/reference/AmazonECS_FullAccess.html).
+          # UpdateService is in that list and was NOT in this one; it is added here
+          # because every 210 redeploy calls ecs:UpdateService on a Service
+          # Connect service. See the README note: no AWS page states which of
+          # these the caller needs versus AWSServiceRoleForECS, so this follows
+          # AWS's own caller policy rather than a guess.
           "servicediscovery:CreateHttpNamespace",
           "servicediscovery:GetNamespace",
           "servicediscovery:DeleteNamespace",
@@ -417,6 +450,7 @@ resource "aws_iam_policy" "deploy_write" {
           "servicediscovery:GetOperation",
           "servicediscovery:CreateService",
           "servicediscovery:GetService",
+          "servicediscovery:UpdateService",
           "servicediscovery:DeleteService",
           "servicediscovery:ListServices",
           "servicediscovery:TagResource",
@@ -495,7 +529,7 @@ resource "aws_iam_policy" "deploy_write" {
 
 
 # The IAM half of the deploy grant, split out of deploy_write because the two
-# together render to roughly 6650 characters and AWS caps a customer-managed
+# together render to roughly 6873 characters and AWS caps a customer-managed
 # policy at 6144 (measured with `terraform console` on the rendered document,
 # 2026-12-12, using the longer `prod` name prefix). Splitting keeps both under
 # the limit; scripts/ci/test_deploy_role_least_privilege.py asserts the sizes so

@@ -41,8 +41,35 @@ and to fail just as hard when the two copies drift apart:
   9. The bootstrap *replaces* rather than skips: `iam create-policy` fails when
      a policy of that name exists, so the script must re-version and re-default
      the boundary, and re-attach it to an already-existing role.
- 10. The PowerShell and Terraform copies grant the same IAM actions under the
-     same statement names.
+ 10. The PowerShell and Terraform copies declare the same policy document: the
+     same statement names, and for each one the same Effect, the same actions,
+     the same resources and the same condition keys and operators. Every
+     statement, not only the ones that mention `iam:`.
+
+Check 10 used to compare the IAM statements alone, and said so. That hole was a
+real defect, not a theoretical one: the Terraform copy granted twelve
+`servicediscovery:*` actions in `InfraManagement` that the PowerShell copy did
+not, `InfraManagement` mentions no `iam:` action, and the comparison skipped it
+entirely. On a fresh account the inline bootstrap policy is the deploy role's
+only grant until the first `210` apply attaches the managed one, so the apply
+died with `AccessDenied` on the Cloud Map namespace while this guard stayed
+green (board AWS ARCH-11, issue #129).
+
+Resources are compared after canonicalisation, not textually: the two copies
+reach the same ARN by different spellings (`local.artifacts_bucket_arn` against
+`arn:${partition}:s3:::${ProjectName}-${Environment}-${RegionShort}-artifacts-*`).
+`_canonical_ps` / `_canonical_tf` resolve each reference at its definition,
+recursively, and then rewrite the account, partition, region, name-prefix,
+state-bucket, lock-table and environment placeholders to one spelling. A
+reference the guard cannot resolve is reported, never waved through.
+
+Condition VALUES are deliberately not compared, and this is the one gap left in
+check 10. `DeleteEnvironmentStateBackend` selects its tag values with an HCL
+ternary on one side (`var.environment == "prod" ? [...] : [...]`) and a
+PowerShell variable computed from an `if` on the other; no static comparison can
+equate them. Condition keys and operators ARE compared, so a dropped or renamed
+condition is caught — a changed value list is not. If you change one of those
+lists, change both by hand.
 
 Everything is parsed statically from the two files. Where the guard cannot
 resolve something (an ARN that comes from a variable), it says so and checks the
@@ -80,8 +107,13 @@ TERRAFORM_DIR = Path(os.environ.get("CNA_DEPLOY_ROLE_TF_DIR") or DEFAULT_TERRAFO
 # the GitHub deploy role. Read as one grant.
 TF_POLICY_RESOURCES = ("deploy_write", "deploy_iam")
 
-# AWS's size limit for a customer-managed policy, whitespace excluded.
+# AWS's size limits, whitespace excluded. IAM quotas, "IAM and STS character
+# limits", read 2026-12-12:
+# https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_iam-quotas.html
+#   "The size of each managed policy can't exceed 6,144 characters."
+#   "Role policy size can't exceed 10,240 characters."  (inline)
 MANAGED_POLICY_CHAR_LIMIT = 6144
+INLINE_POLICY_CHAR_LIMIT = 10240
 
 # Every place the boundary's name is spelled out. They must agree, because the
 # `iam:PermissionsBoundary` condition is a string comparison: a role created
@@ -158,6 +190,29 @@ MUST_BE_BOUNDED = frozenset(
 # The services this repository's Terraform hands a role to. Each entry names the
 # resource that justifies it; a service not on this list is a deliberate
 # widening and has to be added here first.
+#: The one (statement, condition key) pair whose VALUES cannot be compared
+#: between the two copies. Terraform selects them with
+#: `var.environment == "prod" ? ["Prod", "prod"] : ["Dev", "dev"]`; the script
+#: with `$environmentTagValues`, computed from an `if` far from the statement.
+#: No static comparison equates those, so this pair is excluded by name and
+#: both lists must be changed by hand, together. Everything else IS compared:
+#: the exclusion is one pair, not the whole category.
+CONDITION_VALUES_NOT_COMPARED = frozenset(
+    {("DeleteEnvironmentStateBackend", "aws:PrincipalTag/Environment")}
+)
+
+#: The services allowed to appear in `iam:AWSServiceName`. Each creates its
+#: service-linked role on first use, attributed to the calling principal; a
+#: service not on this list is a deliberate widening and goes here first. Same
+#: treatment as EXPECTED_PASS_ROLE_SERVICES below — without it, a value added
+#: to BOTH copies would pass the drift comparison unexamined.
+EXPECTED_SERVICE_LINKED_SERVICES = {
+    "ecs.amazonaws.com": "the ECS cluster and services",
+    "rds.amazonaws.com": "the RDS instance",
+    "elasticloadbalancing.amazonaws.com": "the ALB",
+    "ecs.application-autoscaling.amazonaws.com": "ECS service auto scaling",
+}
+
 EXPECTED_PASS_ROLE_SERVICES = {
     "ecs-tasks.amazonaws.com": "modules/identity aws_iam_role.ecs_task_execution, .ecs_task",
     "monitoring.rds.amazonaws.com": "modules/database aws_iam_role.monitoring",
@@ -214,27 +269,66 @@ def strip_comments(text):
     return "\n".join(out)
 
 
-def field(fragment, key):
-    """The raw text of `key = <value>`, value being a list, map or scalar."""
+#: Which bracket pair opens each value form the two sources use.
+_OPENERS = (("@(", "(", ")"), ("(", "(", ")"), ("[", "[", "]"),
+            ("@{", "{", "}"), ("{", "{", "}"))
+
+
+def _value_span(fragment, key):
+    """(value_text, trailing_text) for `key = <value>`, or None.
+
+    `trailing_text` is whatever follows the value's closing bracket on the same
+    line. It is almost always empty or a comma. When it is not, the value is
+    larger than the bracket the reader captured — PowerShell's `@(...) + @(...)`
+    array concatenation is the idiom that does this, and the script itself uses
+    it two lines away for `$iamScopedStatements` — so the caller must fail
+    rather than compare the first half of a list. `field()` returns only the
+    value, for the many callers that do not care; `value_problems()` below is
+    what turns a trailer into a build failure.
+    """
     match = re.search(rf"(?m)^\s*{key}\s*=\s*", fragment)
     if not match:
         return None
-    rest = fragment[match.end() :]
+    rest = fragment[match.end():]
     stripped = rest.lstrip()
     lead = len(rest) - len(stripped)
-    if stripped.startswith("@("):
-        start, stop = balanced(rest, lead, "(", ")")
-        return rest[start:stop]
-    if stripped.startswith("("):
-        start, stop = balanced(rest, lead, "(", ")")
-        return rest[start:stop]
-    if stripped.startswith("["):
-        start, stop = balanced(rest, lead, "[", "]")
-        return rest[start:stop]
-    if stripped.startswith("@{") or stripped.startswith("{"):
-        start, stop = balanced(rest, lead, "{", "}")
-        return rest[start:stop]
-    return rest.split("\n", 1)[0].strip()
+    for prefix, opener, closer in _OPENERS:
+        if stripped.startswith(prefix):
+            start, stop = balanced(rest, lead, opener, closer)
+            trailer = rest[stop:].split("\n", 1)[0].strip()
+            if trailer.startswith(","):
+                trailer = trailer[1:].strip()
+            return rest[start:stop], trailer
+    return rest.split("\n", 1)[0].strip(), ""
+
+
+def field(fragment, key):
+    """The raw text of `key = <value>`, value being a list, map or scalar."""
+    span = _value_span(fragment, key)
+    return None if span is None else span[0]
+
+
+def value_problems(fragment, key):
+    """Why this guard cannot claim it read all of `key`'s value. [] = fine."""
+    span = _value_span(fragment, key)
+    if span is None:
+        return []
+    value, trailer = span
+    problems = []
+    if trailer:
+        problems.append(
+            f"{key}: {trailer!r} follows the value. This guard reads the first "
+            "balanced bracket only, so everything after it is invisible to "
+            "every check — `@(...) + @(\"iam:*\")` would pass. Write one list."
+        )
+    if not value.startswith(("@(", "(", "[", "@{", "{", '"')):
+        problems.append(
+            f"{key}: the value starts {value[:40]!r}, which is neither a list, "
+            "a map nor a quoted string. A call such as `concat(...)` or "
+            "`join(...)` is an action list this guard cannot read. Write the "
+            "value as a literal list, or teach the reader this form."
+        )
+    return problems
 
 
 def _is_reference(token):
@@ -243,11 +337,20 @@ def _is_reference(token):
 
 
 def tokens(raw):
-    """Quoted strings plus bare variable/local references, in order."""
+    """Quoted strings plus bare variable/local references, in order.
+
+    Bare references are looked for only OUTSIDE the quoted strings. A quoted
+    HCL interpolation such as `"${local.state_lock_key_prefix}*"` is one value,
+    and counting the `local.` inside it as a second, separate value produced a
+    phantom entry that read as drift between the two copies.
+    """
     if raw is None:
         return []
     quoted = QUOTED.findall(raw)
-    bare = re.findall(r"(?<![\"\w.])(\$[A-Za-z_][\w]*|local\.[\w]+|var\.[\w]+)", raw)
+    outside = QUOTED.sub(" ", raw)
+    bare = re.findall(
+        r"(?<![\"\w.])(\$[A-Za-z_][\w]*|local\.[\w]+|var\.[\w]+)", outside
+    )
     return quoted + bare
 
 
@@ -270,18 +373,31 @@ class Statement:
         self.action_references = [a for a in raw_actions if _is_reference(a)]
         self.resources = tokens(field(body, "Resource"))
         self.condition_raw = field(body, "Condition")
+        # Recorded rather than raised, so one malformed statement reports
+        # itself instead of aborting the whole suite.
+        self.value_problems = []
+        for key in ("Action", "Resource", "Condition"):
+            self.value_problems += value_problems(body, key)
 
     @property
     def iam_actions(self):
         return [a for a in self.actions if a.startswith("iam:") or a == "*"]
 
     def condition_keys(self):
+        """Condition keys, never operators.
+
+        A quoted `"ForAllValues:StringLike"` is an operator that happens to
+        contain a colon, so the colon test alone reads it as a condition key
+        and then looks for "its" values one level too high. Operators are
+        subtracted explicitly.
+        """
         if not self.condition_raw:
             return set()
+        operators = self.condition_operators()
         return {
             k
             for k in QUOTED.findall(self.condition_raw)
-            if ":" in k and not k.endswith(".amazonaws.com")
+            if ":" in k and not k.endswith(".amazonaws.com") and k not in operators
         }
 
     def condition_operators(self):
@@ -318,7 +434,19 @@ class Statement:
 
 
 def statements(source, region):
-    """Every `{...}` block in `region` that assigns a Sid."""
+    """Every top-level `{...}` block in `region`.
+
+    A Sid is NOT the collection predicate. It used to be, and that made an
+    unnamed statement invisible to every check in this file: IAM does not
+    require a Sid, both `jsonencode` and `ConvertTo-Json` emit one happily, and
+    `{ Effect = "Allow", Action = ["iam:*"], Resource = ["*"] }` with no Sid
+    line passed the whole suite. Collect everything and let
+    `test_every_statement_is_named` fail on the unnamed ones instead.
+
+    Only blocks whose `{` starts a line are collected, and the scan resumes
+    past each block's closing brace, so a nested `Condition = {` is never
+    mistaken for a statement.
+    """
     found = []
     at = 0
     while True:
@@ -329,9 +457,7 @@ def statements(source, region):
             start, stop = balanced(region, at + match.start(), "{", "}")
         except AssertionError:
             break
-        body = region[start:stop]
-        if re.search(r"(?m)^\s*Sid\s*=", body):
-            found.append(Statement(source, body))
+        found.append(Statement(source, region[start:stop]))
         at = stop
     return found
 
@@ -346,6 +472,154 @@ def hcl_local(text, name):
     """The literal assigned to `name = "..."` inside a locals block."""
     match = re.search(rf'(?m)^\s*{name}\s*=\s*"([^"\n]*)"', text)
     return match.group(1) if match else None
+
+
+# --------------------------------------------------------------------------
+# Canonical ARNs. The two copies build the same ARN out of different names:
+# PowerShell interpolates `$ProjectName-$Environment-$RegionShort`, Terraform
+# interpolates `var.name_prefix`, and either may reach it through one or more
+# intermediate variables. Resolve the references at their definitions, then
+# rewrite the deployment-specific parts to one spelling so the two can be
+# compared. Anything left unresolved is reported by the comparison test.
+# --------------------------------------------------------------------------
+
+#: Variables that ARE the deployment's inputs. Resolution stops at these; the
+#: canonical rewrite below turns them into placeholders.
+PS_LEAF_VARIABLES = frozenset(
+    {
+        "partition",
+        "accountId",
+        "Region",
+        "RegionShort",
+        "ProjectName",
+        "Environment",
+        "namePrefix",
+        "TfstateBucket",
+        "TfstateLockTable",
+    }
+)
+
+#: Applied in order. The compound name-prefix forms MUST come before the
+#: `Environment` rule, or `$Environment` inside them is rewritten first and the
+#: prefix never matches.
+CANONICAL_REWRITES = (
+    (r"\$\{?ProjectName\}?-\$\{?Environment\}?-\$\{?RegionShort\}?", "<prefix>"),
+    (r"\$\{var\.name_prefix\}", "<prefix>"),
+    (r"\$\{?namePrefix\}?", "<prefix>"),
+    (r"\$\{data\.aws_partition\.current\.partition\}", "<partition>"),
+    (r"\$\{?partition\}?", "<partition>"),
+    (r"\$\{data\.aws_caller_identity\.current\.account_id\}", "<account>"),
+    (r"\$\{?accountId\}?", "<account>"),
+    (r"\$\{data\.aws_region\.current\.name\}", "<region>"),
+    (r"\$\{?Region\}?(?![A-Za-z])", "<region>"),
+    (r"\$\{var\.tfstate_bucket_name\}", "<statebucket>"),
+    (r"\$\{?TfstateBucket\}?", "<statebucket>"),
+    (r"\$\{var\.tfstate_lock_table_name\}", "<locktable>"),
+    (r"\$\{?TfstateLockTable\}?", "<locktable>"),
+    (r"\$\{var\.environment\}", "<env>"),
+    (r"\$\{?Environment\}?", "<env>"),
+    # Condition values reach these two directly rather than through an ARN.
+    (r"var\.project_name", "<project>"),
+    (r"\$\{?ProjectName\}?", "<project>"),
+)
+
+UNRESOLVED = re.compile(r"\$|local\.|var\.|data\.")
+
+#: How long each canonical placeholder really is once a deployment fills it
+#: in. Used only when estimating a rendered policy's size: a canonicalised ARN
+#: is much shorter than the real one, so counting its characters would
+#: understate every document and turn the size limits into decoration. Each
+#: value is a generous realistic case, not the AWS maximum.
+PLACEHOLDER_WIDTHS = {
+    "<partition>": len("aws-us-gov"),
+    "<account>": 12,
+    "<region>": len("ap-southeast-4"),
+    "<prefix>": len("project-prod-apse4"),
+    "<project>": len("project"),
+    "<env>": len("prod"),
+    "<statebucket>": len("project-prod-tfstate-123456789012-apse4-a1b2c3d4"),
+    "<locktable>": len("project-prod-tfstate-123456789012-apse4-a1b2c3d4"),
+}
+
+
+def _widened(value):
+    """`value`'s length with each placeholder counted at its real width."""
+    for placeholder, width in PLACEHOLDER_WIDTHS.items():
+        value = value.replace(placeholder, "x" * width)
+    return len(value)
+
+
+def _canonical(value):
+    for pattern, replacement in CANONICAL_REWRITES:
+        value = re.sub(pattern, replacement, value)
+    return value
+
+
+def _resolve_ps(token, script, depth=0):
+    """A PowerShell resource token, expanded to a canonical ARN."""
+    if depth > 8:
+        return token
+    if token.startswith("$"):
+        name = token[1:]
+        if name not in PS_LEAF_VARIABLES:
+            literal = ps_variable(script, name)
+            if literal is not None:
+                return _resolve_ps_string(literal, script, depth + 1)
+        return token
+    return _resolve_ps_string(token, script, depth)
+
+
+def _resolve_ps_string(value, script, depth):
+    if depth > 8:
+        return value
+
+    def expand(match):
+        name = match.group(1) or match.group(2)
+        if name in PS_LEAF_VARIABLES:
+            return match.group(0)
+        literal = ps_variable(script, name)
+        if literal is None:
+            return match.group(0)
+        return _resolve_ps_string(literal, script, depth + 1)
+
+    return re.sub(r"\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*)", expand, value)
+
+
+def _resolve_tf(token, locals_text, depth=0):
+    """A Terraform resource token, expanded to a canonical ARN."""
+    if depth > 8:
+        return token
+    if token.startswith("local."):
+        literal = hcl_local(locals_text, token.split(".", 1)[1])
+        if literal is None:
+            return token
+        return _resolve_tf_string(literal, locals_text, depth + 1)
+    return _resolve_tf_string(token, locals_text, depth)
+
+
+def _resolve_tf_string(value, locals_text, depth):
+    if depth > 8:
+        return value
+
+    def expand(match):
+        literal = hcl_local(locals_text, match.group(1))
+        if literal is None:
+            return match.group(0)
+        return _resolve_tf_string(literal, locals_text, depth + 1)
+
+    return re.sub(r"\$\{local\.(\w+)\}", expand, value)
+
+
+def list_literal(text, name, opener, closer):
+    """The quoted elements of a list variable, or None if it is not a list."""
+    match = re.search(rf"(?m)^\s*\$?{re.escape(name)}\s*=\s*@?[\[(]", text)
+    if not match:
+        return None
+    try:
+        start, stop = balanced(text, match.end() - 1, opener, closer)
+    except AssertionError:
+        return None
+    return QUOTED.findall(text[start:stop])
 
 
 class DeployRoleLeastPrivilegeTests(unittest.TestCase):
@@ -432,6 +706,113 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
                 f"terraform={len(cls.tf_statements)}); the guard cannot verify "
                 "this change and fails rather than passing blindly."
             )
+
+    # --- 0. the reader saw all of it -------------------------------------
+
+    def test_every_statement_is_named(self):
+        """An unnamed statement is invisible to the two-copy comparison.
+
+        It used to be invisible to every check in this file: `statements()`
+        collected a block only if it carried a Sid, so an unnamed
+        `Action = ["iam:*"] / Resource = ["*"]` added to both copies passed the
+        whole suite. The Sid must be on its own line, which is what both
+        `terraform fmt` and the script's own style already produce.
+        """
+        unnamed = [
+            f"{st.source}: {st.body.strip().splitlines()[0][:60]!r}..."
+            for st in self.all_statements
+            if st.sid is None
+        ]
+        self.assertEqual(
+            unnamed,
+            [],
+            f"these statements carry no `Sid = \"...\"` on a line of its own: "
+            f"{unnamed}. The two copies are paired by Sid, and an unnamed "
+            "statement is one this guard cannot pair, cannot compare and will "
+            "not see. Name every statement.",
+        )
+
+    def test_every_action_and_resource_value_is_fully_read(self):
+        """Nothing may extend a value past the bracket the reader captured."""
+        problems = []
+        for st in self.all_statements:
+            for problem in st.value_problems:
+                problems.append(f"{st.source} Sid={st.sid}: {problem}")
+        self.assertEqual(
+            problems,
+            [],
+            f"this guard could not read a value in full: {problems}. It reads "
+            "the first balanced bracket after `Key =`, so "
+            "`Action = @(...) + @(\"iam:*\")` or `Action = concat(...)` hides "
+            "actions from every check above — which would pass, silently, on "
+            "the half it did read.",
+        )
+
+    def test_nothing_else_is_attached_to_the_deploy_role(self):
+        """This guard reads two policies; the role must carry only those two.
+
+        Scoping `deploy_write` and `deploy_iam` achieves nothing if a third
+        policy, or an inline one, grants `iam:*` beside them. The guard is
+        named after the role, so it has to account for the whole role.
+        """
+        role = "aws_iam_role.github_deploy"
+        allowed = {f"aws_iam_policy.{name}.arn" for name in TF_POLICY_RESOURCES}
+        unexpected = []
+        for path in sorted(TERRAFORM_DIR.rglob("*.tf")):
+            text = strip_comments(path.read_text(encoding="utf-8"))
+            rel = os.path.relpath(path, TERRAFORM_DIR).replace(os.sep, "/")
+            pattern = r'resource\s+"(aws_iam_role_policy_attachment|aws_iam_role_policy)"\s+"([\w-]+)"'
+            for match in re.finditer(pattern, text):
+                kind, name = match.group(1), match.group(2)
+                start, stop = balanced(text, match.end(), "{", "}")
+                body = text[start:stop]
+                target = (field(body, "role") or "").strip()
+                if not target.startswith(role):
+                    continue
+                if kind == "aws_iam_role_policy":
+                    unexpected.append(
+                        f"{rel}: aws_iam_role_policy.{name} puts an INLINE "
+                        "policy on the deploy role, which this guard does not "
+                        "read at all"
+                    )
+                    continue
+                arn = (field(body, "policy_arn") or "").strip()
+                if arn not in allowed:
+                    unexpected.append(
+                        f"{rel}: aws_iam_role_policy_attachment.{name} attaches "
+                        f"{arn} to the deploy role"
+                    )
+        self.assertEqual(
+            unexpected,
+            [],
+            f"the deploy role carries grants this guard does not read: "
+            f"{unexpected}. Every check in this file reads only "
+            f"{list(TF_POLICY_RESOURCES)}, so a third policy on the same role "
+            "is unreviewed permission. Add it to TF_POLICY_RESOURCES — and "
+            "note that `DenyInlineSelfPolicy` denies iam:PutRolePolicy on this "
+            "role's own ARN, so an inline policy here cannot be managed by the "
+            "deploy role anyway.",
+        )
+
+    def test_the_bootstrap_puts_exactly_one_policy_on_the_deploy_role(self):
+        """Same question, asked of the script that runs before Terraform."""
+        puts = re.findall(r'"iam",\s*"put-role-policy"', self.script)
+        self.assertEqual(
+            len(puts),
+            1,
+            f"the bootstrap script makes {len(puts)} iam put-role-policy calls. "
+            "This guard reads one inline document, $bootstrapPolicy; a second "
+            "inline policy on the same role is unreviewed permission that is "
+            "live until the first apply.",
+        )
+        attaches = re.findall(r'"iam",\s*"attach-role-policy"', self.script)
+        self.assertEqual(
+            attaches,
+            [],
+            "the bootstrap script attaches a managed policy to the deploy role. "
+            "Only Terraform attaches managed policies here, and this guard "
+            f"reads only {list(TF_POLICY_RESOURCES)}.",
+        )
 
     # --- 1. no wildcard IAM action ---------------------------------------
 
@@ -726,6 +1107,23 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
                 st.resources,
                 f"{st.source} Sid={st.sid}: scope it to the aws-service-role/ path.",
             )
+            values = self._condition_values(st, SERVICE_LINKED_CONDITION_KEY)
+            self.assertTrue(
+                values,
+                f"{st.source} Sid={st.sid}: the guard could not resolve which "
+                f"services {SERVICE_LINKED_CONDITION_KEY} names. It will not "
+                "pass an unresolved condition.",
+            )
+            unexpected = sorted(set(values) - set(EXPECTED_SERVICE_LINKED_SERVICES))
+            self.assertEqual(
+                unexpected,
+                [],
+                f"{st.source} Sid={st.sid}: {unexpected} are not services this "
+                "stack starts. iam:CreateServiceLinkedRole for a service is a "
+                "deliberate widening: add it to "
+                "EXPECTED_SERVICE_LINKED_SERVICES, with the resource that "
+                "justifies it, first.",
+            )
         self.assertEqual(
             seen, 2, f"expected the statement in both sources; found {seen}."
         )
@@ -820,10 +1218,15 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
         """A managed policy over 6144 characters fails at CreatePolicy."""
         #
         # The exact figure comes from the rendered JSON, which only Terraform
-        # can produce. Measured with `terraform console` on 2026-12-12 against
-        # the longer `prod` name prefix:
-        #     deploy_write  2825 lean HCL chars -> 3150 JSON chars  (x1.115)
-        #     deploy_iam    3222 lean HCL chars -> 3538 JSON chars  (x1.098)
+        # can produce. Re-measured with `terraform console` on 2026-12-12 after
+        # issue #129 added `servicediscovery:UpdateService`, against the longer
+        # `prod` name prefix (project `cna`, environment `prod`, region short
+        # `use1`, a 44-character generated state bucket and lock table):
+        #     deploy_write  -> 3183 JSON chars   (was 3150 before #129)
+        #     deploy_iam    -> 3690 JSON chars   (unchanged by #129)
+        #     both together -> 6873, which is why they are two policies.
+        # Re-measure the same way after changing either document; the proxy
+        # below is a tripwire, not the number.
         # Before these two were split apart the single document measured 6650
         # JSON characters and the first `terraform apply` would have failed
         # with LimitExceeded. This check uses the comment-stripped HCL length
@@ -854,6 +1257,134 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
                 "bootstrap copy has a 10240-character limit, so it will NOT "
                 "fail first.",
             )
+
+    def test_the_spelled_out_statement_count_is_right_in_both_files(self):
+        """Both files say in prose how many scoped IAM statements there are.
+
+        They said "nine" and "eleven" while there were twelve: a stale count
+        is how a reader is told a statement was removed when it was not, and
+        this repository already treats a spelled-out number as a guard (see
+        the COSIGN_VERSION "eight workflow files" convention in CLAUDE.md).
+        """
+        words = {
+            1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six",
+            7: "seven", 8: "eight", 9: "nine", 10: "ten", 11: "eleven",
+            12: "twelve", 13: "thirteen", 14: "fourteen", 15: "fifteen",
+        }
+        scoped = len(statements("powershell", self.ps_region))
+        self.assertIn(scoped, words, f"{scoped} scoped statements, no word for it")
+        expected = f"the {words[scoped]} scoped IAM statements"
+        for label, text in (
+            (SCRIPT.name, self.script_raw),
+            (IDENTITY_TF.name, self.identity_raw),
+        ):
+            found = re.findall(r"the (\w+) scoped IAM statements", text)
+            self.assertTrue(
+                found,
+                f"{label} no longer says how many scoped IAM statements there "
+                f"are. It should say {expected!r} where `iam:*` used to be.",
+            )
+            for word in found:
+                self.assertEqual(
+                    word,
+                    words[scoped],
+                    f"{label} says \"the {word} scoped IAM statements\" but "
+                    f"there are {scoped}. Correct the prose, or restore the "
+                    "statement that went missing.",
+                )
+
+    def _rendered_size(self, sts):
+        """Estimated length of the compact JSON these statements render to.
+
+        Built from the parsed content, not from source characters: the
+        source-length proxy used for the Terraform policies cannot be reused
+        here, because PowerShell's `Sid      = "X"` source is LONGER than the
+        JSON it produces while HCL's is shorter, so one factor cannot serve
+        both. This counts what actually reaches the document — each action,
+        each canonicalised resource, each condition — plus JSON punctuation.
+        Calibrated against the two Terraform policies, whose true rendered
+        sizes `terraform console` gives: see
+        test_the_estimator_does_not_understate_a_known_document.
+        """
+        total = len('{"Version":"2012-10-17","Statement":[]}')
+        for st in sts:
+            total += len('{"Sid":"","Effect":"","Action":[],"Resource":[]},')
+            total += len(st.sid or "") + len(st.effect or "")
+            total += sum(len(a) + 3 for a in st.actions)
+            total += sum(_widened(r) + 3 for r in self._resources(st))
+            if st.condition_raw:
+                # Condition syntax is near-identical in JSON, HCL and
+                # PowerShell once whitespace is gone.
+                total += len(re.sub(r"\s+", "", st.condition_raw)) + len('"Condition":,')
+        return total
+
+    #: `terraform console` on the rendered documents, 2026-12-12, prod values.
+    KNOWN_RENDERED = {"deploy_write": 3183, "deploy_iam": 3690}
+
+    def test_the_estimator_does_not_understate_a_known_document(self):
+        """The estimator must err high, or the limit checks below are useless."""
+        for name, actual in self.KNOWN_RENDERED.items():
+            estimate = self._rendered_size(
+                statements("terraform", self.tf_policy_bodies[name])
+            )
+            self.assertGreaterEqual(
+                estimate,
+                actual,
+                f"the estimator puts aws_iam_policy.{name} at {estimate} "
+                f"characters but `terraform console` measured {actual}. An "
+                "estimator that understates turns the limit checks into "
+                "decoration. Re-derive it.",
+            )
+            self.assertLess(
+                estimate,
+                actual * 2,
+                f"the estimator puts aws_iam_policy.{name} at {estimate} "
+                f"against a measured {actual}: so pessimistic it will fail on "
+                "a document that fits. Re-derive it.",
+            )
+
+    def test_the_inline_and_boundary_documents_stay_under_their_limits(self):
+        """Issue #129 item 5: BOTH documents, not only the managed policies.
+
+        The managed policies are checked above. The bootstrap script's two
+        documents have their own ceilings and nothing asserted them: the
+        inline role policy is capped at 10240 characters and the boundary is a
+        customer-managed policy capped at 6144 (IAM quotas, read 2026-12-12,
+        https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_iam-quotas.html).
+        Both splice in `$iamScopedStatements`, so both grow with it.
+        """
+        scoped = statements("powershell", self.ps_region)
+        cases = (
+            (
+                "the inline bootstrap policy ($bootstrapPolicy)",
+                statements("powershell", self.ps_bootstrap_region) + scoped,
+                INLINE_POLICY_CHAR_LIMIT,
+            ),
+            (
+                "the permissions boundary ($boundaryPolicyDocument)",
+                statements("powershell", self._boundary_region()) + scoped,
+                MANAGED_POLICY_CHAR_LIMIT,
+            ),
+        )
+        for label, sts, limit in cases:
+            estimate = self._rendered_size(sts)
+            self.assertLess(
+                estimate,
+                limit,
+                f"{label} renders to roughly {estimate} characters across "
+                f"{len(sts)} statements, at or over AWS's {limit}-character "
+                "limit. Neither `terraform validate` nor the managed-policy "
+                "check above catches this; the bootstrap run fails with "
+                "LimitExceeded on iam put-role-policy or iam create-policy.",
+            )
+
+    def _boundary_region(self):
+        marker = "$boundaryPolicyDocument = "
+        at = self.script.find(marker)
+        self.assertGreater(at, -1, f"{SCRIPT.name} no longer builds the boundary")
+        start, stop = balanced(self.script, at + len(marker), "{", "}")
+        # Inside the outer brace, or the whole literal reads as one statement.
+        return self.script[start + 1:stop - 1]
 
     # --- 9. the bootstrap replaces rather than skips ---------------------
 
@@ -911,40 +1442,152 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
             "then edit the boundary or create IAM users.",
         )
 
-    # --- 10. the two copies agree ----------------------------------------
+    # --- 10. the two copies agree, over the WHOLE document ---------------
 
-    def test_the_powershell_and_terraform_copies_grant_the_same_iam_actions(self):
-        def inventory(source):
-            out = {}
+    def _resolve(self, source, token):
+        """One token from either copy, expanded and canonicalised."""
+        if source == "powershell":
+            return _canonical(_resolve_ps(token, self.script))
+        return _canonical(_resolve_tf(token, self.locals_raw))
+
+    def _resources(self, st):
+        """One statement's resources, canonicalised, sorted."""
+        return tuple(sorted(self._resolve(st.source, t) for t in st.resources))
+
+    def _condition_values(self, st, key):
+        """One condition key's values, list variables expanded, canonicalised.
+
+        A list reaches the policy through a variable on both sides
+        (`$passRoleServices`, `local.deploy_pass_role_services`), so a textual
+        comparison would compare two names rather than two lists.
+        """
+        out = []
+        for token in st.condition_values(key):
+            if token.startswith("$"):
+                items = list_literal(self.script, token[1:], "(", ")")
+            elif token.startswith(("local.", "var.")):
+                name = token.split(".", 1)[1]
+                items = list_literal(self.locals_raw, name, "[", "]")
+            else:
+                items = None
+            if items is None:
+                out.append(self._resolve(st.source, token))
+            else:
+                out += [self._resolve(st.source, item) for item in items]
+        return tuple(sorted(out))
+
+    def _document(self, source):
+        """Every statement of one copy, keyed by Sid."""
+        out = {}
+        for st in self.all_statements:
+            if st.source != source:
+                continue
+            self.assertIsNotNone(
+                st.sid,
+                f"{source}: a statement has no Sid, so the two copies cannot be "
+                "matched up. Every statement in both copies must be named.",
+            )
+            self.assertNotIn(
+                st.sid,
+                out,
+                f"{source}: Sid {st.sid!r} appears twice. Sids are this guard's "
+                "only way to pair the two copies' statements.",
+            )
+            entry = {
+                "Effect": st.effect,
+                "Action": tuple(sorted(st.actions)),
+                "Resource": self._resources(st),
+                "ConditionKeys": tuple(sorted(st.condition_keys())),
+                "ConditionOperators": tuple(sorted(st.condition_operators())),
+            }
+            for key in sorted(st.condition_keys()):
+                if (st.sid, key) in CONDITION_VALUES_NOT_COMPARED:
+                    continue
+                entry[f"Condition[{key}]"] = self._condition_values(st, key)
+            out[st.sid] = entry
+        return out
+
+    def test_every_resource_in_both_copies_resolves(self):
+        """An unresolved reference would make the comparison below vacuous."""
+        unresolved = []
+        for source in ("powershell", "terraform"):
             for st in self.all_statements:
-                if st.source != source or st.sid is None:
+                if st.source != source:
                     continue
-                if not st.iam_actions and st.effect == "Allow":
-                    continue
-                if st.effect == "Deny" and not st.iam_actions:
-                    continue
-                out[st.sid] = (st.effect, tuple(sorted(st.actions)))
-            return out
+                for token, value in zip(st.resources, self._resources(st)):
+                    if UNRESOLVED.search(value):
+                        unresolved.append(f"{source} Sid={st.sid}: {token} -> {value}")
+        self.assertEqual(
+            unresolved,
+            [],
+            "these Resource entries still contain an unresolved reference after "
+            f"the guard expanded them: {unresolved}. The two copies are compared "
+            "on the canonical ARN, so a reference this guard cannot resolve is a "
+            "resource it cannot compare — and a drift it would miss. Define the "
+            "value as a literal string at script or locals scope, or extend "
+            "PS_LEAF_VARIABLES / CANONICAL_REWRITES to cover it.",
+        )
 
-        ps = inventory("powershell")
-        tf = inventory("terraform")
+    def test_the_powershell_and_terraform_copies_declare_the_same_document(self):
+        """The whole policy, not only the statements that mention iam:.
+
+        This compared IAM statements alone until issue #129. `InfraManagement`
+        mentions no `iam:` action, so twelve `servicediscovery:*` actions sat in
+        the Terraform copy and not in the PowerShell one while the guard passed.
+        On a fresh account the inline copy is the role's only grant until the
+        first apply, so that drift was a failed apply, not a cosmetic one.
+        """
+        ps = self._document("powershell")
+        tf = self._document("terraform")
+        self.assertEqual(
+            sorted(key for entry in ps.values() for key in entry),
+            sorted(key for entry in tf.values() for key in entry),
+            "the two copies compare different sets of fields; one has a "
+            "condition key the other does not, or a statement name differs.",
+        )
         self.assertEqual(
             sorted(ps),
             sorted(tf),
-            "the inline bootstrap policy and the Terraform-managed policy no "
-            "longer carry the same IAM statements. They are two copies of one "
-            "grant: the bootstrap one is live until the first apply attaches the "
-            "managed one, so drift means the role's real permissions depend on "
-            f"which ran last.\n  only in PowerShell: {sorted(set(ps) - set(tf))}"
+            "the inline bootstrap policy and the Terraform-managed policies no "
+            "longer carry the same statements. They are two copies of one grant: "
+            "the bootstrap one is live until the first apply attaches the managed "
+            "ones, so drift means the role's real permissions depend on which ran "
+            f"last.\n  only in PowerShell: {sorted(set(ps) - set(tf))}"
             f"\n  only in Terraform:  {sorted(set(tf) - set(ps))}",
         )
         for sid in sorted(ps):
-            self.assertEqual(
-                ps[sid],
-                tf[sid],
-                f"statement {sid} differs between the bootstrap script and the "
-                f"Terraform module.\n  PowerShell: {ps[sid]}\n  Terraform:  {tf[sid]}",
-            )
+            for part in sorted(set(ps[sid]) | set(tf[sid])):
+                mine, theirs = ps[sid].get(part), tf[sid].get(part)
+                if mine == theirs:
+                    continue
+                if part == "Effect" or mine is None or theirs is None:
+                    only_ps, only_tf = mine, theirs
+                else:
+                    only_ps = sorted(set(mine) - set(theirs))
+                    only_tf = sorted(set(theirs) - set(mine))
+                self.fail(
+                    f"statement {sid}: {part} differs between the bootstrap "
+                    "script and the Terraform module.\n"
+                    f"  only in PowerShell: {only_ps}\n"
+                    f"  only in Terraform:  {only_tf}\n"
+                    "Two copies of one security policy that can drift is the "
+                    "defect; reconcile them in the same change set. Resources are "
+                    "compared after canonicalisation, so a difference here is a "
+                    "real difference, not a spelling."
+                )
+
+    def test_both_copies_carry_every_statement_the_other_does(self):
+        """A count check, so a parser that sees nothing cannot pass silently."""
+        ps = self._document("powershell")
+        tf = self._document("terraform")
+        self.assertGreaterEqual(
+            len(ps),
+            20,
+            f"only {len(ps)} statements were parsed out of the bootstrap script; "
+            "the parser is not seeing the policy and every comparison above "
+            "would pass vacuously.",
+        )
+        self.assertEqual(len(ps), len(tf))
 
 
 if __name__ == "__main__":
