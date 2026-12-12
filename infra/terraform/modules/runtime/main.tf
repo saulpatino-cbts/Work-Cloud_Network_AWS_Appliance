@@ -3,6 +3,21 @@
 # Mirrors the Azure runtime module (Key Vault secret writes after identity /
 # database exist). secret_string is ignored after creation so rotation outside
 # Terraform does not trigger drift.
+#
+# Every secret here is encrypted with the stack's customer-managed key
+# (var.kms_key_arn, produced by modules/identity) rather than the AWS-managed
+# aws/secretsmanager key — board AWS ARCH-05. Both keys encrypt; only the CMK
+# puts the grant under a key policy this repository owns, gives the key's own
+# CloudTrail record of every Decrypt, and lets the key be disabled to revoke
+# access to all six secrets at once. The AWS-managed key's policy cannot be read
+# or changed, so none of that is available on it.
+#
+# scripts/ci/test_kms_key_policy.py fails if any aws_secretsmanager_secret in
+# the tree omits kms_key_id, and pins the principals that must be able to use
+# the key. Secrets Manager performs KMS calls as the CALLING principal (not
+# under a service principal of its own), so what authorises the ECS roles is
+# their IAM policy plus the key policy's account-root delegation statement —
+# see the comment on data.aws_iam_policy_document.kms_key in modules/identity.
 # =============================================================================
 
 # ─── DATABASE_URL ─────────────────────────────────────────────────────────────
@@ -10,6 +25,7 @@ resource "aws_secretsmanager_secret" "database_url" {
   name                    = "${var.name_prefix}/database-url"
   description             = "PostgreSQL connection string for Prisma"
   recovery_window_in_days = local.recovery_window
+  kms_key_id              = var.kms_key_arn
 
   tags = merge(var.tags, { Name = "${var.name_prefix}-database-url" })
 }
@@ -28,6 +44,7 @@ resource "aws_secretsmanager_secret" "nextauth_secret" {
   name                    = "${var.name_prefix}/nextauth-secret"
   description             = "Auth.js JWT signing secret"
   recovery_window_in_days = local.recovery_window
+  kms_key_id              = var.kms_key_arn
 
   tags = merge(var.tags, { Name = "${var.name_prefix}-nextauth-secret" })
 }
@@ -46,6 +63,7 @@ resource "aws_secretsmanager_secret" "entra_client_secret" {
   name                    = "${var.name_prefix}/entra-client-secret"
   description             = "Entra ID OAuth client secret"
   recovery_window_in_days = local.recovery_window
+  kms_key_id              = var.kms_key_arn
 
   tags = merge(var.tags, { Name = "${var.name_prefix}-entra-client-secret" })
 }
@@ -64,6 +82,7 @@ resource "aws_secretsmanager_secret" "credential_encryption_key" {
   name                    = "${var.name_prefix}/credential-encryption-key"
   description             = "AES-256 key for encrypting stored credentials"
   recovery_window_in_days = local.recovery_window
+  kms_key_id              = var.kms_key_arn
 
   tags = merge(var.tags, { Name = "${var.name_prefix}-credential-encryption-key" })
 }
@@ -92,6 +111,7 @@ resource "aws_secretsmanager_secret" "api_token" {
   name                    = "${var.name_prefix}/api-token"
   description             = "Bearer token the web tier uses to call the api (CNA_API_TOKEN)"
   recovery_window_in_days = local.recovery_window
+  kms_key_id              = var.kms_key_arn
 
   tags = merge(var.tags, { Name = "${var.name_prefix}-api-token" })
 }
@@ -107,6 +127,7 @@ resource "aws_secretsmanager_secret" "dockerhub" {
   name                    = "${var.name_prefix}/dockerhub-credentials"
   description             = "Docker Hub credentials for private image pulls"
   recovery_window_in_days = local.recovery_window
+  kms_key_id              = var.kms_key_arn
 
   tags = merge(var.tags, { Name = "${var.name_prefix}-dockerhub-credentials" })
 }

@@ -1,5 +1,5 @@
 # =============================================================================
-# Security (edge) — WAF, CloudFront, OAC, static-site bucket policy
+# Security (edge) — WAF + CloudFront over the single ALB origin
 # (source: migrate/cloudfront.tf). Mirrors the Azure security module (Front Door
 # + WAF). The WAF is CLOUDFRONT-scoped and therefore created in us-east-1 via
 # the aws.us_east_1 provider alias (spec §12.3).
@@ -411,14 +411,30 @@ resource "aws_wafv2_web_acl_logging_configuration" "platform" {
   }
 }
 
-# ─── Origin Access Control for the static-site bucket ─────────────────────────
-resource "aws_cloudfront_origin_access_control" "static" {
-  name                              = "${var.name_prefix}-static-oac"
-  description                       = "OAC for the ${var.name_prefix} static-site bucket"
-  origin_access_control_origin_type = "s3"
-  signing_behavior                  = "always"
-  signing_protocol                  = "sigv4"
-}
+# ─── No S3 origin, and therefore no origin access control ─────────────────────
+# This distribution has one origin, the ALB, and one behaviour that targets it.
+# Until AWS ARCH-04 it also declared an aws_cloudfront_origin_access_control and
+# an S3 bucket policy granting cloudfront.amazonaws.com s3:GetObject on a
+# static-site bucket. Nothing referenced either: no origin block carried an
+# origin_access_control_id, no behaviour targeted an S3 origin, and no producer
+# ever wrote to the bucket. Both were removed rather than wired up:
+#
+#   * The delivery portal is published by `cna publish` (workflow 320) to
+#     CNA_PUBLISH_BUCKET, which is configured outside this Terraform and served
+#     by its own time-limited URLs. The static-site bucket duplicated nothing
+#     that is actually delivered.
+#   * Wiring it up would have ADDED a path: an unauthenticated S3 behaviour on
+#     a distribution whose only other behaviour goes to the Entra-protected app.
+#     That is a new exposure invented to justify dead code, not a fix.
+#   * Dead security configuration is worse than none. An OAC and a
+#     cloudfront.amazonaws.com bucket grant read, to an auditor and to the next
+#     engineer, as "the static site is locked down to CloudFront" — a control
+#     over a bucket that is not served at all.
+#
+# scripts/ci/test_cloudfront_origin_wiring.py fails if an OAC or a CloudFront
+# bucket grant comes back without an origin that uses it. If the portal should
+# one day be served from S3, add the origin, the behaviour and the OAC in one
+# change; the guard is what makes "in one change" enforceable.
 
 # ─── AWS-managed CloudFront policies ──────────────────────────────────────────
 # Looked up by their documented ID rather than used as bare literals, so a wrong
@@ -504,37 +520,4 @@ resource "aws_cloudfront_distribution" "platform" {
   }
 
   tags = merge(var.tags, { Name = "${var.name_prefix}-cdn" })
-}
-
-# ─── Static-site bucket policy (CloudFront OAC read access) ───────────────────
-# Lives here (not in storage) so the distribution ARN can be referenced without
-# creating a storage -> security cycle (spec §4).
-data "aws_iam_policy_document" "static_site" {
-  count = var.enable_cloudfront ? 1 : 0
-
-  statement {
-    sid     = "AllowCloudFrontOacRead"
-    effect  = "Allow"
-    actions = ["s3:GetObject"]
-    resources = [
-      "${var.static_site_bucket_arn}/*",
-    ]
-
-    principals {
-      type        = "Service"
-      identifiers = ["cloudfront.amazonaws.com"]
-    }
-
-    condition {
-      test     = "StringEquals"
-      variable = "AWS:SourceArn"
-      values   = [aws_cloudfront_distribution.platform[0].arn]
-    }
-  }
-}
-
-resource "aws_s3_bucket_policy" "static_site" {
-  count  = var.enable_cloudfront ? 1 : 0
-  bucket = var.static_site_bucket_id
-  policy = data.aws_iam_policy_document.static_site[0].json
 }

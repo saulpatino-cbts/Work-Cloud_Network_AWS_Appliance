@@ -500,8 +500,9 @@ $bootstrapPolicy = [ordered]@{
             Resource = @(
                 "arn:${partition}:s3:::${ProjectName}-${Environment}-${RegionShort}-artifacts-*",
                 "arn:${partition}:s3:::${ProjectName}-${Environment}-${RegionShort}-artifacts-*/*",
-                "arn:${partition}:s3:::${ProjectName}-${Environment}-${RegionShort}-static-*",
-                "arn:${partition}:s3:::${ProjectName}-${Environment}-${RegionShort}-static-*/*",
+                # No -static-*: the static-site bucket was removed with the unused
+                # CloudFront origin access control (board AWS ARCH-04). This list must
+                # stay identical to local.* in infra/terraform/modules/identity/locals.tf.
                 "arn:${partition}:s3:::${ProjectName}-${Environment}-${RegionShort}-logs-*",
                 "arn:${partition}:s3:::${ProjectName}-${Environment}-${RegionShort}-logs-*/*"
             )

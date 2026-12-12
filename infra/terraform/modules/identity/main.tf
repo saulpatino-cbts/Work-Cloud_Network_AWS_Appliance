@@ -10,7 +10,7 @@ data "aws_region" "current" {}
 
 # ─── Customer-managed KMS key ─────────────────────────────────────────────────
 resource "aws_kms_key" "this" {
-  description             = "${var.name_prefix} customer-managed key (S3, RDS, CloudWatch Logs, SNS)"
+  description             = "${var.name_prefix} customer-managed key (S3, RDS, CloudWatch Logs, SNS, Secrets Manager)"
   enable_key_rotation     = true
   deletion_window_in_days = var.kms_deletion_window_days
 
@@ -37,9 +37,23 @@ resource "aws_kms_alias" "this" {
 # a service that uses the key under its own service principal: CloudWatch Logs
 # and SNS read the KEY policy, and an IAM policy on a role cannot substitute.
 # Without the two service statements below, associating this key with a log group
-# or with the alarm topic is unsupported. (Secrets Manager is NOT in that list:
-# modules/runtime sets no kms_key_id on any secret, so the secrets use the
-# AWS-managed aws/secretsmanager key — board AWS issue #74.)
+# or with the alarm topic is unsupported.
+#
+# Secrets Manager is deliberately NOT given a service statement of its own, even
+# though modules/runtime now encrypts all six secrets with this key (board AWS
+# ARCH-05). It does not need one: Secrets Manager performs GenerateDataKey and
+# Decrypt as the CALLING principal, not under a secretsmanager.amazonaws.com
+# service principal, so what authorises a secret read is the reader's IAM policy
+# plus the EnableIamUserPermissions statement below that lets IAM delegate at
+# all. Every principal that touches these secrets already has it:
+#   * aws_iam_role.ecs_task_execution — kms:Decrypt (ReadNamespacedSecrets
+#     fetches the container secrets at task start);
+#   * aws_iam_role.ecs_task          — kms:Decrypt, kms:GenerateDataKey;
+#   * aws_iam_role.github_deploy     — kms:* in InfraManagement, which is what
+#     CreateSecret/UpdateSecret/PutSecretValue need to wrap the data key.
+# Adding a secretsmanager.amazonaws.com statement would grant nothing real and
+# would read as a control that exists; scripts/ci/test_kms_key_policy.py pins
+# the three IAM grants above instead.
 #
 # If this policy is ever removed from the configuration, AWS reverts the key to
 # the default policy (account root only), which silently breaks every
@@ -416,8 +430,6 @@ resource "aws_iam_policy" "deploy_write" {
         Resource = [
           local.artifacts_bucket_arn,
           local.artifacts_objects_arn,
-          local.static_bucket_arn,
-          local.static_objects_arn,
           local.logs_bucket_arn,
           local.logs_objects_arn,
         ]

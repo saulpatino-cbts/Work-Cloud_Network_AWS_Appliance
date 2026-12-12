@@ -10,10 +10,12 @@ locals {
   secret_arn_wildcard   = "arn:${data.aws_partition.current.partition}:secretsmanager:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:secret:${var.name_prefix}/*"
   artifacts_bucket_arn  = "arn:${data.aws_partition.current.partition}:s3:::${var.name_prefix}-artifacts-*"
   artifacts_objects_arn = "arn:${data.aws_partition.current.partition}:s3:::${var.name_prefix}-artifacts-*/*"
-  static_bucket_arn     = "arn:${data.aws_partition.current.partition}:s3:::${var.name_prefix}-static-*"
-  static_objects_arn    = "${local.static_bucket_arn}/*"
-  logs_bucket_arn       = "arn:${data.aws_partition.current.partition}:s3:::${var.name_prefix}-logs-*"
-  logs_objects_arn      = "${local.logs_bucket_arn}/*"
+  # No <prefix>-static-* wildcard: the static-site bucket was removed with the
+  # unused CloudFront origin access control (board AWS ARCH-04). Do not add it
+  # back on its own — a deploy grant on a bucket nothing creates is the same
+  # dead security configuration in a different file.
+  logs_bucket_arn  = "arn:${data.aws_partition.current.partition}:s3:::${var.name_prefix}-logs-*"
+  logs_objects_arn = "${local.logs_bucket_arn}/*"
 
   # The log groups encrypted with this key are named /ecs/${name_prefix}/*
   # (observability/locals.tf and observability/main.tf). Building the wildcard
