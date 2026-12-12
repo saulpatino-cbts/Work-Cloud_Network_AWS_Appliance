@@ -66,10 +66,14 @@ jobs:
           python3 scripts/ci/test_assessment_role_least_privilege.py
       - name: ALB ingress restriction regression tests (ARCH-01)
         run: python3 scripts/ci/test_alb_ingress_restricted.py
+      - name: Database tier network and VPC endpoint set guard (ARCH-07, ARCH-09)
+        run: python3 scripts/ci/test_database_tier_network.py
       - name: KMS key policy guard regression tests
         run: python3 scripts/ci/test_kms_key_policy.py
       - name: CloudFront managed policy ID guard (ARCH-26)
         run: python3 scripts/ci/test_cloudfront_managed_policies.py
+      - name: WAF managed rule-group name guard (ARCH-27)
+        run: python3 scripts/ci/test_waf_managed_rule_groups.py
       - name: Alarm delivery and reachability guard (ARCH-08)
         run: python3 scripts/ci/test_alarm_delivery.py
       - name: Workflow regression tests (duplicate keys, App token scope and permissions, manifest value injection, workspace checkout, credentials off the command line)
