@@ -61,7 +61,69 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   names are verified against documentation, not against the service.
   The Azure appliance has the same class of uncited literal, tracked there as issue #75;
   it is not touched here.
+### Removed
+- **The unused CloudFront origin access control, the static-site bucket policy and
+  the static-site bucket itself (AWS ARCH-04, issue #73).** The distribution has one
+  origin, the ALB, and one behaviour that targets it. Nothing referenced the OAC: no
+  origin block carried an `origin_access_control_id`, no behaviour targeted an S3
+  origin, and no producer ever wrote to the bucket — the delivery portal is published
+  by `cna publish` (workflow 320) to `CNA_PUBLISH_BUCKET`, configured outside this
+  Terraform. They were removed rather than wired up: wiring would have *added* an
+  unauthenticated S3 behaviour to a distribution whose only other behaviour reaches
+  the Entra-protected app, inventing an exposure to justify dead code. Dead security
+  configuration is worse than none — an OAC and a `cloudfront.amazonaws.com` bucket
+  grant read, to an auditor and to the next engineer, as "the static site is locked
+  down to CloudFront", a control over a bucket that is not served at all.
+  1. Gone: `aws_cloudfront_origin_access_control.static`,
+     `data.aws_iam_policy_document.static_site`, `aws_s3_bucket_policy.static_site`,
+     the two `static_site_bucket_*` security-module inputs, the storage module's
+     bucket, its SSE / versioning / public-access-block resources, its two outputs,
+     the `<prefix>-static-*` grant in the deploy role, and the `-static-` prefix in
+     `330-teardown`'s bucket-emptying sweep.
+  2. **Nothing is destroyed.** `aws_s3_bucket` is a protected type in
+     `refuse_destructive_plan.py`, so both workload roots carry a `removed` block with
+     `lifecycle { destroy = false }` — the same pattern the retired worker log group
+     uses. An environment that already applied the bucket *forgets* it: the plan shows
+     "forget", not "delete", and any objects stay in the account for a human. No
+     environment of this appliance has been applied against a live account yet.
+     `330-teardown` no longer empties that bucket, because Terraform no longer owns it
+     and deleting objects outside state that nothing is about to destroy is wrong.
+  3. New guard `scripts/ci/test_cloudfront_origin_wiring.py`, wired into
+     `300-validate.yml`: an OAC may come back only together with an origin that uses
+     it. It also fails on a CloudFront bucket grant with no wired OAC, an origin no
+     behaviour targets, a behaviour targeting no origin, and an OAC reference that
+     names nothing. 16 cases, offline, sharing the ALB guard's HCL lexer rather than
+     copying it.
 ### Security
+- **Secrets Manager secrets now use the stack's customer-managed key (AWS ARCH-05,
+  issue #74).** All six secrets in `infra/terraform/modules/runtime` were created with
+  no `kms_key_id`, so AWS encrypted them with the account's `aws/secretsmanager` key —
+  whose policy this repository cannot read or change, and whose use leaves no
+  CloudTrail record against a key the deployment owns. The stack already created a
+  customer-managed key whose own description listed Secrets Manager as a consumer.
+  1. New required `kms_key_arn` input on the runtime module (no default, validated to
+     be a KMS key ARN), set on all six secrets and wired from both workload roots as
+     `module.identity.kms_key_arn`.
+  2. **The key policy needed no new statement, and deliberately did not get one.**
+     Secrets Manager performs `GenerateDataKey` and `Decrypt` as the *calling*
+     principal, not under a `secretsmanager.amazonaws.com` service principal, so what
+     authorises a read is the reader's IAM policy plus the key policy's account-root
+     delegation statement. Every principal that touches these secrets already has
+     both: the ECS execution role (`kms:Decrypt`), the ECS task role (`kms:Decrypt`,
+     `kms:GenerateDataKey`) and the GitHub deploy role (`kms:*`). A
+     `secretsmanager.amazonaws.com` statement would have granted nothing real while
+     reading as a control that exists.
+  3. `scripts/ci/test_kms_key_policy.py` extended rather than duplicated: it now fails
+     if any `aws_secretsmanager_secret` omits `kms_key_id` (or writes it as `null` or
+     `""`), if a key policy loses its account-root `kms:*` statement, if either ECS
+     role loses its KMS actions *on the key resource* (a grant on `*` does not count),
+     or if the deploy role loses `kms:*`. The six secrets also join the external-CMK
+     consumer inventory tripwire. 48 cases, all offline.
+  4. Switching the key on an existing secret is an **in-place update, not a
+     replacement**: `kms_key_id` carries no `ForceNew` in the AWS provider's
+     `aws_secretsmanager_secret` schema and a change is applied through `UpdateSecret`,
+     and AWS re-encrypts the `AWSCURRENT`, `AWSPENDING` and `AWSPREVIOUS` versions.
+     Secret ARNs and version ids are kept. Not verified against a live account.
 - **The database tier is now a closed tier: no default route, no egress, and the
   DynamoDB gateway endpoint is gone (AWS ARCH-07 and AWS ARCH-09, issues #76 and
   #78).** Both platform roots previously associated the database subnets with the

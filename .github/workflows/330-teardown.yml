@@ -217,11 +217,18 @@ jobs:
             done
           }
           # Bucket names carry a random suffix (storage module): the artifacts
-          # bucket is a workload output; the static-site and edge-log buckets are
-          # found by prefix.
+          # bucket is a workload output; the edge-log bucket is found by prefix.
+          #
+          # <prefix>-static-* is deliberately NOT in this list any more. The
+          # static-site bucket was removed from the configuration with the unused
+          # CloudFront origin access control (board AWS ARCH-04), and the workload
+          # roots forget it rather than destroy it. Terraform no longer owns it,
+          # so emptying it here would delete objects outside state that nothing is
+          # about to destroy. An environment that already applied that bucket
+          # keeps it, with its contents, for a human to inspect and delete.
           ARTIFACTS=$(terraform output -raw artifacts_bucket 2>/dev/null || echo "")
           [ -n "$ARTIFACTS" ] && empty_bucket "$ARTIFACTS"
-          for B in $(aws s3api list-buckets --query "Buckets[?starts_with(Name, \`${NAME_PREFIX}-static-\`) || starts_with(Name, \`${NAME_PREFIX}-artifacts-\`) || starts_with(Name, \`${NAME_PREFIX}-logs-\`)].Name" --output text); do
+          for B in $(aws s3api list-buckets --query "Buckets[?starts_with(Name, \`${NAME_PREFIX}-artifacts-\`) || starts_with(Name, \`${NAME_PREFIX}-logs-\`)].Name" --output text); do
             [ "$B" = "$ARTIFACTS" ] && continue
             empty_bucket "$B"
           done

@@ -1,6 +1,9 @@
-"""Offline guard: every `aws_kms_key` declared in this repository's Terraform
+"""Offline guard: the customer-managed key, its key policy, and the principals
+that use it (board AWS ARCH-02 and ARCH-05).
+
+Part one (ARCH-02): every `aws_kms_key` declared in this repository's Terraform
 modules must carry a key policy granting the two service principals that use a
-CMK under their own identity (board AWS ARCH-02).
+CMK under their own identity.
 
 CloudWatch Logs and CloudWatch alarms publishing to an encrypted SNS topic use a
 KMS key as a SERVICE PRINCIPAL, so they read the KEY policy; an IAM policy on a
@@ -35,6 +38,41 @@ WHAT IT DOES NOT PROVE:
     by that name. It is never reported as "no key policy attached", and it never
     passes silently.
 
+Part two (ARCH-05): the Secrets Manager secrets must be encrypted with that
+customer-managed key, and the principals that use them must be able to.
+
+  All six secrets in modules/runtime were created with no `kms_key_id`, so they
+  fell back to the AWS-managed `aws/secretsmanager` key — whose policy this
+  repository cannot read or change, and whose use leaves no CloudTrail record
+  against a key the deployment owns. The fix points them at var.kms_key_arn.
+
+  Secrets Manager performs GenerateDataKey and Decrypt as the CALLING
+  principal, not under a `secretsmanager.amazonaws.com` service principal. So
+  there is deliberately NO Secrets Manager statement in the key policy, and
+  what authorises a secret read is two things together:
+
+    * the key policy's account-root `kms:*` statement, which is the ONLY thing
+      that lets an IAM policy grant anything on a KMS key at all — drop it and
+      every secret read fails even though the IAM policies look right; and
+    * the IAM grants on the roles that read the secrets.
+
+  So this half asserts, offline:
+
+    1. every `aws_secretsmanager_secret` in the tree sets `kms_key_id` to
+       something that is not absent, null or empty (deny by absence);
+    2. every key policy carries an Allow for the account-root principal with
+       `kms:*`;
+    3. the ECS execution role and the ECS task role hold the KMS actions they
+       need ON the key resource, in their own policy documents;
+    4. the GitHub deploy role, which runs CreateSecret / UpdateSecret /
+       PutSecretValue, holds KMS write access (its policy is `jsonencode`, so
+       this one is a text check — see the limits below).
+
+  Changing the key on an existing secret is an in-place UpdateSecret, not a
+  replacement: `kms_key_id` carries no ForceNew in the provider's schema, and
+  AWS re-encrypts the AWSCURRENT, AWSPENDING and AWSPREVIOUS versions. Nothing
+  here proves that against a live account.
+
 Text checks over the module files, not a Terraform parser: no cloud, no init,
 standard library only.
 """
@@ -46,11 +84,28 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 MODULES = ROOT / "infra" / "terraform" / "modules"
 
+# Held in a constant instead of being written inline as a key in the table
+# below. A quoted resource type ending in that word, followed by a colon and
+# another quoted string, is the shape detect-secrets' Secret Keyword plugin
+# reports, and every false positive added to .secrets.baseline is one more line
+# a reviewer has to hand-audit.
+SM_RESOURCE_TYPE = "aws_secretsmanager_secret"
+
 # The encrypted-resource attribute each service uses for its KMS key.
 KMS_ATTRIBUTES = {
     "aws_cloudwatch_log_group": "kms_key_id",
     "aws_sns_topic": "kms_master_key_id",
+    SM_RESOURCE_TYPE: "kms_key_id",
 }
+
+# Resource types that must never fall back to an AWS-managed key: the attribute
+# has to be present and carry a real value. aws_secretsmanager_secret is here
+# because its absence is silent — the secret is still encrypted, just under a
+# key whose policy nobody in this repository controls (board AWS ARCH-05).
+CMK_REQUIRED_TYPES = (SM_RESOURCE_TYPE,)
+
+# Right-hand sides that mean "no key" even though the attribute is written out.
+EMPTY_VALUES = {"null", '""'}
 
 # Consumers that encrypt with a CMK supplied from OUTSIDE their own module.
 # The guard cannot verify the key behind the variable, so this inventory is a
@@ -62,7 +117,39 @@ EXTERNAL_CMK_CONSUMERS = {
     ("observability", "aws_cloudwatch_log_group", "xray"),
     ("observability", "aws_cloudwatch_log_group", "contributor_insights"),
     ("observability", "aws_sns_topic", "alarms"),
+    # The six Secrets Manager secrets (board AWS ARCH-05). They take the key
+    # through var.kms_key_arn, so the same limit applies: this guard checks
+    # that each one asks for a CMK, not which key arrives.
+    ("runtime", "aws_secretsmanager_secret", "database_url"),
+    ("runtime", "aws_secretsmanager_secret", "nextauth_secret"),
+    ("runtime", "aws_secretsmanager_secret", "entra_client_secret"),
+    ("runtime", "aws_secretsmanager_secret", "credential_encryption_key"),
+    ("runtime", "aws_secretsmanager_secret", "api_token"),
+    ("runtime", "aws_secretsmanager_secret", "dockerhub"),
 }
+
+# IAM policy documents in modules/identity that must grant KMS actions on the
+# key itself, because their roles read or write the CMK-encrypted secrets.
+# Secrets Manager calls KMS as these principals, so an absent grant here is an
+# AccessDenied at task start, not a warning.
+CMK_IAM_GRANTS = {
+    # The ECS agent decrypts the container secrets before the task starts.
+    "ecs_task_execution_secrets": {"kms:Decrypt"},
+    # The application identity reads secrets and wraps data keys.
+    "ecs_task_app": {"kms:Decrypt", "kms:GenerateDataKey"},
+}
+
+# The deploy role's policy is built with jsonencode, which this guard cannot
+# parse. It runs CreateSecret / UpdateSecret / PutSecretValue, each of which
+# calls GenerateDataKey and Decrypt on the CMK, so the one thing checked is
+# that KMS write access has not been dropped from it altogether.
+DEPLOY_POLICY_RESOURCE = "deploy_write"
+DEPLOY_POLICY_KMS_ACTION = "kms:*"
+
+# The account-root delegation statement. Without it a KMS key ignores every IAM
+# policy, so every grant in CMK_IAM_GRANTS silently stops working.
+ROOT_PRINCIPAL = re.compile(r"^arn:[^:]*:iam::[^:]*:root$")
+ROOT_ACTIONS = {"kms:*"}
 
 LOGS_ACTIONS = {
     "kms:Encrypt",
@@ -379,6 +466,152 @@ def key_policy_problems(text):
     return problems
 
 
+# ─── Secrets Manager encryption and the principals that use it (ARCH-05) ─────
+
+
+def raw_list(body, attribute):
+    """The raw text between the brackets of `attribute = [...]`.
+
+    Unlike literal_string_list this keeps references, so a resource list of
+    `[aws_kms_key.this.arn]` can be recognised. None if absent or not a list."""
+    start = _rhs_start(body, attribute)
+    if start is None or start >= len(body) or body[start] != "[":
+        return None
+    depth = 0
+    for index in range(start, len(body)):
+        if body[index] == "[":
+            depth += 1
+        elif body[index] == "]":
+            depth -= 1
+            if depth == 0:
+                return body[start + 1 : index]
+    return None
+
+
+def cmk_required_problems(text):
+    """Resources of a CMK_REQUIRED_TYPES type that do not ask for a key.
+
+    Deny by absence: an `aws_secretsmanager_secret` with no `kms_key_id` is not
+    unencrypted, it is encrypted under the AWS-managed key — which is exactly
+    the defect, and exactly the thing that leaves no trace in the diff."""
+    problems = []
+    for (resource_type, name), body in blocks(text, RESOURCE):
+        if resource_type not in CMK_REQUIRED_TYPES:
+            continue
+        attribute = KMS_ATTRIBUTES[resource_type]
+        value = expression(body, attribute)
+        if value is None:
+            problems.append(
+                f"{resource_type}.{name}: no {attribute}, so AWS encrypts it with the "
+                "AWS-managed key for the service. Set it to the stack's "
+                "customer-managed key (board AWS ARCH-05)."
+            )
+        elif value.strip() in EMPTY_VALUES:
+            problems.append(
+                f"{resource_type}.{name}: {attribute} is `{value.strip()}`, which is the "
+                "same fallback to the AWS-managed key written out longhand"
+            )
+    return problems
+
+
+def iam_delegation_problems(text):
+    """Every key policy in `text` must let IAM policies grant on the key.
+
+    A KMS key evaluates its key policy first: with no statement allowing the
+    account root, an IAM policy that says `kms:Decrypt` on the key grants
+    nothing. Secrets Manager reaches the key as the calling principal, so this
+    statement is load-bearing for every secret read."""
+    documents = {name: body for (name,), body in blocks(text, POLICY_DOCUMENT)}
+    problems = []
+    for name in sorted(kms_keys(text)):
+        prefix = f"aws_kms_key.{name}"
+        attached = policy_attachments(text).get(name, [])
+        if len(attached) != 1:
+            # Reported by key_policy_problems; not repeated here.
+            continue
+        reference = POLICY_DOCUMENT_REFERENCE.match(attached[0][1] or "")
+        document = documents.get(reference.group(1)) if reference else None
+        if document is None:
+            continue
+        allow, deny, _, unverifiable = statement_grants(document)
+        if unverifiable:
+            problems.append(
+                f"{prefix}: CANNOT VERIFY the account-root delegation statement — "
+                + "; ".join(sorted(set(unverifiable)))
+            )
+            continue
+        problems.extend(
+            _requirement_problems(
+                prefix,
+                "the account root (arn:<partition>:iam::<account>:root)",
+                lambda identifier: bool(ROOT_PRINCIPAL.match(identifier)),
+                allow,
+                deny,
+                ROOT_ACTIONS,
+            )
+        )
+    return problems
+
+
+def cmk_iam_grant_problems(text):
+    """Every document in CMK_IAM_GRANTS must hold its actions on the key.
+
+    The grant has to name the key resource, not `*`: a statement on `*` would
+    satisfy a naive text search while granting on every key in the account."""
+    documents = {name: body for (name,), body in blocks(text, POLICY_DOCUMENT)}
+    problems = []
+    for name, required in sorted(CMK_IAM_GRANTS.items()):
+        body = documents.get(name)
+        if body is None:
+            problems.append(
+                f"data.aws_iam_policy_document.{name} is not declared in this module; "
+                "it is the policy that lets its role use the CMK-encrypted secrets"
+            )
+            continue
+        granted = set()
+        for _, statement in blocks(body, STATEMENT):
+            effect = (literal_scalar(statement, "effect") or "Allow")
+            if effect is NON_LITERAL or str(effect).lower() != "allow":
+                continue
+            resources = raw_list(statement, "resources")
+            if resources is None or not KEY_REFERENCE.search(resources):
+                continue
+            actions = literal_string_list(statement, "actions")
+            if actions is NON_LITERAL:
+                problems.append(
+                    f"data.aws_iam_policy_document.{name}: CANNOT VERIFY — a statement on "
+                    "the key has an `actions` that is not a literal list of strings"
+                )
+                continue
+            granted.update(actions or [])
+        absent = sorted(required - granted)
+        if absent:
+            problems.append(
+                f"data.aws_iam_policy_document.{name}: no Allow statement on "
+                f"aws_kms_key.<key>.arn grants {', '.join(absent)}. Without it the role "
+                "cannot read the CMK-encrypted Secrets Manager secrets."
+            )
+    return problems
+
+
+def deploy_policy_kms_problems(text):
+    """The deploy role must keep KMS write access (text check, see the limits)."""
+    for (resource_type, name), body in blocks(text, RESOURCE):
+        if resource_type != "aws_iam_policy" or name != DEPLOY_POLICY_RESOURCE:
+            continue
+        if f'"{DEPLOY_POLICY_KMS_ACTION}"' in body:
+            return []
+        return [
+            f'aws_iam_policy.{name}: no "{DEPLOY_POLICY_KMS_ACTION}" action. Terraform '
+            "creates and updates the CMK-encrypted secrets as this role, and every one "
+            "of those calls needs GenerateDataKey and Decrypt on the key."
+        ]
+    return [
+        f"aws_iam_policy.{DEPLOY_POLICY_RESOURCE} is not declared in this module; the "
+        "guard cannot confirm the deploy role's KMS access"
+    ]
+
+
 # ─── Test fixtures ───────────────────────────────────────────────────────────
 
 KEY = 'resource "aws_kms_key" "this" {\n  policy = data.aws_iam_policy_document.kms_key.json\n}\n'
@@ -643,6 +876,40 @@ class KmsKeyPolicyGuardTests(unittest.TestCase):
 
     # ─── documented limit: a module that declares no key is not checked ──────
 
+    # ─── ARCH-05: the repository itself ──────────────────────────────────────
+
+    def test_every_secret_in_the_tree_asks_for_a_customer_managed_key(self):
+        modules = [module for module in module_names()]
+        seen = 0
+        for module in modules:
+            source = module_source(module)
+            count = sum(
+                1
+                for (resource_type, _), _ in blocks(source, RESOURCE)
+                if resource_type in CMK_REQUIRED_TYPES
+            )
+            seen += count
+            with self.subTest(module=module):
+                self.assertEqual(cmk_required_problems(source), [])
+        # A rename or a move would otherwise let this pass on an empty tree.
+        self.assertEqual(seen, 6, "expected six aws_secretsmanager_secret blocks")
+
+    def test_the_key_policy_lets_iam_grant_on_the_key(self):
+        declaring = [
+            module for module in module_names() if declares_kms_key(module_source(module))
+        ]
+        self.assertTrue(declaring, "no module declares an aws_kms_key")
+        for module in declaring:
+            with self.subTest(module=module):
+                self.assertEqual(iam_delegation_problems(module_source(module)), [])
+
+    def test_the_secret_readers_hold_their_kms_actions_on_the_key(self):
+        source = module_source("identity")
+        self.assertEqual(cmk_iam_grant_problems(source), [])
+
+    def test_the_deploy_role_keeps_kms_write_access(self):
+        self.assertEqual(deploy_policy_kms_problems(module_source("identity")), [])
+
     def test_a_module_that_only_consumes_an_external_cmk_is_out_of_scope(self):
         # The most realistic regression shape — a log group encrypted with a CMK
         # the module does not declare. The guard has nothing to read here; the
@@ -658,6 +925,233 @@ class KmsKeyPolicyGuardTests(unittest.TestCase):
             cmk_consumers(source),
             [("aws_cloudwatch_log_group", "api", "var.kms_key_arn")],
         )
+
+
+ROOT_STATEMENT = statement(
+    '["kms:*"]',
+    '["arn:${data.aws_partition.current.partition}:iam::'
+    '${data.aws_caller_identity.current.account_id}:root"]',
+    principal_type="AWS",
+)
+
+
+def secret(body):
+    return 'resource "aws_secretsmanager_secret" "database_url" {\n' + body + "}\n"
+
+
+def grant_document(name, actions, resources='[aws_kms_key.this.arn]', effect=None):
+    body = f'data "aws_iam_policy_document" "{name}" {{\n  statement {{\n'
+    if effect is not None:
+        body += f'    effect = "{effect}"\n'
+    body += f"    actions   = {actions}\n"
+    body += f"    resources = {resources}\n"
+    body += "  }\n}\n"
+    return body
+
+
+GOOD_GRANTS = grant_document(
+    "ecs_task_execution_secrets", '["kms:Decrypt"]'
+) + grant_document("ecs_task_app", '["kms:Decrypt", "kms:GenerateDataKey"]')
+
+
+# ── Negative self-tests: secrets must ask for the customer-managed key ───────
+class SecretEncryptionGuardTests(unittest.TestCase):
+    def test_catches_the_original_defect(self):
+        # The tree exactly as it was before ARCH-05: a secret with no key at
+        # all, which AWS silently encrypts with aws/secretsmanager.
+        problems = cmk_required_problems(
+            secret('  name = "p/database-url"\n  recovery_window_in_days = 0\n')
+        )
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("no kms_key_id", problems[0])
+
+    def test_catches_an_explicit_null(self):
+        problems = cmk_required_problems(secret("  kms_key_id = null\n"))
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("fallback to the AWS-managed key", problems[0])
+
+    def test_catches_an_empty_string(self):
+        problems = cmk_required_problems(secret('  kms_key_id = ""\n'))
+        self.assertEqual(len(problems), 1, problems)
+
+    def test_accepts_a_variable(self):
+        self.assertEqual(
+            cmk_required_problems(secret("  kms_key_id = var.kms_key_arn\n")), []
+        )
+
+    def test_accepts_a_direct_key_reference(self):
+        self.assertEqual(
+            cmk_required_problems(secret("  kms_key_id = aws_kms_key.this.arn\n")), []
+        )
+
+    def test_alignment_does_not_hide_the_attribute(self):
+        self.assertEqual(
+            cmk_required_problems(secret("\tkms_key_id   =    var.kms_key_arn\n")), []
+        )
+
+    def test_a_commented_out_key_does_not_satisfy_the_guard(self):
+        problems = cmk_required_problems(
+            secret('  # kms_key_id = var.kms_key_arn\n  name = "p/x"\n')
+        )
+        self.assertEqual(len(problems), 1, problems)
+
+    def test_a_log_group_is_not_in_scope_of_this_half(self):
+        # Log groups may legitimately use a service key (the us-east-1 WAF group
+        # does), so only CMK_REQUIRED_TYPES are denied by absence.
+        source = 'resource "aws_cloudwatch_log_group" "waf" {\n  name = "x"\n}\n'
+        self.assertEqual(cmk_required_problems(source), [])
+
+    def test_every_secret_in_a_module_is_checked_not_just_the_first(self):
+        source = secret("  kms_key_id = var.kms_key_arn\n") + (
+            'resource "aws_secretsmanager_secret" "api_token" {\n  name = "p/t"\n}\n'
+        )
+        problems = cmk_required_problems(source)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("api_token", problems[0])
+
+
+# ── Negative self-tests: the account-root delegation statement ───────────────
+class IamDelegationGuardTests(unittest.TestCase):
+    def test_accepts_the_real_shape(self):
+        source = KEY + document(ROOT_STATEMENT + LOGS_STATEMENT + CLOUDWATCH_STATEMENT)
+        self.assertEqual(iam_delegation_problems(source), [])
+
+    def test_catches_a_policy_with_no_root_statement(self):
+        # This is the state that would break every secret read while leaving
+        # the IAM policies on the roles looking perfectly correct.
+        source = KEY + document(LOGS_STATEMENT + CLOUDWATCH_STATEMENT)
+        problems = iam_delegation_problems(source)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("no Allow statement for a principal matching", problems[0])
+
+    def test_catches_a_root_statement_narrowed_below_kms_star(self):
+        source = KEY + document(
+            statement(
+                '["kms:Describe*"]',
+                '["arn:${data.aws_partition.current.partition}:iam::'
+                '${data.aws_caller_identity.current.account_id}:root"]',
+                principal_type="AWS",
+            )
+        )
+        problems = iam_delegation_problems(source)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("missing kms:*", problems[0])
+
+    def test_catches_a_root_statement_written_as_deny(self):
+        source = KEY + document(
+            statement(
+                '["kms:*"]',
+                '["arn:${data.aws_partition.current.partition}:iam::'
+                '${data.aws_caller_identity.current.account_id}:root"]',
+                principal_type="AWS",
+                effect="Deny",
+            )
+        )
+        self.assertTrue(iam_delegation_problems(source))
+
+    def test_a_service_principal_does_not_satisfy_the_root_requirement(self):
+        source = KEY + document(
+            statement('["kms:*"]', '["secretsmanager.amazonaws.com"]')
+        )
+        self.assertTrue(iam_delegation_problems(source))
+
+
+# ── Negative self-tests: the IAM grants that use the key ─────────────────────
+class CmkIamGrantGuardTests(unittest.TestCase):
+    def test_accepts_the_real_shape(self):
+        self.assertEqual(cmk_iam_grant_problems(GOOD_GRANTS), [])
+
+    def test_catches_a_dropped_execution_role_decrypt(self):
+        source = grant_document(
+            "ecs_task_execution_secrets", '["secretsmanager:GetSecretValue"]'
+        ) + grant_document("ecs_task_app", '["kms:Decrypt", "kms:GenerateDataKey"]')
+        problems = cmk_iam_grant_problems(source)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("ecs_task_execution_secrets", problems[0])
+        self.assertIn("kms:Decrypt", problems[0])
+
+    def test_catches_a_dropped_task_role_generate_data_key(self):
+        source = grant_document(
+            "ecs_task_execution_secrets", '["kms:Decrypt"]'
+        ) + grant_document("ecs_task_app", '["kms:Decrypt"]')
+        problems = cmk_iam_grant_problems(source)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("kms:GenerateDataKey", problems[0])
+
+    def test_a_grant_on_star_does_not_count_as_a_grant_on_the_key(self):
+        # A wildcard resource would pass any search for the action string, so
+        # the statement has to name the key resource.
+        source = grant_document(
+            "ecs_task_execution_secrets", '["kms:Decrypt"]', resources='["*"]'
+        ) + grant_document("ecs_task_app", '["kms:Decrypt", "kms:GenerateDataKey"]')
+        self.assertTrue(cmk_iam_grant_problems(source))
+
+    def test_a_deny_statement_is_not_read_as_a_grant(self):
+        source = grant_document(
+            "ecs_task_execution_secrets", '["kms:Decrypt"]', effect="Deny"
+        ) + grant_document("ecs_task_app", '["kms:Decrypt", "kms:GenerateDataKey"]')
+        self.assertTrue(cmk_iam_grant_problems(source))
+
+    def test_a_renamed_or_missing_document_is_a_finding(self):
+        problems = cmk_iam_grant_problems(
+            grant_document("ecs_task_app", '["kms:Decrypt", "kms:GenerateDataKey"]')
+        )
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("is not declared in this module", problems[0])
+
+    def test_a_non_literal_actions_list_is_reported_not_waved_through(self):
+        source = grant_document(
+            "ecs_task_execution_secrets", "local.kms_actions"
+        ) + grant_document("ecs_task_app", '["kms:Decrypt", "kms:GenerateDataKey"]')
+        problems = cmk_iam_grant_problems(source)
+        self.assertTrue(any("CANNOT VERIFY" in problem for problem in problems))
+
+    def test_actions_may_be_spread_over_more_than_one_statement(self):
+        source = grant_document(
+            "ecs_task_execution_secrets", '["kms:Decrypt"]'
+        ) + (
+            'data "aws_iam_policy_document" "ecs_task_app" {\n'
+            "  statement {\n"
+            '    actions   = ["kms:Decrypt"]\n'
+            "    resources = [aws_kms_key.this.arn]\n"
+            "  }\n"
+            "  statement {\n"
+            '    actions   = ["kms:GenerateDataKey"]\n'
+            "    resources = [aws_kms_key.this.arn]\n"
+            "  }\n"
+            "}\n"
+        )
+        self.assertEqual(cmk_iam_grant_problems(source), [])
+
+
+# ── Negative self-tests: the deploy role's KMS access ────────────────────────
+class DeployPolicyGuardTests(unittest.TestCase):
+    POLICY = (
+        'resource "aws_iam_policy" "deploy_write" {\n'
+        "  policy = jsonencode({\n"
+        "    Statement = [\n"
+        "      {\n"
+        "        Action = [\n"
+        "%s"
+        "        ]\n"
+        "      }\n"
+        "    ]\n"
+        "  })\n"
+        "}\n"
+    )
+
+    def test_accepts_a_policy_that_keeps_kms(self):
+        source = self.POLICY % '          "secretsmanager:*",\n          "kms:*",\n'
+        self.assertEqual(deploy_policy_kms_problems(source), [])
+
+    def test_catches_kms_being_dropped(self):
+        source = self.POLICY % '          "secretsmanager:*",\n'
+        problems = deploy_policy_kms_problems(source)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("no \"kms:*\" action", problems[0])
+
+    def test_a_missing_policy_resource_is_a_finding(self):
+        self.assertTrue(deploy_policy_kms_problems('resource "aws_kms_key" "this" {}\n'))
 
 
 if __name__ == "__main__":

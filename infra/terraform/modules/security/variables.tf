@@ -27,7 +27,7 @@ variable "waf_override_action" {
 }
 
 variable "enable_cloudfront" {
-  description = "Create the CloudFront distribution and its static-site bucket policy."
+  description = "Create the CloudFront distribution in front of the ALB."
   type        = bool
   default     = true
 }
@@ -48,11 +48,6 @@ variable "acm_certificate_arn" {
   description = "ACM certificate ARN in us-east-1 for the custom domain. Null uses the default CloudFront certificate. The certificate is created and validated externally (spec §12.2)."
   type        = string
   default     = null
-}
-
-variable "static_site_bucket_id" {
-  description = "Static-site S3 bucket name (from the storage module) for the CloudFront OAC bucket policy."
-  type        = string
 }
 
 variable "enable_edge_logging" {
@@ -77,9 +72,4 @@ variable "log_retention_days" {
   description = "Retention of the WAF web-ACL CloudWatch log group, in days."
   type        = number
   default     = 30
-}
-
-variable "static_site_bucket_arn" {
-  description = "Static-site S3 bucket ARN (from the storage module) for the CloudFront OAC bucket policy."
-  type        = string
 }

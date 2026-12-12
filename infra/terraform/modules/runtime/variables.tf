@@ -66,3 +66,13 @@ variable "dockerhub_token" {
   sensitive   = true
   default     = ""
 }
+
+variable "kms_key_arn" {
+  description = "ARN of the customer-managed KMS key (modules/identity). Encrypts every Secrets Manager secret this module creates. No default: the key is a required part of the stack, and falling back to the AWS-managed aws/secretsmanager key must never happen silently (board AWS ARCH-05)."
+  type        = string
+
+  validation {
+    condition     = can(regex("^arn:aws[a-z-]*:kms:", var.kms_key_arn))
+    error_message = "kms_key_arn must be a KMS key ARN (arn:<partition>:kms:...), not an alias, a bare key id or an empty string."
+  }
+}
