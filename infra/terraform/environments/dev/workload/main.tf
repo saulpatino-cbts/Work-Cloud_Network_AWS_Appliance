@@ -156,10 +156,20 @@ removed {
 # `destroy = false` covers the DEPLOY path only. `terraform destroy` ignores it
 # and plans "delete" anyway — reproduced on Terraform 1.17.2 against a
 # hand-written state: `plan` reports `["forget"]` for the removed address while
-# `plan -destroy` reports `["delete"]` for the same address. For an empty log
-# group that is the wanted teardown outcome, so 330-teardown needs no entry for
-# it — unlike <prefix>-static-*, which 330 must empty first. Do not read this
+# `plan -destroy` reports `["delete"]` for the same address. Do not read this
 # block as protection during a teardown.
+#
+# 330-teardown needs no entry for this group either way, but mind WHICH
+# mechanism cleans it up, because it changes with time:
+#
+#   * BEFORE an environment applies the forget, the group is still in state, so
+#     `terraform destroy` deletes it. That is the wanted outcome for an empty
+#     group, and unlike <prefix>-static-* there is nothing to empty first.
+#   * AFTER the forget is applied, the address is gone from state and a destroy
+#     plans nothing for it. What removes it then is 330's "Delete drifted
+#     resources" step, which sweeps every /ecs/<prefix> log group — and only
+#     when the run is dispatched with delete_drifted_resources = true.
+#     Otherwise 330 lists it in the preview and leaves it for a human.
 removed {
   from = module.observability.aws_cloudwatch_log_group.contributor_insights
 

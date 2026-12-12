@@ -11,39 +11,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Removed
-- **The orphan Contributor Insights log group (AWS ARCH-08 follow-up, [#118](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/118)).**
-  `modules/observability` created `/ecs/<prefix>/contributor-insights` behind
-  `var.enable_contributor_insights`, which defaulted to `true`, under a comment promising
-  rules for "top requesters, top error paths, top slow endpoints". No
-  `aws_cloudwatch_contributor_insight_rule` was ever written, nothing wrote a line to the
-  group, and no output exported it: it was created on every deploy and stayed empty.
-  Removed rather than wired up, because a Contributor Insights rule reads an *existing*
-  log group and never needs one of its own — the three contributions the comment named
-  would read `/ecs/<prefix>/api` and `/ecs/<prefix>/web`, so even a full implementation
-  would leave this group orphaned — and because rules are billed per rule and per matched
-  log event, where the empty group costs nothing.
-  1. The resource and `var.enable_contributor_insights` are gone from the module. No root
-     ever passed the variable, so no root's call changes.
-  2. Both workload roots carry a `removed` block with `lifecycle { destroy = false }`, the
-     same shape as the retired worker log group beside it.
-     `aws_cloudwatch_log_group` is in `210-deploy`'s `PROTECTED_RESOURCE_TYPES`, so a plain
-     deletion would make `scripts/ci/refuse_destructive_plan.py` refuse every apply.
-     **What each command does, reproduced on Terraform 1.17.2 against a hand-written
-     state:** `terraform plan` reports `["forget"]` for the address — the group leaves state
-     and is not deleted, the guard sees no `delete` and the apply proceeds; `terraform plan
-     -destroy` reports `["delete"]` for the same address, because `destroy = false` covers
-     the deploy path only and a destroy ignores it. For an empty log group that is the
-     wanted teardown outcome, so `330-teardown` needs no entry for it — unlike
-     `<prefix>-static-*`, which `330` must empty first. Delete the blocks once every
-     environment has applied them.
-  3. New guard `scripts/ci/test_log_group_consumers.py`, wired into `300-validate.yml`:
-     every `aws_cloudwatch_log_group` under `infra/terraform` must be referenced by a
-     writer or a reader — a metric or subscription filter, a logging configuration, a flow
-     log destination, an IAM policy naming its ARN, or a module output that another module
-     or resource actually consumes. A `removed` block is not a consumer, and a root output
-     that only re-exports the name to a human is not a consumer.
-
 ### Added
 - **The CloudFront viewer TLS floor is now documented and guarded, and no code fix is claimed (AWS ARCH-10, [#79](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/79)).**
   The finding was real and the `[VERIFY]` note on it is now verified: with the default
@@ -84,9 +51,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (AWS ARCH-03, [#72](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/72)).
   What was missing was anything stopping that evidence from going stale, so new guard
   `scripts/ci/test_origin_protection_contract.py` pins both halves: every
-  `scripts/ci/test_*.py` must have its own `python3` step in `300-validate.yml` — dropping
-  the ARCH-01 step would reopen the finding without touching a `.tf` file and nothing else
-  would notice — and the README must keep the phrases that carry the residual exposure.
+  `scripts/ci/test_*` guard, Python and shell, must have its own step in
+  `300-validate.yml` that can still fail the build — dropping the ARCH-01 step, or
+  leaving it in place under `continue-on-error`, an `if:`, a `|| true` or a `bash -n`,
+  would reopen the finding without touching a `.tf` file and nothing else would notice —
+  and the README must keep the phrases that carry the residual exposure.
+  **#96 is resolved on evidence rather than by a change**; it closes with this pull
+  request, and the decision to close it that way was the repository owner's, recorded here.
 - **The three AWS-managed WAF rule-group names are now cited and guarded (AWS ARCH-27).**
   Unlike ARCH-26, **nothing was wrong**: all three names in
   `infra/terraform/modules/security/locals.tf` —
@@ -138,6 +109,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it is not touched here.
 
 ### Removed
+- **The orphan Contributor Insights log group (AWS ARCH-08 follow-up, [#118](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/118)).**
+  `modules/observability` created `/ecs/<prefix>/contributor-insights` behind
+  `var.enable_contributor_insights`, which defaulted to `true`, under a comment promising
+  rules for "top requesters, top error paths, top slow endpoints". No
+  `aws_cloudwatch_contributor_insight_rule` was ever written, nothing wrote a line to the
+  group, and no output exported it: it was created on every deploy and stayed empty.
+  Removed rather than wired up, because a Contributor Insights rule reads an *existing*
+  log group and never needs one of its own — the three contributions the comment named
+  would read `/ecs/<prefix>/api` and `/ecs/<prefix>/web`, so even a full implementation
+  would leave this group orphaned — and because rules are billed per rule and per matched
+  log event, where the empty group costs nothing.
+  1. The resource and `var.enable_contributor_insights` are gone from the module. No root
+     ever passed the variable, so no root's call changes.
+  2. Both workload roots carry a `removed` block with `lifecycle { destroy = false }`, the
+     same shape as the retired worker log group beside it.
+     `aws_cloudwatch_log_group` is in `210-deploy`'s `PROTECTED_RESOURCE_TYPES`, so a plain
+     deletion would make `scripts/ci/refuse_destructive_plan.py` refuse every apply.
+     **What each command does, reproduced on Terraform 1.17.2 against a hand-written
+     state:** `terraform plan` reports `["forget"]` for the address — the group leaves state
+     and is not deleted, the guard sees no `delete` and the apply proceeds; `terraform plan
+     -destroy` reports `["delete"]` for the same address, because `destroy = false` covers
+     the deploy path only and a destroy ignores it.
+     **`330-teardown` needs no new entry, but by two different mechanisms depending on
+     when it runs.** Before an environment applies the forget, the group is still in state
+     and `terraform destroy` deletes it — the wanted outcome for an empty group, and unlike
+     `<prefix>-static-*` there is nothing to empty first. After the forget is applied the
+     address is no longer in state, so a destroy plans nothing for it and what removes it
+     is `330`'s "Delete drifted resources" step, which sweeps every `/ecs/<prefix>` log
+     group and runs only when the workflow is dispatched with
+     `delete_drifted_resources = true`; otherwise `330` lists it in the preview and leaves
+     it for a human. Delete the blocks once every environment has applied them.
+  4. **Until each environment applies**, the pending forget is a non-empty plan, so the
+     scheduled drift workflows (`350`, `360`, which treat `plan -detailed-exitcode` = 2 as
+     drift) will report drift for that environment. Same behaviour as the worker log
+     group's existing `removed` block; not a new finding.
+  3. New guard `scripts/ci/test_log_group_consumers.py`, wired into `300-validate.yml`:
+     every `aws_cloudwatch_log_group` under `infra/terraform` must be referenced by a
+     writer or a reader — a metric or subscription filter, a logging configuration, a flow
+     log destination, an IAM policy naming its ARN, or a module output that another module
+     or resource actually consumes. A `removed` block is not a consumer, and a root output
+     that only re-exports the name to a human is not a consumer.
 - **The unused CloudFront origin access control, the static-site bucket policy and
   the static-site bucket itself (AWS ARCH-04, issue #73).** The distribution has one
   origin, the ALB, and one behaviour that targets it. Nothing referenced the OAC: no

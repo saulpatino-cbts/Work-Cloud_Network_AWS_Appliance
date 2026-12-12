@@ -266,12 +266,34 @@ def arms(expression, attribute):
 # ─── Findings ────────────────────────────────────────────────────────────────
 
 
+# A DECLARATION of the type, however it is spaced — `\s*`, not `\s+`, so a
+# header that is not even valid HCL is still seen as an attempt to declare one.
+# Anchored on the `resource` keyword, which is code: the type name itself sits
+# inside a string and is masked, and a bare reference such as
+# `aws_cloudfront_distribution.platform[*].id` in an outputs.tf is not a
+# declaration and must not drag the file into this guard.
+DECLARES_TYPE = re.compile(r'resource\s*"' + re.escape(DISTRIBUTION_TYPE) + r'"')
+
+
+def declares_type(text):
+    """True when this document tries to declare an aws_cloudfront_distribution,
+    parsably or not."""
+    mask = code_mask(text)
+    return any(mask[m.start()] for m in DECLARES_TYPE.finditer(text))
+
+
 def viewer_certificate_findings(text):
-    """Findings about every aws_cloudfront_distribution in one document."""
+    """Findings about every aws_cloudfront_distribution in one document.
+
+    Fails CLOSED: a document that names the type in code but out of which no
+    distribution block can be parsed is a finding, not a pass. Returning [] for
+    something this guard could not read is how a guard goes quietly vacuous."""
     findings = []
+    parsed = 0
     for match, body in blocks(text, RESOURCE_HEADER):
         if match.group("type") != DISTRIBUTION_TYPE:
             continue
+        parsed += 1
         label = f"{DISTRIBUTION_TYPE}.{match.group('name')}"
         certificates = [inner for _header, inner in blocks(body, VIEWER_CERTIFICATE_HEADER)]
         if len(certificates) != 1:
@@ -280,6 +302,12 @@ def viewer_certificate_findings(text):
             )
             continue
         findings.extend(_one_certificate(label, certificates[0]))
+    if parsed == 0 and declares_type(text):
+        findings.append(
+            f"CANNOT RESOLVE OFFLINE — `{DISTRIBUTION_TYPE}` appears as code in "
+            "this document but no resource block could be parsed out of it. "
+            "This guard does not pass what it cannot read."
+        )
     return findings
 
 
@@ -390,7 +418,12 @@ class RepositoryTests(unittest.TestCase):
         checked = 0
         for path in files:
             text = path.read_text(encoding="utf-8")
-            if f'resource "{DISTRIBUTION_TYPE}"' not in text:
+            # Selected on "declares the type, however spaced", not on a
+            # single-spaced `resource "…"` literal: a file this guard cannot
+            # parse must reach the fail-closed branch rather than be skipped
+            # before it. A file that only REFERENCES a distribution, such as
+            # modules/security/outputs.tf, declares none and is not in scope.
+            if not declares_type(text):
                 continue
             checked += 1
             findings = viewer_certificate_findings(text)
@@ -452,11 +485,75 @@ class GuardCatchesTheDefectTests(unittest.TestCase):
             [],
         )
 
-    def test_alignment_and_line_breaks_do_not_change_the_result(self):
-        squashed = REAL.replace(" ", "").replace(
-            "minimum_protocol_version=", "\n  minimum_protocol_version   =  "
+    # Whitespace insensitivity, proved rather than asserted. The first version
+    # of this test squashed every space out of the fixture, which also removed
+    # the space HCL requires after `resource` — the fixture parsed to ZERO
+    # distributions and `findings == []` was true of an empty string. Each case
+    # below keeps the document parsable and checks BOTH directions: the good
+    # value still passes, and the bad value is still caught.
+    WHITESPACE_VARIANTS = {
+        "tabs and ragged alignment": lambda t: t.replace(
+            "    minimum_protocol_version       = ", "\tminimum_protocol_version\t=\t"
+        ),
+        "the ternary split across lines": lambda t: t.replace(
+            '= var.acm_certificate_arn != null ? "TLSv1.2_2021" : "TLSv1"',
+            '= var.acm_certificate_arn != null\n      ? "TLSv1.2_2021"\n      : "TLSv1"',
+        ),
+        "a blank line inside the block": lambda t: t.replace(
+            "  viewer_certificate {\n", "  viewer_certificate {\n\n"
+        ),
+        "extra spaces around the header": lambda t: t.replace(
+            'resource "aws_cloudfront_distribution" "platform" {',
+            'resource   "aws_cloudfront_distribution"   "platform"   {',
+        ),
+    }
+
+    def test_whitespace_variants_still_parse_and_still_pass(self):
+        for label, mutate in self.WHITESPACE_VARIANTS.items():
+            with self.subTest(variant=label):
+                text = mutate(REAL)
+                # The document must still be READ, not merely not-fail.
+                self.assertEqual(
+                    len([m for m, _b in blocks(text, RESOURCE_HEADER)]),
+                    1,
+                    f"the {label} fixture no longer parses, so the case is vacuous",
+                )
+                self.assertEqual(viewer_certificate_findings(text), [])
+
+    def test_whitespace_variants_still_catch_the_bad_value(self):
+        bad = _with('var.acm_certificate_arn != null ? "TLSv1.2_2021" : "TLSv1.2_2021"')
+        for label, mutate in self.WHITESPACE_VARIANTS.items():
+            with self.subTest(variant=label):
+                findings = viewer_certificate_findings(mutate(bad))
+                self.assertEqual(len(findings), 1, f"{label}: {findings}")
+                self.assertIn("a setting AWS ignores", findings[0])
+
+    def test_an_unparsable_distribution_fails_closed(self):
+        # `resource"aws_cloudfront_distribution"` is not valid HCL, but a guard
+        # must not answer "fine" to something it could not read.
+        findings = viewer_certificate_findings(REAL.replace(" ", ""))
+        self.assertEqual(len(findings), 1, findings)
+        self.assertIn("CANNOT RESOLVE OFFLINE", findings[0])
+        self.assertIn("does not pass what it cannot read", findings[0])
+
+    def test_a_document_that_never_declares_the_type_is_not_a_finding(self):
+        self.assertEqual(viewer_certificate_findings('variable "x" {}\n'), [])
+
+    def test_a_file_that_only_references_a_distribution_is_out_of_scope(self):
+        # modules/security/outputs.tf reads attributes off the distribution. It
+        # declares none, so it must not be dragged into the fail-closed branch
+        # — an earlier draft of this guard failed on exactly that file.
+        text = (
+            'output "cloudfront_domain_name" {\n'
+            "  value = one(aws_cloudfront_distribution.platform[*].domain_name)\n}\n"
         )
-        self.assertEqual(viewer_certificate_findings(squashed), [])
+        self.assertEqual(viewer_certificate_findings(text), [])
+
+    def test_the_type_named_only_in_a_comment_is_not_a_finding(self):
+        self.assertEqual(
+            viewer_certificate_findings("# aws_cloudfront_distribution is elsewhere\n"),
+            [],
+        )
 
     def test_a_commented_out_policy_is_not_read_as_set(self):
         text = REAL.replace(

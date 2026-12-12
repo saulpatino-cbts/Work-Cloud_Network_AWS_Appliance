@@ -54,9 +54,21 @@ WHAT IT DOES NOT PROVE:
     than through the resource or an output of it, is invisible here and is
     reported as orphaned. That is deliberate: such a consumer has no dependency
     edge either, so Terraform can create the writer before the group.
+  * A reference is enough; the guard does not ask whether the REFERRING block
+    is itself alive. `locals { _unused = aws_cloudwatch_log_group.orphan.arn }`,
+    or a `data "aws_iam_policy_document"` no role attaches, satisfies it. One
+    line of that shape would let this finding back in with the build green,
+    and a reviewer has to catch it. Narrowing the accepted set to types that
+    provably write or read was considered and rejected: it would turn every new
+    CloudWatch consumer type into a guard edit, and the guard would start
+    failing honest configurations, which is how guards get deleted.
   * It does not evaluate `count` or `for_each`. A group gated off in every root
     still counts as declared; `test_alarm_delivery.py` is what reasons about
     reachability under a root's defaults.
+  * `consumed_in_directory` does not count a `module` argument in the same
+    directory, though `module_output_consumed` does. A root-level log group
+    passed straight into a module would be reported as an orphan. That is a
+    false positive, which fails closed, and no such group exists today.
   * It says nothing about retention, encryption or whether the logs are useful.
 
 Python standard library only; no Terraform, no cloud, no init.
@@ -146,9 +158,16 @@ def _matching_brace(text, mask, open_index, opener="{", closer="}"):
     return None
 
 
-# A top-level block header: a bare keyword, then zero or more quoted labels.
+# A block header: a bare keyword, then zero or more quoted labels. Leading
+# horizontal whitespace is allowed, because an indented top-level block is
+# valid HCL and an earlier version of this guard, anchored at column zero, was
+# blind to one. Nested blocks (`lifecycle {`, `tags = {`) are yielded too; every
+# caller filters on `kind`, and `tags = {` does not match at all because of the
+# `=`. `terraform fmt -check` is a separate 300-validate gate that would
+# reindent such a block anyway: the two checks are belt and braces, and this one
+# no longer depends on the other.
 TOP_LEVEL_HEADER = re.compile(
-    r'(?m)^(?P<kind>[A-Za-z_][A-Za-z0-9_]*)(?P<labels>(?:[ \t]+"[^"]*")*)[ \t]*\{'
+    r'(?m)^[ \t]*(?P<kind>[A-Za-z_][A-Za-z0-9_]*)(?P<labels>(?:[ \t]+"[^"]*")*)[ \t]*\{'
 )
 LABEL = re.compile(r'"([^"]*)"')
 
@@ -365,6 +384,23 @@ def removed_blocks(text):
     return found
 
 
+def destroy_is_false(removed_body):
+    """True only when a `lifecycle` block INSIDE this `removed` block sets
+    `destroy = false` as code.
+
+    Not a raw text search: `# destroy = false` in a comment, the same text in a
+    heredoc, and a `destroy = false` written outside the `lifecycle` block all
+    have to miss, because none of them stops the apply deleting the resource."""
+    for kind, _labels, lifecycle in top_level_blocks(removed_body):
+        if kind != "lifecycle":
+            continue
+        mask = code_mask(lifecycle)
+        for match in re.finditer(r"destroy[ \t]*=[ \t]*false(?![A-Za-z0-9_])", lifecycle):
+            if mask[match.start()]:
+                return True
+    return False
+
+
 def forget_findings(root_text, address=FORGOTTEN_ADDRESS):
     matching = [body for target, body in removed_blocks(root_text) if target == address]
     if not matching:
@@ -375,7 +411,7 @@ def forget_findings(root_text, address=FORGOTTEN_ADDRESS):
         ]
     findings = []
     for body in matching:
-        if not re.search(r"destroy[ \t]*=[ \t]*false", body):
+        if not destroy_is_false(body):
             findings.append(
                 f"the `removed` block for {address} does not set "
                 "`lifecycle { destroy = false }`, so the apply would DELETE the "
@@ -602,6 +638,48 @@ class GuardCatchesTheDefectTests(unittest.TestCase):
         findings = forget_findings(text)
         self.assertEqual(len(findings), 1, findings)
         self.assertIn("would DELETE", findings[0])
+
+    def test_a_commented_out_destroy_false_does_not_count(self):
+        text = (
+            f"removed {{\n  from = {FORGOTTEN_ADDRESS}\n\n"
+            "  lifecycle {\n"
+            "    # destroy = false\n"
+            "    destroy = true\n"
+            "  }\n}\n"
+        )
+        findings = forget_findings(text)
+        self.assertEqual(len(findings), 1, findings)
+        self.assertIn("would DELETE", findings[0])
+
+    def test_destroy_false_outside_the_lifecycle_block_does_not_count(self):
+        text = (
+            f"removed {{\n  from = {FORGOTTEN_ADDRESS}\n"
+            "  destroy = false\n}\n"
+        )
+        findings = forget_findings(text)
+        self.assertEqual(len(findings), 1, findings)
+        self.assertIn("would DELETE", findings[0])
+
+    def test_destroy_true_is_a_finding(self):
+        text = (
+            f"removed {{\n  from = {FORGOTTEN_ADDRESS}\n\n"
+            "  lifecycle {\n    destroy = true\n  }\n}\n"
+        )
+        self.assertEqual(len(forget_findings(text)), 1)
+
+    def test_an_indented_removed_block_is_still_seen(self):
+        text = (
+            f"  removed {{\n    from = {FORGOTTEN_ADDRESS}\n\n"
+            "    lifecycle {\n      destroy = false\n    }\n  }\n"
+        )
+        self.assertEqual(forget_findings(text), [])
+
+    def test_an_indented_orphan_log_group_is_still_caught(self):
+        # Valid HCL, invisible to the column-zero-anchored first version.
+        indented = "".join("  " + line + "\n" for line in ORPHAN.splitlines())
+        findings = orphan_findings({TERRAFORM_DIR / "observability": indented})
+        self.assertEqual(len(findings), 1, findings)
+        self.assertIn("contributor_insights", findings[0])
 
     def test_the_real_forget_block_shape_passes(self):
         text = (

@@ -17,15 +17,21 @@ notification arrived:
     reaches the app with no WAF in front of it. Closing that needs a secret
     origin header and is tracked separately (AWS ARCH-03, #72).
 
-#96 therefore closed on evidence, not on a change. This guard is what keeps the
-evidence true. Two ways the appliance could lose the protection silently, with
+#96 was therefore resolved on evidence, not by a change. This guard is what
+keeps the evidence true. Two ways the appliance could lose the protection silently, with
 no Terraform edit at all, and both are what this file pins:
 
-1. WIRING. A guard that is not run is not a guard. Every
-   `scripts/ci/test_*.py` must have its own `python3 scripts/ci/<file>`
-   invocation in `.github/workflows/300-validate.yml`. Dropping the step for
-   `test_alb_ingress_restricted.py` would reopen ARCH-01 without touching a
-   single `.tf` file, and no other check in this repository would notice.
+1. WIRING. A guard that is not run is not a guard. Every `scripts/ci/test_*`
+   guard, Python and shell alike, must have its own real invocation in
+   `.github/workflows/300-validate.yml` — `python3 scripts/ci/<file>` or
+   `bash scripts/ci/<file>` — in a step that can still fail the build.
+   Dropping the step for `test_alb_ingress_restricted.py` would reopen ARCH-01
+   without touching a single `.tf` file, and no other check here would notice.
+   Four ways of leaving the text while killing the check are findings too:
+   `continue-on-error: true` on the step, an `if:` condition on the step,
+   `|| true` after the command, and — for a shell guard — `bash -n`, which
+   parses the file and runs nothing. The workflow writes `bash -n` and `bash`
+   on the same paths, so the two forms have to be told apart.
 2. STATEMENT. `README.md` must keep the phrases that carry the residual
    exposure. The restriction is a narrowing, not a complete control; a reader
    who is told only "ALB ingress is restricted to CloudFront" has been
@@ -37,9 +43,10 @@ WHAT IT DOES NOT PROVE:
     tried to reach an ALB and cannot show whether one answers.
   * Nothing about what `test_alb_ingress_restricted.py` itself asserts — that
     guard owns its own subject. This file only proves it is still run.
-  * It checks that the step exists, not that the workflow succeeded, and not
-    that `300-validate` is a required check on the branch. Branch protection is
-    outside the repository tree.
+  * It checks that the step exists and is not neutralized in one of the four
+    ways above, not that the workflow succeeded, not that the job holding the
+    step is reachable from the workflow's triggers, and not that `300-validate`
+    is a required check on the branch. Branch protection is outside the tree.
   * It reads the README as text. Prose around a pinned phrase can still be
     rewritten into something misleading; the phrases are a tripwire, not a
     proof of meaning.
@@ -75,37 +82,102 @@ README_REQUIRED = (
 )
 
 
-def python_guards(directory=CI_DIR):
-    """Every scripts/ci/test_*.py filename, sorted."""
-    return sorted(path.name for path in directory.glob("test_*.py"))
+def all_guards(directory=CI_DIR):
+    """Every scripts/ci/test_* guard, Python and shell, sorted.
+
+    The shell guards are in scope deliberately: `300-validate` runs four of
+    them, and an inventory that globbed `test_*.py` alone would have let
+    `test_verify_image_signature.sh` be dropped in silence — the exact failure
+    this file exists to prevent."""
+    return sorted(
+        path.name
+        for path in directory.iterdir()
+        if path.is_file()
+        and path.name.startswith("test_")
+        and path.suffix in (".py", ".sh")
+    )
 
 
-def run_lines(workflow_text):
-    """Every line of the workflow that is not a YAML comment. A `#` inside a
-    shell command is kept: only a line whose first non-blank character is `#`
-    is dropped."""
-    return [
-        line
-        for line in workflow_text.splitlines()
-        if not line.lstrip().startswith("#")
+def interpreter(guard):
+    """How the workflow must invoke this guard so that it can fail the build."""
+    return "python3" if guard.endswith(".py") else "bash"
+
+
+def invocation_pattern(guard):
+    """A real run of the guard.
+
+    `bash -n <file>` is a SYNTAX check, not a run, and must not satisfy the
+    wiring requirement: the workflow uses both forms on the same files, so the
+    pattern admits no flags between the interpreter and the path."""
+    if guard.endswith(".py"):
+        head = r"python3?[ \t]+"
+    else:
+        head = r"bash[ \t]+"
+    return re.compile(
+        head + r"(?:\./)?scripts/ci/" + re.escape(guard) + r"(?![A-Za-z0-9_.-])"
+    )
+
+
+STEP_START = re.compile(r"^(?P<indent>[ \t]*)-[ \t]")
+# Ways to leave the text of a step in place while making it unable to fail.
+NEUTRALIZERS = (
+    (re.compile(r"(?m)^[ \t]*continue-on-error[ \t]*:[ \t]*true\b"), "continue-on-error: true"),
+    (re.compile(r"(?m)^[ \t]*if[ \t]*:"), "an `if:` condition"),
+)
+SWALLOWED = re.compile(r"\|\|[ \t]*(true|:)[ \t]*$")
+
+
+def _steps(workflow_text):
+    """Yield the text of each YAML list item, so a step can be judged whole.
+
+    Lines whose first non-blank character is `#` are dropped first: a
+    commented-out step is not a step. A `#` inside a shell command survives,
+    because it does not start the line."""
+    lines = [
+        line for line in workflow_text.splitlines() if not line.lstrip().startswith("#")
     ]
+    current, indent = [], None
+    for line in lines:
+        match = STEP_START.match(line)
+        if match and (indent is None or len(match.group("indent")) <= len(indent)):
+            if current:
+                yield "\n".join(current)
+            current, indent = [line], match.group("indent")
+        elif current:
+            current.append(line)
+    if current:
+        yield "\n".join(current)
 
 
 def wiring_findings(workflow_text, guards):
-    """Guards with no `python3 scripts/ci/<file>` invocation in the workflow."""
-    body = "\n".join(run_lines(workflow_text))
+    """Guards with no step that actually runs them and can fail the build."""
     findings = []
+    steps = list(_steps(workflow_text))
     for guard in guards:
-        pattern = re.compile(
-            r"python3?[ \t]+(?:\./)?scripts/ci/" + re.escape(guard) + r"(?![A-Za-z0-9_.])"
-        )
-        if not pattern.search(body):
+        pattern = invocation_pattern(guard)
+        running = [step for step in steps if pattern.search(step)]
+        if not running:
             findings.append(
-                f"{guard} has no `python3 scripts/ci/{guard}` step in "
-                f"{VALIDATE_WORKFLOW.name}. A guard that is not run is not a "
+                f"{guard} has no `{interpreter(guard)} scripts/ci/{guard}` step "
+                f"in {VALIDATE_WORKFLOW.name}. A guard that is not run is not a "
                 "guard: the finding it was written for can come back with the "
                 "build still green."
             )
+            continue
+        for step in running:
+            for probe, label in NEUTRALIZERS:
+                if probe.search(step):
+                    findings.append(
+                        f"{guard} is invoked in a step carrying {label}, so it "
+                        "cannot fail the build. Leaving the text in place while "
+                        "neutralizing the step is the same outcome as deleting it."
+                    )
+            for line in step.splitlines():
+                if pattern.search(line) and SWALLOWED.search(line):
+                    findings.append(
+                        f"{guard}'s exit status is swallowed by `|| true`, so it "
+                        "cannot fail the build."
+                    )
     return findings
 
 
@@ -122,9 +194,14 @@ def readme_findings(readme_text):
 
 
 class RepositoryTests(unittest.TestCase):
-    def test_every_python_guard_is_a_step_of_300_validate(self):
-        guards = python_guards()
+    def test_every_guard_is_a_step_of_300_validate(self):
+        guards = all_guards()
         self.assertIn(ORIGIN_GUARD, guards, f"{ORIGIN_GUARD} is gone from scripts/ci/")
+        self.assertTrue(
+            any(name.endswith(".sh") for name in guards),
+            "the shell guards vanished from scripts/ci/, or the glob stopped "
+            "seeing them — either way this test would go vacuous",
+        )
         self.assertGreater(len(guards), 1, "no guards found to check")
         findings = wiring_findings(
             VALIDATE_WORKFLOW.read_text(encoding="utf-8"), guards
@@ -152,6 +229,10 @@ jobs:
         run: python3 scripts/ci/test_alb_ingress_restricted.py
       - name: KMS key policy guard
         run: python3 scripts/ci/test_kms_key_policy.py
+      - name: Image signature parser regression cases
+        run: |
+          bash -n scripts/ci/test_verify_image_signature.sh
+          bash scripts/ci/test_verify_image_signature.sh
 """
 
 
@@ -159,10 +240,68 @@ class GuardCatchesTheDefectTests(unittest.TestCase):
     def test_the_real_shape_passes(self):
         self.assertEqual(
             wiring_findings(
-                WORKFLOW, ["test_alb_ingress_restricted.py", "test_kms_key_policy.py"]
+                WORKFLOW,
+                [
+                    "test_alb_ingress_restricted.py",
+                    "test_kms_key_policy.py",
+                    "test_verify_image_signature.sh",
+                ],
             ),
             [],
         )
+
+    def test_a_shell_guard_only_syntax_checked_is_a_finding(self):
+        # `bash -n` parses the file and runs nothing. The workflow writes both
+        # forms on the same path, so the pattern has to tell them apart.
+        text = (
+            "jobs:\n  g:\n    steps:\n"
+            "      - run: bash -n scripts/ci/test_verify_image_signature.sh\n"
+        )
+        findings = wiring_findings(text, ["test_verify_image_signature.sh"])
+        self.assertEqual(len(findings), 1, findings)
+        self.assertIn("bash scripts/ci/", findings[0])
+
+    def test_a_shell_guard_with_no_step_at_all_is_a_finding(self):
+        findings = wiring_findings(WORKFLOW, ["test_resolve_byo_ai_config.sh"])
+        self.assertEqual(len(findings), 1, findings)
+
+    def test_continue_on_error_neutralizes_a_step(self):
+        text = WORKFLOW.replace(
+            "      - name: ALB ingress restriction regression tests (ARCH-01)\n",
+            "      - name: ALB ingress restriction regression tests (ARCH-01)\n"
+            "        continue-on-error: true\n",
+        )
+        findings = wiring_findings(text, [ORIGIN_GUARD])
+        self.assertEqual(len(findings), 1, findings)
+        self.assertIn("continue-on-error: true", findings[0])
+
+    def test_an_if_condition_neutralizes_a_step(self):
+        text = WORKFLOW.replace(
+            "        run: python3 scripts/ci/test_alb_ingress_restricted.py\n",
+            "        if: github.ref == 'refs/heads/never'\n"
+            "        run: python3 scripts/ci/test_alb_ingress_restricted.py\n",
+        )
+        findings = wiring_findings(text, [ORIGIN_GUARD])
+        self.assertEqual(len(findings), 1, findings)
+        self.assertIn("`if:` condition", findings[0])
+
+    def test_a_swallowed_exit_status_is_a_finding(self):
+        text = WORKFLOW.replace(
+            "        run: python3 scripts/ci/test_alb_ingress_restricted.py\n",
+            "        run: python3 scripts/ci/test_alb_ingress_restricted.py || true\n",
+        )
+        findings = wiring_findings(text, [ORIGIN_GUARD])
+        self.assertEqual(len(findings), 1, findings)
+        self.assertIn("swallowed by `|| true`", findings[0])
+
+    def test_a_neutralizer_on_a_different_step_is_not_a_finding(self):
+        # The step boundary has to be real, or every `if:` in the file would
+        # condemn every guard.
+        text = WORKFLOW.replace(
+            "      - name: KMS key policy guard\n",
+            "      - name: KMS key policy guard\n        if: always()\n",
+        )
+        self.assertEqual(wiring_findings(text, [ORIGIN_GUARD]), [])
 
     def test_a_guard_with_no_step_is_a_finding(self):
         findings = wiring_findings(WORKFLOW, ["test_waf_managed_rule_groups.py"])
