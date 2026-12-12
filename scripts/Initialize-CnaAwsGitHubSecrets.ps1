@@ -756,12 +756,36 @@ $bootstrapPolicy = [ordered]@{
         [ordered]@{
             Sid      = "InfraManagement"
             Effect   = "Allow"
-            # `iam:*` was here. It is now the eleven scoped IAM statements in
+            # `iam:*` was here. It is now the twelve scoped IAM statements in
             # $iamScopedStatements, spliced in below (board AWS ARCH-10).
+            #
+            # The thirteen servicediscovery actions were MISSING here while the
+            # Terraform copy had twelve of them (board AWS ARCH-11, issue #129).
+            # On a fresh account this inline policy is the role's only grant
+            # until the first 210 apply attaches the managed one, so the apply
+            # died with AccessDenied on the Cloud Map namespace that
+            # modules/compute/main.tf's aws_service_discovery_http_namespace
+            # creates. Action names read verbatim from the AWS Service
+            # Authorization Reference for AWS Cloud Map, 2026-12-12:
+            # https://docs.aws.amazon.com/service-authorization/latest/reference/list_awscloudmap.html
+            #
+            # This list MUST stay byte-for-byte equivalent to the
+            # InfraManagement statement in
+            # infra/terraform/modules/identity/main.tf;
+            # scripts/ci/test_deploy_role_least_privilege.py now compares the
+            # WHOLE document, not only the IAM statements, and fails on drift.
             Action   = @(
                 "ec2:*", "elasticloadbalancing:*", "rds:*", "secretsmanager:*",
                 "cloudfront:*", "wafv2:*", "logs:*", "kms:*", "cloudwatch:*",
-                "application-autoscaling:*", "bedrock:*", "sns:*", "xray:*", "tag:GetResources"
+                "application-autoscaling:*",
+                "servicediscovery:CreateHttpNamespace", "servicediscovery:GetNamespace",
+                "servicediscovery:DeleteNamespace", "servicediscovery:ListNamespaces",
+                "servicediscovery:GetOperation", "servicediscovery:CreateService",
+                "servicediscovery:GetService", "servicediscovery:UpdateService",
+                "servicediscovery:DeleteService", "servicediscovery:ListServices",
+                "servicediscovery:TagResource", "servicediscovery:UntagResource",
+                "servicediscovery:ListTagsForResource",
+                "bedrock:*", "sns:*", "xray:*", "tag:GetResources"
             )
             Resource = @("*")
         },
