@@ -11,6 +11,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Both AWS-managed CloudFront policy IDs were wrong, and the first `terraform apply`
+  of the appliance would have failed because of it (AWS ARCH-26).** `CachingDisabled` was
+  `4135ea2d-6724-…` where AWS documents `4135ea2d-6df8-44a3-9df3-4b5a84be39ad`, and
+  `AllViewerExceptHostHeader` was `b689b0a8-53d0-4db6-…` where AWS documents
+  `b689b0a8-53d0-40ab-baf2-68738e2966ac`. Each wrong value shared only the real ID's first
+  group and diverged after it — the signature of a hand-typed UUID — and the comment beside
+  each one named the right policy, so the module read as correct.
+  Nothing could have caught it earlier: CloudFront only rejects an unknown managed policy at
+  `CreateDistribution`, `terraform validate` does not resolve managed-policy IDs, and no
+  environment has ever been deployed, so the error never had the chance to surface. Both
+  literals are corrected against the AWS pages, cited in place.
+  `scripts/ci/test_cloudfront_managed_policies.py` (new, wired into `300-validate`) now pins
+  them. It is not a string comparison: it holds a table of verified IDs with the AWS page each
+  came from and the KIND of policy each is, so it also rejects the two real IDs swapped between
+  the two slots, a one-character typo, a comment naming a different policy than the ID beside
+  it, and any managed-policy literal the repository has not verified — in the locals or
+  hardcoded at a call site. Adding a managed policy means adding it to that table with its
+  citation. Verified by restoring the real pre-fix file: the guard fails on it.
+- Noted while verifying the above, and **not** changed here: AWS does not document
+  `CloudFront-Viewer-Address` among the headers `AllViewerExceptHostHeader` forwards — only
+  `AllViewerAndCloudFrontHeaders-2022-06` names the `CloudFront-Viewer-*` set. Anything relying
+  on that header reaching the origin under the current policy relies on something undocumented.
+  Nothing in this repository does today; the core's break-glass rate limiter reached the same
+  conclusion independently and uses `X-Forwarded-For`.
+
 ### Security
 - **`320-publish-portal` was left on cosign `v3.1.3` by the bump that moved `210` and `220`,
   and nothing noticed.** When `320` gained its digest-resolution and signature gate it also
