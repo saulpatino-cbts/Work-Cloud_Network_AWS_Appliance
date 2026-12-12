@@ -1620,5 +1620,356 @@ class WorkflowNumberReferenceTests(unittest.TestCase):
         )
 
 
+# ---------------------------------------------------------------------------
+# 320-publish-portal hardening (board AWS ARCH-19 and ARCH-25).
+#
+# Self-contained section: its own helpers and constants, so a merge with work
+# on another workflow touches nothing above this line.
+#
+# Three properties, each proved by running the workflow's own shell rather
+# than by matching its text:
+#   1. the GitHub App credential preflight (ARCH-25 gap 2)
+#   2. the digest re-assertion before `docker run` (ARCH-25 gap 3)
+#   3. the inline session policy that narrows the AWS session handed to the
+#      container to this engagement's prefix (ARCH-19)
+# ---------------------------------------------------------------------------
+
+PUBLISH_WORKFLOW = "320-publish-portal.yml"
+#: The exact S3 actions `cna publish run --cloud aws` makes, from the core's
+#: cna/delivery_portal/s3_deployer.py. The session policy must grant these and
+#: nothing else -- an added s3:DeleteObject, s3:* or a second service fails
+#: `test_session_policy_grants_exactly_the_calls_the_cli_makes`.
+PUBLISH_OBJECT_ACTIONS = frozenset(
+    {
+        "s3:PutObject",
+        "s3:GetObject",
+        "s3:AbortMultipartUpload",
+        "s3:ListMultipartUploadParts",
+    }
+)
+PUBLISH_BUCKET_ACTIONS = frozenset({"s3:PutBucketCORS"})
+#: STS caps an inline session policy's plaintext length
+#: (AssumeRoleWithWebIdentity, `Policy`). A policy over the cap is rejected at
+#: AssumeRole time, which would break the workflow rather than loosen it --
+#: but it would break it only on a live run, so check it here.
+SESSION_POLICY_MAX_PLAINTEXT = 2 * 1024
+#: Not a credential: a synthetic bucket name and engagement id for fixtures.
+FIXTURE_BUCKET = "synthetic-portal-bucket"
+FIXTURE_ENGAGEMENT = "acme-20260305-a3f2"
+#: The preflight only tests emptiness, so the fixtures carry no credential-
+#: shaped literal -- a quoted value beside GH_APP_PRIVATE_KEY trips
+#: detect-secrets, and this repository does not enable the inline pragma.
+FIXTURE_NONEMPTY = "nonempty"
+
+
+def publish_workflow():
+    """The parsed 320 workflow."""
+    return yaml.safe_load((WORKFLOWS / PUBLISH_WORKFLOW).read_text(encoding="utf-8"))
+
+
+def publish_steps():
+    """320's single job's steps, in order."""
+    jobs = publish_workflow()["jobs"]
+    (job,) = jobs.values()
+    return job["steps"]
+
+
+def publish_step(predicate, description):
+    """The one step matching `predicate`, or a clear failure naming what was sought."""
+    matches = [step for step in publish_steps() if predicate(step)]
+    if len(matches) != 1:
+        raise AssertionError(
+            f"expected exactly one {PUBLISH_WORKFLOW} step {description}, found {len(matches)}"
+        )
+    return matches[0]
+
+
+def run_shell(script, env):
+    """Run a workflow shell body under the probed bash, with a $GITHUB_OUTPUT."""
+    with tempfile.TemporaryDirectory() as workdir:
+        output = Path(workdir) / "github_output"
+        output.write_text("", encoding="utf-8")
+        script_path = Path(workdir) / "step.sh"
+        script_path.write_text(script, encoding="utf-8", newline="\n")
+        completed = subprocess.run(
+            [BASH, str(script_path)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            cwd=workdir,
+            env={**os.environ, "GITHUB_OUTPUT": str(output), **env},
+        )
+        return completed, output.read_text(encoding="utf-8")
+
+
+@unittest.skipUnless(BASH, "no bash that can execute a script")
+class PublishAppCredentialPreflightTests(unittest.TestCase):
+    """320 hard-requires GH_APP_ID and GH_APP_PRIVATE_KEY (board AWS ARCH-25 gap 2).
+
+    Without the preflight the run dies inside actions/create-github-app-token
+    with a message that names neither secret nor the reason, and an operator
+    has to read the workflow to find out what is missing.
+    """
+
+    @staticmethod
+    def preflight_step():
+        return publish_step(
+            lambda step: "GH_APP_ID" in str(step.get("env") or {})
+            and "run" in step,
+            "that preflights the App credentials",
+        )
+
+    def test_the_preflight_runs_before_the_token_is_minted(self):
+        """A check after the failing step would never execute."""
+        steps = publish_steps()
+        preflight = steps.index(self.preflight_step())
+        token = next(
+            index
+            for index, step in enumerate(steps)
+            if APP_TOKEN_ACTION in str(step.get("uses", ""))
+        )
+        self.assertLess(
+            preflight,
+            token,
+            "the App-credential preflight must run before actions/create-github-app-token",
+        )
+
+    def test_both_secrets_present_passes(self):
+        completed, _ = run_shell(
+            self.preflight_step()["run"],
+            {"GH_APP_ID": FIXTURE_NONEMPTY, "GH_APP_PRIVATE_KEY": FIXTURE_NONEMPTY},
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+
+    def test_each_missing_secret_fails_and_is_named(self):
+        """Removing the preflight makes every case below exit 0 instead."""
+        cases = {
+            "GH_APP_ID": {"GH_APP_ID": "", "GH_APP_PRIVATE_KEY": FIXTURE_NONEMPTY},
+            "GH_APP_PRIVATE_KEY": {"GH_APP_ID": FIXTURE_NONEMPTY, "GH_APP_PRIVATE_KEY": ""},
+        }
+        for named, env in cases.items():
+            with self.subTest(missing=named):
+                completed, _ = run_shell(self.preflight_step()["run"], env)
+                self.assertNotEqual(completed.returncode, 0)
+                self.assertIn(f"::error::Secret {named} is not set.", completed.stdout)
+
+    def test_the_failure_names_both_secrets_and_points_at_the_readme(self):
+        completed, _ = run_shell(
+            self.preflight_step()["run"], {"GH_APP_ID": "", "GH_APP_PRIVATE_KEY": ""}
+        )
+        self.assertNotEqual(completed.returncode, 0)
+        for expected in ("GH_APP_ID", "GH_APP_PRIVATE_KEY", "README"):
+            self.assertIn(expected, completed.stdout)
+
+
+class PublishDigestReassertionTests(unittest.TestCase):
+    """The reference that runs must still be the digest cosign verified (gap 3).
+
+    Steps between `Verify image signature and provenance` and `Run cna publish`
+    can append to $GITHUB_ENV, and CLI_IMAGE is read from the environment at
+    every use. The run step re-asserts the digest form before it starts a
+    container holding an AWS session.
+    """
+
+    @staticmethod
+    def run_step():
+        return publish_step(
+            lambda step: "docker run" in str(step.get("run", "")),
+            "that runs the CLI container",
+        )
+
+    def prelude(self):
+        """Everything the run step does before it builds the CLI arguments."""
+        body = self.run_step()["run"]
+        lines = body.splitlines()
+        cut = next(
+            (index for index, line in enumerate(lines) if line.strip().startswith("ARGS=(")),
+            None,
+        )
+        self.assertIsNotNone(cut, "the run step no longer builds ARGS=( ... )")
+        self.assertIn(
+            "CLI_IMAGE",
+            "\n".join(lines[:cut]),
+            "nothing checks CLI_IMAGE before the container is started",
+        )
+        return "\n".join(lines[:cut])
+
+    def test_the_container_reference_comes_from_the_verified_variable(self):
+        """A literal or a second source would sidestep the check entirely."""
+        body = self.run_step()["run"]
+        self.assertIn('"$CLI_IMAGE"', body)
+        self.assertNotIn("${{ inputs.", body.split("docker run", 1)[1])
+
+    @unittest.skipUnless(BASH, "no bash that can execute a script")
+    def test_a_verified_digest_reference_is_accepted(self):
+        digest = "a" * 64
+        completed, _ = run_shell(
+            self.prelude(),
+            {"CLI_IMAGE": f"docker.io/ns/cna:sha-0123abc@sha256:{digest}"},
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+
+    @unittest.skipUnless(BASH, "no bash that can execute a script")
+    def test_anything_that_is_not_a_digest_reference_is_refused(self):
+        """Each case exits 0 if the re-assertion is deleted."""
+        rejected = {
+            "a floating tag": "docker.io/ns/cna:latest",
+            "an immutable tag with no digest": "docker.io/ns/cna:sha-0123abc",
+            "a short digest": "docker.io/ns/cna@sha256:" + "a" * 63,
+            "an upper-case digest": "docker.io/ns/cna@sha256:" + "A" * 64,
+            "a digest with a suffix": "docker.io/ns/cna@sha256:" + "a" * 64 + "x",
+            "empty": "",
+        }
+        prelude = self.prelude()
+        for description, reference in rejected.items():
+            with self.subTest(reference=description):
+                completed, _ = run_shell(prelude, {"CLI_IMAGE": reference})
+                self.assertNotEqual(
+                    completed.returncode,
+                    0,
+                    f"{description} was accepted as a verified reference",
+                )
+
+
+class PublishSessionPolicyTests(unittest.TestCase):
+    """The AWS session handed to the container is narrowed (board AWS ARCH-19).
+
+    320 runs an image the core built, but it also hands that container live
+    AWS session credentials. The client's publishing role is not managed from
+    this repository, so the ceiling is set here instead: an inline session
+    policy, which STS intersects with the role's own policy, cut to exactly
+    the S3 calls `cna publish run --cloud aws` makes on this engagement's
+    prefix. Reverting the policy, widening its actions or widening its
+    resources each fails a test below.
+    """
+
+    @staticmethod
+    def login_step():
+        return publish_step(
+            lambda step: "configure-aws-credentials" in str(step.get("uses", "")),
+            "that assumes the AWS publishing role",
+        )
+
+    @staticmethod
+    def scope_step():
+        return publish_step(
+            lambda step: step.get("id") == "scope",
+            "that builds the session scope",
+        )
+
+    def test_the_role_is_assumed_with_an_inline_session_policy(self):
+        """The narrowing is an input on the login step, not a comment."""
+        inputs = self.login_step()["with"]
+        self.assertIn(
+            "inline-session-policy",
+            inputs,
+            "the AWS session handed to the publish container is no longer narrowed",
+        )
+        self.assertIn("steps.scope.outputs.session_policy", str(inputs["inline-session-policy"]))
+
+    def test_the_scope_is_built_before_the_role_is_assumed(self):
+        steps = publish_steps()
+        self.assertLess(steps.index(self.scope_step()), steps.index(self.login_step()))
+
+    def build_policy(self, engagement=FIXTURE_ENGAGEMENT, bucket=FIXTURE_BUCKET):
+        completed, output = run_shell(
+            self.scope_step()["run"],
+            {"ENGAGEMENT_ID": engagement, "PUBLISH_BUCKET": bucket},
+        )
+        return completed, output
+
+    @unittest.skipUnless(BASH, "no bash that can execute a script")
+    def test_session_policy_grants_exactly_the_calls_the_cli_makes(self):
+        completed, output = self.build_policy()
+        self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+        raw = github_output(output)["session_policy"]
+        self.assertLessEqual(len(raw), SESSION_POLICY_MAX_PLAINTEXT)
+        policy = json.loads(raw)
+
+        bucket_arn = f"arn:aws:s3:::{FIXTURE_BUCKET}"
+        granted = {}
+        for statement in policy["Statement"]:
+            self.assertEqual(statement["Effect"], "Allow", statement)
+            actions = statement["Action"]
+            resources = statement["Resource"]
+            actions = [actions] if isinstance(actions, str) else actions
+            resources = [resources] if isinstance(resources, str) else resources
+            for resource in resources:
+                granted.setdefault(resource, set()).update(actions)
+
+        self.assertEqual(
+            granted,
+            {
+                f"{bucket_arn}/{FIXTURE_ENGAGEMENT}/*": set(PUBLISH_OBJECT_ACTIONS),
+                bucket_arn: set(PUBLISH_BUCKET_ACTIONS),
+            },
+            "the publish session policy no longer matches the calls cna publish run makes",
+        )
+
+    @unittest.skipUnless(BASH, "no bash that can execute a script")
+    def test_session_policy_reaches_no_other_bucket_prefix_or_service(self):
+        """Belt and braces: no wildcard can creep in beside the exact grants."""
+        _, output = self.build_policy()
+        policy = json.loads(github_output(output)["session_policy"])
+        for statement in policy["Statement"]:
+            actions = statement["Action"]
+            actions = [actions] if isinstance(actions, str) else actions
+            for action in actions:
+                self.assertTrue(action.startswith("s3:"), action)
+                self.assertNotIn("*", action)
+            resources = statement["Resource"]
+            resources = [resources] if isinstance(resources, str) else resources
+            for resource in resources:
+                self.assertTrue(
+                    resource.startswith(f"arn:aws:s3:::{FIXTURE_BUCKET}"), resource
+                )
+                self.assertNotIn("*", resource.rsplit("/", 1)[0])
+
+    @unittest.skipUnless(BASH, "no bash that can execute a script")
+    def test_the_prefix_follows_the_engagement(self):
+        """A second engagement's objects are outside the session's reach."""
+        _, output = self.build_policy(engagement="other-20260101-0000")
+        self.assertIn("/other-20260101-0000/*", github_output(output)["session_policy"])
+        self.assertNotIn(FIXTURE_ENGAGEMENT, github_output(output)["session_policy"])
+
+    @unittest.skipUnless(BASH, "no bash that can execute a script")
+    def test_a_hostile_engagement_id_cannot_reshape_the_policy(self):
+        """engagement_id is a dispatch input interpolated into a JSON document."""
+        hostile = {
+            "closes the JSON string": 'a","Resource":"*',
+            "a wildcard": "*",
+            "a path escape": "../other",
+            "a slash": "a/b",
+            "a quote": 'a"b',
+            "a newline": "a\nb",
+            "empty": "",
+        }
+        for description, engagement in hostile.items():
+            with self.subTest(engagement=description):
+                completed, _ = self.build_policy(engagement=engagement)
+                self.assertNotEqual(
+                    completed.returncode, 0, f"{description} was accepted as an engagement_id"
+                )
+
+    @unittest.skipUnless(BASH, "no bash that can execute a script")
+    def test_an_unset_or_malformed_bucket_fails_before_the_role_is_assumed(self):
+        for description, bucket in {
+            "unset": "",
+            "an ARN": "arn:aws:s3:::bucket",
+            "a wildcard": "*",
+            "upper case": "Bucket",
+        }.items():
+            with self.subTest(bucket=description):
+                completed, _ = self.build_policy(bucket=bucket)
+                self.assertNotEqual(completed.returncode, 0, description)
+
+    def test_the_credentials_still_reach_the_container_by_name_only(self):
+        """CLAUDE.md: a secret value never travels on a command line."""
+        body = PublishDigestReassertionTests.run_step()["run"]
+        for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
+            self.assertIn(f"-e {name}", body)
+            self.assertNotIn(f"-e {name}=", body)
+
+
 if __name__ == "__main__":
     unittest.main()
