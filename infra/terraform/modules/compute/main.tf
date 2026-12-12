@@ -146,6 +146,26 @@ resource "aws_lb" "this" {
   # attempts. Account-independent hardening (no live resource required).
   drop_invalid_header_fields = true
 
+  # Pinned because a security control in the core depends on it (AWS ARCH-27).
+  # The core's break-glass admin rate limiter derives its bucket key from
+  # X-Forwarded-For, SECOND ELEMENT FROM THE RIGHT: at the container the list
+  # reads "<whatever the client sent...>, <viewer IP CloudFront appended>,
+  # <CloudFront edge IP this ALB appended>". That selection is sound only while
+  # every hop can append and no hop can rewrite — which is what "append" means.
+  #
+  #   "preserve" forwards the client's own header untouched, so the caller
+  #              chooses the key and the limiter buckets whoever they claim.
+  #   "remove"   deletes the header, so the limiter loses its trusted path.
+  #
+  # "append" is also the AWS default, so until now the dependency was real but
+  # implicit: nothing here stated it and nothing would have failed if someone
+  # set it otherwise. Stating it makes a change a visible diff, and
+  # scripts/ci/test_alb_ingress_restricted.py fails the build if it moves.
+  #
+  # Valid values and default, read 2026-12-12:
+  # https://docs.aws.amazon.com/elasticloadbalancing/latest/application/application-load-balancers.html
+  xff_header_processing_mode = "append"
+
   tags = merge(var.tags, { Name = "${var.name_prefix}-alb" })
 }
 

@@ -61,8 +61,79 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   names are verified against documentation, not against the service.
   The Azure appliance has the same class of uncited literal, tracked there as issue #75;
   it is not touched here.
+### Security
+- **The ALB's X-Forwarded-For processing mode is now pinned to `append` (AWS ARCH-27).**
+  The core's break-glass admin rate limiter derives its bucket key from `X-Forwarded-For`,
+  second element from the right — the viewer IP CloudFront appended. That selection is sound
+  only while every hop appends and no hop rewrites. `preserve` would forward the client's own
+  header untouched and let the caller choose the key; `remove` would take the limiter's
+  trusted path away. `append` is the AWS default and the Terraform did not set it, so the
+  dependency was real but silent in both directions: nothing stated it, and nothing would have
+  failed if someone changed it. `infra/terraform/modules/compute/main.tf` now declares
+  `xff_header_processing_mode = "append"` with the reason in place, and
+  `scripts/ci/test_alb_ingress_restricted.py` fails the build if any ALB in the tree omits the
+  attribute or sets it to anything else — including through a variable whose default is wrong,
+  and including an expression the guard cannot resolve offline, which is reported rather than
+  waved through. Both mutations were run: deleting the attribute, and setting it to
+  `preserve`, each make the named test fail.
+  The ALB's behaviour does not change, because `append` is what AWS was already doing, so this
+  pins a contract rather than fixing a live defect. Nothing was planned or applied against an
+  AWS account; the argument name, its valid values and its default were read from the AWS
+  Application Load Balancer documentation and the `aws_lb` provider documentation on
+  2026-12-12.
 
 ### Fixed
+- **The `CORE_REPO` guard in `100-validate-prereqs` accepted `.` and `..`, which `230` and
+  `320` rejected (AWS ARCH-17).** The same value was validated in three workflows by three
+  hand-written copies of one pattern, and one copy fell behind: `100` tested only
+  `^[A-Za-z0-9_.-]+$`, which `.` and `..` both match, while `230-image-update` and
+  `320-publish-portal` excluded them explicitly. The practical impact was low — `CORE_REPO` is
+  a repository variable set by an admin, not untrusted input, and it is interpolated into a
+  `https://api.github.com/repos/…` path rather than a filesystem path — so this is an
+  inconsistency fixed at its cause, not an exploited hole. Nothing was deployed or run against
+  GitHub to demonstrate a failure; the defect and the fix are established by reading the
+  workflow files and by executing the guard locally.
+  The pattern is no longer written out anywhere. `scripts/ci/validate_core_source.sh` (new) is
+  the single guard, and all three workflows call it after their checkout and before any
+  GitHub App token is requested. It encodes GitHub's own documented rules for a repository
+  name — ASCII letters, digits, `.`, `-`, `_`, at most 100 characters, per
+  <https://docs.github.com/en/repositories/creating-and-managing-repositories/creating-a-new-repository>
+  — and excludes `.` and `..` separately, with a comment saying why: GitHub refuses both, but
+  that refusal is **not** documented, and bash's ERE has no negative lookahead to fold it into
+  the pattern. The 39-character single-hyphen `CORE_OWNER` login pattern is carried over
+  unchanged and is likewise marked as observed, not documented. Adding the 100-character bound
+  makes `230` and `320` stricter than before; no case they rejected is now accepted.
+  Five tests in `scripts/ci/test_workflow_regressions.py` hold it there. One runs the real
+  script over `.`, `..`, the empty string, a value with an embedded newline, leading and
+  trailing newlines around a good value, path traversal in two encodings, a slash, a space,
+  shell punctuation, a command substitution and 101 characters — and asserts the real producer
+  name and a 100-character name are accepted. One sweeps every workflow and every
+  `scripts/**/*.sh` and fails on any line that *decides* something about `CORE_OWNER`,
+  `CORE_REPO` or `IMAGE_SIGNING_IDENTITY` instead of passing it on, and on any workflow that
+  rebuilds the expected signing identity itself. Two more pin that sweep from both sides: ten
+  working re-implementations of the guard it must catch, and seven innocent lines it must not
+  fire on. The last requires every job that reads the values to run the guard, after its
+  checkout, before its App token, with all three variables bound.
+  An independent review is why the sweep is shaped that way: the first version matched only
+  `"$CORE_REPO" =~` and missed an unquoted left side, reversed operands, `case`, POSIX `[ ]`,
+  a `grep` pipeline and every mention of `IMAGE_SIGNING_IDENTITY` — including the `grep` form
+  the script's own comment warns against.
+  Verified by mutation, three times. Restoring the pre-fix pattern inside the shared script
+  fails the behavioural test on `.`, `..` and 101 characters. Restoring `100`'s pre-fix inline
+  block fails the sweep and the consumer test — the first attempt at that mutation also showed
+  that a *comment* naming the script satisfied a substring check, so the consumer test now
+  ignores comments when it asks whether a step runs the guard. Dropping the `CORE_OWNER`
+  binding from `230`'s guard step fails the consumer test.
+  Also fixed here: the bash-executing tests resolved `bash` through `PATH`, which on Windows
+  can be the WSL launcher — it answers every call with exit 1, so positive fixtures failed and,
+  more seriously, negative fixtures passed without the guard ever running. They now probe for a
+  bash that returns the exit code it is asked for, and skip rather than pretend when none is
+  found. This is a local-developer fix; CI was never affected.
+  Shared surface: `230`'s and `320`'s guard bodies are meant to match the sibling appliance's.
+  The Azure appliance's `100` and `230` already reject `.` and `..`, so it does **not** carry
+  this defect, but it now lacks the shared script and the 100-character bound — a linked issue
+  asks it to mirror this change. Its `320` has no upstream-source guard at all; that is the
+  separate, already-recorded ARCH-11 gap, untouched here.
 - **Both AWS-managed CloudFront policy IDs were wrong, and the first `terraform apply`
   of the appliance would have failed because of it (AWS ARCH-26).** `CachingDisabled` was
   `4135ea2d-6724-…` where AWS documents `4135ea2d-6df8-44a3-9df3-4b5a84be39ad`, and
