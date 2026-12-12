@@ -11,6 +11,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **The ALB's X-Forwarded-For processing mode is now pinned to `append` (AWS ARCH-27).**
+  The core's break-glass admin rate limiter derives its bucket key from `X-Forwarded-For`,
+  second element from the right — the viewer IP CloudFront appended. That selection is sound
+  only while every hop appends and no hop rewrites. `preserve` would forward the client's own
+  header untouched and let the caller choose the key; `remove` would take the limiter's
+  trusted path away. `append` is the AWS default and the Terraform did not set it, so the
+  dependency was real but silent in both directions: nothing stated it, and nothing would have
+  failed if someone changed it. `infra/terraform/modules/compute/main.tf` now declares
+  `xff_header_processing_mode = "append"` with the reason in place, and
+  `scripts/ci/test_alb_ingress_restricted.py` fails the build if any ALB in the tree omits the
+  attribute or sets it to anything else — including through a variable whose default is wrong,
+  and including an expression the guard cannot resolve offline, which is reported rather than
+  waved through. Both mutations were run: deleting the attribute, and setting it to
+  `preserve`, each make the named test fail.
+  The ALB's behaviour does not change, because `append` is what AWS was already doing, so this
+  pins a contract rather than fixing a live defect. Nothing was planned or applied against an
+  AWS account; the argument name, its valid values and its default were read from the AWS
+  Application Load Balancer documentation and the `aws_lb` provider documentation on
+  2026-12-12.
+
 ### Fixed
 - **Both AWS-managed CloudFront policy IDs were wrong, and the first `terraform apply`
   of the appliance would have failed because of it (AWS ARCH-26).** `CachingDisabled` was

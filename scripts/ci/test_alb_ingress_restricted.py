@@ -309,6 +309,76 @@ def audit_prefix_list_rule(text):
     return findings
 
 
+# ── X-Forwarded-For processing mode (AWS ARCH-27) ─────────────────────────────
+# The core's break-glass admin rate limiter keys on X-Forwarded-For, second
+# element from the right. That is only the viewer IP CloudFront appended while
+# every hop appends and none rewrites. "preserve" hands the key to the caller;
+# "remove" takes the limiter's trusted path away. "append" is the AWS default,
+# which is exactly why it needs pinning: the dependency was silent, so a change
+# to it would have been silent too.
+XFF_ATTR = "xff_header_processing_mode"
+XFF_REQUIRED = "append"
+LB_HEADER = re.compile(r'resource\s+"aws_lb"\s+"(?P<name>[^"]+)"\s*\{')
+# `load_balancer_type` defaults to "application" when absent, so an aws_lb that
+# does not declare it is still an ALB and still in scope.
+LB_TYPE = re.compile(r'(?m)^\s*load_balancer_type\s*=\s*"([^"]*)"')
+
+
+def audit_xff_processing(text, defaults=None):
+    """Findings about X-Forwarded-For handling on every ALB in one document.
+
+    Deny by absence as well as by value: an ALB that simply omits the attribute
+    is a finding, because relying on the provider default is the state this
+    guard exists to end.
+    """
+    defaults = defaults or {}
+    findings = []
+    for match, body in _blocks(text, LB_HEADER.pattern):
+        name = match.group("name")
+        kind = LB_TYPE.search(body)
+        if kind and kind.group(1) != "application":
+            continue
+        declared = re.search(
+            rf"(?m)^\s*{XFF_ATTR}\s*=\s*(?P<value>[^\n#]+)", normalise(body)
+        )
+        if not declared:
+            findings.append(
+                f'aws_lb "{name}" does not declare {XFF_ATTR}. The AWS default is '
+                f'"{XFF_REQUIRED}", which is the value the core\'s rate limiter '
+                "needs, but an unstated default is not a pinned one: declare it."
+            )
+            continue
+        value = declared.group("value").strip()
+        literal = QUOTED.fullmatch(value)
+        if literal:
+            resolved = literal.group(1)
+        else:
+            reference = VAR_REFERENCE.fullmatch(value)
+            if not reference:
+                findings.append(
+                    f'aws_lb "{name}" sets {XFF_ATTR} to {value!r}, which this '
+                    "guard cannot resolve offline. Use a literal, or a variable "
+                    "whose default it can read."
+                )
+                continue
+            variable = reference.group(1)
+            if variable not in defaults:
+                findings.append(
+                    f'aws_lb "{name}" sets {XFF_ATTR} from var.{variable}, whose '
+                    "default this guard could not find"
+                )
+                continue
+            resolved = defaults[variable].strip().strip('"')
+        if resolved != XFF_REQUIRED:
+            findings.append(
+                f'aws_lb "{name}" sets {XFF_ATTR} to "{resolved}", not '
+                f'"{XFF_REQUIRED}". The core\'s break-glass rate limiter reads '
+                "X-Forwarded-For second-from-right and depends on append-only "
+                "hops; changing this is a cross-repository contract change."
+            )
+    return findings
+
+
 # Platform plans take only these variables; a terraform invocation whose -var set
 # is a subset of them is a platform invocation and must carry the toggle.
 PLATFORM_VARS = {"region", "region_short", TOGGLE}
@@ -397,6 +467,23 @@ class RepositoryTests(unittest.TestCase):
                     TOGGLE, defaults, f"var.{TOGGLE} is not declared with a default"
                 )
                 self.assertEqual(defaults[TOGGLE], "true")
+
+    def test_every_alb_pins_xff_processing_to_append(self):
+        files = terraform_files()
+        self.assertTrue(files, f"no .tf files found under {TERRAFORM_DIR}")
+        seen = 0
+        for path in files:
+            text = path.read_text(encoding="utf-8")
+            if not LB_HEADER.search(text):
+                continue
+            seen += 1
+            defaults = collect_variable_defaults(sorted(path.parent.glob("*.tf")))
+            findings = audit_xff_processing(text, defaults)
+            with self.subTest(file=path.relative_to(ROOT).as_posix()):
+                self.assertEqual(findings, [], "\n".join(findings))
+        # If the ALB moves or is renamed this drops to zero and the test would
+        # pass vacuously, so the count is part of the assertion.
+        self.assertEqual(seen, 1, "expected exactly one file declaring an aws_lb")
 
     def test_every_platform_plan_path_passes_the_toggle(self):
         wired = []
@@ -625,6 +712,107 @@ class GuardCatchesEvasionTests(unittest.TestCase):
             '            -var="api_image=$API"\n'
         )
         self.assertEqual(platform_terraform_invocations(workflow), [])
+
+
+# ── Negative self-tests for the XFF pin (AWS ARCH-27) ─────────────────────────
+def _alb(body, name="this"):
+    return f'resource "aws_lb" "{name}" {{\n{body}}}\n'
+
+
+class GuardCatchesXffRegressionTests(unittest.TestCase):
+    APPEND = f'  {XFF_ATTR} = "append"\n'
+
+    def test_catches_the_original_state_where_nothing_was_declared(self):
+        # This is the tree exactly as it was before ARCH-27: correct by the
+        # provider default, unstated, and therefore silently changeable.
+        findings = audit_xff_processing(
+            _alb('  load_balancer_type = "application"\n  internal = false\n')
+        )
+        self.assertTrue(findings)
+        self.assertIn(XFF_ATTR, findings[0])
+
+    def test_catches_preserve(self):
+        findings = audit_xff_processing(
+            _alb(f'  load_balancer_type = "application"\n  {XFF_ATTR} = "preserve"\n')
+        )
+        self.assertTrue(findings)
+        self.assertIn("preserve", findings[0])
+
+    def test_catches_remove(self):
+        findings = audit_xff_processing(
+            _alb(f'  load_balancer_type = "application"\n  {XFF_ATTR} = "remove"\n')
+        )
+        self.assertTrue(findings)
+
+    def test_accepts_append(self):
+        findings = audit_xff_processing(
+            _alb(f'  load_balancer_type = "application"\n{self.APPEND}')
+        )
+        self.assertEqual(findings, [])
+
+    def test_an_aws_lb_without_a_declared_type_is_still_in_scope(self):
+        # load_balancer_type defaults to "application"; an ALB cannot escape the
+        # guard by leaving the type out.
+        findings = audit_xff_processing(_alb("  internal = false\n"))
+        self.assertTrue(findings)
+
+    def test_a_network_load_balancer_is_out_of_scope(self):
+        findings = audit_xff_processing(
+            _alb('  load_balancer_type = "network"\n', name="nlb")
+        )
+        self.assertEqual(findings, [])
+
+    def test_catches_a_variable_whose_default_is_not_append(self):
+        findings = audit_xff_processing(
+            _alb(f'  load_balancer_type = "application"\n  {XFF_ATTR} = var.xff_mode\n'),
+            {"xff_mode": '"preserve"'},
+        )
+        self.assertTrue(findings)
+        self.assertIn("preserve", findings[0])
+
+    def test_accepts_a_variable_whose_default_is_append(self):
+        findings = audit_xff_processing(
+            _alb(f'  load_balancer_type = "application"\n  {XFF_ATTR} = var.xff_mode\n'),
+            {"xff_mode": '"append"'},
+        )
+        self.assertEqual(findings, [])
+
+    def test_catches_a_variable_whose_default_cannot_be_found(self):
+        findings = audit_xff_processing(
+            _alb(f'  load_balancer_type = "application"\n  {XFF_ATTR} = var.xff_mode\n')
+        )
+        self.assertTrue(findings)
+
+    def test_catches_an_expression_it_cannot_resolve(self):
+        # An unresolvable expression is reported, not waved through: a guard
+        # that stays quiet on what it cannot read is false assurance.
+        findings = audit_xff_processing(
+            _alb(
+                f'  load_balancer_type = "application"\n'
+                f'  {XFF_ATTR} = local.modes["alb"]\n'
+            )
+        )
+        self.assertTrue(findings)
+
+    def test_alignment_does_not_hide_the_value(self):
+        findings = audit_xff_processing(
+            _alb(
+                f'  load_balancer_type         = "application"\n'
+                f'  {XFF_ATTR}        =    "preserve"\n'
+            )
+        )
+        self.assertTrue(findings)
+
+    def test_a_commented_out_append_does_not_satisfy_the_guard(self):
+        findings = audit_xff_processing(
+            _alb(
+                f'  load_balancer_type = "application"\n'
+                f'  # {XFF_ATTR} = "append"\n'
+                f'  {XFF_ATTR} = "preserve"\n'
+            )
+        )
+        self.assertTrue(findings)
+        self.assertIn("preserve", findings[0])
 
 
 if __name__ == "__main__":
