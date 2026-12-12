@@ -74,10 +74,16 @@ jobs:
         run: python3 scripts/ci/test_cloudfront_managed_policies.py
       - name: CloudFront origin and OAC wiring guard (ARCH-04)
         run: python3 scripts/ci/test_cloudfront_origin_wiring.py
+      - name: CloudFront viewer TLS floor guard (ARCH-10)
+        run: python3 scripts/ci/test_cloudfront_viewer_tls.py
+      - name: Origin protection wiring and statement guard (ARCH-24)
+        run: python3 scripts/ci/test_origin_protection_contract.py
       - name: WAF managed rule-group name guard (ARCH-27)
         run: python3 scripts/ci/test_waf_managed_rule_groups.py
       - name: Alarm delivery and reachability guard (ARCH-08)
         run: python3 scripts/ci/test_alarm_delivery.py
+      - name: Log group writer/reader guard (ARCH-08 follow-up)
+        run: python3 scripts/ci/test_log_group_consumers.py
       - name: Workflow regression tests (duplicate keys, App token scope and permissions, manifest value injection, workspace checkout, credentials off the command line)
         run: |
           pip install "pyyaml==6.0.3"

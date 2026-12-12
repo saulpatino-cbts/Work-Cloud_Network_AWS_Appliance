@@ -126,6 +126,23 @@ or files.
   requires a matching CloudFront certificate in `us-east-1`. Without the ALB certificate the
   HTTPS-only CloudFront-to-ALB origin cannot serve requests (502); obtain and validate certificates
   before a deploy. Domain and DNS ownership remain the customer's.
+- Viewer TLS floor on the CloudFront distribution, and when it is TLSv1. Without a custom domain
+  and certificate the distribution serves its `*.cloudfront.net` name on the default CloudFront
+  certificate, and **AWS fixes the viewer security policy at `TLSv1`** — so the appliance accepts
+  TLSv1.0 and TLSv1.1 from viewers. This is not a setting this repository can raise: AWS documents
+  that with the default certificate "CloudFront automatically sets the security policy to TLSv1
+  regardless of the value that you set here"
+  ([ViewerCertificate](https://docs.aws.amazon.com/cloudfront/latest/APIReference/API_ViewerCertificate.html),
+  checked 2026-12-12), and a policy such as `TLSv1.2_2021` is selectable only with a custom
+  certificate and SNI
+  ([Distribution settings](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/DownloadDistValuesGeneral.html)).
+  Supply `CNA_CUSTOM_DOMAIN_NAME` and `CNA_CLOUDFRONT_CERTIFICATE_ARN` (ACM, `us-east-1`) and the
+  distribution moves to `TLSv1.2_2021`; leave them unset and the TLSv1 floor is what you have
+  accepted. The Terraform deliberately keeps the literal `TLSv1` on the default-certificate arm
+  rather than writing a stronger value AWS would ignore, and
+  `scripts/ci/test_cloudfront_viewer_tls.py` fails the build if either arm moves. Whether prod must
+  have a custom domain is tracked as AWS R-004
+  ([#57](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/57)).
 - CloudFront-only ALB ingress, and what it does and does not stop. By default the platform root
   admits ALB traffic only from CloudFront: `restrict_alb_ingress_to_cloudfront = true` allows TCP
   443 from the AWS-managed prefix list `com.amazonaws.global.cloudfront.origin-facing` and opens no

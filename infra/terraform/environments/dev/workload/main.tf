@@ -142,6 +142,32 @@ removed {
   }
 }
 
+# The Contributor Insights log group was an orphan: created on every deploy,
+# never written to, and read by no aws_cloudwatch_contributor_insight_rule
+# (board AWS ARCH-08 follow-up, #118 — see the note in
+# modules/observability/main.tf). Same shape as the worker group above: it is
+# an aws_cloudwatch_log_group, a type 210-deploy's refuse_destructive_plan.py
+# guard protects, so a plain removal would make every apply refuse. This block
+# takes it out of state without deleting it; the plan shows "forget", not
+# "delete". The group is empty by construction, so nothing is left behind but
+# the group itself, for a human to delete by hand. A no-op where it was never
+# created. Delete this block once every environment has applied it.
+#
+# `destroy = false` covers the DEPLOY path only. `terraform destroy` ignores it
+# and plans "delete" anyway — reproduced on Terraform 1.17.2 against a
+# hand-written state: `plan` reports `["forget"]` for the removed address while
+# `plan -destroy` reports `["delete"]` for the same address. For an empty log
+# group that is the wanted teardown outcome, so 330-teardown needs no entry for
+# it — unlike <prefix>-static-*, which 330 must empty first. Do not read this
+# block as protection during a teardown.
+removed {
+  from = module.observability.aws_cloudwatch_log_group.contributor_insights
+
+  lifecycle {
+    destroy = false
+  }
+}
+
 # ─── Runtime (Secrets Manager) ────────────────────────────────────────────────
 module "runtime" {
   source = "../../../modules/runtime"

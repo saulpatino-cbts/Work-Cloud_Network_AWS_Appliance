@@ -512,6 +512,35 @@ resource "aws_cloudfront_distribution" "platform" {
     }
   }
 
+  # ─── Viewer TLS floor, and the condition under which it is TLSv1 ────────────
+  # Board AWS ARCH-10 (#79). The `TLSv1` arm is NOT a loosening anyone chose and
+  # NOT a setting this module can raise: with the default *.cloudfront.net
+  # certificate AWS fixes the viewer security policy itself. Verified against
+  # current AWS documentation on 2026-12-12:
+  #
+  #   "If the distribution uses the CloudFront domain name such as
+  #    d111111abcdef8.cloudfront.net (you set CloudFrontDefaultCertificate to
+  #    true), CloudFront automatically sets the security policy to TLSv1
+  #    regardless of the value that you set here."
+  #   https://docs.aws.amazon.com/cloudfront/latest/APIReference/API_ViewerCertificate.html
+  #
+  #   A policy such as TLSv1.2_2021 is selectable only with a custom certificate
+  #   and sni-only.
+  #   https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/DownloadDistValuesGeneral.html
+  #
+  # So the literal written here must stay `TLSv1` on the default-certificate
+  # arm. Writing `TLSv1.2_2021` on both arms would read as a hardened appliance
+  # and change nothing AWS does — the silently ineffective setting this finding
+  # was raised to prevent. The honest record is this comment plus
+  # scripts/ci/test_cloudfront_viewer_tls.py, which fails the build if either
+  # arm moves, and the operator-facing statement in README.md → "Viewer TLS
+  # floor on the CloudFront distribution".
+  #
+  # THE EXPOSURE, stated plainly: an appliance deployed WITHOUT
+  # var.acm_certificate_arn accepts TLSv1.0 and TLSv1.1 from viewers on its
+  # *.cloudfront.net name. Supplying a custom domain and a us-east-1 ACM
+  # certificate is the only way to raise that floor on a standard distribution.
+  # Whether prod must do so is board AWS R-004 (#57), a human decision.
   viewer_certificate {
     cloudfront_default_certificate = var.acm_certificate_arn == null
     acm_certificate_arn            = var.acm_certificate_arn
