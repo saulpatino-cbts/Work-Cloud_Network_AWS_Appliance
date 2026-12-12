@@ -217,18 +217,26 @@ jobs:
             done
           }
           # Bucket names carry a random suffix (storage module): the artifacts
-          # bucket is a workload output; the edge-log bucket is found by prefix.
+          # bucket is a workload output; the static-site and edge-log buckets are
+          # found by prefix.
           #
-          # <prefix>-static-* is deliberately NOT in this list any more. The
-          # static-site bucket was removed from the configuration with the unused
-          # CloudFront origin access control (board AWS ARCH-04), and the workload
-          # roots forget it rather than destroy it. Terraform no longer owns it,
-          # so emptying it here would delete objects outside state that nothing is
-          # about to destroy. An environment that already applied that bucket
-          # keeps it, with its contents, for a human to inspect and delete.
+          # <prefix>-static-* stays in this list even though the static-site
+          # bucket was removed from the configuration with the unused CloudFront
+          # origin access control (board AWS ARCH-04). The workload roots carry a
+          # `removed` block with `destroy = false` for it, which makes a NORMAL
+          # plan forget the bucket instead of deleting it — but `terraform
+          # destroy` ignores that lifecycle option and plans the deletion anyway
+          # (reproduced on Terraform 1.17.2 with a `removed` block over a
+          # hand-written state: `plan` reports "forget", `plan -destroy` reports
+          # "will be destroyed"). So on the teardown path the bucket is still
+          # destroyed, and it is still versioned with no force_destroy: drop it
+          # from this sweep and the DeleteBucket fails with BucketNotEmpty.
+          # Deleting it here is also what teardown is for. Remove this entry only
+          # once every environment has applied the forget and the bucket is gone
+          # from state.
           ARTIFACTS=$(terraform output -raw artifacts_bucket 2>/dev/null || echo "")
           [ -n "$ARTIFACTS" ] && empty_bucket "$ARTIFACTS"
-          for B in $(aws s3api list-buckets --query "Buckets[?starts_with(Name, \`${NAME_PREFIX}-artifacts-\`) || starts_with(Name, \`${NAME_PREFIX}-logs-\`)].Name" --output text); do
+          for B in $(aws s3api list-buckets --query "Buckets[?starts_with(Name, \`${NAME_PREFIX}-static-\`) || starts_with(Name, \`${NAME_PREFIX}-artifacts-\`) || starts_with(Name, \`${NAME_PREFIX}-logs-\`)].Name" --output text); do
             [ "$B" = "$ARTIFACTS" ] && continue
             empty_bucket "$B"
           done

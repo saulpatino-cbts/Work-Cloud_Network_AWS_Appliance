@@ -58,8 +58,10 @@ customer-managed key, and the principals that use them must be able to.
 
   So this half asserts, offline:
 
-    1. every `aws_secretsmanager_secret` in the tree sets `kms_key_id` to
-       something that is not absent, null or empty (deny by absence);
+    1. every Secrets Manager secret anywhere under `infra/terraform` sets
+       `kms_key_id` to something that is not absent, null, empty, or an alias
+       (deny by absence, and `alias/aws/secretsmanager` is the AWS-managed key
+       written out longhand);
     2. every key policy carries an Allow for the account-root principal with
        `kms:*`;
     3. the ECS execution role and the ECS task role hold the KMS actions they
@@ -82,7 +84,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-MODULES = ROOT / "infra" / "terraform" / "modules"
+TERRAFORM_DIR = ROOT / "infra" / "terraform"
+MODULES = TERRAFORM_DIR / "modules"
 
 # Held in a constant instead of being written inline as a key in the table
 # below. A quoted resource type ending in that word, followed by a colon and
@@ -106,6 +109,10 @@ CMK_REQUIRED_TYPES = (SM_RESOURCE_TYPE,)
 
 # Right-hand sides that mean "no key" even though the attribute is written out.
 EMPTY_VALUES = {"null", '""'}
+
+# An AWS-managed key named on purpose is the same outcome as the default, so
+# `alias/aws/secretsmanager` (and any other alias/aws/… ) is a finding too.
+AWS_MANAGED_ALIAS = re.compile(r"alias/aws/")
 
 # Consumers that encrypt with a CMK supplied from OUTSIDE their own module.
 # The guard cannot verify the key behind the variable, so this inventory is a
@@ -511,6 +518,12 @@ def cmk_required_problems(text):
                 f"{resource_type}.{name}: {attribute} is `{value.strip()}`, which is the "
                 "same fallback to the AWS-managed key written out longhand"
             )
+        elif AWS_MANAGED_ALIAS.search(value):
+            problems.append(
+                f"{resource_type}.{name}: {attribute} is `{value.strip()}`, an "
+                "AWS-managed key alias. That is the defect board AWS ARCH-05 fixed, "
+                "named explicitly instead of left to the default."
+            )
     return problems
 
 
@@ -595,16 +608,47 @@ def cmk_iam_grant_problems(text):
 
 
 def deploy_policy_kms_problems(text):
-    """The deploy role must keep KMS write access (text check, see the limits)."""
+    """The deploy role must keep KMS write access.
+
+    Its policy is built with `jsonencode`, which this guard does not parse, so
+    the action is located by text — but not by a bare substring search, which
+    would be satisfied by the action sitting in a Deny statement or behind a
+    comment. Comments are stripped, and the action must appear in an `Action`
+    list that is not inside a statement with `Effect = "Deny"` or a
+    `NotAction`."""
     for (resource_type, name), body in blocks(text, RESOURCE):
         if resource_type != "aws_iam_policy" or name != DEPLOY_POLICY_RESOURCE:
             continue
-        if f'"{DEPLOY_POLICY_KMS_ACTION}"' in body:
+        code = re.sub(r"(?m)#[^\n]*", "", body)
+        needle = f'"{DEPLOY_POLICY_KMS_ACTION}"'
+        if needle not in code:
+            return [
+                f'aws_iam_policy.{name}: no "{DEPLOY_POLICY_KMS_ACTION}" action. '
+                "Terraform creates and updates the CMK-encrypted secrets as this role, "
+                "and every one of those calls needs GenerateDataKey and Decrypt on the "
+                "key."
+            ]
+        # Each `{ ... }` statement object that mentions the action must be an
+        # Allow on Action, not a Deny and not a NotAction.
+        for statement in re.findall(r"\{[^{}]*\}", code, re.DOTALL):
+            if needle not in statement:
+                continue
+            if re.search(r'Effect\s*=\s*"Deny"', statement):
+                return [
+                    f'aws_iam_policy.{name}: "{DEPLOY_POLICY_KMS_ACTION}" appears only '
+                    "inside a Deny statement"
+                ]
+            if "NotAction" in statement and "Action =" not in statement.replace(
+                "NotAction", ""
+            ):
+                return [
+                    f'aws_iam_policy.{name}: "{DEPLOY_POLICY_KMS_ACTION}" appears in a '
+                    "NotAction, which grants nothing"
+                ]
             return []
         return [
-            f'aws_iam_policy.{name}: no "{DEPLOY_POLICY_KMS_ACTION}" action. Terraform '
-            "creates and updates the CMK-encrypted secrets as this role, and every one "
-            "of those calls needs GenerateDataKey and Decrypt on the key."
+            f'aws_iam_policy.{name}: CANNOT VERIFY — "{DEPLOY_POLICY_KMS_ACTION}" is '
+            "present but this guard could not find the statement object it belongs to"
         ]
     return [
         f"aws_iam_policy.{DEPLOY_POLICY_RESOURCE} is not declared in this module; the "
@@ -879,20 +923,27 @@ class KmsKeyPolicyGuardTests(unittest.TestCase):
     # ─── ARCH-05: the repository itself ──────────────────────────────────────
 
     def test_every_secret_in_the_tree_asks_for_a_customer_managed_key(self):
-        modules = [module for module in module_names()]
+        # The whole of infra/terraform, not just modules/: a secret declared
+        # straight in an environment root would otherwise never be read, while
+        # the comment in modules/runtime tells the next engineer it would be.
+        paths = [
+            path
+            for path in sorted(TERRAFORM_DIR.rglob("*.tf"))
+            if ".terraform" not in path.parts
+        ]
+        self.assertTrue(paths, f"no .tf files found under {TERRAFORM_DIR}")
         seen = 0
-        for module in modules:
-            source = module_source(module)
-            count = sum(
+        for path in paths:
+            source = path.read_text(encoding="utf-8")
+            seen += sum(
                 1
                 for (resource_type, _), _ in blocks(source, RESOURCE)
                 if resource_type in CMK_REQUIRED_TYPES
             )
-            seen += count
-            with self.subTest(module=module):
+            with self.subTest(file=path.relative_to(ROOT).as_posix()):
                 self.assertEqual(cmk_required_problems(source), [])
         # A rename or a move would otherwise let this pass on an empty tree.
-        self.assertEqual(seen, 6, "expected six aws_secretsmanager_secret blocks")
+        self.assertEqual(seen, 6, "expected six Secrets Manager secret blocks")
 
     def test_the_key_policy_lets_iam_grant_on_the_key(self):
         declaring = [
@@ -973,6 +1024,25 @@ class SecretEncryptionGuardTests(unittest.TestCase):
     def test_catches_an_empty_string(self):
         problems = cmk_required_problems(secret('  kms_key_id = ""\n'))
         self.assertEqual(len(problems), 1, problems)
+
+    def test_catches_an_aws_managed_alias_named_on_purpose(self):
+        # The variable validation in modules/runtime rejects an alias ARN, but
+        # a module could hardcode the alias NAME and never touch that variable.
+        for value in (
+            '"alias/aws/secretsmanager"',
+            '"arn:aws:kms:us-east-1:111122223333:alias/aws/secretsmanager"',
+        ):
+            with self.subTest(value=value):
+                problems = cmk_required_problems(secret(f"  kms_key_id = {value}\n"))
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("AWS-managed key alias", problems[0])
+
+    def test_a_customer_managed_alias_is_not_a_finding(self):
+        # Only alias/aws/* is AWS-managed; a customer alias is a real CMK.
+        self.assertEqual(
+            cmk_required_problems(secret('  kms_key_id = "alias/cna-dev-use1-key"\n')),
+            [],
+        )
 
     def test_accepts_a_variable(self):
         self.assertEqual(
@@ -1149,6 +1219,40 @@ class DeployPolicyGuardTests(unittest.TestCase):
         problems = deploy_policy_kms_problems(source)
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("no \"kms:*\" action", problems[0])
+
+    def test_catches_the_action_sitting_in_a_deny_statement(self):
+        source = (
+            'resource "aws_iam_policy" "deploy_write" {\n'
+            "  policy = jsonencode({\n"
+            "    Statement = [\n"
+            '      { Effect = "Deny", Action = ["kms:*"] }\n'
+            "    ]\n"
+            "  })\n"
+            "}\n"
+        )
+        problems = deploy_policy_kms_problems(source)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("inside a Deny statement", problems[0])
+
+    def test_catches_the_action_only_in_a_comment(self):
+        source = self.POLICY % '          # "kms:*",\n          "secretsmanager:*",\n'
+        problems = deploy_policy_kms_problems(source)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("no \"kms:*\" action", problems[0])
+
+    def test_catches_the_action_in_a_notaction(self):
+        source = (
+            'resource "aws_iam_policy" "deploy_write" {\n'
+            "  policy = jsonencode({\n"
+            "    Statement = [\n"
+            '      { Effect = "Allow", NotAction = ["kms:*"] }\n'
+            "    ]\n"
+            "  })\n"
+            "}\n"
+        )
+        problems = deploy_policy_kms_problems(source)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("NotAction", problems[0])
 
     def test_a_missing_policy_resource_is_a_finding(self):
         self.assertTrue(deploy_policy_kms_problems('resource "aws_kms_key" "this" {}\n'))

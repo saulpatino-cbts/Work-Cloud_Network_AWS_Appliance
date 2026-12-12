@@ -66,6 +66,12 @@ module "storage" {
 # in the account for a human to inspect and delete by hand. A no-op where the
 # bucket was never created. Delete this block once every environment has
 # applied it.
+#
+# `destroy = false` covers the DEPLOY path only. `terraform destroy` ignores it
+# and plans the deletion anyway (reproduced on Terraform 1.17.2), so 330-teardown
+# still empties <prefix>-static-* before it destroys — see the comment on its
+# "Lift deletion guards" step. Do not take that entry out of 330 on the strength
+# of this block.
 removed {
   from = module.storage.aws_s3_bucket.static_site
 

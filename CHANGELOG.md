@@ -61,6 +61,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   names are verified against documentation, not against the service.
   The Azure appliance has the same class of uncited literal, tracked there as issue #75;
   it is not touched here.
+
 ### Removed
 - **The unused CloudFront origin access control, the static-site bucket policy and
   the static-site bucket itself (AWS ARCH-04, issue #73).** The distribution has one
@@ -78,22 +79,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
      `data.aws_iam_policy_document.static_site`, `aws_s3_bucket_policy.static_site`,
      the two `static_site_bucket_*` security-module inputs, the storage module's
      bucket, its SSE / versioning / public-access-block resources, its two outputs,
-     the `<prefix>-static-*` grant in the deploy role, and the `-static-` prefix in
-     `330-teardown`'s bucket-emptying sweep.
-  2. **Nothing is destroyed.** `aws_s3_bucket` is a protected type in
-     `refuse_destructive_plan.py`, so both workload roots carry a `removed` block with
-     `lifecycle { destroy = false }` — the same pattern the retired worker log group
-     uses. An environment that already applied the bucket *forgets* it: the plan shows
-     "forget", not "delete", and any objects stay in the account for a human. No
-     environment of this appliance has been applied against a live account yet.
-     `330-teardown` no longer empties that bucket, because Terraform no longer owns it
-     and deleting objects outside state that nothing is about to destroy is wrong.
+     and the `<prefix>-static-*` grant in the deploy role — in
+     `modules/identity/locals.tf` *and* in the bootstrap script's inline copy of that
+     same policy, `scripts/Initialize-CnaAwsGitHubSecrets.ps1`, which an independent
+     review found had been missed. `330-teardown` keeps its `-static-` sweep entry;
+     see item 2.
+  2. **Nothing is destroyed on the deploy path.** `aws_s3_bucket` is a protected type
+     in `refuse_destructive_plan.py`, so both workload roots carry a `removed` block
+     with `lifecycle { destroy = false }` — the same pattern the retired worker log
+     group uses. An environment that already applied the bucket *forgets* it: the plan
+     shows "forget", not "delete", and any objects stay in the account for a human.
+     No environment of this appliance has been applied against a live account yet.
+     **`terraform destroy` is the exception and ignores `destroy = false`** — verified
+     on Terraform 1.17.2 against a `removed` block over a hand-written state, where
+     `plan` reported "forget" and `plan -destroy` reported "will be destroyed". So
+     `330-teardown` keeps emptying `<prefix>-static-*` before it destroys; dropping it
+     from that sweep would have turned a teardown into a `BucketNotEmpty` failure on
+     the versioned bucket. An independent review caught this; the first version of the
+     change had it wrong in three comments and in this entry.
   3. New guard `scripts/ci/test_cloudfront_origin_wiring.py`, wired into
-     `300-validate.yml`: an OAC may come back only together with an origin that uses
-     it. It also fails on a CloudFront bucket grant with no wired OAC, an origin no
-     behaviour targets, a behaviour targeting no origin, and an OAC reference that
-     names nothing. 16 cases, offline, sharing the ALB guard's HCL lexer rather than
-     copying it.
+     `300-validate.yml`: an origin access control may come back only together with an
+     origin that uses it. It also fails on a CloudFront bucket grant with no wired
+     control, an origin nothing consumes, a behaviour targeting no origin, and a
+     reference that names nothing. After an independent review it also covers the
+     legacy `aws_cloudfront_origin_access_identity`, a grant written inline on an
+     `aws_s3_bucket_policy` rather than in a policy document, and `origin_group`
+     members; a trailing `#` comment no longer reads as a missing attribute, a
+     principal named in a comment is not read as a grant, and a `dynamic "origin"`
+     block is reported as CANNOT VERIFY instead of being mis-read. 23 cases, offline,
+     sharing the ALB guard's HCL lexer rather than copying it.
 ### Security
 - **Secrets Manager secrets now use the stack's customer-managed key (AWS ARCH-05,
   issue #74).** All six secrets in `infra/terraform/modules/runtime` were created with
@@ -117,8 +131,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
      if any `aws_secretsmanager_secret` omits `kms_key_id` (or writes it as `null` or
      `""`), if a key policy loses its account-root `kms:*` statement, if either ECS
      role loses its KMS actions *on the key resource* (a grant on `*` does not count),
-     or if the deploy role loses `kms:*`. The six secrets also join the external-CMK
-     consumer inventory tripwire. 48 cases, all offline.
+     or if the deploy role loses `kms:*`. The secret check reads every `.tf` file under
+     `infra/terraform`, not only the modules. The deploy-role check is the weakest of
+     the four: that policy is built with `jsonencode`, which the guard does not parse,
+     so the action is located by text — comments are stripped and a `Deny` or
+     `NotAction` placement is rejected, but it is not a policy evaluation. The six
+     secrets also join the external-CMK consumer inventory tripwire. 53 cases, offline.
   4. Switching the key on an existing secret is an **in-place update, not a
      replacement**: `kms_key_id` carries no `ForceNew` in the AWS provider's
      `aws_secretsmanager_secret` schema and a change is applied through `UpdateSecret`,
