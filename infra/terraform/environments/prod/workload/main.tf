@@ -135,6 +135,19 @@ module "observability" {
 # their retention; the empty group is left for a human to delete by hand.
 # A no-op where the group was never created. Delete this block once every
 # environment has applied it.
+#
+# `destroy = false` covers the DEPLOY path only — so "the logs stay readable"
+# above is a statement about an apply, not a promise about every path.
+# `terraform destroy` ignores the option and plans a real deletion of the same
+# address, reproduced on Terraform v1.17.2 against a hand-written state:
+# `plan` reports `["forget"]` while `plan -destroy` reports `["delete"]`.
+# HashiCorp's `removed` block reference is silent on `plan -destroy` and never
+# uses the word "forget", so this is observed behaviour, not documented
+# behaviour. On the teardown path the group and its logs are deleted, which is
+# what a teardown is for; 330-teardown needs no entry for it either way,
+# because before the forget is applied `terraform destroy` deletes it and
+# afterwards 330's "Delete drifted resources" step sweeps it. Do not read this
+# block as protection during a teardown.
 removed {
   from = module.observability.aws_cloudwatch_log_group.worker
 

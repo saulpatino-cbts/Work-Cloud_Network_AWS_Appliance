@@ -248,15 +248,36 @@ jobs:
       # and break every other workflow. Forget them in state instead; they stay
       # in the account, owned by the bootstrap script, ready for the next deploy
       # to import again (exactly as the script's hand-off instructs).
+      #
+      # This list drifted once and nothing noticed, because the loop skips an
+      # address that is not in state without saying so. It named three
+      # attachments that modules/identity does not declare (deploy_readonly,
+      # deploy_security_audit, deploy_billing_reader) and omitted
+      # aws_iam_policy.deploy_iam and its attachment — the IAM half of the
+      # deploy grant, split out of deploy_write — so a teardown detached and
+      # deleted them while this step's name promised the opposite. Two things
+      # stop that recurring, and neither is optional:
+      #
+      #   * scripts/ci/test_refuse_destructive_plan.py compares this list
+      #     against the resources modules/identity actually declares, and fails
+      #     the build on either kind of drift. That is the PR-time check.
+      #   * the destroy below is planned, guarded over these same addresses and
+      #     only then applied. That is the run-time check: if an address is
+      #     still in state when the destroy is planned, the run is refused
+      #     rather than cutting the grant.
+      #
+      # The three nonexistent attachments are deliberately NOT kept "just in
+      # case" for an older state: an address no module declares cannot appear
+      # in a plan, so keeping it would buy nothing and re-hide the drift the
+      # guard now reports.
       - name: Keep the deploy identity out of the destroy
         working-directory: infra/terraform/environments/${{ github.event.inputs.environment }}/workload
         run: |
           for ADDR in \
             module.identity.aws_iam_role_policy_attachment.deploy_write \
+            module.identity.aws_iam_role_policy_attachment.deploy_iam \
             module.identity.aws_iam_policy.deploy_write \
-            module.identity.aws_iam_role_policy_attachment.deploy_readonly \
-            module.identity.aws_iam_role_policy_attachment.deploy_security_audit \
-            module.identity.aws_iam_role_policy_attachment.deploy_billing_reader \
+            module.identity.aws_iam_policy.deploy_iam \
             module.identity.aws_iam_role.github_deploy \
             module.identity.aws_iam_openid_connect_provider.github; do
             if terraform state show "$ADDR" > /dev/null 2>&1; then
@@ -287,7 +308,18 @@ jobs:
       # release catalog (floating tags as the fallback), the platform outputs
       # from state, secrets via TF_VAR_*. A missing platform state means the
       # workload was never applied and there is nothing to destroy.
-      - name: Terraform destroy (workload)
+      #
+      # The destroy is PLANNED to a file, guarded, and only then applied —
+      # the same shape 210 uses for its two deploy plans, and for the same
+      # reason: applying the saved plan guarantees that what was checked is
+      # what runs, with no window between the check and the apply. Until AWS
+      # #134 this step was a bare `terraform destroy -auto-approve`, so no
+      # destructive-plan guard ran on the teardown path at all.
+      #
+      # The plan file holds every secret variable in plaintext. It stays on the
+      # runner and is never uploaded as an artifact, exactly as 210's workload
+      # plan is not.
+      - name: Terraform plan -destroy (workload)
         working-directory: infra/terraform/environments/${{ github.event.inputs.environment }}/workload
         env:
           TF_VAR_db_admin_password: ${{ secrets.CNA_POSTGRES_ADMIN_PASSWORD }}
@@ -302,11 +334,14 @@ jobs:
           ENTRA_CLIENT_ID: ${{ vars.CNA_ENTRA_CLIENT_ID }}
           NEXTAUTH_URL: ${{ vars.CNA_NEXTAUTH_URL }}
           GITHUB_OWNER: ${{ github.repository_owner }}
+        id: plan_workload
         run: |
           if [ "$(terraform state list 2>/dev/null | wc -l | tr -d ' ')" = "0" ]; then
             echo "Workload state is empty — nothing to destroy."
+            echo "planned=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          echo "planned=true" >> "$GITHUB_OUTPUT"
           optional_var() {
             local VALUE="$1"
             if [[ -z "$VALUE" || "$VALUE" == "none" ]]; then echo ""; else echo "$VALUE"; fi
@@ -332,7 +367,7 @@ jobs:
           # Prod keeps its final snapshot; dev does not.
           if [ "$ENVIRONMENT" = "dev" ]; then SKIP_FINAL_SNAPSHOT=true; else SKIP_FINAL_SNAPSHOT=false; fi
 
-          terraform destroy -auto-approve \
+          terraform plan -destroy -input=false -out=tfdestroy \
             -var="region=$AWS_REGION" \
             -var="region_short=$AWS_REGION_SHORT" \
             -var="tfstate_bucket_name=$TFSTATE_BUCKET" \
@@ -358,6 +393,57 @@ jobs:
             -var="db_deletion_protection=false" \
             -var="db_skip_final_snapshot=${SKIP_FINAL_SNAPSHOT}"
 
+      # The deploy identity must survive a teardown: the step above took it out
+      # of state precisely so the destroy cannot reach it. This proves it did.
+      #
+      # The protected set here is ADDRESSES, not the resource TYPES 210 uses. A
+      # destroy plan carries `delete` for every address in state — that is what
+      # a teardown is — so configuring this with 210's types would refuse every
+      # run. See the header of refuse_destructive_plan.py.
+      #
+      # `steps.plan_workload.outputs.planned` gates this step AND the apply
+      # below, and nothing else. That is deliberate: the only way to skip the
+      # guard is to skip the destroy with it, so a wrong value cannot leave an
+      # unguarded destroy behind. scripts/ci/test_refuse_destructive_plan.py
+      # pins that the two conditions stay identical.
+      - name: Refuse a workload destroy that would delete the deploy identity
+        if: steps.plan_workload.outputs.planned == 'true'
+        working-directory: infra/terraform/environments/${{ github.event.inputs.environment }}/workload
+        env:
+          PROTECTED_RESOURCE_ADDRESSES: >-
+            module.identity.aws_iam_role_policy_attachment.deploy_write,
+            module.identity.aws_iam_role_policy_attachment.deploy_iam,
+            module.identity.aws_iam_policy.deploy_write,
+            module.identity.aws_iam_policy.deploy_iam,
+            module.identity.aws_iam_role.github_deploy,
+            module.identity.aws_iam_openid_connect_provider.github
+          PLAN_LABEL: ${{ github.event.inputs.environment }}/workload (destroy)
+        run: |
+          terraform show -json tfdestroy > "$RUNNER_TEMP/tfdestroy.json"
+          python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_destructive_plan.py" "$RUNNER_TEMP/tfdestroy.json"
+
+      # Applying the saved plan, not `terraform destroy -auto-approve`: what the
+      # guard above checked is exactly what runs here.
+      - name: Terraform apply the workload destroy plan
+        if: steps.plan_workload.outputs.planned == 'true'
+        working-directory: infra/terraform/environments/${{ github.event.inputs.environment }}/workload
+        run: terraform apply -auto-approve tfdestroy
+
+      # No destructive-plan guard here, deliberately, and this is the reasoning
+      # so the next reader does not "fix" it with a placeholder.
+      #
+      # The platform root declares VPC networking, flow logging and the VPC
+      # endpoint set, inline, with no modules. Every one of them is recreated
+      # by the next deploy and none carries state a teardown should preserve;
+      # the deploy identity lives in the WORKLOAD root, which is guarded above.
+      # So the protected address set for this root would be empty, and
+      # refuse_destructive_plan.py refuses an empty set rather than passing
+      # vacuously. Feeding it an address that cannot appear in the plan would
+      # turn a real control into theatre — a step that is always green and
+      # proves nothing.
+      #
+      # If a resource that must outlive a teardown is ever added to this root,
+      # give it the same plan -> guard -> apply shape the workload has.
       - name: Terraform destroy (platform)
         working-directory: infra/terraform/environments/${{ github.event.inputs.environment }}/platform
         run: |

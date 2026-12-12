@@ -57,7 +57,13 @@ jobs:
       - name: Documentation model regression tests
         run: python3 scripts/ci/test_validate_documentation_model.py
       - name: Destructive plan guard regression tests
-        run: python3 scripts/ci/test_refuse_destructive_plan.py
+        # Also pins the `removed`-block teardown caveat and 330-teardown's
+        # plan -> guard -> apply wiring, so it needs PyYAML. It runs before the
+        # step that installs it for the other workflow guards, so it installs
+        # it here; the later installs are then no-ops.
+        run: |
+          pip install "pyyaml==6.0.3"
+          python3 scripts/ci/test_refuse_destructive_plan.py
       - name: Rollback target resolver regression tests
         run: python3 scripts/ci/test_resolve_rollback_target.py
       - name: Assessment role least-privilege guard

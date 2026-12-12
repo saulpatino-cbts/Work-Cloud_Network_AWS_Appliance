@@ -48,9 +48,31 @@ What this guard asserts, over every `run:` body in `.github/workflows`:
    searches the whole remainder: `aws secretsmanager put-secret-value
    --secret-string "$V" --secret-id arn:aws:secretsmanager:...` is the
    ordinary shape of a Secrets Manager write, and under a whole-remainder
-   search the `--secret-id` ARN excuses the plaintext `--secret-string`. The
-   same over-reach exists in the Azure copy with `keyvaultref:` and needs to
-   travel back there.
+   search the `--secret-id` ARN excuses the plaintext `--secret-string`.
+
+   That over-reach has since been fixed on the Azure side (Azure #90, Azure
+   PR #93), which asked this repository two questions back (AWS #133). Both
+   are answered here rather than left behind in a closed issue:
+
+   * **Does any flag above take more than one value, or a `name=value`
+     pair?** No. Azure's `_flag_value` now returns a LIST and splits each
+     value on commas, because `az containerapp --secrets` takes a
+     space-delimited set of pairs, each shaped
+     `<NAME>=keyvaultref:<URI>,identityref:<ID>`, so judging only the first
+     token would exempt the rest. Every flag in `CREDENTIAL_FLAGS` here takes
+     exactly one scalar: `--secret-string`, `--secret-binary`,
+     `--master-user-password`, `--new-master-user-password`, `--password`,
+     `--auth-token`, `--authentication-token`, `--token`, `--client-secret`,
+     and `--value` on `aws ssm put-parameter`. Against a single-value grammar
+     the list handling buys nothing, so it is deliberately NOT ported. Port
+     it the day a multi-value credential flag joins the list.
+   * **Is the `^` anchor on `SAFE_VALUE_PREFIX` load-bearing?** Yes, and it is
+     now asserted. `_flag_value` returns one token and the exemption calls
+     `.search()` on it, so an unanchored pattern would exempt any value
+     merely CONTAINING a reference — `"$V"file://x` — instead of one that
+     starts with it. Azure's `re.match` had a second line of defence that
+     `.search` does not, which is how the weak spot was found there; here the
+     anchor is the only one, so `SafeValuePrefixTests` pins it.
 
 Scope and deliberate exclusions, recorded rather than silently excused:
 
@@ -289,6 +311,31 @@ class RepositoryTests(unittest.TestCase):
     def test_there_are_run_bodies_to_check(self):
         """Without this, the assertion above could pass on an empty set."""
         self.assertGreater(len(list(iter_run_bodies(workflow_sources()))), 20)
+
+    def test_the_safe_value_prefix_is_anchored(self):
+        """AWS #133 item 2: the `^` is the only thing holding this exemption.
+
+        `_flag_value` returns a single token and the exemption calls
+        `.search()` on it. Drop the anchor and `.search` exempts any value
+        that merely CONTAINS a reference — `"$V"file://x` after quote
+        stripping — which is a plaintext credential with a reference glued to
+        it. Azure's `re.match` fails safe without the anchor; `.search` does
+        not, so the anchor is asserted rather than assumed.
+        """
+        self.assertTrue(
+            SAFE_VALUE_PREFIX.pattern.startswith("^"),
+            f"SAFE_VALUE_PREFIX must stay `^`-anchored; got {SAFE_VALUE_PREFIX.pattern!r}",
+        )
+
+    def test_a_reference_glued_onto_a_plaintext_value_is_still_a_finding(self):
+        """The behaviour the anchor buys, pinned independently of the regex."""
+        findings = command_line_findings(
+            wrap('aws secretsmanager put-secret-value --secret-string "$V"file://x')
+        )
+        self.assertTrue(
+            any("--secret-string" in finding for finding in findings),
+            f"expected a finding; got {findings!r}",
+        )
 
     def test_every_workflow_file_parsed(self):
         """A YAML file that failed to parse would silently contribute nothing."""
