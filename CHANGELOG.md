@@ -11,6 +11,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **The three AWS-managed WAF rule-group names are now cited and guarded (AWS ARCH-27).**
+  Unlike ARCH-26, **nothing was wrong**: all three names in
+  `infra/terraform/modules/security/locals.tf` —
+  `AWSManagedRulesCommonRuleSet`, `AWSManagedRulesKnownBadInputsRuleSet` and
+  `AWSManagedRulesSQLiRuleSet` — were read off the AWS managed-rule-group pages on
+  2026-12-12 and all three match the published strings character for character. No
+  defect was found and none is claimed. What was missing was the citation and the check:
+  AWS publishes these names, the repository does not choose them, nothing resolved them,
+  and WAF rejects an unknown one only at `CreateWebACL` — so the *next* one added could
+  have been wrong with nothing to see it, exactly as happened in ARCH-26.
+  1. Each name now carries, on the comment line directly above it, the AWS page it was
+     quoted from, and a note that the value is verbatim and not inferred from the
+     group's human-readable title. The guard checks that comment per entry rather than
+     per file, so a fourth group from an already-cited page still has to cite it.
+  2. New guard `scripts/ci/test_waf_managed_rule_groups.py`, wired into
+     `300-validate.yml` beside the ARCH-26 guard. Same deny-by-value discipline: every
+     `AWSManagedRules*` token anywhere under `infra/terraform/` must be one the
+     repository has verified against a named AWS page, plus a near-miss sweep that also
+     catches a mangled prefix (`AWSManagedRuleCommonRuleSet`,
+     `awsmanagedrulescommonruleset`, `AWS_ManagedRules…`). A real-but-uncited group such
+     as `AWSManagedRulesLinuxRuleSet` fails too — the rule is "cited", not "plausible".
+     The sweep also reads `.github/workflows/*.yml`, because `210-deploy.yml` passes
+     around thirty `-var=` arguments and a name could reach a variable that has no
+     default without ever appearing in a `.tf` file.
+  3. **No plan-time validation was added, because none is available at this repository's
+     provider version.** `aws_wafv2_rule_group` has no `vendor_name` and so does not
+     appear to cover AWS-published groups (an inference from the argument list; its page
+     does not discuss ownership). The right data source,
+     `aws_wafv2_managed_rule_group`, first shipped in `hashicorp/aws` v6.29.0; every
+     root pins `~> 5.0`, and adding the data source and running `terraform validate` on
+     `environments/dev/workload` on 2026-12-12 was rejected with "the provider
+     hashicorp/aws does not support data source aws_wafv2_managed_rule_group" — observed
+     locally, not assumed. The names therefore remain apply-time values and the offline
+     guard is the whole of the protection. So the gap cannot outlive its reason, the
+     guard parses the provider constraint in every root: while none can resolve a
+     provider carrying the data source it requires the explanation in the module; as
+     soon as one can, it requires the data source instead.
+  Known limits, stated rather than implied: rule names inside a group
+  (`rule_action_override`, e.g. `SizeRestrictions_BODY`) are an adjacent class of
+  AWS-published literal with the same apply-time failure mode and are **not** covered —
+  none exists in the tree today, and the checks deliberately step over nested blocks so
+  that adding one does not raise a finding that cannot be satisfied. A managed rule
+  group's `version` pin and `managed_rule_group_configs` are likewise uncovered, and a
+  name assembled by `join`/`format` from fragments, or originating entirely outside the
+  repository, is beyond any offline check.
+  Nothing was planned or applied against AWS, and no AWS account was contacted: the
+  names are verified against documentation, not against the service.
+  The Azure appliance has the same class of uncited literal, tracked there as issue #75;
+  it is not touched here.
 ### Security
 - **The database tier is now a closed tier: no default route, no egress, and the
   DynamoDB gateway endpoint is gone (AWS ARCH-07 and AWS ARCH-09, issues #76 and

@@ -72,6 +72,8 @@ jobs:
         run: python3 scripts/ci/test_kms_key_policy.py
       - name: CloudFront managed policy ID guard (ARCH-26)
         run: python3 scripts/ci/test_cloudfront_managed_policies.py
+      - name: WAF managed rule-group name guard (ARCH-27)
+        run: python3 scripts/ci/test_waf_managed_rule_groups.py
       - name: Workflow regression tests (duplicate keys, App token scope and permissions, manifest value injection, workspace checkout, credentials off the command line)
         run: |
           pip install "pyyaml==6.0.3"

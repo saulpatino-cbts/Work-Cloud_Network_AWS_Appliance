@@ -6,6 +6,44 @@
 # =============================================================================
 
 # ─── WAFv2 web ACL (CLOUDFRONT scope, us-east-1) ──────────────────────────────
+#
+# AWS ARCH-27, no plan-time lookup — read this before adding one.
+#
+# ARCH-26 moved the CloudFront managed policies onto data sources so a wrong ID
+# fails at plan instead of mid-apply (see further down this file). The same
+# move is NOT available for the managed rule-group names in
+# local.waf_managed_rules at this repository's provider version, and the
+# attempt was made and reverted rather than guessed at:
+#
+#   * `aws_wafv2_rule_group` (data source) takes name, scope and region, and
+#     has no vendor_name. Its page says only "retrieves the summary of a WAFv2
+#     Rule Group" and never mentions ownership, so "it covers only
+#     CUSTOMER-managed groups" is an INFERENCE from the missing argument, not
+#     something the documentation states.
+#   * `aws_wafv2_managed_rule_group` (data source) is the right one — it takes
+#     name, vendor_name and scope, and calls DescribeManagedRuleGroup — but it
+#     first shipped in hashicorp/aws v6.29.0 (provider CHANGELOG, "6.29.0
+#     (January 28, 2026)", New Data Source). Every root here pins `~> 5.0`;
+#     adding the data source and running `terraform validate` on
+#     environments/dev/workload on 2026-12-12 was rejected outright: "The
+#     provider hashicorp/aws does not support data source
+#     aws_wafv2_managed_rule_group". That init resolved v5.100.0 locally — no
+#     .terraform.lock.hcl is committed anywhere in this repository, so `~> 5.0`
+#     floats and the exact 5.x is per-run, not a property of the tree.
+#     Crossing the 5.x -> 6.x major is a change to every root and both
+#     appliances, not part of ARCH-27. (Upstream is already at 6.75.0, so this
+#     gap is a consequence of a stale pin as much as of the provider.)
+#   * `managed_rule_group_statement` itself documents no provider-side
+#     validation of `name` — again an inference from its absence from the page,
+#     consistent with the observed validate behaviour.
+#
+# So a wrong rule-group name here is still only rejected at CreateWebACL, and
+# the OFFLINE guard scripts/ci/test_waf_managed_rule_groups.py is the whole of
+# the protection: it pins every name in the tree to the AWS page it was quoted
+# from. That guard also reads the provider constraint in every root, and the
+# moment one of them can resolve a provider carrying the data source it stops
+# accepting this note and demands the lookup instead — so the gap does not
+# outlive its reason.
 resource "aws_wafv2_web_acl" "platform" {
   provider    = aws.us_east_1
   name        = "${var.name_prefix}-waf"
@@ -314,6 +352,8 @@ resource "aws_wafv2_web_acl" "platform" {
 
       statement {
         managed_rule_group_statement {
+          # Not resolved at plan: see the ARCH-27 note at the top of this file
+          # for why, and for the one condition under which that changes.
           name        = rule.value.rule_group
           vendor_name = "AWS"
         }
