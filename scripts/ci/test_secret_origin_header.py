@@ -1,0 +1,1065 @@
+"""Offline guard: CloudFront must prove it is CloudFront, and the ALB must insist.
+
+AWS ARCH-13. The ALB security group admits the AWS-managed prefix list
+`com.amazonaws.global.cloudfront.origin-facing` (AWS ARCH-01). That list holds the
+origin-facing ranges of EVERY CloudFront distribution in every AWS account, so it
+narrows the direct-to-ALB path without closing it: a stranger who learns the ALB's
+DNS name can point their own distribution at it, arrive from inside the prefix
+list, and reach the app with this deployment's CLOUDFRONT-scoped WAF web ACL
+nowhere on the path.
+
+The control that closes it has two halves, and they are useless apart:
+
+  edge    CloudFront stamps a generated secret onto every origin request
+          (`custom_header` on the custom origin).
+  origin  The ALB's HTTPS listener defaults to a fixed 403, and the only action
+          that reaches a target group is a listener rule conditioned on that
+          header.
+
+What this guard asserts, over the real tree:
+
+1. Every custom (non-S3) CloudFront origin sends a `custom_header`, its name is
+   the shared header name, and its value is a reference — never a literal.
+2. No `aws_lb_listener` default action forwards to a target group anywhere in
+   the tree, and every HTTPS listener defaults to a fixed-response 403.
+3. Every `aws_lb_listener_rule` that forwards to a target group carries an
+   `http_header` condition on that same header, whose values are a reference
+   and contain no ALB wildcard (`*`, `?`) that would widen the match.
+4. Exactly one such forwarding rule exists — a tree with a default deny and no
+   way through would satisfy 2 and 3 vacuously while serving nothing.
+5. The default deny is unconditional: no `dynamic "default_action"`, and no
+   `count`/`for_each` on the forwarding rule that an input variable can switch
+   off.
+6. The secret is generated in-infrastructure: the origin-verify Secrets Manager
+   version is fed by a `random_password` with `special = false`, and nowhere in
+   the Terraform, the tfvars or the workflows is an origin-verify VALUE a
+   literal.
+7. The header name the edge sends and the name the origin requires resolve,
+   through the module wiring and the root variable defaults, to one and the
+   same string in both workload roots.
+
+Deliberately whitespace- and form-insensitive: alignment, comments, strings that
+contain braces, and heredocs are all lexed away before any block is matched, so
+a reformat cannot hide a change from it.
+
+No Terraform, no cloud, Python standard library only: it reads the tree as text.
+"""
+
+import re
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+TERRAFORM_DIR = ROOT / "infra" / "terraform"
+WORKFLOW_DIR = ROOT / ".github" / "workflows"
+WORKLOAD_ROOTS = (
+    TERRAFORM_DIR / "environments" / "dev" / "workload",
+    TERRAFORM_DIR / "environments" / "prod" / "workload",
+)
+COMPUTE_MODULE = TERRAFORM_DIR / "modules" / "compute"
+SECURITY_MODULE = TERRAFORM_DIR / "modules" / "security"
+
+# The module input both halves of the control read, and the root variable that
+# feeds it. One name on each side, so a rename cannot quietly split them.
+MODULE_HEADER_INPUT = "origin_verify_header_name"
+ROOT_HEADER_VARIABLE = "alb_origin_verify_header_name"
+DENY_STATUS = "403"
+ORIGIN_VERIFY = "origin_verify"
+
+# ALB http-header conditions treat these as wildcards, so a secret containing
+# one would match more than itself.
+ALB_WILDCARDS = ("*", "?")
+
+
+# ── Lexing ────────────────────────────────────────────────────────────────────
+def _scan(text):
+    """(mask, comment spans). The mask is True for every character that is HCL
+    code and False inside a comment, a quoted string or a heredoc; brace
+    matching uses it, so a `{` in a comment, a string or an interpolation never
+    opens a block. The spans are the comments alone, so blanking them cannot
+    damage a string that happens to contain a `#`."""
+    mask = [True] * len(text)
+    comments = []
+    n = len(text)
+    i = 0
+    while i < n:
+        c = text[i]
+        is_comment = False
+        if c == "#" or (c == "/" and text.startswith("//", i)):
+            j = text.find("\n", i)
+            j = n if j < 0 else j
+            is_comment = True
+        elif c == "/" and text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            is_comment = True
+        elif c == '"':
+            j = i + 1
+            while j < n:
+                if text[j] == "\\":
+                    j += 2
+                    continue
+                if text[j] == '"':
+                    j += 1
+                    break
+                if text[j] == "\n":
+                    break
+                j += 1
+        elif text.startswith("<<", i):
+            opener = re.match(r"<<-?([A-Za-z_][A-Za-z0-9_]*)[ \t]*\n", text[i:])
+            if not opener:
+                i += 1
+                continue
+            closer = re.search(
+                r"\n[ \t]*" + re.escape(opener.group(1)) + r"[ \t]*(\n|$)", text[i:]
+            )
+            j = i + (closer.end() if closer else n - i)
+        else:
+            i += 1
+            continue
+        end = min(j, n)
+        for k in range(i, end):
+            mask[k] = False
+        if is_comment:
+            comments.append((i, end))
+        i = max(j, i + 1)
+    return mask, comments
+
+
+def code_mask(text):
+    return _scan(text)[0]
+
+
+def strip_comments(text):
+    """The document with every comment, and only comments, replaced by spaces.
+    Offsets are preserved, so no line ever reads as code that was not."""
+    characters = list(text)
+    for start, end in _scan(text)[1]:
+        for k in range(start, end):
+            if characters[k] != "\n":
+                characters[k] = " "
+    return "".join(characters)
+
+
+def _matching_brace(text, mask, open_index):
+    depth = 0
+    for i in range(open_index, len(text)):
+        if not mask[i]:
+            continue
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+    return None
+
+
+def blocks(text, header_pattern):
+    """Yield (header match, body text) for every block whose header matches."""
+    mask = code_mask(text)
+    for match in re.finditer(header_pattern, text):
+        if not mask[match.start()]:
+            continue
+        open_index = text.find("{", match.end() - 1)
+        if open_index < 0 or not mask[open_index]:
+            continue
+        close_index = _matching_brace(text, mask, open_index)
+        if close_index is None:
+            continue
+        yield match, text[open_index + 1 : close_index]
+
+
+def normalise(body):
+    """Collapse runs of horizontal whitespace and strip each line, so a block is
+    matched by its content and never by its alignment."""
+    return "\n".join(
+        re.sub(r"[ \t]+", " ", line).strip()
+        for line in strip_comments(body).splitlines()
+    )
+
+
+RESOURCE_HEADER = r'resource\s+"(?P<type>[^"]+)"\s+"(?P<name>[^"]+)"\s*\{'
+VARIABLE_HEADER = r'variable\s+"(?P<name>[^"]+)"\s*\{'
+MODULE_HEADER = r'module\s+"(?P<name>[^"]+)"\s*\{'
+QUOTED_ONLY = re.compile(r'^"([^"\\]*)"$')
+
+
+def attribute(body, name):
+    """The right-hand side of a `name = ...` line in a normalised body."""
+    match = re.search(rf"(?m)^{re.escape(name)}\s*=\s*(.+)$", normalise(body))
+    return match.group(1).strip() if match else None
+
+
+def literal(expression):
+    """The string a `"..."` expression denotes, or None when it is a reference."""
+    if expression is None:
+        return None
+    match = QUOTED_ONLY.match(expression.strip())
+    return match.group(1) if match else None
+
+
+def is_reference(expression):
+    return expression is not None and literal(expression) is None
+
+
+def resources(text, kind):
+    for match, body in blocks(text, RESOURCE_HEADER):
+        if match.group("type") == kind:
+            yield match.group("name"), body
+
+
+def variable_defaults(text):
+    defaults = {}
+    for match, body in blocks(text, VARIABLE_HEADER):
+        default = attribute(body, "default")
+        if default is not None:
+            defaults[match.group("name")] = default
+    return defaults
+
+
+# ── 1. The edge half: CloudFront sends the header ─────────────────────────────
+def audit_cloudfront_origin(text, expected_header=None, resolve=literal):
+    """Findings about every custom CloudFront origin in one document."""
+    findings = []
+    for name, body in resources(text, "aws_cloudfront_distribution"):
+        for _, origin in blocks(body, r"(?m)^\s*origin\s*\{"):
+            if "custom_origin_config" not in strip_comments(origin):
+                # An S3/OAC origin is not reached through the ALB.
+                continue
+            headers = [
+                (attribute(h, "name"), attribute(h, "value"))
+                for _, h in blocks(origin, r"(?m)^\s*custom_header\s*\{")
+            ]
+            if not headers:
+                findings.append(
+                    f"aws_cloudfront_distribution.{name}: a custom origin sends no "
+                    "custom_header, so the ALB cannot tell this distribution from "
+                    "anyone else's inside the origin-facing prefix list"
+                )
+                continue
+            matched = [
+                (header_name, header_value)
+                for header_name, header_value in headers
+                if expected_header is None or resolve(header_name) == expected_header
+            ]
+            if expected_header is not None and not matched:
+                findings.append(
+                    f"aws_cloudfront_distribution.{name}: no custom_header named "
+                    f"{expected_header!r} on the custom origin; the ALB requires it"
+                )
+                continue
+            for header_name, header_value in matched:
+                if header_value is None:
+                    findings.append(
+                        f"aws_cloudfront_distribution.{name}: custom_header "
+                        f"{header_name} has no value"
+                    )
+                elif not is_reference(header_value):
+                    findings.append(
+                        f"aws_cloudfront_distribution.{name}: custom_header "
+                        f"{header_name} carries a literal value. The origin-verify "
+                        "secret is generated in modules/runtime and is never "
+                        "written into the configuration"
+                    )
+    return findings
+
+
+# ── 2-5. The origin half: the ALB refuses by default ──────────────────────────
+def _forwards(action_body, resolve=literal):
+    return (
+        "target_group_arn" in normalise(action_body)
+        or resolve(attribute(action_body, "type")) == "forward"
+    )
+
+
+def audit_alb_listeners(text, expected_header=None, resolve=literal):
+    """(findings, forwarding rule count) for every ALB listener in a document."""
+    findings = []
+    for name, body in resources(text, "aws_lb_listener"):
+        if re.search(r'(?m)^\s*dynamic\s+"default_action"', strip_comments(body)):
+            findings.append(
+                f"aws_lb_listener.{name}: default_action is a dynamic block, so "
+                "whether the listener denies by default depends on an expression. "
+                "The default deny must not be conditional"
+            )
+        protocol = resolve(attribute(body, "protocol"))
+        defaults = [d for _, d in blocks(body, r"(?m)^\s*default_action\s*\{")]
+        if not defaults:
+            findings.append(f"aws_lb_listener.{name}: no default_action")
+            continue
+        for action in defaults:
+            if _forwards(action, resolve):
+                findings.append(
+                    f"aws_lb_listener.{name}: the DEFAULT action forwards to a "
+                    "target group, so a request carrying no origin-verify header "
+                    "reaches the application. The default must refuse"
+                )
+        if protocol == "HTTPS":
+            statuses = {
+                resolve(attribute(f, "status_code"))
+                for action in defaults
+                for _, f in blocks(action, r"(?m)^\s*fixed_response\s*\{")
+            }
+            if DENY_STATUS not in statuses:
+                findings.append(
+                    f"aws_lb_listener.{name}: the HTTPS listener does not default "
+                    f"to a fixed-response {DENY_STATUS}; it defaults to "
+                    f"{sorted(s for s in statuses if s) or 'something else'}"
+                )
+
+    forwarding_rules = 0
+    for name, body in resources(text, "aws_lb_listener_rule"):
+        actions = [a for _, a in blocks(body, r"(?m)^\s*action\s*\{")]
+        if not any(_forwards(a, resolve) for a in actions):
+            continue
+        forwarding_rules += 1
+        gate = attribute(body, "count") or attribute(body, "for_each")
+        if gate and re.search(r"\bvar\.", gate):
+            findings.append(
+                f"aws_lb_listener_rule.{name}: forwards to a target group behind a "
+                f"gate that reads an input variable ({gate}). That is an off "
+                "switch for the control; whether the rule exists must not be an "
+                "operator choice"
+            )
+        headers = [
+            header
+            for _, condition in blocks(body, r"(?m)^\s*condition\s*\{")
+            for _, header in blocks(condition, r"(?m)^\s*http_header\s*\{")
+        ]
+        if not headers:
+            findings.append(
+                f"aws_lb_listener_rule.{name}: forwards to a target group with no "
+                "http_header condition, so anything that reaches the listener "
+                "reaches the application"
+            )
+            continue
+        matched = False
+        for header in headers:
+            header_name = attribute(header, "http_header_name")
+            if expected_header is not None and resolve(header_name) != expected_header:
+                continue
+            matched = True
+            values = attribute(header, "values")
+            if values is None:
+                findings.append(
+                    f"aws_lb_listener_rule.{name}: the http_header condition has "
+                    "no values"
+                )
+                continue
+            if re.search(r'"[^"]*"', values):
+                findings.append(
+                    f"aws_lb_listener_rule.{name}: the http_header condition "
+                    "matches a literal value. The accepted values come from the "
+                    "generated secrets in modules/runtime"
+                )
+            if any(wildcard in values for wildcard in ALB_WILDCARDS):
+                findings.append(
+                    f"aws_lb_listener_rule.{name}: the http_header values contain "
+                    "an ALB wildcard, which matches more than the secret"
+                )
+        if expected_header is not None and not matched:
+            findings.append(
+                f"aws_lb_listener_rule.{name}: forwards to a target group but "
+                f"conditions on no header named {expected_header!r}"
+            )
+    return findings, forwarding_rules
+
+
+# ── 6. The secret is generated, never written down ────────────────────────────
+def audit_secret_generation(text):
+    """Findings about how the origin-verify secret comes into being."""
+    findings = []
+    generators = [
+        (name, body)
+        for name, body in resources(text, "random_password")
+        if ORIGIN_VERIFY in name
+    ]
+    for name, body in generators:
+        if attribute(body, "special") != "false":
+            findings.append(
+                f"random_password.{name}: special is not false. An ALB http-header "
+                "condition treats * and ? as wildcards, so the secret must be "
+                "alphanumeric"
+            )
+    versions = [
+        (name, body)
+        for name, body in resources(text, "aws_secretsmanager_secret_version")
+        if ORIGIN_VERIFY in name or ORIGIN_VERIFY in normalise(body)
+    ]
+    for name, body in versions:
+        secret_string = attribute(body, "secret_string")
+        if secret_string is None:
+            findings.append(
+                f"aws_secretsmanager_secret_version.{name}: no secret_string"
+            )
+        elif not is_reference(secret_string):
+            findings.append(
+                f"aws_secretsmanager_secret_version.{name}: the origin-verify "
+                "secret is a literal in the configuration"
+            )
+        elif "random_password." not in secret_string:
+            findings.append(
+                f"aws_secretsmanager_secret_version.{name}: the origin-verify "
+                f"secret comes from {secret_string}, not from a random_password. "
+                "It must be generated in-infrastructure"
+            )
+    if versions and not generators:
+        findings.append(
+            "an origin-verify secret version exists with no random_password "
+            "generating it"
+        )
+    return findings
+
+
+# An origin-verify identifier that holds the SECRET, as opposed to its header
+# name, its Secrets Manager name or ARN, its length, or a rotation id. Matched
+# positively, so a new non-secret field (a status code, a body, a priority)
+# cannot become a false positive and get the check loosened to silence it.
+SECRET_IDENTIFIER = re.compile(
+    rf"{ORIGIN_VERIFY}.*(values?|secret|secret_string|password|token)$"
+)
+# `key = "value"` in HCL and tfvars, `key: "value"` in a workflow.
+ASSIGNMENT = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)\s*[=:]\s*"([^"]*)"')
+# `-var="key=value"` on a terraform command line.
+VAR_FLAG = re.compile(r'-var=?"?([A-Za-z_][A-Za-z0-9_]*)=([^"\s]+)')
+
+
+def audit_no_literal_secret(text):
+    """Any origin-verify assignment whose right-hand side is a written-down
+    value, in Terraform, in tfvars, in a workflow, or on a command line."""
+    findings = []
+    stripped = strip_comments(text)
+    for pattern in (ASSIGNMENT, VAR_FLAG):
+        for match in pattern.finditer(stripped):
+            identifier = match.group(1)
+            if not SECRET_IDENTIFIER.search(identifier):
+                continue
+            findings.append(
+                f"{identifier} is assigned a literal, which means an "
+                "origin-verify secret is written into the repository"
+            )
+    return findings
+
+
+# ── 7. Both halves agree on the header name ───────────────────────────────────
+MODULE_SOURCE = re.compile(r'(?m)^source\s*=\s*"([^"]+)"')
+
+
+def module_inputs(root_dir, module_dir):
+    """Every expression the root passes to the module at module_dir, by input."""
+    passed = {}
+    for path in sorted(root_dir.glob("*.tf")):
+        text = path.read_text(encoding="utf-8")
+        for _, body in blocks(text, MODULE_HEADER):
+            normalised = normalise(body)
+            source = MODULE_SOURCE.search(normalised)
+            if not source:
+                continue
+            if (root_dir / source.group(1)).resolve() != module_dir.resolve():
+                continue
+            for line in normalised.splitlines():
+                assignment = re.match(r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$", line)
+                if assignment:
+                    passed[assignment.group(1)] = assignment.group(2).strip()
+    return passed
+
+
+def root_defaults(root_dir):
+    merged = {}
+    for path in sorted(root_dir.glob("*.tf")):
+        merged.update(variable_defaults(path.read_text(encoding="utf-8")))
+    return merged
+
+
+LOCALS_HEADER = r"(?m)^locals\s*\{"
+
+
+def declared_locals(directory):
+    """Every top-level `name = expression` in the directory's locals blocks."""
+    merged = {}
+    for path in sorted(directory.glob("*.tf")):
+        text = path.read_text(encoding="utf-8")
+        for _, body in blocks(text, LOCALS_HEADER):
+            for line in normalise(body).splitlines():
+                assignment = re.match(r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$", line)
+                if assignment:
+                    merged.setdefault(assignment.group(1), assignment.group(2).strip())
+    return merged
+
+
+def expression_resolver(directory):
+    """Resolve an expression in `directory` to a literal string where the tree
+    allows it offline: a quoted literal, a `local.` with a literal value, or a
+    `var.` resolved through the module's own default and — for a module — the
+    expression every workload root passes for that input.
+
+    Anything it cannot resolve comes back as None, which the audits treat as
+    "does not match", never as "fine". That is the safe direction: an
+    unresolvable header name is reported, not waved through."""
+    inputs = {}
+    for root in WORKLOAD_ROOTS:
+        if root.resolve() == directory.resolve():
+            continue
+        defaults = root_defaults(root)
+        for name, expression in module_inputs(root, directory).items():
+            value = literal(expression)
+            if value is None:
+                reference = re.fullmatch(
+                    r"var\.([A-Za-z_][A-Za-z0-9_]*)", expression.strip()
+                )
+                if reference:
+                    value = literal(defaults.get(reference.group(1)))
+            if value is not None:
+                inputs.setdefault(name, value)
+    own_defaults = root_defaults(directory)
+    local_values = declared_locals(directory)
+
+    def resolve(expression):
+        if expression is None:
+            return None
+        value = literal(expression)
+        if value is not None:
+            return value
+        reference = re.fullmatch(r"var\.([A-Za-z_][A-Za-z0-9_]*)", expression.strip())
+        if reference:
+            name = reference.group(1)
+            if name in inputs:
+                return inputs[name]
+            return literal(own_defaults.get(name))
+        reference = re.fullmatch(r"local\.([A-Za-z_][A-Za-z0-9_]*)", expression.strip())
+        if reference:
+            return literal(local_values.get(reference.group(1)))
+        return None
+
+    return resolve
+
+
+def resolved_header_name(root_dir, module_dir):
+    """(header name, problem) for the name a root gives a module."""
+    expression = module_inputs(root_dir, module_dir).get(MODULE_HEADER_INPUT)
+    if expression is None:
+        return None, f"module {module_dir.name} is not given {MODULE_HEADER_INPUT}"
+    if literal(expression) is not None:
+        return None, (
+            f"module {module_dir.name} is given a literal header name at the call "
+            "site; declare it once as a root variable and resolve at runtime"
+        )
+    reference = re.fullmatch(r"var\.([A-Za-z_][A-Za-z0-9_]*)", expression)
+    if not reference:
+        return None, (
+            f"module {module_dir.name} is given {expression} for "
+            f"{MODULE_HEADER_INPUT}, which this guard cannot resolve offline"
+        )
+    if reference.group(1) != ROOT_HEADER_VARIABLE:
+        return None, (
+            f"module {module_dir.name} reads var.{reference.group(1)}, not "
+            f"var.{ROOT_HEADER_VARIABLE}; the two halves could drift apart"
+        )
+    value = literal(root_defaults(root_dir).get(reference.group(1)))
+    if value is None:
+        return None, f"var.{reference.group(1)} has no literal default in {root_dir}"
+    return value, None
+
+
+def tree_header_name():
+    """(the one header name the whole tree resolves to, problems)."""
+    resolved, problems = set(), []
+    for root in WORKLOAD_ROOTS:
+        for module in (COMPUTE_MODULE, SECURITY_MODULE):
+            value, problem = resolved_header_name(root, module)
+            if problem:
+                problems.append(f"{root.parent.name}/{root.name}: {problem}")
+            else:
+                resolved.add(value)
+    if problems:
+        return None, problems
+    if len(resolved) != 1:
+        return None, [
+            "the edge and the origin do not agree on the header name: "
+            + ", ".join(sorted(resolved))
+        ]
+    return resolved.pop(), []
+
+
+def terraform_files():
+    return sorted(p for p in TERRAFORM_DIR.rglob("*.tf") if ".terraform" not in p.parts)
+
+
+def value_files():
+    tfvars = [p for p in TERRAFORM_DIR.rglob("*.tfvars") if ".terraform" not in p.parts]
+    workflows = sorted(WORKFLOW_DIR.glob("*.yml")) if WORKFLOW_DIR.is_dir() else []
+    return terraform_files() + tfvars + workflows
+
+
+# ── Tests over the real tree ──────────────────────────────────────────────────
+class RepositoryTests(unittest.TestCase):
+    def setUp(self):
+        self.header, self.header_problems = tree_header_name()
+
+    def test_header_name_is_one_shared_value_in_both_roots(self):
+        self.assertEqual(self.header_problems, [], "\n".join(self.header_problems))
+        self.assertTrue(self.header)
+
+    def test_cloudfront_sends_the_origin_verify_header(self):
+        self.assertEqual(self.header_problems, [], "\n".join(self.header_problems))
+        seen = 0
+        for path in terraform_files():
+            text = path.read_text(encoding="utf-8")
+            if not list(resources(text, "aws_cloudfront_distribution")):
+                continue
+            seen += 1
+            findings = audit_cloudfront_origin(
+                text, self.header, expression_resolver(path.parent)
+            )
+            with self.subTest(file=path.relative_to(ROOT).as_posix()):
+                self.assertEqual(findings, [], "\n".join(findings))
+        # Without this the test would pass vacuously if the distribution moved.
+        self.assertEqual(
+            seen, 1, "expected exactly one file declaring a CloudFront distribution"
+        )
+
+    def test_the_alb_refuses_anything_without_the_header(self):
+        self.assertEqual(self.header_problems, [], "\n".join(self.header_problems))
+        listener_files = 0
+        forwarding = 0
+        for path in terraform_files():
+            text = path.read_text(encoding="utf-8")
+            if not list(resources(text, "aws_lb_listener")):
+                continue
+            listener_files += 1
+            findings, rules = audit_alb_listeners(
+                text, self.header, expression_resolver(path.parent)
+            )
+            forwarding += rules
+            with self.subTest(file=path.relative_to(ROOT).as_posix()):
+                self.assertEqual(findings, [], "\n".join(findings))
+        self.assertEqual(
+            listener_files, 1, "expected exactly one file declaring ALB listeners"
+        )
+        # A tree that denies by default and has no way through would satisfy
+        # every assertion above while serving nothing.
+        self.assertEqual(
+            forwarding,
+            1,
+            "expected exactly one listener rule forwarding to a target group; "
+            f"found {forwarding}",
+        )
+
+    def test_the_secret_is_generated_in_infrastructure(self):
+        generators = 0
+        for path in terraform_files():
+            text = path.read_text(encoding="utf-8")
+            if ORIGIN_VERIFY not in text:
+                continue
+            findings = audit_secret_generation(text)
+            generators += len(
+                [n for n, _ in resources(text, "random_password") if ORIGIN_VERIFY in n]
+            )
+            with self.subTest(file=path.relative_to(ROOT).as_posix()):
+                self.assertEqual(findings, [], "\n".join(findings))
+        self.assertEqual(
+            generators, 1, "expected exactly one random_password for origin-verify"
+        )
+
+    def test_no_origin_verify_secret_is_written_into_any_file(self):
+        files = value_files()
+        self.assertTrue(files, "no files to scan")
+        for path in files:
+            findings = audit_no_literal_secret(path.read_text(encoding="utf-8"))
+            with self.subTest(file=path.relative_to(ROOT).as_posix()):
+                self.assertEqual(findings, [], "\n".join(findings))
+
+    def test_the_rotation_inputs_exist_and_carry_no_value(self):
+        for root in WORKLOAD_ROOTS:
+            defaults = root_defaults(root)
+            with self.subTest(root=f"{root.parent.name}/{root.name}"):
+                self.assertIn(ROOT_HEADER_VARIABLE, defaults)
+                self.assertIn("alb_origin_verify_active_slot", defaults)
+                self.assertIn("alb_origin_verify_rotation_ids", defaults)
+                self.assertIn(
+                    literal(defaults["alb_origin_verify_active_slot"]), ("a", "b")
+                )
+
+
+# ── Negative self-tests: each one is a way the control could come back off ────
+DISTRIBUTION = """
+resource "aws_cloudfront_distribution" "platform" {{
+  origin {{
+    domain_name = var.alb_dns_name
+    origin_id   = "alb"
+
+    custom_origin_config {{
+      origin_protocol_policy = "https-only"
+    }}
+{header}
+  }}
+}}
+"""
+GOOD_HEADER = """
+    custom_header {
+      name  = var.origin_verify_header_name
+      value = var.origin_verify_value
+    }
+"""
+LISTENER = """
+resource "aws_lb_listener" "https" {{
+  protocol = "HTTPS"
+
+  default_action {{
+{default_action}
+  }}
+}}
+"""
+DENY_ACTION = """
+    type = "fixed-response"
+
+    fixed_response {
+      content_type = "text/plain"
+      message_body = "Forbidden"
+      status_code  = "403"
+    }
+"""
+RULE = """
+resource "aws_lb_listener_rule" "origin_verify" {{
+{gate}
+  listener_arn = aws_lb_listener.https[0].arn
+  priority     = 1
+
+  action {{
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.web.arn
+  }}
+{condition}
+}}
+"""
+GOOD_CONDITION = """
+  condition {
+    http_header {
+      http_header_name = var.origin_verify_header_name
+      values           = var.origin_verify_accepted_values
+    }
+  }
+"""
+HEADER = "x-cna-origin-verify"
+
+
+def resolver(expression):
+    """Stands in for the real module-wiring resolution in the synthetic tests."""
+    if expression == "var.origin_verify_header_name":
+        return HEADER
+    return literal(expression)
+
+
+class GuardCatchesTheControlComingOffTests(unittest.TestCase):
+    def test_a_correct_tree_is_clean(self):
+        self.assertEqual(
+            audit_cloudfront_origin(
+                DISTRIBUTION.format(header=GOOD_HEADER), HEADER, resolver
+            ),
+            [],
+        )
+        findings, forwarding = audit_alb_listeners(
+            LISTENER.format(default_action=DENY_ACTION)
+            + RULE.format(gate="", condition=GOOD_CONDITION),
+            HEADER,
+            resolver,
+        )
+        self.assertEqual(findings, [])
+        self.assertEqual(forwarding, 1)
+
+    # MUTATION 1 — delete the header from the CloudFront origin.
+    def test_catches_an_origin_with_no_custom_header(self):
+        findings = audit_cloudfront_origin(
+            DISTRIBUTION.format(header=""), HEADER, resolver
+        )
+        self.assertTrue(findings)
+        self.assertIn("sends no custom_header", findings[0])
+
+    def test_catches_a_custom_header_under_the_wrong_name(self):
+        wrong = GOOD_HEADER.replace(
+            "var.origin_verify_header_name", '"x-something-else"'
+        )
+        self.assertTrue(
+            audit_cloudfront_origin(DISTRIBUTION.format(header=wrong), HEADER, resolver)
+        )
+
+    def test_catches_a_literal_secret_on_the_origin(self):
+        written_down = GOOD_HEADER.replace(
+            "var.origin_verify_value", '"a-value-written-into-the-repository"'
+        )
+        findings = audit_cloudfront_origin(
+            DISTRIBUTION.format(header=written_down), HEADER, resolver
+        )
+        self.assertTrue(findings)
+        self.assertIn("literal value", findings[0])
+
+    def test_a_commented_out_custom_header_does_not_count(self):
+        commented = "\n".join("# " + line for line in GOOD_HEADER.splitlines())
+        self.assertTrue(
+            audit_cloudfront_origin(
+                DISTRIBUTION.format(header=commented), HEADER, resolver
+            )
+        )
+
+    def test_an_s3_oac_origin_needs_no_header(self):
+        text = """
+resource "aws_cloudfront_distribution" "platform" {
+  origin {
+    domain_name              = "bucket.s3.amazonaws.com"
+    origin_id                = "static"
+    origin_access_control_id = aws_cloudfront_origin_access_control.static.id
+  }
+}
+"""
+        self.assertEqual(audit_cloudfront_origin(text, HEADER, resolver), [])
+
+    # MUTATION 2 — delete the ALB rejection: the default action forwards again.
+    def test_catches_a_default_action_that_forwards(self):
+        forwarding_default = """
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.web.arn
+"""
+        findings, _ = audit_alb_listeners(
+            LISTENER.format(default_action=forwarding_default), HEADER, resolver
+        )
+        self.assertTrue(findings)
+        self.assertIn("DEFAULT action forwards", findings[0])
+
+    def test_catches_a_default_that_refuses_with_the_wrong_status(self):
+        soft = DENY_ACTION.replace('"403"', '"200"')
+        findings, _ = audit_alb_listeners(
+            LISTENER.format(default_action=soft), HEADER, resolver
+        )
+        self.assertTrue(findings)
+
+    def test_catches_a_dynamic_default_action(self):
+        text = """
+resource "aws_lb_listener" "https" {
+  protocol = "HTTPS"
+
+  dynamic "default_action" {
+    for_each = var.enforce ? [] : [1]
+
+    content {
+      type             = "forward"
+      target_group_arn = aws_lb_target_group.web.arn
+    }
+  }
+
+  default_action {
+    type = "fixed-response"
+
+    fixed_response {
+      content_type = "text/plain"
+      message_body = "Forbidden"
+      status_code  = "403"
+    }
+  }
+}
+"""
+        findings, _ = audit_alb_listeners(text, HEADER, resolver)
+        self.assertTrue(findings)
+        self.assertIn("dynamic block", findings[0])
+
+    def test_catches_a_forwarding_rule_with_no_header_condition(self):
+        findings, forwarding = audit_alb_listeners(
+            LISTENER.format(default_action=DENY_ACTION)
+            + RULE.format(gate="", condition=""),
+            HEADER,
+            resolver,
+        )
+        self.assertTrue(findings)
+        self.assertEqual(forwarding, 1)
+        self.assertIn("no http_header condition", findings[0])
+
+    def test_catches_a_rule_conditioned_on_a_path_instead_of_the_header(self):
+        path_condition = """
+  condition {
+    path_pattern {
+      values = ["/*"]
+    }
+  }
+"""
+        findings, _ = audit_alb_listeners(
+            LISTENER.format(default_action=DENY_ACTION)
+            + RULE.format(gate="", condition=path_condition),
+            HEADER,
+            resolver,
+        )
+        self.assertTrue(findings)
+
+    def test_catches_a_rule_conditioned_on_the_wrong_header(self):
+        wrong = GOOD_CONDITION.replace(
+            "var.origin_verify_header_name", '"x-forwarded-proto"'
+        )
+        findings, _ = audit_alb_listeners(
+            LISTENER.format(default_action=DENY_ACTION)
+            + RULE.format(gate="", condition=wrong),
+            HEADER,
+            resolver,
+        )
+        self.assertTrue(findings)
+
+    def test_catches_a_literal_value_in_the_listener_rule(self):
+        hardcoded = GOOD_CONDITION.replace(
+            "var.origin_verify_accepted_values",
+            '["a-value-written-into-the-repository"]',
+        )
+        findings, _ = audit_alb_listeners(
+            LISTENER.format(default_action=DENY_ACTION)
+            + RULE.format(gate="", condition=hardcoded),
+            HEADER,
+            resolver,
+        )
+        self.assertTrue(findings)
+        self.assertIn("literal value", findings[0])
+
+    def test_catches_a_wildcard_in_the_accepted_values(self):
+        wild = GOOD_CONDITION.replace(
+            "var.origin_verify_accepted_values",
+            'concat(var.origin_verify_accepted_values, ["*"])',
+        )
+        findings, _ = audit_alb_listeners(
+            LISTENER.format(default_action=DENY_ACTION)
+            + RULE.format(gate="", condition=wild),
+            HEADER,
+            resolver,
+        )
+        self.assertTrue(any("wildcard" in finding for finding in findings))
+
+    def test_catches_an_operator_off_switch_on_the_rule(self):
+        findings, _ = audit_alb_listeners(
+            LISTENER.format(default_action=DENY_ACTION)
+            + RULE.format(
+                gate="  count = var.enforce_origin_verify ? 1 : 0\n",
+                condition=GOOD_CONDITION,
+            ),
+            HEADER,
+            resolver,
+        )
+        self.assertTrue(findings)
+        self.assertIn("off switch", findings[0])
+
+    def test_a_local_only_gate_is_accepted(self):
+        findings, _ = audit_alb_listeners(
+            LISTENER.format(default_action=DENY_ACTION)
+            + RULE.format(
+                gate="  count = local.https_enabled ? 1 : 0\n",
+                condition=GOOD_CONDITION,
+            ),
+            HEADER,
+            resolver,
+        )
+        self.assertEqual(findings, [])
+
+    def test_an_http_listener_that_only_redirects_is_not_a_finding(self):
+        text = """
+resource "aws_lb_listener" "http" {
+  protocol = "HTTP"
+
+  default_action {
+    type = "redirect"
+
+    redirect {
+      port        = "443"
+      protocol    = "HTTPS"
+      status_code = "HTTP_301"
+    }
+  }
+}
+"""
+        findings, forwarding = audit_alb_listeners(text, HEADER, resolver)
+        self.assertEqual(findings, [])
+        self.assertEqual(forwarding, 0)
+
+    def test_alignment_and_comments_do_not_hide_a_forwarding_default(self):
+        text = """
+resource "aws_lb_listener" "https" {
+  protocol="HTTPS"
+  # default_action { type = "fixed-response" }  <- not the real one
+  default_action    {
+        type="forward"
+        target_group_arn   =   aws_lb_target_group.web.arn
+  }
+}
+"""
+        findings, _ = audit_alb_listeners(text, HEADER, resolver)
+        self.assertTrue(
+            any("DEFAULT action forwards" in finding for finding in findings)
+        )
+
+    # MUTATION 3 — replace the generated secret with a literal.
+    def test_catches_a_literal_secret_in_secrets_manager(self):
+        text = """
+resource "aws_secretsmanager_secret_version" "origin_verify" {
+  secret_id     = aws_secretsmanager_secret.origin_verify[each.key].id
+  secret_string = "a-literal-origin-verify-secret-value"
+}
+"""
+        findings = audit_secret_generation(text)
+        self.assertTrue(findings)
+        self.assertIn("literal", findings[0])
+
+    def test_catches_a_secret_sourced_from_a_variable_instead_of_generated(self):
+        text = """
+resource "aws_secretsmanager_secret_version" "origin_verify" {
+  secret_id     = aws_secretsmanager_secret.origin_verify[each.key].id
+  secret_string = var.origin_verify_secret
+}
+"""
+        findings = audit_secret_generation(text)
+        self.assertTrue(any("random_password" in finding for finding in findings))
+
+    def test_catches_a_generator_that_allows_wildcard_characters(self):
+        text = """
+resource "random_password" "origin_verify" {
+  length  = 64
+  special = true
+}
+"""
+        findings = audit_secret_generation(text)
+        self.assertTrue(any("alphanumeric" in finding for finding in findings))
+
+    def test_a_generated_secret_is_clean(self):
+        text = """
+resource "random_password" "origin_verify" {
+  length  = 64
+  special = false
+}
+
+resource "aws_secretsmanager_secret_version" "origin_verify" {
+  secret_id     = aws_secretsmanager_secret.origin_verify[each.key].id
+  secret_string = random_password.origin_verify[each.key].result
+}
+"""
+        self.assertEqual(audit_secret_generation(text), [])
+
+    def test_catches_a_secret_pasted_into_tfvars_a_workflow_or_a_command_line(self):
+        for text in (
+            'alb_origin_verify_value = "a-literal-origin-verify-secret"\n',
+            '  ORIGIN_VERIFY: "x"\n'.replace("ORIGIN_VERIFY:", "origin_verify_value:"),
+            '          terraform plan -var="origin_verify_value=abc123"\n',
+        ):
+            with self.subTest(text=text.strip()):
+                self.assertTrue(audit_no_literal_secret(text))
+
+    def test_a_header_name_a_rotation_id_and_an_arn_are_not_secrets(self):
+        self.assertEqual(
+            audit_no_literal_secret(
+                'alb_origin_verify_header_name = "x-cna-origin-verify"\n'
+                'origin_verify_slot_rotation_id = "1"\n'
+                'origin_verify_secret_arn = "arn:aws:secretsmanager:::secret:x"\n'
+                "origin_verify_secret_length = 64\n"
+            ),
+            [],
+        )
+
+    def test_a_commented_out_assignment_is_not_a_secret(self):
+        self.assertEqual(
+            audit_no_literal_secret('# origin_verify_value = "not-real"\n'), []
+        )
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -122,6 +122,10 @@ module "runtime" {
   credential_encryption_key = var.credential_encryption_key
   dockerhub_username        = var.dockerhub_username
   dockerhub_token           = var.dockerhub_token
+
+  # AWS ARCH-13: both origin-verify slots are generated here. Only the rotation
+  # ids travel in; the values never do.
+  origin_verify_slot_rotation_ids = var.alb_origin_verify_rotation_ids
 }
 
 # ─── Compute (ECS Fargate + ALB + Autoscaling) ────────────────────────────────
@@ -143,6 +147,12 @@ module "compute" {
 
   alb_certificate_arn = var.alb_certificate_arn
   enable_autoscaling  = true
+
+  # AWS ARCH-13: the HTTPS listener's default action is a 403 and the only rule
+  # that reaches the web target group conditions on this header. Both slots are
+  # accepted so a rotation never has to be ordered against the distribution.
+  origin_verify_header_name     = var.alb_origin_verify_header_name
+  origin_verify_accepted_values = module.runtime.origin_verify_accepted_values
 
   # X-Ray tracing (mirrors Azure Application Insights)
   enable_xray         = var.enable_xray
@@ -238,4 +248,9 @@ module "security" {
   enable_edge_logging    = var.enable_edge_logging
   log_bucket_domain_name = module.storage.logs_bucket_domain_name
   log_retention_days     = var.log_retention_days
+
+  # AWS ARCH-13: the distribution sends the ACTIVE slot; the ALB accepts both,
+  # so this is the only thing a rotation moves.
+  origin_verify_header_name = var.alb_origin_verify_header_name
+  origin_verify_value       = module.runtime.origin_verify_secret_values[var.alb_origin_verify_active_slot]
 }

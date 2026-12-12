@@ -57,3 +57,26 @@ output "dockerhub_secret_name" {
   description = "Name of the Docker Hub credentials secret, or null when Docker Hub is not configured."
   value       = one(aws_secretsmanager_secret.dockerhub[*].name)
 }
+
+# ─── CloudFront → ALB origin-verify secret (AWS ARCH-13) ──────────────────────
+output "origin_verify_secret_values" {
+  description = "Generated origin-verify secret per slot. Sensitive: the root hands the ACTIVE slot to the CloudFront origin and every slot to the ALB listener rule."
+  value       = { for slot, password in random_password.origin_verify : slot => password.result }
+  sensitive   = true
+}
+
+output "origin_verify_accepted_values" {
+  description = "Every origin-verify value the ALB must accept — both slots, always. Sensitive."
+  value       = [for slot in sort(tolist(local.origin_verify_slots)) : random_password.origin_verify[slot].result]
+  sensitive   = true
+}
+
+output "origin_verify_secret_arns" {
+  description = "Secrets Manager ARN per origin-verify slot. Not sensitive: an ARN is a name, not a value."
+  value       = { for slot, secret in aws_secretsmanager_secret.origin_verify : slot => secret.arn }
+}
+
+output "origin_verify_secret_names" {
+  description = "Secrets Manager name per origin-verify slot, for the operator read-path described in README."
+  value       = { for slot, secret in aws_secretsmanager_secret.origin_verify : slot => secret.name }
+}

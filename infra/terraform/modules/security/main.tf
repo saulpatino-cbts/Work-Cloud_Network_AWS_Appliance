@@ -425,6 +425,24 @@ resource "aws_cloudfront_distribution" "platform" {
       origin_protocol_policy = "https-only"
       origin_ssl_protocols   = ["TLSv1.2"]
     }
+
+    # AWS ARCH-13 — the half of the control that lives at the edge. CloudFront
+    # adds this header to every request it makes to the origin; a viewer cannot
+    # influence it, and a viewer who sends a header of the same name has it
+    # overwritten here. The ALB's HTTPS listener forwards to a target group
+    # only on this header (modules/compute,
+    # aws_lb_listener_rule.origin_verify), so a request reaching the ALB from
+    # anywhere else — including from somebody else's CloudFront distribution,
+    # which the origin-facing prefix list cannot tell apart from ours — is
+    # refused with a 403 before it reaches a target.
+    #
+    # The value is generated in modules/runtime and resolved by the root. It is
+    # never a literal here, in a tfvars file, in a workflow input, or on a
+    # command line.
+    custom_header {
+      name  = var.origin_verify_header_name
+      value = var.origin_verify_value
+    }
   }
 
   default_cache_behavior {

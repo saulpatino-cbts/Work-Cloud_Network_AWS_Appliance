@@ -101,6 +101,60 @@ resource "aws_secretsmanager_secret_version" "api_token" {
   secret_string = random_password.api_token.result
 }
 
+# ─── CloudFront → ALB origin-verify secret (AWS ARCH-13) ─────────────────────
+# The ALB security group admits the AWS-managed CloudFront origin-facing prefix
+# list, which covers EVERY CloudFront distribution in every AWS account — so it
+# narrows the direct-to-ALB path without closing it. These secrets close it:
+# CloudFront stamps the active one onto every origin request, and the ALB's
+# HTTPS listener forwards to a target group only when it is present (see
+# modules/compute, aws_lb_listener_rule.origin_verify).
+#
+# TWO SLOTS, BOTH ALWAYS VALID. The ALB accepts both values at all times;
+# CloudFront sends the slot the root marks active. That is what makes rotation
+# safe: the new value is already accepted before anything starts sending it, so
+# no apply ordering between the ALB rule and the distribution can drop a
+# request. Rotation needs no window and no human holding a value — bump the
+# IDLE slot's rotation id, apply, flip the active slot, apply.
+#
+# Generated here, never typed by a human, never on a command line, never in a
+# workflow input, never committed. It does land in Terraform state (as every
+# generated secret does) and in Secrets Manager, which is the operator's
+# read-path when a direct-to-origin request has to be reproduced by hand.
+resource "random_password" "origin_verify" {
+  for_each = local.origin_verify_slots
+
+  length = var.origin_verify_secret_length
+  # Alphanumeric only: an ALB http-header condition matches case-insensitively
+  # and treats `*` and `?` as wildcards, so punctuation would buy nothing and a
+  # wildcard character would widen what the rule accepts.
+  special = false
+
+  keepers = {
+    rotation = var.origin_verify_slot_rotation_ids[each.key]
+  }
+}
+
+resource "aws_secretsmanager_secret" "origin_verify" {
+  for_each = local.origin_verify_slots
+
+  name                    = "${var.name_prefix}/alb-origin-verify-${each.key}"
+  description             = "Slot ${each.key} of the CloudFront-to-ALB origin-verify header secret (AWS ARCH-13)"
+  recovery_window_in_days = local.recovery_window
+
+  tags = merge(var.tags, { Name = "${var.name_prefix}-alb-origin-verify-${each.key}" })
+}
+
+# No ignore_changes: regenerating a slot must reach Secrets Manager, or the
+# operator's read-path would hand out a value the ALB no longer accepts. Like
+# every other secret in this module it uses the AWS-managed
+# aws/secretsmanager key, not the platform CMK (board AWS issue #74).
+resource "aws_secretsmanager_secret_version" "origin_verify" {
+  for_each = local.origin_verify_slots
+
+  secret_id     = aws_secretsmanager_secret.origin_verify[each.key].id
+  secret_string = random_password.origin_verify[each.key].result
+}
+
 # ─── Docker Hub credentials (optional) ────────────────────────────────────────
 resource "aws_secretsmanager_secret" "dockerhub" {
   count                   = local.dockerhub_enabled ? 1 : 0

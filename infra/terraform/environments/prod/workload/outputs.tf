@@ -62,3 +62,22 @@ output "waf_log_group_name" {
   description = "WAF web-ACL CloudWatch log group (us-east-1), or null when edge logging is disabled."
   value       = module.security.waf_log_group_name
 }
+
+# AWS ARCH-13. Names and the active slot only — never the values. An operator
+# who has to reproduce an origin request by hand reads the active slot's secret
+# from Secrets Manager with their own credentials; nothing in this repository
+# or in a workflow log ever prints it.
+output "alb_origin_verify_header_name" {
+  description = "Header CloudFront stamps on origin requests and the ALB requires."
+  value       = var.alb_origin_verify_header_name
+}
+
+output "alb_origin_verify_active_slot" {
+  description = "Origin-verify slot the distribution is currently sending (\"a\" or \"b\"). Both slots are accepted at the ALB."
+  value       = var.alb_origin_verify_active_slot
+}
+
+output "alb_origin_verify_secret_names" {
+  description = "Secrets Manager secret name per origin-verify slot. The value lives there, not here."
+  value       = module.runtime.origin_verify_secret_names
+}

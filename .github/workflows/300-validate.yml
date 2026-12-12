@@ -62,6 +62,8 @@ jobs:
           python3 scripts/ci/test_assessment_role_least_privilege.py
       - name: ALB ingress restriction regression tests (ARCH-01)
         run: python3 scripts/ci/test_alb_ingress_restricted.py
+      - name: Secret origin header guard (ARCH-13)
+        run: python3 scripts/ci/test_secret_origin_header.py
       - name: KMS key policy guard regression tests
         run: python3 scripts/ci/test_kms_key_policy.py
       - name: CloudFront managed policy ID guard (ARCH-26)

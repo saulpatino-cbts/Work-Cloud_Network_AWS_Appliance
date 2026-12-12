@@ -219,10 +219,64 @@ resource "aws_lb_listener" "https" {
   ssl_policy        = "ELBSecurityPolicy-TLS13-1-2-2021-06"
   certificate_arn   = var.alb_certificate_arn
 
+  # AWS ARCH-13 — DEFAULT DENY. This listener used to forward to the web target
+  # group by default, so anything that reached the ALB on 443 reached the app.
+  # The security group narrows that to the AWS-managed CloudFront
+  # origin-facing prefix list, but that list covers every CloudFront
+  # distribution in every AWS account: a stranger who learns this ALB's DNS
+  # name can point their own distribution at it and arrive from inside the
+  # list, with this deployment's CLOUDFRONT-scoped WAF web ACL nowhere on the
+  # path.
+  #
+  # So the default is now a fixed 403 and the ONLY action that reaches a target
+  # group is aws_lb_listener_rule.origin_verify below, whose condition is the
+  # secret header our own distribution stamps on. The enforcement is the
+  # listener's own structure — not an association that could be missing, not a
+  # separate web ACL that could be detached, and not a comment.
+  #
+  # Chosen over a REGIONAL WAFv2 web ACL on the ALB because a web ACL is a
+  # second resource plus an association: if the association is absent,
+  # destroyed, or simply not yet consistent, the ALB keeps serving and the
+  # control is silently off. A listener with no forwarding default action
+  # cannot fail open — there is nothing left for it to fall through to.
   default_action {
+    type = "fixed-response"
+
+    fixed_response {
+      content_type = local.origin_verify_denied_content_type
+      message_body = local.origin_verify_denied_body
+      status_code  = local.origin_verify_denied_status
+    }
+  }
+}
+
+# The one path from this listener to the application. Both origin-verify slots
+# are accepted at all times (see modules/runtime): an ALB http-header condition
+# ORs its values, so the value CloudFront is about to be told to send is
+# already accepted before it is sent, and rotation needs no ordering between
+# this rule and the distribution.
+#
+# Header values are matched case-insensitively and `*`/`?` are wildcards, which
+# is why the generated secrets are alphanumeric only.
+resource "aws_lb_listener_rule" "origin_verify" {
+  count = local.https_enabled ? 1 : 0
+
+  listener_arn = aws_lb_listener.https[0].arn
+  priority     = local.origin_verify_rule_priority
+
+  action {
     type             = "forward"
     target_group_arn = aws_lb_target_group.web.arn
   }
+
+  condition {
+    http_header {
+      http_header_name = var.origin_verify_header_name
+      values           = var.origin_verify_accepted_values
+    }
+  }
+
+  tags = merge(var.tags, { Name = "${var.name_prefix}-alb-origin-verify" })
 }
 
 # ─── Service Connect (private web → api path) ─────────────────────────────────

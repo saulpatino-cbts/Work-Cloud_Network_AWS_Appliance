@@ -83,3 +83,30 @@ variable "static_site_bucket_arn" {
   description = "Static-site S3 bucket ARN (from the storage module) for the CloudFront OAC bucket policy."
   type        = string
 }
+
+# ─── Origin verification (AWS ARCH-13) ────────────────────────────────────────
+# No defaults. Both are resolved by the workload root — the name from a root
+# variable, the value from the runtime module's generated secret for the active
+# rotation slot — so neither is written at a call site, and omitting either
+# fails the plan rather than shipping a distribution whose requests the ALB
+# will refuse.
+variable "origin_verify_header_name" {
+  description = "Request header CloudFront stamps on every origin request. Must match the header the ALB listener rule conditions on."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9][A-Za-z0-9-]{2,39}$", var.origin_verify_header_name))
+    error_message = "origin_verify_header_name must be 3-40 characters of letters, digits and hyphens."
+  }
+}
+
+variable "origin_verify_value" {
+  description = "The active origin-verify secret CloudFront sends. Generated in the runtime module; never supplied by a human. Sensitive."
+  type        = string
+  sensitive   = true
+
+  validation {
+    condition     = length(var.origin_verify_value) >= 32
+    error_message = "origin_verify_value must be at least 32 characters."
+  }
+}

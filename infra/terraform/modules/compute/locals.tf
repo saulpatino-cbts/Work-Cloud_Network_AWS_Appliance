@@ -13,6 +13,15 @@ locals {
   # created/validated externally (spec §12.2).
   https_enabled = var.alb_certificate_arn != null
 
+  # ── Origin-verify enforcement (AWS ARCH-13) ────────────────────────────────
+  # The HTTPS listener's default action and the one rule that gets past it.
+  # Declared here rather than written at the call site, so the refusal is one
+  # named thing: a plain 403 that says nothing about the app behind it.
+  origin_verify_rule_priority       = 1
+  origin_verify_denied_status       = "403"
+  origin_verify_denied_content_type = "text/plain"
+  origin_verify_denied_body         = "Forbidden"
+
   # Service Connect: the api publishes its named port under this discovery
   # name, so web tasks reach it at http://api:<api_target_port>. The URL is
   # injected into the web container as CNA_API_INTERNAL_URL (core contract).

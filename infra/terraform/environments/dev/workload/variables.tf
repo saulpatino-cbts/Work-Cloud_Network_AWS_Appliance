@@ -399,3 +399,44 @@ variable "enable_bedrock_inference_profile" {
   type        = bool
   default     = true
 }
+
+# ─── Origin verification (AWS ARCH-13) ────────────────────────────────────────
+# CloudFront stamps a generated secret onto every origin request and the ALB
+# refuses anything without it. These three inputs carry the NAME and the
+# ROTATION STATE only — the secret itself is generated in the runtime module
+# and is never an input, a tfvars entry, a workflow input or a command-line
+# argument. There is deliberately no switch that turns the enforcement off: a
+# toggle is how this control would come back off by accident.
+variable "alb_origin_verify_header_name" {
+  description = "Header name CloudFront stamps on origin requests and the ALB listener rule conditions on. One value shared by both modules so they cannot drift."
+  type        = string
+  default     = "x-cna-origin-verify"
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9][A-Za-z0-9-]{2,39}$", var.alb_origin_verify_header_name))
+    error_message = "alb_origin_verify_header_name must be 3-40 characters of letters, digits and hyphens."
+  }
+}
+
+variable "alb_origin_verify_active_slot" {
+  description = "Which generated slot CloudFront sends, \"a\" or \"b\". The ALB accepts BOTH at all times, so flipping this is a no-outage change: the new value is already accepted before anything sends it."
+  type        = string
+  default     = "a"
+
+  validation {
+    condition     = contains(["a", "b"], var.alb_origin_verify_active_slot)
+    error_message = "alb_origin_verify_active_slot must be \"a\" or \"b\"."
+  }
+}
+
+variable "alb_origin_verify_rotation_ids" {
+  description = "Opaque rotation id per slot. Changing a slot's id regenerates that slot's secret on the next apply. Rotate the IDLE slot, apply, then flip alb_origin_verify_active_slot and apply again."
+  type        = map(string)
+  default     = { a = "1", b = "1" }
+  nullable    = false
+
+  validation {
+    condition     = alltrue([for slot in ["a", "b"] : try(var.alb_origin_verify_rotation_ids[slot], "") != ""])
+    error_message = "alb_origin_verify_rotation_ids must define a non-empty id for both the \"a\" and \"b\" slots."
+  }
+}

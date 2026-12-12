@@ -66,3 +66,27 @@ variable "dockerhub_token" {
   sensitive   = true
   default     = ""
 }
+
+# ─── CloudFront → ALB origin-verify secret (AWS ARCH-13) ──────────────────────
+variable "origin_verify_secret_length" {
+  description = "Character length of each generated origin-verify secret. Capped at 128, the maximum length of one ALB listener-rule http-header condition value."
+  type        = number
+  default     = 64
+
+  validation {
+    condition     = var.origin_verify_secret_length >= 32 && var.origin_verify_secret_length <= 128
+    error_message = "origin_verify_secret_length must be between 32 and 128."
+  }
+}
+
+variable "origin_verify_slot_rotation_ids" {
+  description = "Rotation id per origin-verify slot (\"a\" and \"b\"). Changing a slot's id regenerates that slot's secret on the next apply. The secret VALUE is never supplied here — only an opaque id that says \"make a new one\"."
+  type        = map(string)
+  default     = { a = "1", b = "1" }
+  nullable    = false
+
+  validation {
+    condition     = alltrue([for slot in ["a", "b"] : try(var.origin_verify_slot_rotation_ids[slot], "") != ""])
+    error_message = "origin_verify_slot_rotation_ids must define a non-empty id for both the \"a\" and \"b\" slots."
+  }
+}
