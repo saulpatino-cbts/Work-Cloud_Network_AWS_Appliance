@@ -62,7 +62,12 @@ locals {
   # statements below keep the deploy role out of it even though its ARN falls
   # inside local.iam_policy_family_arn.
   permissions_boundary_name = "${var.name_prefix}-deploy-boundary"
-  permissions_boundary_arn  = "arn:${data.aws_partition.current.partition}:iam::${data.aws_caller_identity.current.account_id}:policy/${var.name_prefix}-deploy-boundary"
+  permissions_boundary_arn  = "arn:${data.aws_partition.current.partition}:iam::${data.aws_caller_identity.current.account_id}:policy/${local.permissions_boundary_name}"
+
+  # The deploy role's own ARN. It falls inside local.iam_role_family_arn, so the
+  # role can reach itself; see the DenyInlineSelfPolicy statement in
+  # aws_iam_policy.deploy_iam for what that is allowed to mean.
+  deploy_role_arn = "arn:${data.aws_partition.current.partition}:iam::${data.aws_caller_identity.current.account_id}:role/${local.deploy_role_name}"
 
   # The only services this stack hands a role to. Derived from the three
   # service-assumed roles the Terraform declares:

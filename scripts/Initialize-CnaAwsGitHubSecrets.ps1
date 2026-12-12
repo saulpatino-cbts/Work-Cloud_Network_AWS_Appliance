@@ -379,6 +379,9 @@ $boundaryPolicyArn = "arn:${partition}:iam::${accountId}:policy/${boundaryPolicy
 $iamRoleFamilyArn = "arn:${partition}:iam::${accountId}:role/${namePrefix}-*"
 $iamPolicyFamilyArn = "arn:${partition}:iam::${accountId}:policy/${namePrefix}-*"
 $iamServiceLinkedRoles = "arn:${partition}:iam::${accountId}:role/aws-service-role/*"
+# The deploy role's own ARN. It falls inside $iamRoleFamilyArn, so the role
+# can reach itself; see DenyInlineSelfPolicy below for what that may mean.
+$deployRoleArn = "arn:${partition}:iam::${accountId}:role/${deployRoleName}"
 
 # The only services this stack hands a role to:
 #   ecs-tasks.amazonaws.com       modules/identity  ecs_task_execution, ecs_task
@@ -501,6 +504,22 @@ $iamScopedStatements = @(
         Effect   = "Deny"
         Action   = @("iam:DeleteRolePermissionsBoundary")
         Resource = @("*")
+    },
+    [ordered]@{
+        # The deploy role's own ARN is inside $iamRoleFamilyArn, so the role
+        # can re-policy itself up to the boundary. Nothing in this stack puts
+        # an inline policy on the deploy role - only the two managed policies
+        # are attached - so denying the cheapest self-grant costs nothing.
+        #
+        # This narrows, it does not close: iam:AttachRolePolicy and
+        # iam:CreatePolicyVersion over policy/<namePrefix>-* remain, because
+        # Terraform needs them to manage deploy_write and deploy_iam. The
+        # boundary is the role's real ceiling. See the residual-risk note in
+        # README.
+        Sid      = "DenyInlineSelfPolicy"
+        Effect   = "Deny"
+        Action   = @("iam:PutRolePolicy")
+        Resource = @($deployRoleArn)
     },
     [ordered]@{
         # Nothing in this stack creates an IAM user, group, SAML provider or
@@ -704,7 +723,6 @@ try {
 } finally {
     Remove-Item -Path $trustFile -Force -ErrorAction SilentlyContinue
 }
-$deployRoleArn = "arn:${partition}:iam::${accountId}:role/${deployRoleName}"
 $environmentTagValues = if ($Environment -eq "prod") { @("Prod", "prod") } else { @("Dev", "dev") }
 
 # Inline bootstrap copy of the module's deploy-write policy. Same three

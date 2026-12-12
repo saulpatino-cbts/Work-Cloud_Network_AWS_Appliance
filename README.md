@@ -240,8 +240,26 @@ The deploy role is explicitly denied editing or deleting that policy, and denied
 `iam:DeleteRolePermissionsBoundary`, so it cannot lift its own ceiling.
 `scripts/ci/test_deploy_role_least_privilege.py` fails the build if the
 condition, the denies, the `iam:PassRole` service condition or the Terraform
-`permissions_boundary` arguments go missing, or if the script's inline copy and
-the Terraform-managed policy drift apart.
+`permissions_boundary` arguments go missing, if an action is hidden behind a
+variable, if a managed policy grows past AWS's 6144-character limit, or if the
+script's inline copy and the Terraform-managed policy drift apart.
+
+**What this caps, and what it does not close.** The boundary ends the
+escalation to *account administrator*: a role the deploy role creates is capped
+by the boundary, and the boundary grants no `iam:` beyond the same scoped set
+and no `sts:`, so neither "attach `AdministratorAccess` and assume it" nor
+"rewrite a trust policy and assume it" reaches further. It does **not** make the
+ARN scopes and tag conditions inside `deploy_write` a hard boundary. Terraform
+manages the deploy role's own policies, so the role necessarily keeps
+`iam:AttachRolePolicy` and `iam:CreatePolicyVersion` over
+`policy/<name_prefix>-*` — and anything that can version its own managed policy
+can raise itself to its ceiling. The deploy role's true maximum privilege is
+therefore the boundary's own service list (all non-IAM services this stack uses,
+on `Resource: "*"`), scoped to the one AWS account that environment uses, which
+the bootstrap already forces to differ between dev and prod. `iam:PutRolePolicy`
+on the role's own ARN is denied as a cheap extra step, but closing this properly
+means taking the deploy role out of the Terraform it runs — a larger change, not
+attempted here.
 
 None of this has been exercised against a live AWS account — see the status note
 at the top of this file. The first `210` run is where an over-narrow action list

@@ -430,6 +430,83 @@ resource "aws_iam_policy" "deploy_write" {
         Resource = ["*"]
       },
 
+      {
+        Sid    = "DeploymentBuckets"
+        Effect = "Allow"
+        Action = ["s3:*"]
+        Resource = [
+          local.artifacts_bucket_arn,
+          local.artifacts_objects_arn,
+          local.logs_bucket_arn,
+          local.logs_objects_arn,
+        ]
+      },
+      {
+        Sid      = "StateBucketAdministration"
+        Effect   = "Allow"
+        Action   = ["s3:CreateBucket", "s3:GetBucketLocation", "s3:PutBucketVersioning", "s3:PutEncryptionConfiguration", "s3:PutPublicAccessBlock"]
+        Resource = [local.state_bucket_arn]
+      },
+      {
+        Sid    = "ListEnvironmentState"
+        Effect = "Allow"
+        Action = ["s3:ListBucket", "s3:ListBucketVersions"]
+        # This bucket is isolated per client/environment; no s3:prefix
+        # condition so backend HeadBucket probes are not denied.
+        Resource = [local.state_bucket_arn]
+      },
+      {
+        Sid      = "ReadWriteEnvironmentState"
+        Effect   = "Allow"
+        Action   = ["s3:GetObject", "s3:GetObjectVersion", "s3:PutObject", "s3:DeleteObject", "s3:DeleteObjectVersion"]
+        Resource = [local.state_objects_arn]
+      },
+      {
+        Sid      = "LockTableAdministration"
+        Effect   = "Allow"
+        Action   = ["dynamodb:DescribeTable", "dynamodb:CreateTable", "dynamodb:TagResource"]
+        Resource = [local.state_lock_arn]
+      },
+      {
+        Sid      = "EnvironmentStateLockItems"
+        Effect   = "Allow"
+        Action   = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:DeleteItem"]
+        Resource = [local.state_lock_arn]
+        Condition = {
+          "ForAllValues:StringLike" = {
+            "dynamodb:LeadingKeys" = ["${local.state_lock_key_prefix}*"]
+          }
+        }
+      },
+      {
+        Sid      = "DeleteEnvironmentStateBackend"
+        Effect   = "Allow"
+        Action   = ["s3:DeleteBucket", "s3:DeleteObject", "s3:DeleteObjectVersion", "dynamodb:DeleteTable"]
+        Resource = [local.state_bucket_arn, local.state_objects_arn, local.state_lock_arn]
+        Condition = {
+          StringEquals = {
+            "aws:PrincipalTag/Environment" = var.environment == "prod" ? ["Prod", "prod"] : ["Dev", "dev"]
+          }
+        }
+      },
+    ]
+  })
+}
+
+
+# The IAM half of the deploy grant, split out of deploy_write because the two
+# together render to roughly 6650 characters and AWS caps a customer-managed
+# policy at 6144 (measured with `terraform console` on the rendered document,
+# 2026-12-12, using the longer `prod` name prefix). Splitting keeps both under
+# the limit; scripts/ci/test_deploy_role_least_privilege.py asserts the sizes so
+# the next statement added cannot quietly break the first apply. The two
+# policies are one logical grant and are attached to the same role.
+resource "aws_iam_policy" "deploy_iam" {
+  name = "${var.name_prefix}-deploy-iam"
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
       # ─── IAM, scoped (board AWS ARCH-10) ──────────────────────────────────
       # Sources verified 2026-12-12, AWS Service Authorization Reference,
       # "Actions, resources, and condition keys for AWS Identity and Access
@@ -610,6 +687,26 @@ resource "aws_iam_policy" "deploy_write" {
         Resource = ["*"]
       },
       {
+        # The deploy role's own ARN is inside local.iam_role_family_arn, so the
+        # role can re-policy itself up to the boundary. Nothing in this stack
+        # puts an inline policy on the deploy role — only the two managed
+        # policies are attached — so denying the cheapest self-grant costs
+        # nothing and removes one step.
+        #
+        # This narrows, it does not close: the role keeps
+        # iam:AttachRolePolicy and iam:CreatePolicyVersion over
+        # policy/<name_prefix>-*, which Terraform needs to manage deploy_write
+        # and deploy_iam themselves. A role that can version its own managed
+        # policy can always reach its own boundary. The boundary is therefore
+        # the role's real ceiling, and closing this properly means taking the
+        # deploy role out of its own Terraform — tracked separately, see the
+        # residual-risk note in README.
+        Sid      = "DenyInlineSelfPolicy"
+        Effect   = "Deny"
+        Action   = ["iam:PutRolePolicy"]
+        Resource = [local.deploy_role_arn]
+      },
+      {
         # Nothing in this stack creates an IAM user, group, SAML provider or
         # account alias. Denying them outright removes the escalation paths
         # action-scoping alone would leave open.
@@ -635,68 +732,13 @@ resource "aws_iam_policy" "deploy_write" {
         ]
         Resource = ["*"]
       },
-
-      {
-        Sid    = "DeploymentBuckets"
-        Effect = "Allow"
-        Action = ["s3:*"]
-        Resource = [
-          local.artifacts_bucket_arn,
-          local.artifacts_objects_arn,
-          local.logs_bucket_arn,
-          local.logs_objects_arn,
-        ]
-      },
-      {
-        Sid      = "StateBucketAdministration"
-        Effect   = "Allow"
-        Action   = ["s3:CreateBucket", "s3:GetBucketLocation", "s3:PutBucketVersioning", "s3:PutEncryptionConfiguration", "s3:PutPublicAccessBlock"]
-        Resource = [local.state_bucket_arn]
-      },
-      {
-        Sid    = "ListEnvironmentState"
-        Effect = "Allow"
-        Action = ["s3:ListBucket", "s3:ListBucketVersions"]
-        # This bucket is isolated per client/environment; no s3:prefix
-        # condition so backend HeadBucket probes are not denied.
-        Resource = [local.state_bucket_arn]
-      },
-      {
-        Sid      = "ReadWriteEnvironmentState"
-        Effect   = "Allow"
-        Action   = ["s3:GetObject", "s3:GetObjectVersion", "s3:PutObject", "s3:DeleteObject", "s3:DeleteObjectVersion"]
-        Resource = [local.state_objects_arn]
-      },
-      {
-        Sid      = "LockTableAdministration"
-        Effect   = "Allow"
-        Action   = ["dynamodb:DescribeTable", "dynamodb:CreateTable", "dynamodb:TagResource"]
-        Resource = [local.state_lock_arn]
-      },
-      {
-        Sid      = "EnvironmentStateLockItems"
-        Effect   = "Allow"
-        Action   = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:DeleteItem"]
-        Resource = [local.state_lock_arn]
-        Condition = {
-          "ForAllValues:StringLike" = {
-            "dynamodb:LeadingKeys" = ["${local.state_lock_key_prefix}*"]
-          }
-        }
-      },
-      {
-        Sid      = "DeleteEnvironmentStateBackend"
-        Effect   = "Allow"
-        Action   = ["s3:DeleteBucket", "s3:DeleteObject", "s3:DeleteObjectVersion", "dynamodb:DeleteTable"]
-        Resource = [local.state_bucket_arn, local.state_objects_arn, local.state_lock_arn]
-        Condition = {
-          StringEquals = {
-            "aws:PrincipalTag/Environment" = var.environment == "prod" ? ["Prod", "prod"] : ["Dev", "dev"]
-          }
-        }
-      },
     ]
   })
+}
+
+resource "aws_iam_role_policy_attachment" "deploy_iam" {
+  role       = aws_iam_role.github_deploy.name
+  policy_arn = aws_iam_policy.deploy_iam.arn
 }
 
 resource "aws_iam_role_policy_attachment" "deploy_write" {

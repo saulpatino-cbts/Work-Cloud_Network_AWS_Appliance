@@ -76,6 +76,32 @@ TERRAFORM_DIR = Path(os.environ.get("CNA_DEPLOY_ROLE_TF_DIR") or DEFAULT_TERRAFO
 # The statement that is allowed to use Resource "*" while naming iam: actions,
 # and the only actions it may hold. AWS gives these three no resource-level ARN:
 # they enumerate names, return no policy document and change nothing.
+# The deploy grant is split across these two managed policies, both attached to
+# the GitHub deploy role. Read as one grant.
+TF_POLICY_RESOURCES = ("deploy_write", "deploy_iam")
+
+# AWS's size limit for a customer-managed policy, whitespace excluded.
+MANAGED_POLICY_CHAR_LIMIT = 6144
+
+# Every place the boundary's name is spelled out. They must agree, because the
+# `iam:PermissionsBoundary` condition is a string comparison: a role created
+# with a boundary ARN that differs by one character is denied, not warned.
+BOUNDARY_NAME_SUFFIX = "-deploy-boundary"
+BOUNDARY_NAME_SITES = (
+    "scripts/Initialize-CnaAwsGitHubSecrets.ps1",
+    "infra/terraform/modules/identity/locals.tf",
+    "infra/terraform/environments/dev/platform/locals.tf",
+    "infra/terraform/environments/prod/platform/locals.tf",
+)
+
+# How a role is allowed to spell its permissions_boundary. Anything else is
+# either a literal ARN (unreviewable, and silently denied at apply if wrong) or
+# a different policy altogether.
+PERMISSIONS_BOUNDARY_REFERENCES = (
+    "local.permissions_boundary_arn",
+    "var.permissions_boundary_arn",
+)
+
 ACCOUNT_WIDE_READ_SID = "IamAccountWideRead"
 ACCOUNT_WIDE_READ_ACTIONS = frozenset(
     {
@@ -211,6 +237,11 @@ def field(fragment, key):
     return rest.split("\n", 1)[0].strip()
 
 
+def _is_reference(token):
+    """True for a PowerShell variable or an HCL local/var reference."""
+    return token.startswith(("$", "local.", "var.", "data."))
+
+
 def tokens(raw):
     """Quoted strings plus bare variable/local references, in order."""
     if raw is None:
@@ -230,7 +261,13 @@ class Statement:
         self.sid = QUOTED.findall(sid)[0] if sid and QUOTED.findall(sid) else None
         effect = field(body, "Effect")
         self.effect = QUOTED.findall(effect)[0] if effect and QUOTED.findall(effect) else None
-        self.actions = [a for a in tokens(field(body, "Action")) if not a.startswith("$")]
+        # Actions must be literals. A `local.x` / `$x` reference in an action
+        # list would make every check below silently vacuous — the guard would
+        # see no actions and pass — so an unresolved reference is recorded and
+        # test_every_action_is_written_as_a_literal fails the build on it.
+        raw_actions = tokens(field(body, "Action"))
+        self.actions = [a for a in raw_actions if not _is_reference(a)]
+        self.action_references = [a for a in raw_actions if _is_reference(a)]
         self.resources = tokens(field(body, "Resource"))
         self.condition_raw = field(body, "Condition")
 
@@ -356,15 +393,36 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
             )
         cls.ps_statements += statements("powershell", cls.ps_bootstrap_region)
 
-        at = cls.identity.find('resource "aws_iam_policy" "deploy_write"')
-        if at < 0:
-            raise AssertionError(
-                f"{IDENTITY_TF.name} no longer declares "
-                'resource "aws_iam_policy" "deploy_write".'
+        # The grant is split across two managed policies because one document
+        # holding both halves renders past AWS's 6144-character limit (see
+        # test_the_managed_policies_stay_under_the_aws_size_limit). Both are
+        # attached to the same role, so both must be read as one grant.
+        cls.tf_statements = []
+        cls.tf_policy_bodies = {}
+        for name in TF_POLICY_RESOURCES:
+            at = cls.identity.find(f'resource "aws_iam_policy" "{name}"')
+            if at < 0:
+                raise AssertionError(
+                    f"{IDENTITY_TF.name} no longer declares "
+                    f'resource "aws_iam_policy" "{name}". The deploy grant is '
+                    "split across "
+                    f"{', '.join(TF_POLICY_RESOURCES)}; a rename here hides "
+                    "half of it from this guard."
+                )
+            start, stop = balanced(cls.identity, at, "{", "}")
+            body = cls.identity[start + 1 : stop - 1]
+            cls.tf_policy_bodies[name] = body
+            cls.tf_statements += statements("terraform", body)
+            attach = (
+                f'resource "aws_iam_role_policy_attachment" "{name}"'
             )
-        start, stop = balanced(cls.identity, at, "{", "}")
-        cls.tf_region = cls.identity[start + 1 : stop - 1]
-        cls.tf_statements = statements("terraform", cls.tf_region)
+            if attach not in cls.identity:
+                raise AssertionError(
+                    f"{IDENTITY_TF.name}: aws_iam_policy.{name} is declared but "
+                    f"never attached ({attach} is missing), so the deploy role "
+                    "would not receive it."
+                )
+        cls.tf_region = "".join(cls.tf_policy_bodies.values())
 
         cls.all_statements = cls.ps_statements + cls.tf_statements
         if not cls.ps_statements or not cls.tf_statements:
@@ -392,6 +450,23 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
             f"({offenders}). `iam:*` on this role is self-elevation: it can "
             "create a role, attach AdministratorAccess and assume it. Name the "
             "exact actions instead (board AWS ARCH-10).",
+        )
+
+    def test_every_action_is_written_as_a_literal(self):
+        """Indirection must not be able to hide an action from this guard."""
+        offenders = []
+        for st in self.all_statements:
+            for ref in st.action_references:
+                offenders.append(f"{st.source} Sid={st.sid}: {ref}")
+        self.assertEqual(
+            offenders,
+            [],
+            "an Action list reaches an action through a variable "
+            f"({offenders}). This guard reads the policy statically, so a "
+            "reference is an action it cannot see: every check above would "
+            "pass on a statement whose actions are all references. Write the "
+            "actions as string literals, or teach the guard to resolve this "
+            "particular reference — do not leave it unresolved.",
         )
 
     # --- 2. no wildcard resource on an Allow that touches IAM ------------
@@ -697,6 +772,88 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
             f"{BOUNDARY_CONDITION_KEY}, so creating one of these would be denied "
             "and the apply would fail.",
         )
+
+    def test_every_terraform_iam_role_names_the_right_boundary(self):
+        """`permissions_boundary = <some other ARN>` is denied at apply time."""
+        wrong = []
+        for path in sorted(TERRAFORM_DIR.rglob("*.tf")):
+            text = strip_comments(path.read_text(encoding="utf-8"))
+            for match in re.finditer(r'resource\s+"aws_iam_role"\s+"([\w-]+)"', text):
+                start, stop = balanced(text, match.end(), "{", "}")
+                value = field(text[start:stop], "permissions_boundary")
+                if value is None:
+                    continue  # the previous test reports a missing one
+                if value.strip() not in PERMISSIONS_BOUNDARY_REFERENCES:
+                    rel = os.path.relpath(path, TERRAFORM_DIR).replace(os.sep, "/")
+                    wrong.append(f"{rel}:{match.group(1)} = {value.strip()}")
+        self.assertEqual(
+            wrong,
+            [],
+            f"these roles set a permissions_boundary this guard does not "
+            f"recognise as the stack's own: {wrong}. It must be one of "
+            f"{list(PERMISSIONS_BOUNDARY_REFERENCES)}. The deploy role's "
+            f"{BOUNDARY_CONDITION_KEY} condition is an exact string match, so "
+            "any other value is denied at apply with no warning.",
+        )
+
+    def test_the_boundary_name_agrees_everywhere_it_is_spelled(self):
+        """Four files build this ARN independently; they must agree."""
+        missing = []
+        for rel in BOUNDARY_NAME_SITES:
+            path = REPO_ROOT / rel
+            if not path.is_file():
+                missing.append(f"{rel} (file not found)")
+                continue
+            if BOUNDARY_NAME_SUFFIX not in path.read_text(encoding="utf-8"):
+                missing.append(rel)
+        self.assertEqual(
+            missing,
+            [],
+            f"the boundary name suffix {BOUNDARY_NAME_SUFFIX!r} is missing "
+            f"from {missing}. The bootstrap script creates the policy under "
+            "that name and three Terraform files rebuild its ARN from the same "
+            "convention; a rename in one of them produces either NoSuchEntity "
+            "on iam:CreateRole or a boundary the condition does not match.",
+        )
+
+    def test_the_managed_policies_stay_under_the_aws_size_limit(self):
+        """A managed policy over 6144 characters fails at CreatePolicy."""
+        #
+        # The exact figure comes from the rendered JSON, which only Terraform
+        # can produce. Measured with `terraform console` on 2026-12-12 against
+        # the longer `prod` name prefix:
+        #     deploy_write  2825 lean HCL chars -> 3150 JSON chars  (x1.115)
+        #     deploy_iam    3222 lean HCL chars -> 3538 JSON chars  (x1.098)
+        # Before these two were split apart the single document measured 6650
+        # JSON characters and the first `terraform apply` would have failed
+        # with LimitExceeded. This check uses the comment-stripped HCL length
+        # times a deliberately pessimistic 1.25 as a proxy, so it errs toward
+        # failing early; the message says how to get the real number.
+        proxy_factor = 1.25
+        for name, body in self.tf_policy_bodies.items():
+            at = body.find("jsonencode(")
+            self.assertGreater(
+                at, -1, f"aws_iam_policy.{name} no longer uses jsonencode()."
+            )
+            start, stop = balanced(body, at, "(", ")")
+            lean = "".join(
+                line.split("#")[0].strip()
+                for line in body[start:stop].splitlines()
+            )
+            estimate = int(len(lean) * proxy_factor)
+            self.assertLess(
+                estimate,
+                MANAGED_POLICY_CHAR_LIMIT,
+                f"aws_iam_policy.{name} renders to roughly {estimate} "
+                f"characters ({len(lean)} lean HCL x {proxy_factor}), at or "
+                f"over AWS's {MANAGED_POLICY_CHAR_LIMIT}-character limit for a "
+                "customer-managed policy. terraform validate does not catch "
+                "this; the first apply fails with LimitExceeded. Measure the "
+                "real size with `terraform console` on the rendered document, "
+                "and split the policy or drop statements. Note the inline "
+                "bootstrap copy has a 10240-character limit, so it will NOT "
+                "fail first.",
+            )
 
     # --- 9. the bootstrap replaces rather than skips ---------------------
 

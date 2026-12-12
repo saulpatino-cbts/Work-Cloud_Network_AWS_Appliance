@@ -61,9 +61,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
      in any `Allow` statement that names an `iam:` action outside the one
      read-only statement, on a missing boundary condition, on a bounded action AWS
      does not document as supporting the key, on `iam:PassRole` without its
-     service condition, on an `aws_iam_role` with no `permissions_boundary`, and
-     on drift between the PowerShell and Terraform copies of the grant. Six
-     mutations were run against it and all six failed the build.
+     service condition, on an `aws_iam_role` with no `permissions_boundary` or
+     the wrong one, on an action hidden behind a variable, on a managed policy
+     grown past AWS's size limit, and on drift between the PowerShell and
+     Terraform copies of the grant. Nine mutations were run against it and all
+     nine failed the build.
+  7. **The Terraform grant is split across two managed policies**,
+     `<name_prefix>-deploy-write` and `<name_prefix>-deploy-iam`, both attached
+     to the same role. One document holding both halves renders to 6650
+     characters against AWS's 6144-character limit for a customer-managed
+     policy — measured with `terraform console` on the rendered JSON using the
+     longer `prod` prefix — so the first `terraform apply` would have failed
+     with `LimitExceeded`. `terraform validate` does not catch this, and the
+     inline bootstrap copy would not have failed first because an inline role
+     policy is allowed 10240 characters. After the split the two render to
+     3150 and 3538 characters, and the guard now asserts the size.
+
+  **Residual risk, stated plainly.** The boundary ends escalation to account
+  administrator, but it does not make the ARN scopes and tag conditions inside
+  the deploy policy a hard boundary. Terraform manages the deploy role's own
+  policies, so the role keeps `iam:AttachRolePolicy` and
+  `iam:CreatePolicyVersion` over `policy/<name_prefix>-*`; anything that can
+  version its own managed policy can raise itself to its ceiling. The role's
+  true maximum privilege is the boundary's service list — all non-IAM services
+  this stack uses, on `Resource: "*"`, within the one account that environment
+  uses. A `DenyInlineSelfPolicy` statement blocks the cheapest version of this
+  (`iam:PutRolePolicy` on the role's own ARN); closing it properly means taking
+  the deploy role out of the Terraform it runs, which is not attempted here.
 
   Condition-key semantics were verified on 2026-12-12 against the AWS Service
   Authorization Reference and the IAM User Guide, cited inline at each statement.
@@ -228,7 +252,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   manifest inside the container, and calls the bucket-level `PutBucketCors`, none of which a
   pre-signed object URL can do. That is a core change; see the pull request for the detail.
   `engagement_id` is a `workflow_dispatch` input and is now interpolated into a policy
-  document, so it is matched whole against `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$` and
+  document, so it is matched whole against `^[A-Za-z0-9][A-Za-z0-9._-]{0127}$` and
   `CNA_PUBLISH_BUCKET` against an S3 bucket name before either is used; a hostile value fails
   before the role is assumed. The AWS credentials still reach the container by name-only
   `docker run -e` passthrough, so no value is on a command line.
@@ -403,7 +427,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   subscription endpoint becomes a literal address. An expression outside its grammar is
   reported as CANNOT RESOLVE OFFLINE and fails, never passes quietly. It was run against the
   pre-fix tree and failed on all four defects.
-  Costs: one SNS topic and its email deliveries (the first 1,000 email notifications a month
+  Costs: one SNS topic and its email deliveries (the first 1000 email notifications a month
   are free), two more alarms, and one dashboard (the first three dashboards are free). Nothing
   was planned or applied against an AWS account, and no SNS confirmation has been accepted, so
   delivery itself is unverified.
@@ -880,7 +904,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   each now sets `repositories: ${{ github.event.repository.name }}`. `230` still names the core
   repository on purpose. The App must therefore be installed on this repository as well as the core.
 - **The `210` plan job publishes action counts only, never plan text** (mirrors Azure `TODO.md` →
-  T-108). The job summary used to carry up to 2,000 lines of `terraform show` output. Provider-generated
+  T-108). The job summary used to carry up to 2000 lines of `terraform show` output. Provider-generated
   values and future schema mistakes may not carry a sensitivity marker, so only `create`/`update`/
   `delete` counts are published. Trade-off: the apply approver no longer reads the plan text in the
   summary; the apply job re-plans after approval, and binding the approval to the applied plan stays
