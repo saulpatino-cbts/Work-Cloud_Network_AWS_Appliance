@@ -12,6 +12,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- **The database tier is now a closed tier: no default route, no egress, and the
+  DynamoDB gateway endpoint is gone (AWS ARCH-07 and AWS ARCH-09, issues #76 and
+  #78).** Both platform roots previously associated the database subnets with the
+  shared private route tables, so the database tier carried a default route to the
+  NAT gateway, and `aws_vpc_security_group_egress_rule.database_all` allowed all
+  outbound traffic to `0.0.0.0/0`. The database subnets now have their own
+  `aws_route_table.database` with no routes beyond the VPC's implicit local route,
+  the egress rule is removed (`aws_security_group.database` declares no inline
+  `egress` block, so Terraform revokes the default allow-all rule and the group has
+  no outbound rule at all), and the endpoint group's `vpce_https_from_db` rule — a
+  443 path for a caller that cannot exist — is removed with it. Every capability the
+  instance has was checked for a client-side call before the path was closed:
+  Enhanced Monitoring, Performance Insights, automated backups and snapshots, KMS
+  encryption at rest, the `postgresql` CloudWatch Logs export and Multi-AZ standby
+  replication are all carried out by the RDS service, not by the instance; no
+  Secrets Manager rotation Lambda exists here; and IAM database authentication is
+  off and is the client's call in any case. AWS states the rule directly — "the
+  outbound traffic rules typically don't apply to DB instances. Outbound traffic
+  rules apply only if the DB instance acts as a client" — and the documented cases
+  where a DB instance *is* a client (RDS Custom, Oracle outbound database links, the
+  Aurora `aws_s3` / `aws_lambda` extensions) do not apply to a plain
+  `aws_db_instance` with engine `postgres`, no parameter group and no extension.
+  Separately, the DynamoDB gateway endpoint is removed from both roots and from the
+  `enable_vpc_endpoints` description: the only DynamoDB client is Terraform's state
+  lock, reached by `terraform init -backend-config=dynamodb_table=` from
+  GitHub-hosted runners in `000`, `210`, `330`, `350` and `360`; the only principal
+  with DynamoDB actions is the GitHub deploy role in `modules/identity` (the ECS
+  task role has none); and `320-publish-portal` runs the CLI image with `docker run`
+  on `ubuntu-latest`, outside the VPC. A gateway endpoint installs prefix-list
+  routes in every table it is attached to, so it was not inert.
+  A new guard, `scripts/ci/test_database_tier_network.py`, is wired into
+  `300-validate` and fails the build if a database-tier security group declares
+  unrestricted egress (including through a variable whose default is open, and
+  including the `0.0.0.0/1` + `128.0.0.0/1` split), if a route table a database
+  subnet is associated with gains a default route to any next hop, if the database
+  subnets stop using their dedicated table, if the set of VPC endpoints differs from
+  the pinned set (DynamoDB is named separately so the specific regression reports
+  itself), or if the endpoint group admits the database tier. It reports what it
+  cannot resolve offline rather than passing it, and it reuses the HCL lexer in
+  `test_alb_ingress_restricted.py`. All three mutations were run against the
+  pre-fix text and each makes the matching test fail.
+  **Nothing has ever been applied from this repository**, so no live behaviour
+  changes: this removes paths from a configuration that has not yet been deployed,
+  and the first `210` run is where it is proven against an account. The AWS
+  documentation behind the claims above was read on 2026-12-12.
 - **The ALB's X-Forwarded-For processing mode is now pinned to `append` (AWS ARCH-27).**
   The core's break-glass admin rate limiter derives its bucket key from `X-Forwarded-For`,
   second element from the right — the viewer IP CloudFront appended. That selection is sound

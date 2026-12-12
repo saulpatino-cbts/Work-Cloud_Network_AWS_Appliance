@@ -116,10 +116,24 @@ resource "aws_route_table_association" "app" {
   route_table_id = aws_route_table.private[var.single_nat_gateway ? 0 : count.index].id
 }
 
+# The database tier has its own route table carrying nothing but the VPC's
+# implicit local route (AWS ARCH-07). It deliberately has no default route to a
+# NAT gateway or an internet gateway: in this configuration the RDS instance
+# never acts as a client on its own ENI — see the egress comment on
+# aws_security_group.database — so the only traffic its subnets carry is local
+# VPC traffic from the app tier. No gateway endpoint is associated with it
+# either: with the database group's egress closed, an S3 or DynamoDB prefix
+# route here would be unreachable clutter.
+resource "aws_route_table" "database" {
+  vpc_id = aws_vpc.this.id
+
+  tags = { Name = "${local.name_prefix}-rt-database" }
+}
+
 resource "aws_route_table_association" "database" {
   count          = length(aws_subnet.database)
   subnet_id      = aws_subnet.database[count.index].id
-  route_table_id = aws_route_table.private[var.single_nat_gateway ? 0 : count.index].id
+  route_table_id = aws_route_table.database.id
 }
 
 # ─── Security groups (no inline rules; standalone rule resources per spec §12.5) ─
@@ -267,12 +281,35 @@ resource "aws_vpc_security_group_ingress_rule" "database_from_app" {
   ip_protocol                  = "tcp"
 }
 
-resource "aws_vpc_security_group_egress_rule" "database_all" {
-  security_group_id = aws_security_group.database.id
-  description       = "All outbound"
-  cidr_ipv4         = "0.0.0.0/0"
-  ip_protocol       = "-1"
-}
+# Database egress: none, deliberately (AWS ARCH-07). aws_security_group.database
+# declares no inline egress block, so Terraform revokes the default allow-all
+# rule and the group is left with no outbound rule at all. Each capability that
+# might have wanted one, and why it does not:
+#
+#   * Replies to the app tier's PostgreSQL connections — security groups are
+#     stateful. "Responses to allowed inbound traffic are allowed to leave the
+#     instance, regardless of the outbound rules."
+#     https://docs.aws.amazon.com/vpc/latest/userguide/vpc-security-groups.html
+#   * Enhanced Monitoring, Performance Insights, automated backups and
+#     snapshots, KMS encryption at rest, the "postgresql" CloudWatch Logs
+#     export and Multi-AZ standby replication — all carried out by the RDS
+#     service, not by this instance acting as a client. "The outbound traffic
+#     rules typically don't apply to DB instances. Outbound traffic rules apply
+#     only if the DB instance acts as a client."
+#     https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Overview.RDSSecurityGroups.html
+#   * Secrets Manager rotation — not configured anywhere here. The DATABASE_URL
+#     secret in modules/runtime is written once; rotation is "taint the
+#     random_password and roll both services", never a rotation Lambda.
+#   * IAM database authentication — the client mints the token and the DB
+#     instance makes no call; iam_database_authentication_enabled is false.
+#
+# The documented cases where a DB instance IS a client are RDS Custom (which
+# carries its own "make sure your VPC can access dependent AWS services" setup
+# step), Oracle outbound database links, and the Aurora aws_s3 / aws_lambda
+# extensions. None applies: modules/database creates a plain aws_db_instance
+# with engine "postgres", no parameter group and no extension. Introducing one
+# means adding the matching VPC endpoint and one narrow egress rule here —
+# never a route back to the NAT gateway.
 
 # ─── VPC Flow Logs ────────────────────────────────────────────────────────────
 resource "aws_cloudwatch_log_group" "flow" {
@@ -340,7 +377,7 @@ resource "aws_security_group" "vpc_endpoints" {
   count       = var.enable_vpc_endpoints ? 1 : 0
   name_prefix = "${local.name_prefix}-vpce-"
   vpc_id      = aws_vpc.this.id
-  description = "VPC interface endpoints - HTTPS from app/database subnets"
+  description = "VPC interface endpoints - HTTPS from the app tier"
 
   tags = { Name = "${local.name_prefix}-sg-vpce" }
 
@@ -359,15 +396,11 @@ resource "aws_vpc_security_group_ingress_rule" "vpce_https_from_app" {
   ip_protocol                  = "tcp"
 }
 
-resource "aws_vpc_security_group_ingress_rule" "vpce_https_from_db" {
-  count                        = var.enable_vpc_endpoints ? 1 : 0
-  security_group_id            = aws_security_group.vpc_endpoints[0].id
-  description                  = "HTTPS from database tier (for RDS IAM auth / Secrets Manager)"
-  referenced_security_group_id = aws_security_group.database.id
-  from_port                    = 443
-  to_port                      = 443
-  ip_protocol                  = "tcp"
-}
+# There is deliberately no 443 rule for the database tier (AWS ARCH-07). It was
+# labelled "for RDS IAM auth / Secrets Manager", but IAM database authentication
+# is the client's call, not the instance's, and nothing else here makes the DB
+# instance a client — so the rule admitted a caller that cannot exist, and the
+# database group now has no egress with which to be one.
 
 resource "aws_vpc_security_group_egress_rule" "vpce_all" {
   count             = var.enable_vpc_endpoints ? 1 : 0
@@ -392,20 +425,17 @@ resource "aws_vpc_endpoint" "s3" {
   tags = { Name = "${local.name_prefix}-vpce-s3" }
 }
 
-# ─── Gateway Endpoint: DynamoDB ───────────────────────────────────────────────
-resource "aws_vpc_endpoint" "dynamodb" {
-  count        = var.enable_vpc_endpoints ? 1 : 0
-  vpc_id       = aws_vpc.this.id
-  service_name = "com.amazonaws.${var.region}.dynamodb"
-
-  vpc_endpoint_type = "Gateway"
-  route_table_ids = concat(
-    aws_route_table.private[*].id,
-    [aws_route_table.public.id],
-  )
-
-  tags = { Name = "${local.name_prefix}-vpce-dynamodb" }
-}
+# ─── No DynamoDB gateway endpoint ─────────────────────────────────────────────
+# There was one, justified as "used by Terraform state locking" (AWS ARCH-09).
+# The lock table is reached by `terraform init -backend-config=dynamodb_table=`
+# from GitHub-hosted runners in 000, 210, 330, 350 and 360 — outside this VPC —
+# and the only principal with DynamoDB actions is the GitHub deploy role in
+# modules/identity. The ECS task role has none, and 320-publish-portal runs the
+# CLI image with `docker run` on ubuntu-latest, also outside the VPC. A gateway
+# endpoint installs prefix-list routes in every table it is attached to, so an
+# endpoint with no consumer is not free of consequence. If a self-hosted runner
+# or any other DynamoDB client is ever placed inside the VPC, add it back here
+# and to EXPECTED_ENDPOINT_SERVICES in scripts/ci/test_database_tier_network.py.
 
 # ─── Interface Endpoint: Secrets Manager ──────────────────────────────────────
 resource "aws_vpc_endpoint" "secretsmanager" {
