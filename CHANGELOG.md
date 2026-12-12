@@ -77,6 +77,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   merging is a repository setting, and a human decision.
 
 ### Added
+- **A guard that every workflow number a tracked file names resolves to a real workflow file**
+  (`WorkflowNumberReferenceTests` in `scripts/ci/test_workflow_regressions.py`, run by
+  `300-validate`). Ported from the sibling Azure appliance, where `100-validate-prereqs` told
+  the operator in its step summary to run "workflow 211 · Deploy Azure Platform (Split)" — a
+  workflow that has not existed in either appliance since the import from the core, so the one
+  instruction a preflight exists to give pointed at nothing. This repository has no such stale
+  reference today; the guard is what keeps it that way through the next rename or retirement.
+  It reads every tracked text file except `CHANGELOG.md` (a history must be allowed to name
+  retired workflows), the test file itself (it is the detector, and spells retired numbers
+  out in its own fixtures), `.terraform.lock.hcl`, and binary suffixes. A tracked file that is
+  not valid UTF-8 is **reported, not skipped** — a silent skip takes a whole file out of
+  coverage, and PowerShell 5.1 writes UTF-16 with `>`.
+  Five shapes decide what counts as a workflow reference — a filename, an `NNN-slug`, the word
+  "workflow" before a number, the `·` display form, a possessive — each anchored so version
+  strings and backlog ids are not mistaken for one. A sixth shape, a backticked bare number,
+  was written and then removed: it is the only shape carrying no workflow-specific token, so it
+  read `` `443` ``, `` `404` ``, `` `600` `` and `` `127` `` as workflows, and a census over every
+  tracked file here and in the sibling found it contributing no real detection in either.
+  A reference that **names** a workflow (`200-build-everything.yml`) is excused only by an
+  exactly-matched slug from a short allow-list; a reference to a **bare** number is additionally
+  excused for `200`, because this appliance tells operators to "run workflow 200". Keeping those
+  two cases apart is the point: while they shared one list, `200-build-everything.yml` passed the
+  guard in silence, and `200` is the most-referenced number here.
+  Verified by mutation, not by reading — a planted `workflow 211`, a planted `` `340-sync-keys` ``,
+  a planted `200-build-everything.yml`, a planted `390-scan-images-v2.yml` and a planted UTF-16
+  file were each reported, while a planted `` `443` `` correctly was not.
+  Roughly half of this repository's real references are in prose forms no shape catches ("the
+  same inputs as the Azure appliance's 210"); the guard covers the structured forms and does not
+  claim more.
 - **A guard over this appliance's `COSIGN_VERSION` pins, and the real count in `CLAUDE.md`**
   (board AWS ARCH-28). `CLAUDE.md` said the cosign release is "pinned identically here and in the
   core", which reads as two places. It is in **six** workflow files: `210-deploy.yml` and

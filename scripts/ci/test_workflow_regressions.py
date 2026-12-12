@@ -2,7 +2,7 @@
 
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import subprocess
@@ -116,6 +116,234 @@ def duplicate_keys(text):
     finally:
         loader.dispose()
     return loader.duplicates
+
+
+#: Three-digit workflow numbers this repository may name *as bare numbers*
+#: although no file for them exists here, because another repository owns them.
+#:
+#: - 200: the core's `200-build-images.yml`. This appliance points operators at
+#:   it in prose that does not always spell the slug out -- "run workflow 200,
+#:   then workflow 210", "run workflow `200 · Build Container Images`".
+#:
+#: This allowance is deliberately narrow: it applies only to a *bare* reference
+#: (see STRUCTURED_SHAPES). A reference that spells out a filename or a slug,
+#: such as `200-build-everything.yml`, is never excused by it -- it has to match
+#: EXTERNAL_WORKFLOW_SLUGS instead. Without that split, excusing the number 200
+#: would excuse every 200-something on every line, and a real dangling
+#: reference would hide behind the allowance. That is not hypothetical: the
+#: first version of this guard did exactly that, and `200-build-everything.yml`
+#: passed it silently.
+EXTERNAL_WORKFLOW_NUMBERS = frozenset({"200"})
+
+#: Workflow slugs that a *structured* reference may name although no file for
+#: them exists here. Each entry is matched whole: the text must be the slug and
+#: then stop, or continue with something that cannot be part of a slug (`.yml`,
+#: a space, a backtick). A bare `startswith` would excuse `390-scan-images-v2`,
+#: which is exactly the shape a rename takes.
+#:
+#: - 200-build-images, 390-scan-images: the core's, per the core's CLAUDE.md --
+#:   it signs in one and re-verifies the published digests in the other. This
+#:   appliance's own CLAUDE.md names both in the cosign pin inventory of
+#:   contract item 5.
+#: - 999-build-images: the reserved "this must never resolve" number that the
+#:   negative fixtures feed to the signing-identity guards, expecting rejection.
+#:   Allowing the slug rather than the number 999 keeps the hole exactly the
+#:   size of the fixture. test_no_workflow_uses_a_reserved_fixture_number keeps
+#:   the number unreal.
+EXTERNAL_WORKFLOW_SLUGS = frozenset(
+    {"200-build-images", "390-scan-images", "999-build-images"}
+)
+
+#: Reserved for negative fixtures; no workflow here may ever take one.
+RESERVED_FIXTURE_NUMBERS = frozenset({"999"})
+
+#: Files the workflow-number guard does not read.
+#:
+#: CHANGELOG.md is excluded on purpose. It is a history, and a history must keep
+#: naming workflows that were retired. Rewriting those entries to point at
+#: today's files would make the record false, so the guard must not force it.
+#:
+#: This file is excluded because it is the detector: it has to spell out retired
+#: numbers in its own docstrings and fixtures for the tests below to mean
+#: anything. Nothing is lost -- every workflow it opens is opened by name, so a
+#: rename breaks those tests directly. Everything else tracked is in scope.
+WORKFLOW_NUMBER_EXCLUDED_FILES = frozenset(
+    {"CHANGELOG.md", "scripts/ci/test_workflow_regressions.py"}
+)
+
+#: Tracked files skipped by name because they are machine-written, not prose:
+#: the Terraform lock file is pages of hex provider hashes. Named exactly
+#: rather than by `.hcl` suffix -- a `.tflint.hcl` or a policy file is prose a
+#: human wrote and must stay in scope.
+WORKFLOW_NUMBER_EXCLUDED_BASENAMES = frozenset({".terraform.lock.hcl"})
+
+#: Binary suffixes. The decode failure below would skip these anyway; naming
+#: them keeps that path reserved for files that are *unexpectedly* undecodable,
+#: which is now an error rather than a silent skip.
+WORKFLOW_NUMBER_EXCLUDED_SUFFIXES = frozenset(
+    {".png", ".jpg", ".jpeg", ".gif", ".ico", ".pdf", ".zip", ".gz", ".woff", ".woff2"}
+)
+
+#: The shapes that mean "this three digits is a workflow". A bare `\d{3}` would
+#: match ports (5432), HTTP statuses (404), byte counts and years, so each
+#: pattern requires a token that only a workflow reference carries.
+#:
+#: Each pattern opens with `(?<![-\w.])` so a three-digit group that is part of a
+#: longer identifier is never read as a workflow: the backlog ids `R-006` and
+#: `T-741`, a version like `1.210`, a hyphenated word.
+#:
+#: What this catches:
+#:   * `210-deploy.yml`, `.github/workflows/230-image-update.yml`  -- filename
+#:   * `350-drift-dev` written without the extension                -- NNN-slug
+#:   * `workflow 210`, `workflows 350`, "workflow \`210\`"           -- the word
+#:   * `210 · Deploy` (the display-name form, backticked or bare)  -- the dot
+#:   * `210's plan job`                                            -- possessive
+#:
+#: What it does NOT catch, by design, so the next reader does not over-trust it:
+#:   * a backticked bare number on its own, \`211\`. A shape for it existed and
+#:     was removed: it is the one shape carrying no workflow-specific token, so
+#:     it reads every backticked port, HTTP status, file mode and exit code as a
+#:     workflow -- \`443\`, \`404\`, \`503\`, \`600\`, \`127\` all matched. A census over
+#:     every tracked file in this repository and the sibling found it
+#:     contributing no real detection in either: its one unique match was the
+#:     band label in README ("\`200\` deploy/update"), itself a false positive.
+#:     It cost false failures and bought nothing;
+#:   * the later members of a slash-joined run such as `350/360`: only the first
+#:     is next to the cue. A shape for the run itself was tried and removed in
+#:     the sibling appliance -- it matched the HTTP status list `200/302/307`,
+#:     which is exactly the false positive this design is meant to avoid;
+#:   * a bare number in running prose ("run 211 next", "the 211 job") with no
+#:     `·`, no possessive, no slug and no preceding "workflow" -- a number only
+#:     ever written that way can still rot;
+#:   * a number spelled with a name but no separator, e.g. `211deploy`;
+#:   * a number reached through a variable or built by concatenation;
+#:   * anything in an excluded file or a skipped suffix above.
+#:
+#: Roughly half of this repository's real references are in forms no shape
+#: catches ("the same inputs as the Azure appliance's 210"). This guard covers
+#: the structured forms; it is not a claim of total coverage.
+FILENAME_SHAPE = re.compile(r"(?<![-\w.])(?P<number>\d{3})-[A-Za-z0-9._-]*\.ya?ml\b")
+SLUG_SHAPE = re.compile(r"(?<![-\w.])(?P<number>\d{3})-[a-z][a-z0-9]{2,}(?:-[a-z0-9]+)*\b")
+
+#: Shapes whose matched text names a *particular* workflow, not just a number.
+#: Only EXTERNAL_WORKFLOW_SLUGS can excuse one of these; the bare-number
+#: allowance must not, or `200-build-everything.yml` rides in on `200`.
+STRUCTURED_SHAPES = (FILENAME_SHAPE, SLUG_SHAPE)
+
+#: Shapes that identify a bare number by the company it keeps. The bare-number
+#: allowance applies to these.
+BARE_SHAPES = (
+    re.compile(r"\bworkflows?\s+[`\"']?(?<![-\w.])(?P<number>\d{3})\b"),
+    re.compile(r"(?<![-\w.])(?P<number>\d{3})\s+·"),
+    re.compile(r"(?<![-\w.])(?P<number>\d{3})'s\b"),
+)
+
+WORKFLOW_NUMBER_SHAPES = STRUCTURED_SHAPES + BARE_SHAPES
+
+#: A slug allowance ends at the slug. Anything that could continue it --
+#: another letter, digit or hyphen -- means this is a different workflow.
+SLUG_CONTINUES = re.compile(r"[A-Za-z0-9-]")
+
+
+def existing_workflow_numbers():
+    """The three-digit prefixes of the workflow files that actually exist."""
+    numbers = set()
+    for path in WORKFLOWS.glob("*.y*ml"):
+        match = re.match(r"(\d{3})-", path.name)
+        if match:
+            numbers.add(match.group(1))
+    return numbers
+
+
+def tracked_text_files(root):
+    """Tracked files the workflow-number guard reads, as paths relative to root."""
+    listing = subprocess.run(
+        ["git", "-C", str(root), "ls-files", "-z"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    ).stdout
+    paths = []
+    for name in listing.split("\0"):
+        if not name or name in WORKFLOW_NUMBER_EXCLUDED_FILES:
+            continue
+        relative = PurePosixPath(name)
+        if relative.name in WORKFLOW_NUMBER_EXCLUDED_BASENAMES:
+            continue
+        if relative.suffix.lower() in WORKFLOW_NUMBER_EXCLUDED_SUFFIXES:
+            continue
+        if (root / relative).is_file():
+            paths.append(relative)
+    return sorted(paths)
+
+
+def names_an_allowed_slug(text_matched):
+    """True when the matched text is exactly one of the allowed slugs.
+
+    Anchored at both ends. `startswith` alone would excuse
+    `390-scan-images-v2`, and a rename is precisely that shape.
+    """
+    for slug in EXTERNAL_WORKFLOW_SLUGS:
+        if not text_matched.startswith(slug):
+            continue
+        rest = text_matched[len(slug) :]
+        if not rest or not SLUG_CONTINUES.match(rest):
+            return True
+    return False
+
+
+def workflow_numbers_in_line(line):
+    """The workflow numbers a line refers to, split by how they were written.
+
+    Returns (structured, bare): numbers named by a filename or slug, and
+    numbers identified only by the company they keep. The split is what keeps
+    the bare-number allowance from excusing a named workflow that does not
+    exist -- see EXTERNAL_WORKFLOW_NUMBERS.
+
+    Two shapes can match the same number on the same line (`workflow 210 ·
+    Deploy`), so these are sets and the caller reports the location once.
+    """
+    structured, bare = set(), set()
+    for shape in STRUCTURED_SHAPES:
+        for match in shape.finditer(line):
+            if names_an_allowed_slug(match.group(0).lstrip("`\"'")):
+                continue
+            structured.add(match.group("number"))
+    for shape in BARE_SHAPES:
+        for match in shape.finditer(line):
+            bare.add(match.group("number"))
+    return structured, bare
+
+
+def findings_in_line(line, known_numbers):
+    """The numbers on this line that resolve to no workflow file."""
+    structured, bare = workflow_numbers_in_line(line)
+    known = set(known_numbers)
+    return (structured - known) | (bare - known - EXTERNAL_WORKFLOW_NUMBERS)
+
+
+def stale_workflow_references(root, known_numbers):
+    """(path, line number, number, line) for every workflow number with no file.
+
+    Returns the findings and the files that could not be decoded. A file the
+    guard cannot read is not a pass: it used to be skipped in silence, so a
+    UTF-16 file (PowerShell 5.1 writes those with `>`) or one stray cp1252 byte
+    took a whole file out of coverage with no signal. The caller asserts the
+    skip list is empty.
+    """
+    stale = []
+    undecodable = []
+    for relative in tracked_text_files(root):
+        try:
+            text = (root / relative).read_text(encoding="utf-8")
+        except (UnicodeDecodeError, OSError) as error:
+            undecodable.append((relative.as_posix(), type(error).__name__))
+            continue
+        for number, line in enumerate(text.splitlines(), 1):
+            for value in sorted(findings_in_line(line, known_numbers)):
+                stale.append((relative.as_posix(), number, value, line.strip()))
+    return stale, undecodable
 
 
 class WorkflowRegressionTests(unittest.TestCase):
@@ -928,6 +1156,149 @@ class CosignPinInventoryTests(unittest.TestCase):
             len(self.PINNED_WORKFLOWS) * 2 + 2,
             self.TOTAL_PINS_ACROSS_THE_PLATFORM,
         )
+
+
+class WorkflowNumberReferenceTests(unittest.TestCase):
+    """Every workflow number a tracked file names must resolve to a real file.
+
+    Ported from the sibling Azure appliance, where `100-validate-prereqs` told
+    the operator in its step summary to "run workflow 211 · Deploy Azure Platform
+    (Split)" next. There has been no 211 in either appliance since the import
+    from the core -- the deploy workflow is 210 -- so the one instruction the
+    preflight exists to give pointed at nothing, and Terraform output
+    descriptions and script warnings repeated it.
+
+    The two appliances are structurally identical and share their workflow
+    numbering with the core, so the same rot can land here. This repository is
+    clean today; the guard is what keeps it clean after the next rename or
+    retirement.
+    """
+
+    def test_every_workflow_number_named_in_a_tracked_file_exists(self):
+        known = existing_workflow_numbers()
+        self.assertIn("210", known, "the workflow directory did not parse as expected")
+        stale, undecodable = stale_workflow_references(ROOT, known)
+        self.assertEqual(
+            stale,
+            [],
+            "these tracked files name a workflow number with no file in .github/workflows:\n"
+            + "\n".join(f"  {path}:{line} -> {number}: {text}" for path, line, number, text in stale),
+        )
+        self.assertEqual(
+            undecodable,
+            [],
+            "these tracked files could not be read as UTF-8, so the guard did not scan "
+            "them; re-save them as UTF-8 or add the suffix to the excluded list:\n"
+            + "\n".join(f"  {path} ({error})" for path, error in undecodable),
+        )
+
+    def test_a_core_owned_workflow_named_in_full_is_not_a_finding(self):
+        """The appliance must be able to name the core's workflows.
+
+        CLAUDE.md contract item 5 names 200-build-images (signs) and
+        390-scan-images (re-verifies). Neither file exists here.
+        """
+        line = (
+            "two in the sibling appliance, and the core's `200-build-images.yml` (signs) "
+            "and `390-scan-images.yml` (re-verifies)."
+        )
+        self.assertEqual(findings_in_line(line, existing_workflow_numbers()), set())
+
+    def test_a_named_workflow_that_does_not_exist_is_a_finding_even_at_200(self):
+        """The bare-number allowance must never excuse a named workflow.
+
+        `200` is allowed as a bare number because this appliance tells
+        operators to "run workflow 200". The first version of this guard put
+        that number in one list and let it excuse structured references too, so
+        `200-build-everything.yml` -- a workflow that exists in no repository of
+        the platform -- passed in silence. Since 200 is the most-referenced
+        number here, that was the largest hole in the guard.
+        """
+        known = existing_workflow_numbers()
+        for text in (
+            "run `200-build-everything.yml` next",
+            "see 200-deploy-nowhere for the details",
+            "the core's `390-scan-images-v2.yml` runs weekly",
+            "`200-build-images-next` replaced it",
+            "run 390-scan-everything next",
+        ):
+            with self.subTest(text=text):
+                self.assertNotEqual(
+                    findings_in_line(text, known), set(), f"{text!r} should be a finding"
+                )
+
+    def test_the_bare_number_allowance_still_works_for_the_core(self):
+        """The forms this repository actually uses must stay clean."""
+        known = existing_workflow_numbers()
+        for text in (
+            "Run workflow 200, then workflow 210 for the first deployment.",
+            "run the core's workflow `200 · Build Container Images`, then 210",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(findings_in_line(text, known), set())
+
+    def test_a_backticked_number_that_is_not_a_workflow_is_not_a_finding(self):
+        """Ports, statuses, modes and exit codes are not workflow numbers.
+
+        A shape for a backticked bare number read all of these as workflows.
+        This appliance's prose is full of them -- ALB listeners, CloudFront
+        status polling -- so the shape was removed; see WORKFLOW_NUMBER_SHAPES.
+        """
+        known = existing_workflow_numbers()
+        for text in (
+            "the ALB listens on `443` and redirects from `080`",
+            "returns `404` when the engagement is unknown",
+            "a `503` from the registry is retried",
+            "HTTP `200`/`302`/`307` are accepted",
+            "chmod `600` on the key, exit code `127` means not found",
+            "- **Numbered workflows in bands** (`000` bootstrap, `200` deploy/update)",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(findings_in_line(text, known), set())
+
+    def test_every_external_slug_names_a_number_absent_from_this_repository(self):
+        """An entry that shadows a real local workflow would be a hole."""
+        for slug in EXTERNAL_WORKFLOW_SLUGS:
+            number = slug.split("-", 1)[0]
+            self.assertNotIn(
+                number,
+                existing_workflow_numbers(),
+                f"{slug} is excused as another repository's, but {number} exists here",
+            )
+
+    def test_no_workflow_uses_a_reserved_fixture_number(self):
+        # The negative fixtures name 999-build-images and expect rejection. If a
+        # real workflow ever took the number, those fixtures would start naming a
+        # live workflow and the slug allowance would become a hole.
+        self.assertEqual(existing_workflow_numbers() & RESERVED_FIXTURE_NUMBERS, set())
+
+    def test_the_guard_reads_a_useful_number_of_files_and_sees_real_references(self):
+        """Non-vacuity, on what was read rather than what was listed.
+
+        If `git ls-files` returned nothing, or every file failed to decode,
+        every assertion above would pass while reading no bytes. Counting the
+        listing is not enough -- it does not notice files dropped at the decode
+        step -- so this also requires the scan to have actually found the
+        references this repository is known to contain.
+        """
+        paths = tracked_text_files(ROOT)
+        self.assertGreater(len(paths), 50, paths)
+        self.assertIn("README.md", [path.as_posix() for path in paths])
+        self.assertNotIn("CHANGELOG.md", [path.as_posix() for path in paths])
+
+        seen = 0
+        for relative in paths:
+            try:
+                text = (ROOT / relative).read_text(encoding="utf-8")
+            except (UnicodeDecodeError, OSError):
+                continue
+            for line in text.splitlines():
+                structured, bare = workflow_numbers_in_line(line)
+                seen += len(structured) + len(bare)
+        self.assertGreater(
+            seen, 50, "the scan found almost no workflow references; it is not reading the files"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
