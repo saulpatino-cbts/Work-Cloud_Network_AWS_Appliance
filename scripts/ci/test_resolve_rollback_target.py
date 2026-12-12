@@ -93,6 +93,152 @@ class ResolveRollbackTargetTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertEqual(env, {})
 
+    # Board AWS ARCH-30 (from CORE T-716). The rollback path cannot be driven
+    # against AWS from CI, so what is exercised below is the decision the
+    # rollback rests on: which catalog record becomes the rollback target.
+    # None of this proves a rollback succeeds against AWS.
+
+    def test_an_empty_catalog_fails_rather_than_resolving_nothing(self):
+        # A rollback with no target must stop the run, not emit blank
+        # references that the workflow would then try to validate.
+        result, env = self.resolve([])
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(env, {})
+        self.assertIn("::error::", result.stderr)
+
+    def test_a_record_that_failed_any_single_check_is_not_a_target(self):
+        # Every check is load-bearing: a record that skipped one was never
+        # proven healthy, so rolling back to it trades one outage for another.
+        for check in CHECKS:
+            with self.subTest(check=check):
+                broken = record(700, "7")
+                broken["validation_checks"][check] = "failed"
+                result, env = self.resolve([broken])
+                self.assertEqual(result.returncode, 1, f"{check}: {result.stdout}{result.stderr}")
+                self.assertEqual(env, {})
+
+    def test_a_record_missing_the_checks_block_entirely_is_not_a_target(self):
+        broken = record(710, "7")
+        del broken["validation_checks"]
+        result, env = self.resolve([broken])
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(env, {})
+
+    def test_an_unhealthy_record_is_not_a_target(self):
+        unhealthy = record(720, "7")
+        unhealthy["health_status"] = "unknown"
+        result, env = self.resolve([unhealthy, record(730, "8")])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(env["EFFECTIVE_API_IMAGE"], ref("api", "8"))
+
+    def test_a_previous_rollback_is_not_itself_a_rollback_target(self):
+        # Rolling back to a rollback record would chase the chain backwards:
+        # only a release that was approved and healthy is a target.
+        rolled_back = record(740, "9")
+        rolled_back["deploy_mode"] = "rollback"
+        result, env = self.resolve([rolled_back])
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(env, {})
+
+    def test_the_newest_run_id_wins_even_when_it_sorts_lower_as_text(self):
+        # Run ids are numbers written as strings: "9" sorts after "10" as
+        # text, which would pick the older record as the rollback target.
+        result, env = self.resolve([record(9, "1"), record(10, "2")])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(env["EFFECTIVE_API_IMAGE"], ref("api", "2"))
+
+    def test_the_catalog_pointer_files_are_not_read_as_records(self):
+        # latest.json and deployment-manifest.json are copies of a record and
+        # of the staged plan; counting them would resolve a duplicate, or the
+        # staged (not yet deployed) images, as the rollback target.
+        with tempfile.TemporaryDirectory() as directory:
+            catalog = Path(directory) / "catalog"
+            catalog.mkdir()
+            archive = record(800, "a")
+            (catalog / "800.json").write_text(json.dumps(archive), encoding="utf-8")
+            for pointer in ("latest.json", "deployment-manifest.json"):
+                impostor = record(900, "b")
+                (catalog / pointer).write_text(json.dumps(impostor), encoding="utf-8")
+            env_file = Path(directory) / "github_env"
+            env_file.write_text("", encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(RESOLVER)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                env={**os.environ, "CATALOG_DIR": str(catalog), "GITHUB_ENV": str(env_file)},
+            )
+            env = dict(
+                line.split("=", 1) for line in env_file.read_text(encoding="utf-8").splitlines()
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(env["EFFECTIVE_API_IMAGE"], ref("api", "a"))
+
+    def test_an_unreadable_record_does_not_stop_the_resolution(self):
+        with tempfile.TemporaryDirectory() as directory:
+            catalog = Path(directory) / "catalog"
+            catalog.mkdir()
+            (catalog / "bad.json").write_text("{ not json", encoding="utf-8")
+            (catalog / "810.json").write_text(json.dumps(record(810, "c")), encoding="utf-8")
+            env_file = Path(directory) / "github_env"
+            env_file.write_text("", encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(RESOLVER)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                env={**os.environ, "CATALOG_DIR": str(catalog), "GITHUB_ENV": str(env_file)},
+            )
+            env = dict(
+                line.split("=", 1) for line in env_file.read_text(encoding="utf-8").splitlines()
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(env["EFFECTIVE_API_IMAGE"], ref("api", "c"))
+
+    def test_a_record_with_no_migrator_resolves_an_empty_migrator(self):
+        # The workflow validates what is written here and refuses an empty
+        # reference; the resolver must not invent one.
+        no_migrator = record(820, "d")
+        del no_migrator["migrator_image"]
+        result, env = self.resolve([no_migrator])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(env["EFFECTIVE_MIGRATOR_IMAGE"], "")
+
+    def test_the_resolver_appends_to_github_env_instead_of_replacing_it(self):
+        # $GITHUB_ENV carries earlier steps' variables; truncating it would
+        # drop them silently.
+        with tempfile.TemporaryDirectory() as directory:
+            catalog = Path(directory) / "catalog"
+            catalog.mkdir()
+            (catalog / "830.json").write_text(json.dumps(record(830, "e")), encoding="utf-8")
+            env_file = Path(directory) / "github_env"
+            env_file.write_text("SET_BY_AN_EARLIER_STEP=kept\n", encoding="utf-8")
+            subprocess.run(
+                [sys.executable, str(RESOLVER)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                env={**os.environ, "CATALOG_DIR": str(catalog), "GITHUB_ENV": str(env_file)},
+            )
+            written = env_file.read_text(encoding="utf-8")
+        self.assertIn("SET_BY_AN_EARLIER_STEP=kept", written)
+        self.assertIn(f"EFFECTIVE_API_IMAGE={ref('api', 'e')}", written)
+
+    def test_the_three_images_of_one_record_are_resolved_together(self):
+        # Mixing roles across records would deploy an api and a web from
+        # different releases; the resolver picks one record and emits its own
+        # three references.
+        result, env = self.resolve([record(840, "f"), record(850, "0")])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(
+            env,
+            {
+                "EFFECTIVE_API_IMAGE": ref("api", "0"),
+                "EFFECTIVE_WEB_IMAGE": ref("web", "0"),
+                "EFFECTIVE_MIGRATOR_IMAGE": ref("migrator", "0"),
+            },
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

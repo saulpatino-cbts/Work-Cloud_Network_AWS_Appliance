@@ -108,6 +108,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
      principal named in a comment is not read as a grant, and a `dynamic "origin"`
      block is reported as CANNOT VERIFY instead of being mis-read. 23 cases, offline,
      sharing the ALB guard's HCL lexer rather than copying it.
+
 ### Security
 - **Secrets Manager secrets now use the stack's customer-managed key (AWS ARCH-05,
   issue #74).** All six secrets in `infra/terraform/modules/runtime` were created with
@@ -142,6 +143,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
      `aws_secretsmanager_secret` schema and a change is applied through `UpdateSecret`,
      and AWS re-encrypts the `AWSCURRENT`, `AWSPENDING` and `AWSPREVIOUS` versions.
      Secret ARNs and version ids are kept. Not verified against a live account.
+
+- **`320`'s publish container is no longer handed a session wider than the upload it performs
+  (AWS ARCH-19).** `320-publish-portal` assumes the client's publishing role and passes the
+  resulting session into the CNA CLI container. The role's policy is written by the client and
+  is not managed from this repository, so nothing here bounded what that session could do once
+  inside the container — the cosign and SLSA verification added by ARCH-11 bounds *which* image
+  receives the credentials, not *what they can do*. The role is now assumed with an inline
+  session policy, which STS intersects with the role's own identity-based policy
+  (`AssumeRoleWithWebIdentity`, `Policy`: "the resulting session's permissions are the
+  intersection of the role's identity-based policy and the session policies"), cut to exactly
+  the S3 calls `cna publish run --cloud aws` makes: `s3:PutObject`, `s3:GetObject`,
+  `s3:AbortMultipartUpload` and `s3:ListMultipartUploadParts` on
+  `arn:aws:s3:::<bucket>/<engagement_id>/*`, and `s3:PutBucketCORS` on the bucket. No
+  `s3:DeleteObject`, no `s3:ListBucket`, no second prefix, no other service. Each statement
+  traces to a call in the core's `cna/delivery_portal/s3_deployer.py`; the `Verify target
+  account` step still works because `sts:GetCallerIdentity` requires no permissions.
+  Pre-signing the upload outside the container — the stronger end state the finding asks for —
+  is not reachable from this repository: the CLI mints the portal's pre-signed `GET` URLs
+  itself and embeds them in the HTML it generates, chooses the object keys from the deliverable
+  manifest inside the container, and calls the bucket-level `PutBucketCors`, none of which a
+  pre-signed object URL can do. That is a core change; see the pull request for the detail.
+  `engagement_id` is a `workflow_dispatch` input and is now interpolated into a policy
+  document, so it is matched whole against `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$` and
+  `CNA_PUBLISH_BUCKET` against an S3 bucket name before either is used; a hostile value fails
+  before the role is assumed. The AWS credentials still reach the container by name-only
+  `docker run -e` passthrough, so no value is on a command line.
+  `scripts/ci/test_workflow_regressions.py` builds the policy by running the workflow's own
+  shell and asserts the exact action-to-resource map, so widening it fails the build. Three
+  mutations were run: removing the `inline-session-policy` input, adding `s3:DeleteObject`, and
+  widening the resource to the whole bucket each make a named test fail. Nothing was planned,
+  assumed or applied against an AWS account.
+- **`320` names the missing GitHub App secret instead of dying inside the token action
+  (AWS ARCH-25 gap 2).** `320` hard-requires `GH_APP_ID` and `GH_APP_PRIVATE_KEY` to read the
+  core's build manifest, and without them failed inside `actions/create-github-app-token` with
+  a message naming neither secret nor the reason. A preflight step before the token step now
+  checks both and emits an `::error::` naming both and pointing at README → Configuration.
+  Mutation run: deleting the step makes the named tests fail.
+- **`320` re-asserts the verified digest immediately before `docker run` (AWS ARCH-25 gap 3).**
+  Steps between the cosign verification and the container run can append to `$GITHUB_ENV`, and
+  `CLI_IMAGE` is read from the environment at every use. The run step now refuses to start the
+  container unless the reference still ends in `@sha256:<64 hex>`. The cosign verification,
+  `COSIGN_VERSION` and the `IMAGE_SIGNING_IDENTITY` check are untouched — they are core ↔
+  appliance contract item 5. Mutation run: deleting the re-assertion makes the named test fail.
+  Gap 1 of ARCH-25, `permission-contents: read` on the App-token step, was already in place on
+  `main` and was left alone.
 - **The database tier is now a closed tier: no default route, no egress, and the
   DynamoDB gateway endpoint is gone (AWS ARCH-07 and AWS ARCH-09, issues #76 and
   #78).** Both platform roots previously associated the database subnets with the
@@ -207,7 +253,97 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Application Load Balancer documentation and the `aws_lb` provider documentation on
   2026-12-12.
 
+### Added
+- **The `210-deploy` rollback path's decision logic is now exercised in CI (AWS ARCH-30, from
+  CORE T-716).** A rollback cannot be driven against live AWS from CI and must not be, so what
+  is covered is what decides *whether* a rollback proceeds and *to what*:
+  `scripts/ci/test_resolve_rollback_target.py` grows from 4 cases to 15 over the catalog
+  resolver (a record that failed any single validation check, a record with no checks block,
+  an unhealthy record and a previous rollback are all refused as targets; `latest.json` and
+  `deployment-manifest.json` are not read as records; an unparseable file does not stop the
+  resolution; run ids are ordered as numbers rather than as text; a record with no migrator
+  resolves an empty migrator rather than inventing one; `$GITHUB_ENV` is appended to, not
+  replaced; the three references always come from one record), and
+  `scripts/ci/test_workflow_regressions.py::RollbackDecisionPathTests` runs `210`'s two
+  image-resolution steps as written, with `jq` stubbed, to prove a rollback deploys what the
+  resolver wrote, falls back to the `previous_*` references when it did not run, never deploys
+  the release inputs, refuses a floating, wrong-role or foreign-namespace reference, reads the
+  migrator from the catalog record that deployed the api and fails when no record matches —
+  and that the apply job deploys exactly the references the plan job resolved. Six mutations
+  of the resolver and of `210` were applied and each makes the named tests fail. Both files
+  already run in `300-validate`'s `repository-guardrails` job, so no workflow change was
+  needed. **This proves the resolver and the guards behave; it does not prove that a rollback
+  succeeds against AWS.** No Terraform runs, no ECS service is updated and no cloud call is
+  made by these tests. `210`'s execution half — `terraform apply` with the rolled-back images,
+  the migrator task and the post-apply verification — remains unexercised, and exercising it
+  needs a deployed environment and its own authorization.
+- **The known gap in AWS issue #53 is pinned by a test rather than only described.**
+  `policy-gates` refuses a rollback whose `previous_*` inputs are both empty, while the plan
+  job's catalog-resolver step runs only when at least one of them *is* empty, so the resolver
+  is unreachable from the Run-workflow dialog.
+  `RollbackDecisionPathTests::test_the_dispatch_rollback_still_cannot_reach_the_catalog_resolver`
+  records that state; whichever way #53 is decided, that test is what has to change, in both
+  appliances. The decision itself is still open and is not made here.
+
 ### Fixed
+- **`220-fast-redeploy` declared success when its post-update health probe failed or was
+  skipped (AWS ARCH-29).** The step took a single `curl --max-time 15` at the CloudFront edge
+  immediately after the ECS service update and annotated both bad outcomes as `::warning::`
+  without exiting non-zero: a non-200 answer warned and passed, and a CloudFront distribution
+  the lookup did not find warned, `exit 0`-ed and verified nothing at all. The one-shot timing
+  made it noisy on healthy redeploys as well, since a single attempt that early usually
+  catches the service mid-replacement. The step now polls 20 times at 15-second intervals,
+  accepting `200|302|307|401|403` — the same acceptance set `210-deploy` and the Azure
+  sibling's `220` use, so the three cannot drift — and fails the run with `::error::` when the
+  app never answers, when the CloudFront distribution is absent, and when the ALB cannot be
+  found. A window of nothing but `502` names `CNA_ALB_CERTIFICATE_ARN`, as `210` already does.
+  The ECS waiter stays a warning: it can time out on a service that settles seconds later, and
+  the HTTP probe is the gate. The Azure sibling already made this change in its ARCH-11 rework
+  (`51367e4`), so this is AWS reaching parity and nothing is owed back to it.
+  `scripts/ci/test_workflow_regressions.py::FastRedeployHealthGateTests` executes the step's
+  real shell under `bash` against stub `aws`, `curl` and `sleep` executables and asserts exit
+  codes rather than text; reverting the workflow to its pre-fix body fails 8 of its 12 tests.
+  Nothing was dispatched and nothing ran against an AWS account: this is declared behaviour,
+  not observed behaviour.
+- **CloudWatch alarms were declared so that they could notify nobody, and three of the
+  nine resources were declared so that no root could create them (AWS ARCH-08,
+  [#77](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/77)).**
+  Nothing has ever been applied, so this describes declared configuration, not observed
+  behaviour. Four things were wrong in the declaration. The alarm topic had no
+  subscription, so even a delivered notification reached no address.
+  `local.alarm_actions` in `infra/terraform/modules/observability/locals.tf` was
+  `local.alarms_topic_arn != null ? [local.alarms_topic_arn] : []`, an empty-action branch
+  in the configuration. The two ALB alarms (`alb_5xx`, `alb_latency_p99`) are gated on
+  `var.alb_arn_suffix`, which defaults to null and which neither workload root passed, so
+  neither alarm would have been created. The dashboard was gated on `var.enable_dashboard`,
+  which defaulted to `false` and which neither root passed, so it would never have been
+  created either.
+  Now: `aws_sns_topic_subscription.alarms_email` subscribes the address in the new
+  `alarm_notification_email` variable, which is declared with an empty default in the module
+  and in both workload roots and supplied through the `CNA_ALARM_NOTIFICATION_EMAIL`
+  repository variable by `210-deploy`, `350-drift-dev` and `360-drift-prod` — never as a
+  literal at a call site. The deliberate choice for an appliance deployed without an address
+  is that the topic is still created and every alarm still points at it: the alarms fire and
+  stay visible in CloudWatch, and nobody is emailed. `local.alarm_actions` is now
+  unconditionally `[local.alarms_topic_arn]`, which is never null because the topic is created
+  whenever no external topic ARN is supplied. Both workload roots now pass
+  `alb_arn_suffix = module.compute.alb_arn_suffix`, `enable_dashboard` and
+  `alarm_notification_email`, and the module's `enable_dashboard` default is `true`.
+  The topic was already encrypted with the customer-managed key from `modules/identity`
+  (falling back to `alias/aws/sns` when none is supplied), and that key's policy already
+  grants `cloudwatch.amazonaws.com` — the extra blocker the issue raised was closed by
+  AWS ARCH-02 and is asserted by `scripts/ci/test_kms_key_policy.py`.
+  The new guard `scripts/ci/test_alarm_delivery.py`, wired into `300-validate`, fails the
+  build if any `aws_cloudwatch_metric_alarm` in the tree omits `alarm_actions` or `ok_actions`
+  or can resolve either to an empty list, if any alarm or the dashboard is unreachable under
+  a workload root's defaults, if a root stops passing one of the three arguments, or if the
+  subscription endpoint becomes a literal address. An expression outside its grammar is
+  reported as CANNOT RESOLVE OFFLINE and fails, never passes quietly. It was run against the
+  pre-fix tree and failed on all four defects.
+  Costs: one SNS topic and its email deliveries (the first 1,000 email notifications a month
+  are free), two more alarms, and one dashboard (the first three dashboards are free). Nothing
+  was planned or applied against an AWS account, and no SNS confirmation has been accepted, so
+  delivery itself is unverified.
 - **The `CORE_REPO` guard in `100-validate-prereqs` accepted `.` and `..`, which `230` and
   `320` rejected (AWS ARCH-17).** The same value was validated in three workflows by three
   hand-written copies of one pattern, and one copy fell behind: `100` tested only

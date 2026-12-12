@@ -236,25 +236,67 @@ jobs:
           SERVICE: ${{ steps.names.outputs.web_service }}
           PREFIX: ${{ steps.names.outputs.prefix }}
         run: |
+          # Board AWS ARCH-29. This step is the only thing standing between a
+          # bad image and an operator believing the redeploy worked, so it
+          # fails the run rather than annotating it. The poll is the same shape
+          # the Azure sibling runs after its ARCH-11 rework and 210 runs after
+          # an apply — 20 attempts, 15s apart — because a single attempt
+          # immediately after an ECS service update catches the service
+          # mid-replacement and fires on healthy deploys too.
           echo "Waiting for $SERVICE to reach a steady state..."
+          # The waiter is not the gate: it can time out on a service that then
+          # settles seconds later. The probe below decides.
           aws ecs wait services-stable --cluster "$CLUSTER" --services "$SERVICE" \
-            || echo "::warning::$SERVICE did not stabilize within the waiter window."
+            || echo "::warning::$SERVICE did not stabilize within the waiter window; the HTTP probe below is the gate."
           # The public entry point is the CloudFront distribution in front of
           # the ALB; find it by the ALB it fronts. No custom domain is assumed.
           ALB_DNS=$(aws elbv2 describe-load-balancers --names "${PREFIX}-alb" \
             --query 'LoadBalancers[0].DNSName' --output text 2>/dev/null || echo "")
+          if [ -z "$ALB_DNS" ] || [ "$ALB_DNS" = "None" ]; then
+            echo "::error::Load balancer ${PREFIX}-alb was not found, so the redeploy of $SERVICE could not be verified. 220 requires an environment already deployed by 210."
+            exit 1
+          fi
           EDGE_HOST=$(aws cloudfront list-distributions \
             --query "DistributionList.Items[?Origins.Items[?DomainName=='${ALB_DNS}']].DomainName | [0]" \
             --output text 2>/dev/null || echo "")
+          # A missing distribution is not a reason to skip: this appliance's
+          # workload root always creates one in front of the ALB, so its
+          # absence means the environment is incomplete and nothing about the
+          # redeploy has been verified. Unverified is a failure, not a pass.
           if [ -z "$EDGE_HOST" ] || [ "$EDGE_HOST" = "None" ]; then
-            echo "::warning::No CloudFront distribution found in front of $ALB_DNS; skipping the HTTP health probe."
-            exit 0
+            echo "::error::No CloudFront distribution found in front of $ALB_DNS, so the redeploy of $SERVICE could not be verified. Run 210 · Deploy for this environment and check the workload root's CloudFront resources."
+            exit 1
           fi
-          STATUS=$(curl -s -o /dev/null -w "%{http_code}" --max-time 15 \
-            "https://${EDGE_HOST}/api/health" || echo "000")
-          echo "Health check status: $STATUS"
-          if [ "$STATUS" != "200" ]; then
-            echo "::warning::cna-web /api/health returned $STATUS — check the /ecs/${PREFIX}/web log group for errors."
+          echo "Polling https://${EDGE_HOST}/api/health until the updated task answers..."
+          MAX_ATTEMPTS=20
+          ATTEMPT=0
+          REACHABLE=0
+          LAST_CODE="000"
+          while [ $ATTEMPT -lt $MAX_ATTEMPTS ]; do
+            ATTEMPT=$((ATTEMPT + 1))
+            HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" --max-time 10 \
+              "https://${EDGE_HOST}/api/health" || echo "000")
+            LAST_CODE="$HTTP_CODE"
+            echo "  Attempt $ATTEMPT/$MAX_ATTEMPTS — HTTP $HTTP_CODE"
+            # Same acceptance set as 210 and the sibling's 220, so the three
+            # cannot drift: 200/302/307 = success/redirect, 401/403 = auth wall
+            # (the app is up), everything else = not ready.
+            if [[ "$HTTP_CODE" =~ ^(200|302|307|401|403)$ ]]; then
+              echo "cna-web reachable through CloudFront (HTTP $HTTP_CODE) — redeploy verified"
+              REACHABLE=1
+              break
+            fi
+            sleep 15
+          done
+          if [ $REACHABLE -eq 0 ]; then
+            HINT="check the /ecs/${PREFIX}/web log group and the ALB target-group health"
+            # A window of nothing but 502 is the missing HTTPS listener /
+            # certificate, not an unhealthy app — the same hard gate 210 draws.
+            if [ "$LAST_CODE" = "502" ]; then
+              HINT="every request returned 502, which is almost always a missing HTTPS listener / certificate (CNA_ALB_CERTIFICATE_ARN) on the ALB rather than an unhealthy app"
+            fi
+            echo "::error::cna-web did not answer at https://${EDGE_HOST}/api/health after $((MAX_ATTEMPTS * 15))s (last HTTP $LAST_CODE) — $HINT. The redeploy is not verified; roll back with a pinned previous image or run 210 · Deploy."
+            exit 1
           fi
 
       - name: Summary

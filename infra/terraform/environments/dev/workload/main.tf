@@ -112,6 +112,18 @@ module "observability" {
   tags               = local.tags
   log_retention_days = var.log_retention_days
   kms_key_arn        = module.identity.kms_key_arn
+
+  # Board AWS ARCH-08 (#77). All three were module defaults the root never
+  # passed, so the alarms reached nobody, the two ALB alarms were never created
+  # and the dashboard was never created.
+  #
+  # alb_arn_suffix closes the loop with compute: compute reads this module's log
+  # group names, this module reads compute's ALB suffix. Terraform resolves that
+  # per resource, not per module, so aws_lb is created after the log groups and
+  # the ALB alarms after aws_lb — no cycle.
+  alarm_notification_email = var.alarm_notification_email
+  enable_dashboard         = var.enable_dashboard
+  alb_arn_suffix           = module.compute.alb_arn_suffix
 }
 
 # The worker service was retired with the cna-worker image (core REVIEW.md

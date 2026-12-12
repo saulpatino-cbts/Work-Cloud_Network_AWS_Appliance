@@ -41,14 +41,26 @@ variable "enable_alarms" {
   default     = true
 }
 
+variable "alarm_notification_email" {
+  description = "Address subscribed to the alarm topic, so that alarms reach a person. Empty — the default — still creates the topic and still wires every alarm's actions to it: the alarms fire, change state and are visible in CloudWatch, but nobody is emailed. An appliance a customer deploys without supplying an address therefore works; it just has no delivery. Prefer a monitored distribution list over an individual's address. SNS sends the address a confirmation mail that a human must accept before any alarm is delivered."
+  type        = string
+  default     = ""
+  nullable    = false
+
+  validation {
+    condition     = var.alarm_notification_email == "" || can(regex("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$", var.alarm_notification_email))
+    error_message = "alarm_notification_email must be empty or a single email address."
+  }
+}
+
 variable "enable_dashboard" {
-  description = "Create the platform CloudWatch dashboard."
+  description = "Create the platform CloudWatch dashboard. Default true: the dashboard is the human-readable half of these alarms and costs nothing below the free allowance. It was default false and no root passed it, so the dashboard was never created (board AWS ARCH-08, #77)."
   type        = bool
-  default     = false
+  default     = true
 }
 
 variable "alb_arn_suffix" {
-  description = "ARN suffix of the ALB (e.g. app/cna-dev-use1-alb/abc123) used as the ALB 5XX alarm dimension. Null skips the ALB alarm. Supplied post-hoc because the ALB is created in the compute module, which deploys after observability."
+  description = "ARN suffix of the ALB (e.g. app/cna-dev-use1-alb/abc123) used as the dimension of the ALB 5XX and p99-latency alarms. Null skips both. The workload roots pass module.compute.alb_arn_suffix; it is still a nullable variable so a deployment without an ALB can omit it, but a root that never passes it silently loses the two alarms — which is what board AWS ARCH-08 (#77) found."
   type        = string
   default     = null
 }
