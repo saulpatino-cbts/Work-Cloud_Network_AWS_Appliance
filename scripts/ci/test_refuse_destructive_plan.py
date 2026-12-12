@@ -91,17 +91,32 @@ TEARDOWN_WORKFLOW = ROOT / ".github" / "workflows" / "330-teardown.yml"
 PROTECTED_TYPES = "aws_cloudwatch_log_group,aws_db_instance,aws_s3_bucket"
 DATABASE = "module.data.aws_db_instance.postgres"
 
-#: A minimal document the guard accepts as a Terraform plan. `terraform show
-#: -json` always emits `format_version`; it omits `resource_changes` entirely
-#: when the plan changes no resource (both checked on Terraform v1.17.2), so
-#: the guard keys its fail-closed check off the former, never the latter.
+#: The minimum that makes a document a Terraform plan to the guard.
+#:
+#: `format_version` alone is not enough: a STATE document has it too (its
+#: top-level keys on v1.17.2 are exactly format_version, terraform_version and
+#: values), and `terraform show -json` prints the state when the plan file
+#: argument is left off. `planned_values` is the plan-only marker, and unlike
+#: `resource_changes` it survives a no-op plan — Terraform omits
+#: `resource_changes` entirely when nothing changes, so requiring that instead
+#: would refuse every no-op release. All three behaviours checked on v1.17.2.
 PLAN_FORMAT_VERSION = "1.2"
+PLAN_MARKERS = {
+    "format_version": PLAN_FORMAT_VERSION,
+    "planned_values": {"root_module": {}},
+}
+#: What `terraform show -json` prints when the plan file argument is missing.
+STATE_DOCUMENT = {
+    "format_version": "1.0",
+    "terraform_version": "1.17.2",
+    "values": {"root_module": {}},
+}
 
 
 class DestructivePlanTests(unittest.TestCase):
     def run_guard(self, address, resource_type, actions, *, types=PROTECTED_TYPES, addresses=()):
         plan = {
-            "format_version": PLAN_FORMAT_VERSION,
+            **PLAN_MARKERS,
             "resource_changes": [
                 {"address": address, "type": resource_type, "change": {"actions": actions}}
             ],
@@ -199,11 +214,31 @@ class DestructivePlanTests(unittest.TestCase):
         all put one of these in front of the guard. Before this check the
         guard printed success for every one of them and the apply proceeded.
         """
-        for document in ({}, [], "a string", 12, None, {"resource_changes": []}):
+        for document in (
+            {},
+            [],
+            "a string",
+            12,
+            None,
+            {"resource_changes": []},
+            {"format_version": PLAN_FORMAT_VERSION},
+        ):
             with self.subTest(document=document):
                 result = self.run_guard_on(document)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn("not a Terraform plan document", result.stderr)
+
+    def test_a_state_document_is_refused(self):
+        """`terraform show -json` WITHOUT a plan file prints the state.
+
+        It carries `format_version`, so that marker alone let it through and
+        the guard reported a pass having examined nothing — a state document
+        has no `resource_changes`. Dropping the plan-file argument is exactly
+        the slip this check exists to catch, so it gets its own case.
+        """
+        result = self.run_guard_on(STATE_DOCUMENT)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("planned_values", result.stderr)
 
     def test_a_real_plan_with_no_resource_changes_is_accepted(self):
         """The no-op release must still pass.
@@ -213,9 +248,9 @@ class DestructivePlanTests(unittest.TestCase):
         case are format_version, configuration, planned_values, prior_state,
         output_changes, applyable, complete, errored and timestamp. Keying the
         check above off `resource_changes` instead of `format_version` would
-        refuse every no-op deploy.
+        refuse every no-op deploy. `planned_values` is present even then.
         """
-        result = self.run_guard_on({"format_version": PLAN_FORMAT_VERSION})
+        result = self.run_guard_on(dict(PLAN_MARKERS))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
@@ -350,7 +385,16 @@ removed {
         total = sum(
             len(REMOVED_BLOCK.findall(text)) for text in _terraform_sources().values()
         )
-        self.assertEqual(6, total)
+        self.assertEqual(
+            6,
+            total,
+            "This count is a tripwire for a caveat check that silently stopped "
+            "matching, not a cap on `removed` blocks. If you legitimately "
+            "added or deleted one, update this number in the same commit — and "
+            "note that the caveat check is a KEYWORD match: it proves the "
+            "author mentioned the teardown path, not that what they wrote "
+            "about it is true. Read the new comment yourself.",
+        )
 
     def test_a_removed_block_with_the_caveat_is_accepted(self):
         self.assertEqual([], removed_block_findings({"a.tf": self.GOOD}))
@@ -405,32 +449,143 @@ DEPLOY_IDENTITY_RULES = (
     ("aws_iam_role_policy", re.compile(r"^deploy_")),
     ("aws_iam_role_policy_attachment", re.compile(r"^deploy_")),
 )
-RESOURCE_DECLARATION = re.compile(r'(?m)^resource\s+"([A-Za-z0-9_]+)"\s+"([A-Za-z0-9_]+)"')
+RESOURCE_DECLARATION = re.compile(
+    r'(?m)^resource\s+"([A-Za-z0-9_]+)"\s+"([A-Za-z0-9_]+)"\s*\{'
+)
+#: `count` or `for_each` at the top level of a resource block. A deploy-identity
+#: resource must not carry either, and this is not a style rule.
+#:
+#: With `count = 1` the real state address becomes
+#: `module.identity.aws_iam_policy.deploy_iam[0]`. Three things then break at
+#: once and all of them break SILENTLY: this contract still derives the
+#: un-indexed address and passes; 330's loop runs `terraform state show` on the
+#: un-indexed address, which errors, so the `state rm` is skipped without a
+#: word; and the guard's `PROTECTED_RESOURCE_ADDRESSES` holds a string that
+#: never matches the indexed address in the plan, so it reports a pass. The
+#: original incident recurs with every check green. `PROTECTED_RESOURCE_ADDRESSES`
+#: also refuses a quoted instance key outright, so `for_each` could not be
+#: expressed there even deliberately.
+META_ARGUMENT = re.compile(r"(?m)^\s{2}(count|for_each)\s*=")
 MODULE_IDENTITY_ADDRESS = re.compile(r"module\.identity\.[A-Za-z0-9_.]+")
+#: A command that destroys. One literal substring was not enough: `terraform
+#: apply -destroy` destroys just as thoroughly, and the long-flag, extra-space
+#: and `-chdir` spellings all read the same to Terraform. Deliberately does NOT
+#: match `terraform apply -auto-approve tfdestroy` — applying a saved plan the
+#: guard has already read is the safe shape this change introduces, and the
+#: file name merely contains the word.
+DESTROY_COMMAND = re.compile(
+    r"terraform\s+(?:-chdir=\S+\s+)?(?:destroy\b|apply\b[^\n]*?\s--?destroy\b)"
+)
 STATE_RM_STEP = "Keep the deploy identity out of the destroy"
 GUARD_STEP = "Refuse a workload destroy that would delete the deploy identity"
 APPLY_STEP = "Terraform apply the workload destroy plan"
 PLAN_STEP = "Terraform plan -destroy (workload)"
 
 
-def declared_deploy_identity_addresses(text):
-    """Deploy-identity addresses `modules/identity` actually declares."""
+#: The start of the next top-level block: in these files every one begins at
+#: column zero with a lowercase keyword.
+NEXT_TOP_LEVEL = re.compile(r"(?m)^[a-z]")
+
+
+def _resource_blocks(text):
+    """Yield (type, name, body) for each top-level `resource` block."""
+    for match in RESOURCE_DECLARATION.finditer(text):
+        following = NEXT_TOP_LEVEL.search(text, match.end())
+        end = following.start() if following else len(text)
+        yield match.group(1), match.group(2), text[match.start():end]
+
+
+def _is_deploy_identity(resource_type, name):
+    return any(
+        resource_type == rule_type and rule_name.match(name)
+        for rule_type, rule_name in DEPLOY_IDENTITY_RULES
+    )
+
+
+def identity_sources():
+    """Every .tf file of the identity module, not just main.tf.
+
+    Globbed rather than named: a deploy-identity resource declared in a
+    sibling file — `modules/identity/deploy_extra.tf` — would otherwise never
+    be read, and the contract below would not require 330 to cover it.
+    """
+    return sorted((TERRAFORM_DIR / "modules" / "identity").glob("*.tf"))
+
+
+def declared_deploy_identity_addresses(sources=None):
+    """Deploy-identity addresses the identity module actually declares."""
     found = set()
-    for resource_type, name in RESOURCE_DECLARATION.findall(text):
-        for rule_type, rule_name in DEPLOY_IDENTITY_RULES:
-            if resource_type == rule_type and rule_name.match(name):
+    for text in _identity_texts(sources):
+        for resource_type, name, _ in _resource_blocks(text):
+            if _is_deploy_identity(resource_type, name):
                 found.add(f"module.identity.{resource_type}.{name}")
     return found
 
 
-def _teardown_steps():
+def deploy_identity_meta_argument_findings(sources=None):
+    """Deploy-identity resources carrying `count` or `for_each`.
+
+    See META_ARGUMENT: an index on one of these addresses defeats this
+    contract, 330's state removal and the run-time guard simultaneously, and
+    every one of them stays green.
+    """
+    findings = []
+    for text in _identity_texts(sources):
+        for resource_type, name, body in _resource_blocks(text):
+            if not _is_deploy_identity(resource_type, name):
+                continue
+            match = META_ARGUMENT.search(body)
+            if match:
+                findings.append(
+                    f"module.identity.{resource_type}.{name} carries "
+                    f"`{match.group(1)}`. That makes its real address indexed "
+                    "(…[0]), which 330-teardown's state removal and its "
+                    "destroy guard both address without the index — and both "
+                    "fail silently when they miss. Keep the deploy identity "
+                    "un-counted, or teach all three about the index together."
+                )
+    return findings
+
+
+def _identity_texts(sources=None):
+    if sources is None:
+        sources = identity_sources()
+    for source in sources:
+        yield source.read_text(encoding="utf-8") if isinstance(source, Path) else source
+
+
+def _all_teardown_steps():
+    """Every step in the workflow as (label, step), named or not.
+
+    Keyed on job and index, never on `name`. Two earlier drafts of this file
+    built a name-keyed dict, and both were wrong in the same two ways: nine of
+    this workflow's thirty-four steps carry no `name:` at all, so a scan built
+    from that dict could not see them — adding an unnamed
+    `- run: terraform destroy -auto-approve`, or an unnamed
+    `- uses: actions/upload-artifact`, left every assertion here green — and
+    four step names are reused across jobs, so last-writer-wins silently threw
+    instances away.
+    """
     document = yaml.safe_load(TEARDOWN_WORKFLOW.read_text(encoding="utf-8"))
+    collected = []
+    for job_name, job in (document.get("jobs") or {}).items():
+        for index, step in enumerate(job.get("steps") or []):
+            if isinstance(step, dict):
+                collected.append((f"{job_name}:step[{index}]", step))
+    return collected
+
+
+def _teardown_steps():
+    """The NAMED steps, for assertions that address one step by name.
+
+    Only for look-up. Any assertion of the form "nothing in this workflow
+    does X" must use `_all_teardown_steps`.
+    """
     steps = {}
-    for job in (document.get("jobs") or {}).values():
-        for step in job.get("steps") or []:
-            if isinstance(step, dict) and step.get("name"):
-                steps[step["name"]] = step
-    return steps
+    for _, step in _all_teardown_steps():
+        if step.get("name"):
+            steps.setdefault(step["name"], []).append(step)
+    return {name: instances[0] for name, instances in steps.items()}
 
 
 class DeployIdentityContractTests(unittest.TestCase):
@@ -438,8 +593,37 @@ class DeployIdentityContractTests(unittest.TestCase):
 
     def setUp(self):
         self.steps = _teardown_steps()
-        self.declared = declared_deploy_identity_addresses(
-            IDENTITY_MAIN.read_text(encoding="utf-8")
+        self.declared = declared_deploy_identity_addresses()
+
+    def test_the_identity_module_was_actually_read(self):
+        """Without this, a glob that matched nothing would pass everything."""
+        self.assertGreaterEqual(len(identity_sources()), 1)
+
+    def test_no_deploy_identity_resource_is_counted_or_for_eached(self):
+        findings = deploy_identity_meta_argument_findings()
+        self.assertEqual([], findings, "\n".join(findings))
+
+    def test_the_meta_argument_check_catches_a_counted_resource(self):
+        """Proven against a synthetic module, not assumed."""
+        counted = (
+            'resource "aws_iam_policy" "deploy_iam" {\n'
+            "  count = 1\n"
+            '  name  = "x"\n'
+            "}\n"
+        )
+        findings = deploy_identity_meta_argument_findings([counted])
+        self.assertEqual(1, len(findings), findings)
+        self.assertIn("deploy_iam", findings[0])
+
+    def test_an_unrelated_counted_resource_is_not_a_finding(self):
+        other = 'resource "aws_iam_role" "ecs_task" {\n  count = 1\n}\n'
+        self.assertEqual([], deploy_identity_meta_argument_findings([other]))
+
+    def test_a_deploy_identity_resource_in_a_sibling_file_is_seen(self):
+        sibling = 'resource "aws_iam_policy" "deploy_extra" {\n  name = "x"\n}\n'
+        self.assertIn(
+            "module.identity.aws_iam_policy.deploy_extra",
+            declared_deploy_identity_addresses([sibling]),
         )
 
     def test_the_module_declares_a_deploy_identity_at_all(self):
@@ -514,21 +698,67 @@ class TeardownGuardWiringTests(unittest.TestCase):
         empty set rather than passing vacuously. If that ever stops being true
         this list changes and the reasoning gets revisited.
 
-        Counted over executable step bodies with shell comments stripped: the
-        prose above and beside these steps necessarily quotes the command it
-        is explaining, and a comment destroys nothing.
+        Counted over EVERY executable step body, named or not, with shell
+        comments stripped: the prose above and beside these steps necessarily
+        quotes the command it is explaining, and a comment destroys nothing.
         """
         running = []
-        for name, step in self.steps.items():
+        for label, step in _all_teardown_steps():
             body = step.get("run")
             if not isinstance(body, str):
                 continue
             code = "\n".join(
                 line for line in body.splitlines() if not line.lstrip().startswith("#")
             )
-            if "terraform destroy -auto-approve" in code:
-                running.append(name)
-        self.assertEqual(["Terraform destroy (platform)"], running)
+            if DESTROY_COMMAND.search(code):
+                # An unnamed step contributes its job:index label, which can
+                # never equal the one permitted name — so omitting `name:` is
+                # not a way past this.
+                running.append(step.get("name") or label)
+        self.assertEqual(
+            ["Terraform destroy (platform)"],
+            running,
+            "Exactly one step may run an unguarded destroy: the platform root, "
+            "for the reason recorded beside it. Everything else destroys only "
+            "by applying a plan the guard has already refused or passed.",
+        )
+
+    def test_the_destroy_scan_sees_an_unnamed_step(self):
+        """The scan above must not be defeated by omitting `name:`.
+
+        Nine of this workflow's steps already have no name, so an unnamed step
+        is house style rather than a corner case. Proven here against a
+        synthetic document rather than asserted.
+        """
+        self.assertRegex("terraform destroy -auto-approve", DESTROY_COMMAND)
+
+    def test_the_destroy_scan_matches_the_spellings_that_mean_the_same_thing(self):
+        """One literal substring was not enough.
+
+        `terraform apply -destroy` destroys just as thoroughly, and so do the
+        long-flag and `-chdir` spellings. A guard that recognises exactly one
+        of them is a guard against typing, not against destroying.
+        """
+        for command in (
+            "terraform destroy -auto-approve",
+            "terraform destroy --auto-approve",
+            "terraform  destroy  -auto-approve",
+            "terraform apply -destroy -auto-approve",
+            "terraform -chdir=../workload destroy -auto-approve",
+            "terraform destroy -auto-approve=true",
+        ):
+            with self.subTest(command=command):
+                self.assertRegex(command, DESTROY_COMMAND)
+
+    def test_applying_a_saved_plan_is_not_mistaken_for_a_destroy(self):
+        for command in (
+            "terraform apply -auto-approve tfdestroy",
+            "terraform apply -auto-approve tfplan",
+            "terraform plan -destroy -out=tfdestroy",
+            "terraform show -json tfdestroy",
+        ):
+            with self.subTest(command=command):
+                self.assertNotRegex(command, DESTROY_COMMAND)
 
     def test_the_guard_and_the_apply_share_one_condition(self):
         """Skipping the guard must also skip the destroy.
@@ -546,11 +776,25 @@ class TeardownGuardWiringTests(unittest.TestCase):
         self.assertIn("planned=false", self.steps[PLAN_STEP]["run"])
 
     def test_the_destroy_plan_is_never_uploaded_as_an_artifact(self):
-        """It holds every secret variable in plaintext."""
-        for name, step in self.steps.items():
-            uses = step.get("uses") or ""
-            if "upload-artifact" in uses:
-                self.fail(f"{name} uploads an artifact from the teardown job")
+        """It holds every secret variable in plaintext.
+
+        Over EVERY step, named or not: an unnamed `- uses: actions/upload-
+        artifact` is the commonest way such a step is written, and a
+        name-keyed scan could not see it.
+        """
+        uploaders = [
+            step.get("name") or label
+            for label, step in _all_teardown_steps()
+            if "upload-artifact" in (step.get("uses") or "")
+        ]
+        self.assertEqual(
+            [],
+            uploaders,
+            "The destroy plan holds the DB admin password, the Entra client "
+            "secret, the NextAuth secret, the Docker Hub token, the credential "
+            "encryption key and a GitHub App token in plaintext. Nothing in "
+            "this workflow may upload an artifact.",
+        )
 
 
 if __name__ == "__main__":

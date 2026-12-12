@@ -255,16 +255,25 @@ jobs:
       # deploy_security_audit, deploy_billing_reader) and omitted
       # aws_iam_policy.deploy_iam and its attachment — the IAM half of the
       # deploy grant, split out of deploy_write — so a teardown detached and
-      # deleted them while this step's name promised the opposite. Two things
-      # stop that recurring, and neither is optional:
+      # deleted them while this step's name promised the opposite. Two checks
+      # now stand behind it:
       #
       #   * scripts/ci/test_refuse_destructive_plan.py compares this list
-      #     against the resources modules/identity actually declares, and fails
-      #     the build on either kind of drift. That is the PR-time check.
-      #   * the destroy below is planned, guarded over these same addresses and
-      #     only then applied. That is the run-time check: if an address is
-      #     still in state when the destroy is planned, the run is refused
-      #     rather than cutting the grant.
+      #     against the resources modules/identity declares, in both
+      #     directions, and fails the build on either kind of drift. That is
+      #     the PR-time check, and it is the one doing most of the work.
+      #   * the destroy below is planned, guarded over these same addresses
+      #     and only then applied. That is the run-time check.
+      #
+      # Be clear about how much the second one buys, because it is easy to
+      # overrate: this step has just removed those addresses from state, so in
+      # the normal case the plan cannot contain them and the guard passes
+      # without having stopped anything. It earns its place on the paths where
+      # that assumption fails. It is NOT independent of the check above — both
+      # are driven by these same literal strings — so an error in the SHAPE of
+      # an address defeats both at once. That is why the CI check also refuses
+      # a deploy-identity resource carrying `count` or `for_each`, which would
+      # make the real address indexed and every string here miss it silently.
       #
       # The three nonexistent attachments are deliberately NOT kept "just in
       # case" for an older state: an address no module declares cannot appear
@@ -406,6 +415,28 @@ jobs:
       # guard is to skip the destroy with it, so a wrong value cannot leave an
       # unguarded destroy behind. scripts/ci/test_refuse_destructive_plan.py
       # pins that the two conditions stay identical.
+      #
+      # IF THIS STEP REFUSES, the run stops here, and the job has already done
+      # work that cannot be undone: "Lift deletion guards" emptied every
+      # <prefix>-static-*, -artifacts-* and -logs-* bucket (all versions and
+      # delete markers) and turned off the RDS deletion protection, and the
+      # step above removed the six identity addresses from state. So a refusal
+      # leaves the environment half torn down, not untouched. Recovery is a
+      # human job, in this order:
+      #
+      #   1. Read the refusal: it names the address the destroy would have
+      #      deleted, which means that address was still in state after the
+      #      removal step — find out why before going further.
+      #   2. Do NOT re-dispatch 330 to "get past it". Finish or abandon the
+      #      teardown deliberately.
+      #   3. If the teardown is abandoned, the next 210-deploy fails with
+      #      EntityAlreadyExists until the six identity addresses are
+      #      imported back; the bootstrap script's hand-off lists the import
+      #      commands.
+      #
+      # This is not a regression — the ordering predates this change — but
+      # before the guard there was no path that stopped here, so it is newly
+      # reachable and worth stating.
       - name: Refuse a workload destroy that would delete the deploy identity
         if: steps.plan_workload.outputs.planned == 'true'
         working-directory: infra/terraform/environments/${{ github.event.inputs.environment }}/workload

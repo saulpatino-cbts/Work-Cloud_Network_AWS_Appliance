@@ -84,17 +84,32 @@ def main() -> int:
     # that failed inside a pipeline without `pipefail`, a truncated redirect, a
     # plan file for a different working directory.
     #
-    # `format_version` is the right marker and `resource_changes` is NOT:
-    # `terraform show -json` omits `resource_changes` entirely when the plan
-    # changes no resource, while `format_version` is always present (both
-    # checked on Terraform v1.17.2). Keying this off `resource_changes` would
-    # refuse every no-op release.
-    if not isinstance(plan, dict) or "format_version" not in plan:
+    # Two markers are needed, and the obvious third one is wrong:
+    #
+    #   * `format_version` rules out `{}`, `[]`, a scalar and a JSON fragment.
+    #   * `planned_values` rules out a STATE document. `terraform show -json`
+    #     with no plan-file argument prints the state, whose top-level keys are
+    #     `format_version`, `terraform_version` and `values` — so
+    #     `format_version` alone lets a state document through, and a state
+    #     document has no `resource_changes`, so the guard would report a pass
+    #     having examined nothing. Dropping the filename is exactly the slip
+    #     this check is here to catch.
+    #   * `resource_changes` must NOT be used: `terraform show -json` omits it
+    #     entirely when the plan changes no resource, so requiring it would
+    #     refuse every no-op release. `planned_values` is present even then.
+    #
+    # All three behaviours checked on Terraform v1.17.2.
+    missing = [
+        key for key in ("format_version", "planned_values")
+        if not isinstance(plan, dict) or key not in plan
+    ]
+    if missing:
         print(
             f"::error::{label}: input is not a Terraform plan document "
-            "(no `format_version`). Refusing rather than reporting a pass on "
-            "a plan that was never read — check that `terraform show -json` "
-            "actually produced this input.",
+            f"(missing {', '.join('`' + key + '`' for key in missing)}). "
+            "Refusing rather than reporting a pass on a plan that was never "
+            "read — check that `terraform show -json` was given the plan file "
+            "(without it, it prints the state instead).",
             file=sys.stderr,
         )
         return 1

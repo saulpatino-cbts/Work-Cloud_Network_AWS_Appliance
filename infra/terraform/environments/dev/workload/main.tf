@@ -144,10 +144,18 @@ module "observability" {
 # HashiCorp's `removed` block reference is silent on `plan -destroy` and never
 # uses the word "forget", so this is observed behaviour, not documented
 # behaviour. On the teardown path the group and its logs are deleted, which is
-# what a teardown is for; 330-teardown needs no entry for it either way,
-# because before the forget is applied `terraform destroy` deletes it and
-# afterwards 330's "Delete drifted resources" step sweeps it. Do not read this
-# block as protection during a teardown.
+# what a teardown is for. 330-teardown needs no entry for it either way, but
+# mind WHICH mechanism removes it, because that changes once the forget lands:
+#
+#   * BEFORE an environment applies the forget, the group is still in state,
+#     so `terraform destroy` deletes it.
+#   * AFTER the forget is applied, the address is gone from state and a
+#     destroy plans nothing for it. What removes it then is 330's "Delete
+#     drifted resources" step, and only when the run is dispatched with
+#     delete_drifted_resources = true. Otherwise 330 lists it in the preview
+#     and leaves it for a human.
+#
+# Do not read this block as protection during a teardown.
 removed {
   from = module.observability.aws_cloudwatch_log_group.worker
 

@@ -48,9 +48,12 @@ apps/cna-web/tsconfig.tsbuildinfo
 *.log
 payload*.json
 
-# Terraform plan files — contain sensitive variable values
+# Terraform plan files — contain sensitive variable values.
+# `tfdestroy` is 330-teardown's saved destroy plan and holds the same secrets
+# the deploy plan does, so it belongs here for the same reason.
 *.tfplan
 tfplan
+tfdestroy
 
 # Terraform security scan output — generated artifact, not source
 checkov_results.txt

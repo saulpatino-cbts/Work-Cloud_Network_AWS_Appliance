@@ -48,6 +48,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
      networking, flow logging and VPC endpoints and nothing that must outlive a
      teardown, so its protected set would be empty; the reasoning is recorded
      beside the step so it is not "fixed" later with a placeholder address.
+  6. **`tfdestroy` is gitignored** alongside `tfplan`, which the repository
+     already ignores because plan files carry variable values in plaintext.
+
+  Known limits, recorded rather than implied. The run-time guard is **not**
+  independent of the CI check — both are driven by the same six literal
+  address strings — so it is the CI check that carries most of the weight; the
+  guard earns its place on the paths where the state removal did not take
+  effect. A refusal also stops the run *after* the bucket-emptying and
+  deletion-protection steps, which cannot be undone, so recovery is a human
+  job; the steps are written out beside the guard. And
+  `hashicorp/setup-terraform` is still unpinned across this repository's four
+  uses, so every behavioural claim above — reproduced on v1.17.2 — is a claim
+  about whatever `latest` is on the day a teardown runs. Pinning it is a
+  separate change with its own deploy blast radius and is tracked on the board,
+  not slipped in here.
 - **A `removed` block's `destroy = false` was presented as protection it does
   not give ([#133](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/133)).**
   Reproduced on Terraform v1.17.2 against a hand-written state: the same
@@ -60,7 +75,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   caveat; the retired worker's log-group block did not, and its comment said
   "the logs stay readable", which is false on the teardown path. It now states
   the caveat, and `removed_block_findings` fails the build on any `removed`
-  block whose adjacent comment omits it.
+  block whose adjacent comment omits it. That check is a **keyword** match: it
+  proves the author mentioned the teardown path, not that what they wrote about
+  it is correct — a human still reads the comment.
 - **The secrets-on-a-command-line guard's safe-value exemption is now pinned to
   its anchor ([#133](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/133)).**
   `SAFE_VALUE_PREFIX` is matched with `.search()` on a single token, so the `^`
