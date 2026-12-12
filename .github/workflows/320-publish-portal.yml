@@ -45,6 +45,18 @@ on:
         default: ''
         type: string
 
+# The exact Sigstore identity the core's 200-build-images signs with — from
+# the repository variable only, never from the manifest or a workflow input —
+# the issuer every GitHub Actions signer shares, and the cosign release that
+# verifies them (keep in step with the core's COSIGN_VERSION, one of eight
+# pins — see CLAUDE.md). Workflow level, like 210 and 220: the pin inventory
+# guard reads it from there, and this pin sat in the job's `env` where the
+# guard could not see it and drifted a release behind.
+env:
+  IMAGE_SIGNING_IDENTITY: ${{ vars.IMAGE_SIGNING_IDENTITY }}
+  SIGSTORE_OIDC_ISSUER: https://token.actions.githubusercontent.com
+  COSIGN_VERSION: v3.1.6
+
 permissions:
   contents: read
   id-token: write   # OIDC
@@ -68,14 +80,9 @@ jobs:
       IMAGE_REPOSITORY: cna
       # The upstream image producer, and the exact Sigstore identity its
       # 200-build-images signs with — from these repository variables only,
-      # never from the manifest or a workflow input — the issuer every GitHub
-      # Actions signer shares, and the cosign release that verifies them (keep
-      # in step with the core's COSIGN_VERSION and with 210/220).
+      # never from the manifest or a workflow input.
       CORE_OWNER: ${{ vars.CORE_OWNER }}
       CORE_REPO: ${{ vars.CORE_REPO }}
-      IMAGE_SIGNING_IDENTITY: ${{ vars.IMAGE_SIGNING_IDENTITY }}
-      SIGSTORE_OIDC_ISSUER: https://token.actions.githubusercontent.com
-      COSIGN_VERSION: v3.1.3
       MANIFEST_PATH: /tmp/latest-build.json
 
     steps:

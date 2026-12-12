@@ -450,8 +450,15 @@ class WorkflowRegressionTests(unittest.TestCase):
         self.assertNotIn("latest", str(image_tag.get("default", "")))
 
         job = workflow["jobs"]["publish"]
+        # Workflow level or job level -- both reach the verify step, and this
+        # assertion is about where the value comes *from*, not which block it
+        # sits in. Pinning it to the job block is how the sibling assertion on
+        # COSIGN_VERSION missed a stale pin for as long as it did.
+        identity = (workflow.get("env") or {}).get("IMAGE_SIGNING_IDENTITY") or (
+            job.get("env") or {}
+        ).get("IMAGE_SIGNING_IDENTITY")
         self.assertEqual(
-            (job.get("env") or {}).get("IMAGE_SIGNING_IDENTITY"),
+            identity,
             "${{ vars.IMAGE_SIGNING_IDENTITY }}",
             "the trusted signing identity must come from the repository variable",
         )
@@ -1098,29 +1105,56 @@ class ProjectBoardShellTests(unittest.TestCase):
 class CosignPinInventoryTests(unittest.TestCase):
     """Board AWS ARCH-28 / AZURE ARCH-18.
 
-    The cosign release is pinned in six workflow files across three repositories
-    and only a human keeps them equal. Both appliances' CLAUDE.md said it was
-    "pinned identically here and in the core", which reads as two places; this
-    appliance alone holds two, and the core holds two more. Someone bumping what
-    the sentence described would have left workflows verifying with a different
-    cosign release than the one that signed the image.
+    The cosign release is pinned in eight workflow files across three
+    repositories and only a human keeps them equal. Both appliances' CLAUDE.md
+    said it was "pinned identically here and in the core", which reads as two
+    places; this appliance alone holds three, and the core holds two more.
+    Someone bumping what the sentence described would have left workflows
+    verifying with a different cosign release than the one that signed the
+    image.
+
+    That is not a hypothetical. `320-publish-portal` gained a verification gate
+    and a pin, written in the job's `env` -- and this inventory only read the
+    workflow's own `env`, so it never saw it. CLAUDE.md went on saying six, the
+    cosign bump to v3.1.6 moved 210 and 220 and left 320 on v3.1.3, and nothing
+    failed. A prod-capable workflow verified signatures with a release carrying
+    the advisory that attacks exactly that check. Pins are now read at job and
+    step level too: a pin anywhere in the file counts.
 
     Nothing here can read the other two repositories. These assertions cover what
     this one can prove: which of its own workflows carry a pin, that they agree,
     and that CLAUDE.md still names the right number.
     """
 
-    PINNED_WORKFLOWS = {"210-deploy.yml", "220-fast-redeploy.yml"}
-    # Two here, two in the sibling appliance, two in the core.
-    TOTAL_PINS_ACROSS_THE_PLATFORM = 6
+    PINNED_WORKFLOWS = {"210-deploy.yml", "220-fast-redeploy.yml", "320-publish-portal.yml"}
+    # Three here, three in the sibling appliance, two in the core.
+    TOTAL_PINS_ACROSS_THE_PLATFORM = 8
 
     def _pins(self):
+        """Every workflow of this repository that pins a cosign release.
+
+        Read at workflow level *and* at job and step level. The convention is
+        workflow level, but a job-level pin verifies exactly the same way, and
+        a guard that only looked at the top of the file did not see the 320
+        pin for as long as it existed.
+        """
         found = {}
         for path in sorted(WORKFLOWS.glob("*.yml")):
             document = yaml.safe_load(path.read_text(encoding="utf-8"))
-            version = (document.get("env") or {}).get("COSIGN_VERSION")
-            if version is not None:
-                found[path.name] = version
+            scopes = [document.get("env") or {}]
+            for job in (document.get("jobs") or {}).values():
+                if isinstance(job, dict):
+                    scopes.append(job.get("env") or {})
+                    for step in job.get("steps") or []:
+                        if isinstance(step, dict):
+                            scopes.append(step.get("env") or {})
+            versions = {
+                scope["COSIGN_VERSION"] for scope in scopes if scope.get("COSIGN_VERSION") is not None
+            }
+            if len(versions) > 1:
+                raise AssertionError(f"{path.name} pins more than one cosign release: {sorted(versions)}")
+            if versions:
+                found[path.name] = versions.pop()
         return found
 
     def test_exactly_the_documented_workflows_carry_a_pin(self):
@@ -1136,13 +1170,13 @@ class CosignPinInventoryTests(unittest.TestCase):
         self.assertEqual(
             len(versions),
             1,
-            f"210 and 220 verify with different cosign releases: {self._pins()}",
+            f"this repository's workflows verify with different cosign releases: {self._pins()}",
         )
 
     def test_claude_md_states_the_real_count_and_names_the_files(self):
         contract = (ROOT / "CLAUDE.md").read_text(encoding="utf-8")
         self.assertIn(
-            "**six**",
+            "**eight**",
             contract,
             "CLAUDE.md must state how many files carry the COSIGN_VERSION pin",
         )
