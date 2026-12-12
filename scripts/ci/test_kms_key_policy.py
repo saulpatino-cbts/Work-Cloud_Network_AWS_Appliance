@@ -122,7 +122,8 @@ EXTERNAL_CMK_CONSUMERS = {
     ("observability", "aws_cloudwatch_log_group", "api"),
     ("observability", "aws_cloudwatch_log_group", "web"),
     ("observability", "aws_cloudwatch_log_group", "xray"),
-    ("observability", "aws_cloudwatch_log_group", "contributor_insights"),
+    # ("observability", "aws_cloudwatch_log_group", "contributor_insights") was
+    # here until board AWS ARCH-08 follow-up (#118) removed the orphan group.
     ("observability", "aws_sns_topic", "alarms"),
     # The six Secrets Manager secrets (board AWS ARCH-05). They take the key
     # through var.kms_key_arn, so the same limit applies: this guard checks

@@ -98,8 +98,6 @@ variable "xray_sampling_rate" {
   }
 }
 
-variable "enable_contributor_insights" {
-  description = "Enable CloudWatch Contributor Insights (top-N analysis). Mirrors Azure App Insights top-contributor analytics."
-  type        = bool
-  default     = true
-}
+# var.enable_contributor_insights was removed with the orphan log group it
+# gated (board AWS ARCH-08 follow-up, #118). No root ever passed it, so taking
+# it out changes no root's call. See the note in main.tf.

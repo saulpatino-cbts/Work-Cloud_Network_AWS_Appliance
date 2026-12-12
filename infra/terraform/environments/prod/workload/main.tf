@@ -142,6 +142,42 @@ removed {
   }
 }
 
+# The Contributor Insights log group was an orphan: created on every deploy,
+# never written to, and read by no aws_cloudwatch_contributor_insight_rule
+# (board AWS ARCH-08 follow-up, #118 — see the note in
+# modules/observability/main.tf). Same shape as the worker group above: it is
+# an aws_cloudwatch_log_group, a type 210-deploy's refuse_destructive_plan.py
+# guard protects, so a plain removal would make every apply refuse. This block
+# takes it out of state without deleting it; the plan shows "forget", not
+# "delete". The group is empty by construction, so nothing is left behind but
+# the group itself, for a human to delete by hand. A no-op where it was never
+# created. Delete this block once every environment has applied it.
+#
+# `destroy = false` covers the DEPLOY path only. `terraform destroy` ignores it
+# and plans "delete" anyway — reproduced on Terraform 1.17.2 against a
+# hand-written state: `plan` reports `["forget"]` for the removed address while
+# `plan -destroy` reports `["delete"]` for the same address. Do not read this
+# block as protection during a teardown.
+#
+# 330-teardown needs no entry for this group either way, but mind WHICH
+# mechanism cleans it up, because it changes with time:
+#
+#   * BEFORE an environment applies the forget, the group is still in state, so
+#     `terraform destroy` deletes it. That is the wanted outcome for an empty
+#     group, and unlike <prefix>-static-* there is nothing to empty first.
+#   * AFTER the forget is applied, the address is gone from state and a destroy
+#     plans nothing for it. What removes it then is 330's "Delete drifted
+#     resources" step, which sweeps every /ecs/<prefix> log group — and only
+#     when the run is dispatched with delete_drifted_resources = true.
+#     Otherwise 330 lists it in the preview and leaves it for a human.
+removed {
+  from = module.observability.aws_cloudwatch_log_group.contributor_insights
+
+  lifecycle {
+    destroy = false
+  }
+}
+
 # ─── Runtime (Secrets Manager) ────────────────────────────────────────────────
 module "runtime" {
   source = "../../../modules/runtime"
