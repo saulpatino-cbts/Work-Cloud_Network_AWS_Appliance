@@ -66,6 +66,8 @@ jobs:
           python3 scripts/ci/test_assessment_role_least_privilege.py
       - name: ALB ingress restriction regression tests (ARCH-01)
         run: python3 scripts/ci/test_alb_ingress_restricted.py
+      - name: Database tier network and VPC endpoint set guard (ARCH-07, ARCH-09)
+        run: python3 scripts/ci/test_database_tier_network.py
       - name: KMS key policy guard regression tests
         run: python3 scripts/ci/test_kms_key_policy.py
       - name: CloudFront managed policy ID guard (ARCH-26)
