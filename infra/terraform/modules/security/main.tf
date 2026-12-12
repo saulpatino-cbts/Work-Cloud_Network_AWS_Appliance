@@ -380,6 +380,30 @@ resource "aws_cloudfront_origin_access_control" "static" {
   signing_protocol                  = "sigv4"
 }
 
+# ─── AWS-managed CloudFront policies ──────────────────────────────────────────
+# Looked up by their documented ID rather than used as bare literals, so a wrong
+# ID fails at PLAN with "no matching policy found" instead of mid-apply at
+# CreateDistribution. That is the whole difference AWS ARCH-26 turned on: both
+# IDs were wrong, nothing resolved them before apply, and the first deploy of
+# the appliance would have failed partway through creating the distribution.
+#
+# By id, not by name: the ID is quoted verbatim from the AWS page (see
+# locals.tf), whereas the lookup name would be an inferred string. This keeps
+# the documented value AND gains the plan-time check.
+#
+# Gated with the distribution — no distribution, no API call.
+data "aws_cloudfront_cache_policy" "caching_disabled" {
+  count = var.enable_cloudfront ? 1 : 0
+
+  id = local.cache_policy_caching_disabled_id
+}
+
+data "aws_cloudfront_origin_request_policy" "all_viewer_except_host" {
+  count = var.enable_cloudfront ? 1 : 0
+
+  id = local.origin_request_all_viewer_no_host_id
+}
+
 # ─── CloudFront distribution ──────────────────────────────────────────────────
 resource "aws_cloudfront_distribution" "platform" {
   count = var.enable_cloudfront ? 1 : 0
@@ -409,8 +433,8 @@ resource "aws_cloudfront_distribution" "platform" {
     target_origin_id         = local.alb_origin_id
     viewer_protocol_policy   = "redirect-to-https"
     compress                 = true
-    cache_policy_id          = local.cache_policy_caching_disabled_id
-    origin_request_policy_id = local.origin_request_all_viewer_no_host_id
+    cache_policy_id          = data.aws_cloudfront_cache_policy.caching_disabled[0].id
+    origin_request_policy_id = data.aws_cloudfront_origin_request_policy.all_viewer_except_host[0].id
   }
 
   # Standard access logs to the storage module's edge log bucket (the bucket

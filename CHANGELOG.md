@@ -17,19 +17,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `4135ea2d-6724-…` where AWS documents `4135ea2d-6df8-44a3-9df3-4b5a84be39ad`, and
   `AllViewerExceptHostHeader` was `b689b0a8-53d0-4db6-…` where AWS documents
   `b689b0a8-53d0-40ab-baf2-68738e2966ac`. Each wrong value shared only the real ID's first
-  group and diverged after it — the signature of a hand-typed UUID — and the comment beside
+  group and diverged after it — consistent with a hand-typed UUID, though how they came to be
+  wrong is not recorded — and the comment beside
   each one named the right policy, so the module read as correct.
-  Nothing could have caught it earlier: CloudFront only rejects an unknown managed policy at
-  `CreateDistribution`, `terraform validate` does not resolve managed-policy IDs, and no
-  environment has ever been deployed, so the error never had the chance to surface. Both
-  literals are corrected against the AWS pages, cited in place.
-  `scripts/ci/test_cloudfront_managed_policies.py` (new, wired into `300-validate`) now pins
-  them. It is not a string comparison: it holds a table of verified IDs with the AWS page each
-  came from and the KIND of policy each is, so it also rejects the two real IDs swapped between
-  the two slots, a one-character typo, a comment naming a different policy than the ID beside
-  it, and any managed-policy literal the repository has not verified — in the locals or
-  hardcoded at a call site. Adding a managed policy means adding it to that table with its
-  citation. Verified by restoring the real pre-fix file: the guard fails on it.
+  **No check this repository had could have caught it**, and the expected failure was late:
+  CloudFront only rejects an unknown managed policy at `CreateDistribution`, `terraform
+  validate` does not resolve managed-policy IDs, and no environment has ever been deployed, so
+  the error never had the chance to surface. (That the apply would have been rejected is an
+  inference from the documented IDs and the CloudFront API, not an observed result — nothing
+  was planned or applied.)
+  Three things changed, in increasing order of what they buy:
+  1. Both literals are corrected against the AWS pages, cited in place.
+  2. The module now resolves each one through a **data source**
+     (`aws_cloudfront_cache_policy` / `aws_cloudfront_origin_request_policy`, looked up by the
+     documented **id**, not by an inferred name). A wrong ID now fails at **plan**, before any
+     resource is touched, instead of partway through creating the distribution. Keeping the
+     lookup keyed on the ID means the verbatim documented value is still what gets validated.
+  3. `scripts/ci/test_cloudfront_managed_policies.py` (new, wired into `300-validate`) sweeps
+     **every UUID-shaped literal** under `infra/terraform` — `.tf`, `.tf.json`, `.tfvars`,
+     `.tfvars.json`, `.tftpl` — and fails on any that is not in a cited table. Deny by value,
+     not by attribute name: an independent review proved that the first version of this guard,
+     which policed three attribute names and two hardcoded local names, was silent on a new
+     policy introduced under any other local name, a variable default, a module argument or a
+     map entry — that is, on the very shape of the bug it was written for. Each of those probes
+     is now a named regression test. Layered on the sweep: the two real IDs swapped between
+     slots, a one-character typo, a comment that names a different policy than the ID beside
+     it or that names the right one *and* contradicts itself, and the loss of the data-source
+     resolution. Adding a managed policy means adding it to the table with its citation.
+  Verified by mutation: restoring the real pre-fix file fails the guard; so does reverting the
+  call site to the bare locals; so does planting the review's probe A in a real `.tf` file.
 - Noted while verifying the above, and **not** changed here: AWS does not document
   `CloudFront-Viewer-Address` among the headers `AllViewerExceptHostHeader` forwards — only
   `AllViewerAndCloudFrontHeaders-2022-06` names the `CloudFront-Viewer-*` set. Anything relying
