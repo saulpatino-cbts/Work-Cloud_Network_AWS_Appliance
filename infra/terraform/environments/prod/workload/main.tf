@@ -84,20 +84,21 @@ removed {
 module "database" {
   source = "../../../modules/database"
 
-  name_prefix            = local.name_prefix
-  tags                   = local.tags
-  subnet_ids             = var.database_subnet_ids
-  security_group_ids     = [var.database_security_group_id]
-  admin_username         = var.db_admin_username
-  admin_password         = var.db_admin_password
-  instance_class         = var.db_instance_class
-  allocated_storage_gb   = var.db_allocated_storage_gb
-  postgres_major_version = var.postgres_major_version
-  multi_az               = var.db_multi_az
-  backup_retention_days  = var.db_backup_retention_days
-  deletion_protection    = var.db_deletion_protection
-  skip_final_snapshot    = var.db_skip_final_snapshot
-  kms_key_id             = module.identity.kms_key_arn
+  name_prefix              = local.name_prefix
+  tags                     = local.tags
+  subnet_ids               = var.database_subnet_ids
+  security_group_ids       = [var.database_security_group_id]
+  admin_username           = var.db_admin_username
+  admin_password           = var.db_admin_password
+  instance_class           = var.db_instance_class
+  allocated_storage_gb     = var.db_allocated_storage_gb
+  postgres_major_version   = var.postgres_major_version
+  multi_az                 = var.db_multi_az
+  backup_retention_days    = var.db_backup_retention_days
+  deletion_protection      = var.db_deletion_protection
+  skip_final_snapshot      = var.db_skip_final_snapshot
+  kms_key_id               = module.identity.kms_key_arn
+  permissions_boundary_arn = module.identity.permissions_boundary_arn
 
   performance_insights_enabled        = var.db_performance_insights_enabled
   monitoring_interval                 = var.db_monitoring_interval

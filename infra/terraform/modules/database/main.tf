@@ -11,6 +11,10 @@ resource "aws_iam_role" "monitoring" {
   count = var.monitoring_interval > 0 ? 1 : 0
   name  = "${var.name_prefix}-rds-monitoring"
 
+  # Required by the deploy role's conditioned iam:CreateRole grant
+  # (board AWS ARCH-10); without it the create is denied.
+  permissions_boundary = var.permissions_boundary_arn
+
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{

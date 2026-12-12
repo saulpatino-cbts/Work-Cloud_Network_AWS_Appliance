@@ -11,6 +11,69 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **The deploy role no longer grants `iam:*` on `Resource: "*"` (AWS ARCH-10,
+  [#120](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/120); sibling of Azure ARCH-10,
+  [Azure #53](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/53) / [Azure PR #81](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/pull/81)).**
+  The `InfraManagement` statement — in `scripts/Initialize-CnaAwsGitHubSecrets.ps1`
+  and, identically, in `aws_iam_policy.deploy_write` in
+  `infra/terraform/modules/identity/main.tf` — carried `iam:*` on `Resource: "*"`
+  with no `Condition`. Unconditioned, that is a privilege-escalation path and not
+  merely a broad grant: the role could create a role, attach `AdministratorAccess`
+  and assume it, account-wide. The Azure sibling's deploy identity was at least
+  confined to one resource group; this one was not.
+  1. `iam:*` is replaced by an **allow-list derived from the `aws_iam_*` resources
+     this repository's Terraform actually declares** — five roles, one
+     customer-managed policy, one OIDC provider, all named `<name_prefix>-*` —
+     scoped to `arn:<partition>:iam::<account>:role/<name_prefix>-*` and the
+     matching `policy/` and `oidc-provider/` ARNs. Only the three read actions AWS
+     gives no resource-level ARN (`iam:ListRoles`, `iam:ListPolicies`,
+     `iam:ListOpenIDConnectProviders`) keep `Resource: "*"`, in a statement of
+     their own. It is an allow-list, not a deny-list: the next managed policy AWS
+     publishes cannot defeat it.
+  2. A **permissions boundary**, `<project>-<env>-<region_short>-deploy-boundary`,
+     created by the initializer, with `iam:CreateRole`, `iam:PutRolePolicy`,
+     `iam:AttachRolePolicy` and the rest of the role-mutating set conditioned on
+     `StringEquals` / `iam:PermissionsBoundary` equal to its ARN. Action scoping
+     alone would still have let the role create an unbounded role. Every
+     `aws_iam_role` in the Terraform now sets `permissions_boundary`, because with
+     the condition in place a role created without it is denied. `iam:TagRole` and
+     `iam:UntagRole` are deliberately kept *out* of the conditioned statement: AWS
+     does not list `iam:PermissionsBoundary` for them, and a condition key an
+     action does not support denies the call outright — an outage, not a control.
+  3. `iam:PassRole` is conditioned on `iam:PassedToService`, limited to the three
+     services this stack passes a role to — `ecs-tasks.amazonaws.com`,
+     `monitoring.rds.amazonaws.com` and `vpc-flow-logs.amazonaws.com`.
+  4. Two `Deny` statements, as in AWS's own delegation example: the role may not
+     version, retag or delete the boundary policy (whose ARN falls inside the
+     policy-family wildcard it can otherwise manage), and may not call
+     `iam:DeleteRolePermissionsBoundary`. A third denies IAM user, group, SAML and
+     account-alias writes, none of which this stack performs.
+  5. **The bootstrap now replaces rather than skips.** `aws iam create-policy`
+     fails when a policy of that name already exists, so a re-run on an installed
+     client would have kept an older, wider boundary. The script now publishes a
+     new default version, prunes the oldest versions against IAM's five-version
+     limit, and re-attaches the boundary to a deploy role that pre-dates this
+     change. The inline deploy-write policy was already replaced on every run,
+     because `put-role-policy` overwrites.
+  6. New guard `scripts/ci/test_deploy_role_least_privilege.py`, wired into
+     `300-validate.yml`. It fails on a wildcard `iam:` action, on `Resource: "*"`
+     in any `Allow` statement that names an `iam:` action outside the one
+     read-only statement, on a missing boundary condition, on a bounded action AWS
+     does not document as supporting the key, on `iam:PassRole` without its
+     service condition, on an `aws_iam_role` with no `permissions_boundary`, and
+     on drift between the PowerShell and Terraform copies of the grant. Six
+     mutations were run against it and all six failed the build.
+
+  Condition-key semantics were verified on 2026-12-12 against the AWS Service
+  Authorization Reference and the IAM User Guide, cited inline at each statement.
+  **Nothing was applied to a live AWS account and no policy was simulated** — the
+  AWS account issues (AWS R-001 – R-003) are still open, so there is no installed
+  client to break today, and `terraform validate` plus the offline guards are the
+  only execution evidence. Once a client exists, the initializer must be re-run
+  before the next `210` so the boundary is in place; an action removed here that
+  some apply path actually needs would surface as `AccessDenied` on that run.
+
 ### Added
 - **The three AWS-managed WAF rule-group names are now cited and guarded (AWS ARCH-27).**
   Unlike ARCH-26, **nothing was wrong**: all three names in

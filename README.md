@@ -210,6 +210,43 @@ least-privilege policy still needs account-backed verification; its remaining br
 actions are listed in board issue AWS R-011 ([#64](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/64)). Do not treat the initializer's bootstrap policy as a
 production approval.
 
+#### The deploy role's permissions boundary (AWS ARCH-10)
+
+The initializer creates one extra IAM object before the deploy role: a
+customer-managed policy named `<project>-<env>-<region_short>-deploy-boundary`.
+It is a **permissions boundary**, not a grant — a ceiling that caps whatever an
+identity policy allows. Three things depend on it, so an operator should know it
+is there:
+
+1. **The deploy role's `iam:` grant is conditioned on it.** `iam:CreateRole`,
+   `iam:PutRolePolicy`, `iam:AttachRolePolicy` and the rest of the role-mutating
+   set are allowed only when the request carries
+   `iam:PermissionsBoundary = <that policy's ARN>`. The deploy role therefore
+   cannot create a role that outranks the boundary — which is what made the old
+   `iam:*` on `Resource: "*"` a self-elevation path: create a role, attach
+   `AdministratorAccess`, assume it.
+2. **Every `aws_iam_role` in this repository's Terraform sets
+   `permissions_boundary` to it.** That is not optional: with the condition in
+   place, creating a role without the boundary is denied and the apply fails.
+3. **The boundary must exist before the first `terraform apply`.** Run the
+   initializer first. It is re-run safe: because `aws iam create-policy` fails
+   when a policy of that name already exists, the script detects the existing
+   policy, publishes a **new default version** and prunes the oldest versions, so
+   re-running on an installed client actually replaces an older, wider boundary
+   instead of silently keeping it. It likewise re-attaches the boundary to a
+   deploy role created before this change.
+
+The deploy role is explicitly denied editing or deleting that policy, and denied
+`iam:DeleteRolePermissionsBoundary`, so it cannot lift its own ceiling.
+`scripts/ci/test_deploy_role_least_privilege.py` fails the build if the
+condition, the denies, the `iam:PassRole` service condition or the Terraform
+`permissions_boundary` arguments go missing, or if the script's inline copy and
+the Terraform-managed policy drift apart.
+
+None of this has been exercised against a live AWS account — see the status note
+at the top of this file. The first `210` run is where an over-narrow action list
+would surface, as `AccessDenied`.
+
 Repository-level release protections are a separate owner gate. A read-only settings check found
 secret scanning and push protection disabled, no repository rulesets, and no branch-protection
 record for `main`; organization rulesets and effective organization permissions were not visible

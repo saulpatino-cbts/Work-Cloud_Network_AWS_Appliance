@@ -157,8 +157,9 @@ data "aws_iam_policy_document" "ecs_assume" {
 # ─── ECS task execution role ──────────────────────────────────────────────────
 # Used by the ECS agent to pull images, write logs, and fetch secrets.
 resource "aws_iam_role" "ecs_task_execution" {
-  name               = local.execution_role_name
-  assume_role_policy = data.aws_iam_policy_document.ecs_assume.json
+  name                 = local.execution_role_name
+  assume_role_policy   = data.aws_iam_policy_document.ecs_assume.json
+  permissions_boundary = local.permissions_boundary_arn
 
   tags = merge(var.tags, { Name = local.execution_role_name })
 }
@@ -192,8 +193,9 @@ resource "aws_iam_role_policy" "ecs_task_execution_secrets" {
 
 # ─── ECS task role (application identity) ─────────────────────────────────────
 resource "aws_iam_role" "ecs_task" {
-  name               = local.task_role_name
-  assume_role_policy = data.aws_iam_policy_document.ecs_assume.json
+  name                 = local.task_role_name
+  assume_role_policy   = data.aws_iam_policy_document.ecs_assume.json
+  permissions_boundary = local.permissions_boundary_arn
 
   tags = merge(var.tags, { Name = local.task_role_name })
 }
@@ -332,8 +334,9 @@ data "aws_iam_policy_document" "github_assume" {
 }
 
 resource "aws_iam_role" "github_deploy" {
-  name               = local.deploy_role_name
-  assume_role_policy = data.aws_iam_policy_document.github_assume.json
+  name                 = local.deploy_role_name
+  assume_role_policy   = data.aws_iam_policy_document.github_assume.json
+  permissions_boundary = local.permissions_boundary_arn
 
   tags = merge(var.tags, { Name = local.deploy_role_name })
 }
@@ -397,7 +400,10 @@ resource "aws_iam_policy" "deploy_write" {
           "cloudfront:*",
           "wafv2:*",
           "logs:*",
-          "iam:*",
+          # `iam:*` was here. It is now the nine scoped IAM statements below
+          # (board AWS ARCH-10): on Resource "*" with no condition it let this
+          # role create a role, attach AdministratorAccess and assume it —
+          # account-wide self-elevation.
           "kms:*",
           "cloudwatch:*",
           "application-autoscaling:*",
@@ -423,6 +429,213 @@ resource "aws_iam_policy" "deploy_write" {
         ]
         Resource = ["*"]
       },
+
+      # ─── IAM, scoped (board AWS ARCH-10) ──────────────────────────────────
+      # Sources verified 2026-12-12, AWS Service Authorization Reference,
+      # "Actions, resources, and condition keys for AWS Identity and Access
+      # Management (IAM)":
+      # https://docs.aws.amazon.com/service-authorization/latest/reference/list_identityandaccessmanagement.html
+      #   iam:PermissionsBoundary  type ARN. Supported by CreateRole, DeleteRole,
+      #     UpdateRole, UpdateRoleDescription, UpdateAssumeRolePolicy,
+      #     AttachRolePolicy, DetachRolePolicy, PutRolePolicy, DeleteRolePolicy,
+      #     PutRolePermissionsBoundary, DeleteRolePermissionsBoundary.
+      #     NOT supported by TagRole or UntagRole — those rows list only the tag
+      #     keys — so the condition must not be put on them: an absent key makes
+      #     StringEquals false and the call would be denied outright.
+      #   iam:PassedToService  type String. "This condition key applies to only
+      #     the PassRole action in a policy." (IAM User Guide, "IAM and AWS STS
+      #     condition context keys",
+      #     https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_iam-condition-keys.html)
+      #   iam:AWSServiceName  listed for CreateServiceLinkedRole.
+      # The StringEquals operator with iam:PermissionsBoundary, and the
+      # NoBoundaryPolicyEdit / boundary-removal denies, follow the delegation
+      # example in "Permissions boundaries for IAM entities" (IAM User Guide,
+      # https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies_boundaries.html,
+      # read 2026-12-12).
+      {
+        Sid    = "IamScopedRead"
+        Effect = "Allow"
+        Action = [
+          "iam:GetRole",
+          "iam:GetRolePolicy",
+          "iam:ListRolePolicies",
+          "iam:ListAttachedRolePolicies",
+          "iam:ListRoleTags",
+          "iam:ListInstanceProfilesForRole",
+          "iam:GetPolicy",
+          "iam:GetPolicyVersion",
+          "iam:ListPolicyVersions",
+          "iam:ListPolicyTags",
+          "iam:ListEntitiesForPolicy",
+          "iam:GetOpenIDConnectProvider",
+          "iam:ListOpenIDConnectProviderTags",
+        ]
+        Resource = [
+          local.iam_role_family_arn,
+          local.iam_policy_family_arn,
+          local.github_oidc_provider_arn,
+        ]
+      },
+      {
+        # The only IAM actions AWS gives no resource-level ARN for. They
+        # enumerate names and ARNs; they return no policy document and change
+        # nothing. Every other read above is ARN-scoped.
+        Sid    = "IamAccountWideRead"
+        Effect = "Allow"
+        Action = [
+          "iam:ListRoles",
+          "iam:ListPolicies",
+          "iam:ListOpenIDConnectProviders",
+        ]
+        Resource = ["*"]
+      },
+      {
+        # The role-creating and role-mutating set. Every one of these supports
+        # iam:PermissionsBoundary, so a role this deploy role creates or
+        # re-policies cannot exceed the boundary — which is what closes the
+        # create-role / attach-AdministratorAccess / assume-it path.
+        Sid    = "IamRoleLifecycleBounded"
+        Effect = "Allow"
+        Action = [
+          "iam:CreateRole",
+          "iam:DeleteRole",
+          "iam:UpdateRole",
+          "iam:UpdateRoleDescription",
+          "iam:UpdateAssumeRolePolicy",
+          "iam:AttachRolePolicy",
+          "iam:DetachRolePolicy",
+          "iam:PutRolePolicy",
+          "iam:DeleteRolePolicy",
+          "iam:PutRolePermissionsBoundary",
+        ]
+        Resource = [local.iam_role_family_arn]
+        Condition = {
+          StringEquals = { "iam:PermissionsBoundary" = local.permissions_boundary_arn }
+        }
+      },
+      {
+        # TagRole and UntagRole do not support iam:PermissionsBoundary (see the
+        # reference above), so they are separate and ARN-scoped only. They
+        # cannot create a role or widen one's policy.
+        Sid      = "IamRoleTagging"
+        Effect   = "Allow"
+        Action   = ["iam:TagRole", "iam:UntagRole"]
+        Resource = [local.iam_role_family_arn]
+      },
+      {
+        # aws_iam_policy.deploy_write, this very policy, is a customer-managed
+        # policy Terraform creates and versions.
+        Sid    = "IamManagedPolicyLifecycle"
+        Effect = "Allow"
+        Action = [
+          "iam:CreatePolicy",
+          "iam:DeletePolicy",
+          "iam:CreatePolicyVersion",
+          "iam:DeletePolicyVersion",
+          "iam:SetDefaultPolicyVersion",
+          "iam:TagPolicy",
+          "iam:UntagPolicy",
+        ]
+        Resource = [local.iam_policy_family_arn]
+      },
+      {
+        # aws_iam_openid_connect_provider.github. One fixed ARN: AWS permits
+        # exactly one provider per issuer per account.
+        Sid    = "IamGitHubOidcProvider"
+        Effect = "Allow"
+        Action = [
+          "iam:CreateOpenIDConnectProvider",
+          "iam:DeleteOpenIDConnectProvider",
+          "iam:UpdateOpenIDConnectProviderThumbprint",
+          "iam:AddClientIDToOpenIDConnectProvider",
+          "iam:RemoveClientIDFromOpenIDConnectProvider",
+          "iam:TagOpenIDConnectProvider",
+          "iam:UntagOpenIDConnectProvider",
+        ]
+        Resource = [local.github_oidc_provider_arn]
+      },
+      {
+        # Not declared in the Terraform: ECS, RDS, Elastic Load Balancing and
+        # Application Auto Scaling each create their service-linked role on
+        # first use, and the create is attributed to the calling principal.
+        # Without this the first apply fails with AccessDenied on
+        # iam:CreateServiceLinkedRole. The aws-service-role/ path is not an
+        # escalation route — AWS fixes those roles' trust and policies, and the
+        # iam:AWSServiceName condition names the four services.
+        Sid      = "IamServiceLinkedRoles"
+        Effect   = "Allow"
+        Action   = ["iam:CreateServiceLinkedRole"]
+        Resource = [local.iam_service_linked_roles]
+        Condition = {
+          StringEquals = {
+            "iam:AWSServiceName" = [
+              "ecs.amazonaws.com",
+              "rds.amazonaws.com",
+              "elasticloadbalancing.amazonaws.com",
+              "ecs.application-autoscaling.amazonaws.com",
+            ]
+          }
+        }
+      },
+      {
+        Sid      = "IamPassRoleToStackServices"
+        Effect   = "Allow"
+        Action   = ["iam:PassRole"]
+        Resource = [local.iam_role_family_arn]
+        Condition = {
+          StringEquals = { "iam:PassedToService" = local.deploy_pass_role_services }
+        }
+      },
+      {
+        # The boundary's ARN falls inside local.iam_policy_family_arn, so
+        # without this the role could version its own ceiling away. Same shape
+        # as the NoBoundaryPolicyEdit statement in the AWS delegation example.
+        Sid    = "DenyBoundaryPolicyEdit"
+        Effect = "Deny"
+        Action = [
+          "iam:CreatePolicyVersion",
+          "iam:DeletePolicy",
+          "iam:DeletePolicyVersion",
+          "iam:SetDefaultPolicyVersion",
+          "iam:TagPolicy",
+          "iam:UntagPolicy",
+        ]
+        Resource = [local.permissions_boundary_arn]
+      },
+      {
+        # Removing a boundary is the other way round the condition above.
+        Sid      = "DenyBoundaryRemoval"
+        Effect   = "Deny"
+        Action   = ["iam:DeleteRolePermissionsBoundary"]
+        Resource = ["*"]
+      },
+      {
+        # Nothing in this stack creates an IAM user, group, SAML provider or
+        # account alias. Denying them outright removes the escalation paths
+        # action-scoping alone would leave open.
+        Sid    = "DenyIamUserGroupAndAccountWrite"
+        Effect = "Deny"
+        Action = [
+          "iam:CreateUser",
+          "iam:CreateAccessKey",
+          "iam:CreateLoginProfile",
+          "iam:UpdateLoginProfile",
+          "iam:AttachUserPolicy",
+          "iam:PutUserPolicy",
+          "iam:PutUserPermissionsBoundary",
+          "iam:DeleteUserPermissionsBoundary",
+          "iam:AddUserToGroup",
+          "iam:CreateGroup",
+          "iam:AttachGroupPolicy",
+          "iam:PutGroupPolicy",
+          "iam:CreateSAMLProvider",
+          "iam:UpdateSAMLProvider",
+          "iam:UpdateAccountPasswordPolicy",
+          "iam:CreateAccountAlias",
+        ]
+        Resource = ["*"]
+      },
+
       {
         Sid    = "DeploymentBuckets"
         Effect = "Allow"
