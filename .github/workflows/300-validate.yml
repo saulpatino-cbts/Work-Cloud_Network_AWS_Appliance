@@ -50,6 +50,10 @@ jobs:
           bash -n scripts/ci/verify_image_signature.sh
           bash -n scripts/ci/test_verify_image_signature.sh
           bash scripts/ci/test_verify_image_signature.sh
+      - name: Upstream source guard syntax
+        # Its behaviour is covered by test_workflow_regressions.py below; this
+        # only catches a syntax error before three workflows inherit it.
+        run: bash -n scripts/ci/validate_core_source.sh
       - name: Documentation model regression tests
         run: python3 scripts/ci/test_validate_documentation_model.py
       - name: Destructive plan guard regression tests
