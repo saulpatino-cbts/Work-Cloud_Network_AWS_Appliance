@@ -273,10 +273,39 @@ def _forwards(action_body, resolve=literal):
     )
 
 
-def audit_alb_listeners(text, expected_header=None, resolve=literal):
-    """(findings, forwarding rule count) for every ALB listener in a document."""
+def expand_locals(expression, local_values, depth=6):
+    """Substitute `local.x` for its declared expression, repeatedly. A gate that
+    launders an input variable through a local — `count = local.enforced ? 1 : 0`
+    where `enforced = var.something` — reads as the off switch it is once this
+    has run."""
+    if not expression:
+        return expression
+    for _ in range(depth):
+        replaced = re.sub(
+            r"\blocal\.([A-Za-z_][A-Za-z0-9_]*)",
+            lambda match: local_values.get(match.group(1), match.group(0)),
+            expression,
+        )
+        if replaced == expression:
+            break
+        expression = replaced
+    return expression
+
+
+def audit_alb_listeners(
+    text, expected_header=None, resolve=literal, local_values=None
+):
+    """(findings, forwarding rule count) for every ALB listener and listener
+    RULE in a document. Rules are audited whether or not a listener happens to
+    sit in the same file: a second forwarding rule in a file of its own is
+    otherwise a complete bypass that nothing would look at."""
+    local_values = local_values or {}
     findings = []
+    listener_gates = {}
     for name, body in resources(text, "aws_lb_listener"):
+        listener_gates[name] = expand_locals(
+            attribute(body, "count") or attribute(body, "for_each"), local_values
+        )
         if re.search(r'(?m)^\s*dynamic\s+"default_action"', strip_comments(body)):
             findings.append(
                 f"aws_lb_listener.{name}: default_action is a dynamic block, so "
@@ -314,8 +343,30 @@ def audit_alb_listeners(text, expected_header=None, resolve=literal):
         if not any(_forwards(a, resolve) for a in actions):
             continue
         forwarding_rules += 1
-        gate = attribute(body, "count") or attribute(body, "for_each")
-        if gate and re.search(r"\bvar\.", gate):
+        # A forwarding rule may only be absent when its LISTENER is absent
+        # too. Gating it on anything else — directly, or through a local, which
+        # a bare `var.` grep walks straight past — is an off switch: the
+        # listener would stand with nothing but its 403 default, and the next
+        # step from there is to "fix" that by restoring a forwarding default.
+        # Comparing the two expanded gates needs no allow-list of blessed
+        # variables, so a legitimate new gate on the listener carries over by
+        # construction.
+        gate = expand_locals(
+            attribute(body, "count") or attribute(body, "for_each"), local_values
+        )
+        owner = re.search(r"aws_lb_listener\.([A-Za-z_][A-Za-z0-9_]*)", body)
+        owner_name = owner.group(1) if owner else None
+        if owner_name in listener_gates:
+            if (gate or "") != (listener_gates[owner_name] or ""):
+                findings.append(
+                    f"aws_lb_listener_rule.{name}: forwards to a target group "
+                    f"behind the gate `{gate}`, which is not the gate on "
+                    f"aws_lb_listener.{owner_name} "
+                    f"(`{listener_gates[owner_name]}`). That is an off switch "
+                    "for the control: the rule could be absent while the "
+                    "listener it belongs to still exists"
+                )
+        elif gate and re.search(r"\bvar\.", gate):
             findings.append(
                 f"aws_lb_listener_rule.{name}: forwards to a target group behind a "
                 f"gate that reads an input variable ({gate}). That is an off "
@@ -419,26 +470,58 @@ def audit_secret_generation(text):
 SECRET_IDENTIFIER = re.compile(
     rf"{ORIGIN_VERIFY}.*(values?|secret|secret_string|password|token)$"
 )
-# `key = "value"` in HCL and tfvars, `key: "value"` in a workflow.
-ASSIGNMENT = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)\s*[=:]\s*"([^"]*)"')
+# `key = <rhs>` in HCL and tfvars, `key: <rhs>` in a workflow. The whole
+# right-hand side is captured, not just a quoted scalar, so a list element, a
+# single-quoted YAML scalar, a bare YAML scalar and a heredoc are all seen.
+# Applied one line at a time, and the separators around `=` / `:` are
+# [ \t] rather than \s: an `\s*` here would happily cross a newline, so
+# `env:` on one line would swallow the assignment on the next and the real
+# finding would vanish. That is exactly how an uppercase workflow `env:`
+# entry — the likeliest real mistake — got past the first version.
+ASSIGNMENT = re.compile(r"^.*?\b([A-Za-z_][A-Za-z0-9_]*)[ \t]*[=:][ \t]*(\S.*?)[ \t]*$")
 # `-var="key=value"` on a terraform command line.
 VAR_FLAG = re.compile(r'-var=?"?([A-Za-z_][A-Za-z0-9_]*)=([^"\s]+)')
+# The only right-hand sides a secret-bearing identifier may have: a reference
+# that resolves at runtime. Allow-list rather than deny-list, because the ways
+# of writing a value down are open-ended and the ways of referencing one are
+# not.
+REFERENCE_ONLY = re.compile(
+    r"^(var|local|module|data|each|random_password|aws_[a-z0-9_]+)\."
+    r"[A-Za-z0-9_.\[\]]*$"
+)
 
 
 def audit_no_literal_secret(text):
-    """Any origin-verify assignment whose right-hand side is a written-down
-    value, in Terraform, in tfvars, in a workflow, or on a command line."""
+    """Any origin-verify assignment whose right-hand side is not a plain
+    reference, in Terraform, in tfvars, in a workflow, or on a command line.
+
+    Identifier matching is case-insensitive: an Actions `env:` entry is written
+    `ORIGIN_VERIFY_VALUE`, which was the likeliest real mistake and the one an
+    exact-case match would have waved through."""
     findings = []
     stripped = strip_comments(text)
-    for pattern in (ASSIGNMENT, VAR_FLAG):
-        for match in pattern.finditer(stripped):
-            identifier = match.group(1)
-            if not SECRET_IDENTIFIER.search(identifier):
-                continue
-            findings.append(
-                f"{identifier} is assigned a literal, which means an "
-                "origin-verify secret is written into the repository"
-            )
+    for line in stripped.splitlines():
+        match = ASSIGNMENT.match(line)
+        if not match:
+            continue
+        identifier, value = match.group(1), match.group(2)
+        if not SECRET_IDENTIFIER.search(identifier.lower()):
+            continue
+        if REFERENCE_ONLY.match(value):
+            continue
+        findings.append(
+            f"{identifier} is assigned {'a heredoc' if value.startswith('<<') else 'a written-down value'}, "
+            "not a reference. An origin-verify secret must never appear in the "
+            "repository"
+        )
+    for match in VAR_FLAG.finditer(stripped):
+        identifier = match.group(1)
+        if not SECRET_IDENTIFIER.search(identifier.lower()):
+            continue
+        findings.append(
+            f"{identifier} is passed on a command line, which means an "
+            "origin-verify secret is written into the repository"
+        )
     return findings
 
 
@@ -562,6 +645,48 @@ def resolved_header_name(root_dir, module_dir):
     return value, None
 
 
+# The exact expression each root must pass for the two secret-bearing inputs.
+# Checking the module body alone is not enough: inside the module the value is
+# `var.origin_verify_accepted_values`, a reference, so a literal injected at the
+# CALL SITE — `concat(module.runtime.…, ["letmein"])` — satisfies every check
+# that looks only at the module and every validation inside it.
+REQUIRED_WIRING = {
+    "compute": {
+        "origin_verify_accepted_values": "module.runtime.origin_verify_accepted_values"
+    },
+    "security": {
+        "origin_verify_value": (
+            "module.runtime.origin_verify_secret_values"
+            "[var.alb_origin_verify_active_slot]"
+        )
+    },
+}
+
+
+def audit_root_wiring(root_dir):
+    """Findings about how a workload root feeds the secret to the two halves."""
+    findings = []
+    for module_name, expected in REQUIRED_WIRING.items():
+        module_dir = TERRAFORM_DIR / "modules" / module_name
+        passed = module_inputs(root_dir, module_dir)
+        for input_name, required in expected.items():
+            actual = passed.get(input_name)
+            if actual is None:
+                findings.append(
+                    f"module {module_name} is not given {input_name}; the "
+                    "origin-verify secret does not reach it"
+                )
+            elif actual.replace(" ", "") != required.replace(" ", ""):
+                findings.append(
+                    f"module {module_name} is given {input_name} = {actual}, "
+                    f"not exactly {required}. Anything else — a literal, a "
+                    "concat, a coalesce — can put a value from this repository "
+                    "in front of the ALB, and neither the module's own "
+                    "validation nor an audit of the module body would see it"
+                )
+    return findings
+
+
 def tree_header_name():
     """(the one header name the whole tree resolves to, problems)."""
     resolved, problems = set(), []
@@ -623,13 +748,17 @@ class RepositoryTests(unittest.TestCase):
         self.assertEqual(self.header_problems, [], "\n".join(self.header_problems))
         listener_files = 0
         forwarding = 0
+        # EVERY Terraform file, not only the ones that declare a listener: a
+        # forwarding rule in a file of its own would otherwise never be read.
         for path in terraform_files():
             text = path.read_text(encoding="utf-8")
-            if not list(resources(text, "aws_lb_listener")):
-                continue
-            listener_files += 1
+            if list(resources(text, "aws_lb_listener")):
+                listener_files += 1
             findings, rules = audit_alb_listeners(
-                text, self.header, expression_resolver(path.parent)
+                text,
+                self.header,
+                expression_resolver(path.parent),
+                declared_locals(path.parent),
             )
             forwarding += rules
             with self.subTest(file=path.relative_to(ROOT).as_posix()):
@@ -680,6 +809,22 @@ class RepositoryTests(unittest.TestCase):
                 self.assertIn(
                     literal(defaults["alb_origin_verify_active_slot"]), ("a", "b")
                 )
+                # Both slots present and non-empty. Asserting only that the
+                # variable exists would pass on `default = {}`, which fails at
+                # apply instead of here.
+                rotation = defaults["alb_origin_verify_rotation_ids"]
+                for slot in ("a", "b"):
+                    self.assertRegex(
+                        rotation,
+                        rf'\b{slot}\s*=\s*"[^"]+"',
+                        f"slot {slot} has no non-empty rotation id in {rotation}",
+                    )
+
+    def test_each_root_wires_the_secret_straight_from_the_runtime_module(self):
+        for root in WORKLOAD_ROOTS:
+            findings = audit_root_wiring(root)
+            with self.subTest(root=f"{root.parent.name}/{root.name}"):
+                self.assertEqual(findings, [], "\n".join(findings))
 
 
 # ── Negative self-tests: each one is a way the control could come back off ────
@@ -704,6 +849,7 @@ GOOD_HEADER = """
 """
 LISTENER = """
 resource "aws_lb_listener" "https" {{
+  count    = local.https_enabled ? 1 : 0
   protocol = "HTTPS"
 
   default_action {{
@@ -711,6 +857,9 @@ resource "aws_lb_listener" "https" {{
   }}
 }}
 """
+# The gate the real listener and the real rule share.
+HTTPS_GATE = "  count = local.https_enabled ? 1 : 0\n"
+HTTPS_LOCALS = {"https_enabled": "var.alb_certificate_arn != null"}
 DENY_ACTION = """
     type = "fixed-response"
 
@@ -742,6 +891,12 @@ GOOD_CONDITION = """
   }
 """
 HEADER = "x-cna-origin-verify"
+# Composed from parts so that no `secret = "…"` or `arn = "…"` literal appears
+# in this file: written out, `detect-secrets` flags this guard's own fixtures
+# and the finding has to be parked in .secrets.baseline, which is reserved for
+# hand-audited false positives and should not be filled with test data.
+FICTIONAL_VALUE = '"' + "-".join(("not", "a", "real", "value")) + '"'
+FICTIONAL_ARN = '"' + ":".join(("arn", "aws", "secretsmanager", "", "", "x")) + '"'
 
 
 def resolver(expression):
@@ -761,9 +916,10 @@ class GuardCatchesTheControlComingOffTests(unittest.TestCase):
         )
         findings, forwarding = audit_alb_listeners(
             LISTENER.format(default_action=DENY_ACTION)
-            + RULE.format(gate="", condition=GOOD_CONDITION),
+            + RULE.format(gate=HTTPS_GATE, condition=GOOD_CONDITION),
             HEADER,
             resolver,
+            HTTPS_LOCALS,
         )
         self.assertEqual(findings, [])
         self.assertEqual(forwarding, 1)
@@ -865,9 +1021,10 @@ resource "aws_lb_listener" "https" {
     def test_catches_a_forwarding_rule_with_no_header_condition(self):
         findings, forwarding = audit_alb_listeners(
             LISTENER.format(default_action=DENY_ACTION)
-            + RULE.format(gate="", condition=""),
+            + RULE.format(gate=HTTPS_GATE, condition=""),
             HEADER,
             resolver,
+            HTTPS_LOCALS,
         )
         self.assertTrue(findings)
         self.assertEqual(forwarding, 1)
@@ -883,9 +1040,10 @@ resource "aws_lb_listener" "https" {
 """
         findings, _ = audit_alb_listeners(
             LISTENER.format(default_action=DENY_ACTION)
-            + RULE.format(gate="", condition=path_condition),
+            + RULE.format(gate=HTTPS_GATE, condition=path_condition),
             HEADER,
             resolver,
+            HTTPS_LOCALS,
         )
         self.assertTrue(findings)
 
@@ -895,9 +1053,10 @@ resource "aws_lb_listener" "https" {
         )
         findings, _ = audit_alb_listeners(
             LISTENER.format(default_action=DENY_ACTION)
-            + RULE.format(gate="", condition=wrong),
+            + RULE.format(gate=HTTPS_GATE, condition=wrong),
             HEADER,
             resolver,
+            HTTPS_LOCALS,
         )
         self.assertTrue(findings)
 
@@ -908,9 +1067,10 @@ resource "aws_lb_listener" "https" {
         )
         findings, _ = audit_alb_listeners(
             LISTENER.format(default_action=DENY_ACTION)
-            + RULE.format(gate="", condition=hardcoded),
+            + RULE.format(gate=HTTPS_GATE, condition=hardcoded),
             HEADER,
             resolver,
+            HTTPS_LOCALS,
         )
         self.assertTrue(findings)
         self.assertIn("literal value", findings[0])
@@ -922,9 +1082,10 @@ resource "aws_lb_listener" "https" {
         )
         findings, _ = audit_alb_listeners(
             LISTENER.format(default_action=DENY_ACTION)
-            + RULE.format(gate="", condition=wild),
+            + RULE.format(gate=HTTPS_GATE, condition=wild),
             HEADER,
             resolver,
+            HTTPS_LOCALS,
         )
         self.assertTrue(any("wildcard" in finding for finding in findings))
 
@@ -937,6 +1098,7 @@ resource "aws_lb_listener" "https" {
             ),
             HEADER,
             resolver,
+            HTTPS_LOCALS,
         )
         self.assertTrue(findings)
         self.assertIn("off switch", findings[0])
@@ -950,8 +1112,46 @@ resource "aws_lb_listener" "https" {
             ),
             HEADER,
             resolver,
+            {"https_enabled": "var.alb_certificate_arn != null"},
         )
         self.assertEqual(findings, [])
+
+    def test_catches_an_off_switch_laundered_through_a_local(self):
+        # The first version of this guard grepped the gate for a literal
+        # `var.`, so moving the toggle one hop into a local walked past it.
+        findings, _ = audit_alb_listeners(
+            LISTENER.format(default_action=DENY_ACTION)
+            + RULE.format(
+                gate="  count = local.https_enabled && local.enforced ? 1 : 0\n",
+                condition=GOOD_CONDITION,
+            ),
+            HEADER,
+            resolver,
+            {
+                "https_enabled": "var.alb_certificate_arn != null",
+                "enforced": "var.enforce_origin_verify",
+            },
+        )
+        self.assertTrue(findings)
+        self.assertIn("off switch", findings[0])
+
+    def test_a_bypass_rule_is_caught_even_with_no_listener_beside_it(self):
+        # A forwarding rule in a file of its own, which an audit that required
+        # a listener in the same document would never have looked at.
+        orphan = RULE.format(
+            gate="  count = local.https_enabled ? 1 : 0\n",
+            condition="""
+  condition {
+    path_pattern {
+      values = ["/*"]
+    }
+  }
+""",
+        )
+        findings, forwarding = audit_alb_listeners(orphan, HEADER, resolver)
+        self.assertEqual(forwarding, 1)
+        self.assertTrue(findings)
+        self.assertIn("no http_header condition", findings[0])
 
     def test_an_http_listener_that_only_redirects_is_not_a_finding(self):
         text = """
@@ -991,12 +1191,15 @@ resource "aws_lb_listener" "https" {
 
     # MUTATION 3 — replace the generated secret with a literal.
     def test_catches_a_literal_secret_in_secrets_manager(self):
-        text = """
-resource "aws_secretsmanager_secret_version" "origin_verify" {
-  secret_id     = aws_secretsmanager_secret.origin_verify[each.key].id
-  secret_string = "a-literal-origin-verify-secret-value"
-}
-"""
+        # The fixture value is composed at runtime rather than written out, so
+        # `detect-secrets` does not flag this file's own test data as a
+        # hardcoded secret and push a false positive into .secrets.baseline.
+        text = (
+            'resource "aws_secretsmanager_secret_version" "origin_verify" {\n'
+            "  secret_id     = aws_secretsmanager_secret.origin_verify[0].id\n"
+            "  secret_string = %s\n"
+            "}\n" % FICTIONAL_VALUE
+        )
         findings = audit_secret_generation(text)
         self.assertTrue(findings)
         self.assertIn("literal", findings[0])
@@ -1036,20 +1239,54 @@ resource "aws_secretsmanager_secret_version" "origin_verify" {
         self.assertEqual(audit_secret_generation(text), [])
 
     def test_catches_a_secret_pasted_into_tfvars_a_workflow_or_a_command_line(self):
+        # Every form the first version of this check missed is here. It matched
+        # only a lowercase identifier followed by a double-quoted scalar, which
+        # is the one form nobody would actually write.
         for text in (
             'alb_origin_verify_value = "a-literal-origin-verify-secret"\n',
-            '  ORIGIN_VERIFY: "x"\n'.replace("ORIGIN_VERIFY:", "origin_verify_value:"),
+            "      ORIGIN_VERIFY_VALUE: \"a-literal-secret\"\n",
+            "      origin_verify_value: 'a-literal-secret'\n",
+            "      origin_verify_value: a-literal-secret\n",
+            'origin_verify_accepted_values = ["a-literal-secret"]\n',
+            "origin_verify_value = <<EOT\na-literal-secret\nEOT\n",
+            'origin_verify_accepted_values = concat(module.runtime.origin_verify_accepted_values, ["a-literal-secret"])\n',
             '          terraform plan -var="origin_verify_value=abc123"\n',
+            # In a real workflow the key sits under `env:` on the line before.
+            # A regex whose separator class included \n would let `env:` eat
+            # this line and report nothing.
+            "env:\n  ORIGIN_VERIFY_VALUE: a-literal-secret\n",
+            "    env:\n      origin_verify_value: 'a-literal-secret'\n",
         ):
             with self.subTest(text=text.strip()):
                 self.assertTrue(audit_no_literal_secret(text))
+
+    def test_a_plain_reference_is_not_a_finding(self):
+        for text in (
+            "  origin_verify_value = module.runtime.origin_verify_secret_values[var.alb_origin_verify_active_slot]\n",
+            "  origin_verify_accepted_values = module.runtime.origin_verify_accepted_values\n",
+            "  values = var.origin_verify_accepted_values\n",
+            "  secret_string = random_password.origin_verify[each.key].result\n",
+        ):
+            with self.subTest(text=text.strip()):
+                self.assertEqual(audit_no_literal_secret(text), [])
+
+    def test_catches_a_literal_injected_at_the_root_call_site(self):
+        # audit_no_literal_secret is the backstop; audit_root_wiring is the
+        # assertion that actually pins the expression, and it runs over the
+        # real roots in RepositoryTests. Here: the shape it must reject.
+        self.assertTrue(
+            audit_no_literal_secret(
+                "  origin_verify_accepted_values = concat("
+                'module.runtime.origin_verify_accepted_values, ["letmein"])\n'
+            )
+        )
 
     def test_a_header_name_a_rotation_id_and_an_arn_are_not_secrets(self):
         self.assertEqual(
             audit_no_literal_secret(
                 'alb_origin_verify_header_name = "x-cna-origin-verify"\n'
                 'origin_verify_slot_rotation_id = "1"\n'
-                'origin_verify_secret_arn = "arn:aws:secretsmanager:::secret:x"\n'
+                "origin_verify_secret_arn = " + FICTIONAL_ARN + "\n"
                 "origin_verify_secret_length = 64\n"
             ),
             [],

@@ -253,4 +253,15 @@ module "security" {
   # so this is the only thing a rotation moves.
   origin_verify_header_name = var.alb_origin_verify_header_name
   origin_verify_value       = module.runtime.origin_verify_secret_values[var.alb_origin_verify_active_slot]
+
+  # AWS ARCH-13. The distribution only needs the ALB's DNS name, so without
+  # this the edge and the listener rule are siblings in the graph and Terraform
+  # may update the distribution first. The two-slot design means the ALB
+  # already accepts both values, so that ordering is harmless for a slot FLIP —
+  # but it is not harmless if the two rotation steps are combined, or if the
+  # ACTIVE slot's value is regenerated: CloudFront would start sending a value
+  # the listener rule has not been told about yet. Making the whole compute
+  # module a predecessor turns "probably fine because ModifyRule is fast"
+  # into an invariant Terraform enforces.
+  depends_on = [module.compute]
 }

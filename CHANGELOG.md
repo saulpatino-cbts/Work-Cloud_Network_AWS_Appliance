@@ -36,14 +36,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as `<name-prefix>/alb-origin-verify-{a,b}` in Secrets Manager, under the AWS-managed
   `aws/secretsmanager` key like every other secret in that module. Nothing supplies a value through
   a variable, a tfvars file, a workflow input or a command line. Every variable and output carrying
-  one is `sensitive = true`, so the plan prints `(sensitive value)`; Terraform **state** holds the
-  values, as it holds every generated secret, and the state bucket is the boundary that protects
-  them.
-  **Rotation has no outage window and no apply-ordering risk**, because the ALB accepts both slots
-  at all times and CloudFront sends one: the new value is already accepted before anything begins
-  sending it. Change the idle slot's `alb_origin_verify_rotation_ids` entry and apply; flip
-  `alb_origin_verify_active_slot` and apply; later retire the old value by rotating the now-idle
-  slot. README documents the procedure.
+  one is `sensitive = true`, so the plan prints `(sensitive value)`.
+  The value is nonetheless readable in more places than state and Secrets Manager, inherently to
+  this AWS pattern: `elasticloadbalancing:DescribeRules` returns both slots in cleartext,
+  `cloudfront:GetDistributionConfig` returns the active one, and the ALB cannot strip the header,
+  so the web tasks receive it and the core's request logging could record it. README now says so
+  instead of naming the state bucket as the boundary. This is a second layer behind the prefix
+  list, not a secret of the same class as a signing key.
+  **Rotation has no outage window**, because the ALB accepts both slots at all times and
+  CloudFront sends one: the new value is already accepted before anything begins sending it.
+  Change the idle slot's `alb_origin_verify_rotation_ids` entry and apply; flip
+  `alb_origin_verify_active_slot` and apply; once the distribution reads `Deployed`, retire the
+  old value by rotating the now-idle slot. The two steps can also be combined, because the
+  `security` module now declares `depends_on = [module.compute]` in both workload roots — without
+  it the distribution and the listener rule are siblings in the graph and Terraform could update
+  the edge first, so the ordering would have been luck rather than an invariant. Rotating the
+  *active* slot is the one operation that always opens a window; README says not to.
   There is deliberately **no switch that disables the enforcement** — a toggle is how this would
   come back off by accident. `ALLOW_DIRECT_ALB_INGRESS` still widens the security group, and still
   does not get a request past the listener without the header.
@@ -54,11 +62,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to 403, if a forwarding listener rule loses its `http_header` condition or gains a variable gate,
   if the accepted values contain an ALB wildcard, if the Secrets Manager version stops being fed by
   a `random_password`, or if an origin-verify value becomes a literal in any `.tf`, `.tfvars` or
-  workflow file. All three required mutations were run against the real tree and each one made it
-  fail: deleting the `custom_header`, deleting the ALB rejection, and replacing the generated
-  secret with a literal.
+  workflow file. Seven mutations were run against the real tree and each one made it fail:
+  deleting the `custom_header`; deleting the ALB rejection; replacing the generated secret with a
+  literal; adding a bypass listener rule in a file of its own; injecting a literal accepted value
+  at the root call site; laundering an off switch through a `local`; and pasting a value into a
+  workflow `env:` block under an uppercase key. The last four came from an independent review of
+  the first version of the guard, which passed all of them.
+  `aws_ecs_service.web` gains a `depends_on` edge to the new listener rule. The target group's
+  association with the load balancer used to come from the listener's own forwarding default; it
+  now comes only from the rule, so without the edge a cold apply could call `CreateService`
+  before the association existed and fail partway through the first deploy of an environment.
   Nothing was planned or applied against an AWS account — none exists yet (AWS R-001 – R-003). The
   evidence is `terraform fmt`, `terraform validate` on both workload roots, and the offline guards.
+  **No live request has ever been refused by this control; that it works is inference from the
+  configuration and AWS documentation, not an observation.**
 - **The ALB's X-Forwarded-For processing mode is now pinned to `append` (AWS ARCH-27).**
   The core's break-glass admin rate limiter derives its bucket key from `X-Forwarded-For`,
   second element from the right — the viewer IP CloudFront appended. That selection is sound

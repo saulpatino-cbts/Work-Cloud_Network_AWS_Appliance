@@ -152,8 +152,17 @@ or files.
   The secret is **never typed, committed, passed as a workflow input or put on a command line**.
   Two values are generated in-infrastructure (`random_password` in the runtime module, slots `a`
   and `b`) and written to Secrets Manager as `<name-prefix>/alb-origin-verify-a` and `-b`, under
-  the AWS-managed `aws/secretsmanager` key like every other secret here. Terraform state holds
-  them, as it holds every generated secret; treat the state bucket accordingly.
+  the AWS-managed `aws/secretsmanager` key like every other secret here.
+  Know where the value *is* readable, because it is more places than the two above and this is
+  inherent to the AWS pattern rather than a defect in it:
+  Terraform **state** (as for every generated secret), **Secrets Manager**,
+  `elasticloadbalancing:DescribeRules` (both slots, in cleartext),
+  `cloudfront:GetDistributionConfig` (the active slot, in cleartext), and the **request itself** —
+  an ALB cannot strip a header, so the web tasks receive it and any request-logging middleware in
+  the core's image could write it to CloudWatch. `DescribeRules` and `GetDistributionConfig` are
+  in `ReadOnlyAccess`, `SecurityAudit` and most CSPM roles, so this control's strength is bounded
+  by read-only IAM hygiene in the deployment account. It is a second layer behind the prefix list,
+  not a secret of the same class as a signing key.
   Operator-visible inputs, all with safe defaults, so an ordinary deploy sets none of them:
   `alb_origin_verify_header_name` (default `x-cna-origin-verify`),
   `alb_origin_verify_active_slot` (default `a`) and `alb_origin_verify_rotation_ids`
@@ -171,12 +180,19 @@ or files.
      value, which the ALB already accepts. A distribution update takes a few minutes to propagate
      across edge locations; during that window some edges send the old value and some the new, and
      both are accepted — that is the point of the two slots.
-  3. Later, change the now-idle (old) slot's rotation id and apply, to retire the old value.
-     Skipping this leaves the previous secret valid; it is not urgent, but it is not optional
-     either.
-  Doing steps 1 and 2 in a single apply is still safe — the listener accepts both values whatever
-  order Terraform touches the two resources in — but it leaves no moment at which only one value is
-  live, so prefer the separate applies when the schedule allows.
+  3. **Once the distribution has finished propagating** — `aws cloudfront get-distribution
+     --id <id> --query 'Distribution.Status'` reads `Deployed`, not `InProgress` — change the
+     now-idle (old) slot's rotation id and apply, to retire the old value. Retiring it while an
+     edge is still serving the old value 403s that edge's traffic. Skipping step 3 leaves the
+     previous secret valid: not urgent, but not optional either.
+  Steps 1 and 2 can be combined in one apply. The `security` module declares
+  `depends_on = [module.compute]` in both workload roots precisely so that is safe: the listener
+  rule is always modified before the distribution, so the ALB has been told about the new value
+  before CloudFront is told to send it. Without that edge the two are siblings in the graph and
+  the ordering would be luck.
+  **Never bump the *active* slot's rotation id.** That regenerates the value CloudFront is
+  currently sending, and no ordering helps: every edge still on the old value is refused until it
+  picks up the new one. Rotate the idle slot and flip — that is what the two slots are for.
 - Deploy-role IAM for the prefix list. `data "aws_ec2_managed_prefix_list"` resolves at **plan**
   time, so the deploy role needs **both** `ec2:DescribeManagedPrefixLists` and
   `ec2:GetManagedPrefixListEntries` in the deployment account and Region. Missing either fails the

@@ -72,8 +72,25 @@ variable "origin_verify_header_name" {
   type        = string
 
   validation {
+    # 40 characters is the ELBv2 HttpHeaderName maximum.
     condition     = can(regex("^[A-Za-z0-9][A-Za-z0-9-]{2,39}$", var.origin_verify_header_name))
     error_message = "origin_verify_header_name must be 3-40 characters of letters, digits and hyphens."
+  }
+
+  validation {
+    # Names CloudFront refuses as an origin custom header, plus Host, which ELB
+    # refuses in an http-header condition. Rejecting them here fails the PLAN;
+    # otherwise the deploy dies at CreateDistribution or CreateRule, partway
+    # through an apply.
+    condition = !contains(
+      [
+        "host", "cookie", "range", "pragma", "via", "trailer", "upgrade",
+        "connection", "expect", "proxy-authorization", "te", "warning",
+        "x-real-ip", "x-forwarded-for", "accept-encoding",
+      ],
+      lower(var.origin_verify_header_name)
+    ) && !can(regex("^(?i)(x-amz-|x-edge-)", var.origin_verify_header_name))
+    error_message = "origin_verify_header_name must not be a header CloudFront refuses to add to an origin request (Host, Cookie, Range, Pragma, Via, Trailer, Upgrade, Connection, Expect, Proxy-Authorization, TE, Warning, X-Real-IP, X-Forwarded-For, Accept-Encoding, or anything beginning X-Amz- or X-Edge-)."
   }
 }
 
@@ -84,8 +101,11 @@ variable "origin_verify_accepted_values" {
   nullable    = false
 
   validation {
-    condition     = length(var.origin_verify_accepted_values) >= 1 && length(var.origin_verify_accepted_values) <= 5
-    error_message = "origin_verify_accepted_values must hold between 1 and 5 values — an ALB http-header condition accepts at most 5, and an empty list would forward on nothing."
+    # Three, not five: AWS allows up to three match evaluations per CONDITION
+    # and up to five per RULE. The rule here has one condition, so three is the
+    # ceiling. Two slots is what the rotation design uses.
+    condition     = length(var.origin_verify_accepted_values) >= 1 && length(var.origin_verify_accepted_values) <= 3
+    error_message = "origin_verify_accepted_values must hold between 1 and 3 values — an ALB http-header condition accepts at most three match evaluations, and an empty list would forward on nothing."
   }
 
   validation {

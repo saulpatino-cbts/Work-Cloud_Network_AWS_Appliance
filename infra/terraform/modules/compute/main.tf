@@ -398,9 +398,20 @@ resource "aws_ecs_service" "web" {
 
   # Create web only after the API service has reached steady state so a cold
   # apply does not start web tasks before the Service Connect API endpoint exists.
+  #
+  # The listener rule is in this list as of AWS ARCH-13. Until then the HTTPS
+  # listener's own default action forwarded to the web target group, so the
+  # target group acquired its load-balancer association when the listener was
+  # created and depending on the listener was enough. The default action is now
+  # a 403 and the ONLY forward lives in aws_lb_listener_rule.origin_verify, so
+  # that rule is what associates the target group. Without this edge the rule
+  # and this service are siblings in the graph, and a cold apply can call
+  # CreateService first — "the target group ... does not have an associated
+  # load balancer" — failing the first deploy of an environment partway through.
   depends_on = [
     aws_ecs_service.api,
     aws_lb_listener.https,
+    aws_lb_listener_rule.origin_verify,
     aws_vpc_security_group_ingress_rule.app_to_api,
   ]
 }

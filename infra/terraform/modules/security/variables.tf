@@ -95,8 +95,24 @@ variable "origin_verify_header_name" {
   type        = string
 
   validation {
+    # 40 characters is the ELBv2 HttpHeaderName maximum.
     condition     = can(regex("^[A-Za-z0-9][A-Za-z0-9-]{2,39}$", var.origin_verify_header_name))
     error_message = "origin_verify_header_name must be 3-40 characters of letters, digits and hyphens."
+  }
+
+  validation {
+    # Names CloudFront refuses as an origin custom header, plus Host, which ELB
+    # refuses in an http-header condition. Rejecting them here fails the PLAN
+    # instead of CreateDistribution partway through an apply.
+    condition = !contains(
+      [
+        "host", "cookie", "range", "pragma", "via", "trailer", "upgrade",
+        "connection", "expect", "proxy-authorization", "te", "warning",
+        "x-real-ip", "x-forwarded-for", "accept-encoding",
+      ],
+      lower(var.origin_verify_header_name)
+    ) && !can(regex("^(?i)(x-amz-|x-edge-)", var.origin_verify_header_name))
+    error_message = "origin_verify_header_name must not be a header CloudFront refuses to add to an origin request (Host, Cookie, Range, Pragma, Via, Trailer, Upgrade, Connection, Expect, Proxy-Authorization, TE, Warning, X-Real-IP, X-Forwarded-For, Accept-Encoding, or anything beginning X-Amz- or X-Edge-)."
   }
 }
 
