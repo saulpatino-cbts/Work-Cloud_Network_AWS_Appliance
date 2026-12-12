@@ -42,10 +42,24 @@ on:
       # `hub` GitHub environment on the job below, exactly as 210 and 220 do:
       # `hub` is where the production deployment reviewers attach, and no
       # `prod` environment exists in either appliance, so naming one here
-      # would fail the run at job start. Same input name, option list and
-      # effective default as the Azure sibling's 320 (board AWS ARCH-18).
+      # would fail the run at job start.
+      #
+      # WHAT THIS INPUT DOES AND DOES NOT DO, so the dialog does not promise
+      # a routing the job never performs. It selects the GitHub environment
+      # the job runs under, and the account the target-account assertion
+      # below checks. It does NOT select the bucket or the publishing role:
+      # CNA_PUBLISH_BUCKET and CNA_AWS_ROLE_ARN are repository-level secrets
+      # today, with no environment-scoped override anywhere in this
+      # repository. A `prod` dispatch therefore fails closed at "Validate AWS
+      # target inputs" until AWS #60 wires the per-environment values.
+      #
+      # Same input name and option list as the Azure sibling's 320 (board AWS
+      # ARCH-18). Azure declares no `default`; this file does, so that a REST
+      # dispatch omitting the input cannot land on an empty value. That is a
+      # deliberate divergence, filed against the sibling rather than left
+      # implied.
       environment:
-        description: 'Client environment owning the portal S3 bucket and publishing role'
+        description: 'Client environment: the GitHub environment this run uses, and the account it asserts. Not the bucket or role — those are repository-level until AWS #60.'
         required: true
         default: dev
         type: choice
@@ -83,12 +97,18 @@ permissions:
   contents: read
   id-token: write   # OIDC
 
-# One publish per engagement per environment at a time — overlapping runs
-# would race to write the same portal output; a newer dispatch supersedes an
-# in-flight one. The environment is part of the key because dev and prod write
-# to different buckets in different accounts, so those two are not a race.
+# One publish per engagement at a time — overlapping runs would race to write
+# the same portal output; a newer dispatch supersedes an in-flight one.
+#
+# The environment is deliberately NOT part of this key. It would be the right
+# key only if the two environments wrote to different buckets, and today they
+# do not: CNA_PUBLISH_BUCKET is a repository-level secret with no
+# environment-scoped override, so both selections resolve the same bucket and
+# the same s3://<bucket>/<engagement_id>/ prefix. Splitting the key would
+# remove the mutual exclusion that stops two concurrent writers of one
+# prefix. Split it when, and only when, the bucket is environment-scoped.
 concurrency:
-  group: publish-portal-${{ inputs.environment }}-${{ inputs.engagement_id }}
+  group: publish-portal-${{ inputs.engagement_id }}
   cancel-in-progress: true
 
 jobs:

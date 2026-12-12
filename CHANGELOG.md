@@ -104,15 +104,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
      install. `prod` maps to the `hub` environment exactly as `210` and `220`
      do, because no `prod` environment exists in either appliance and a
      dispatch naming a missing environment fails at job start.
-  3. **The concurrency key now carries the environment**, so a dev publish and
-     a prod publish of the same engagement — different buckets, different
-     accounts — no longer cancel one another.
-  4. **A guard pins all of it.** `scripts/ci/test_workflow_regressions.py`
-     fails if the input loses its choice type, option list or `dev` default,
-     if the job stops resolving `environment:` and `ENVIRONMENT` from it, if a
-     literal environment reappears anywhere in `320`, if the concurrency key
-     drops the environment, or if `210`, `220` and `320` spell the
-     prod-to-`hub` mapping differently.
+  3. **The input says what it actually selects.** It picks the GitHub
+     environment the run uses and the account the target-account assertion
+     checks — not the bucket and not the publishing role. `CNA_PUBLISH_BUCKET`
+     and `CNA_AWS_ROLE_ARN` are repository-level secrets with no
+     environment-scoped override, so a `prod` dispatch fails closed at
+     "Validate AWS target inputs" until #60 wires the per-environment values.
+     An earlier draft of this change described the input as owning the bucket
+     and the role; it does not, and the dialog no longer says it does.
+  4. **The concurrency key is deliberately unchanged.** Keying it on the
+     environment looked right and is wrong today: one repository-level bucket
+     serves both selections, so a dev and a prod publish of one engagement
+     write the same `s3://<bucket>/<engagement_id>/` prefix. Splitting the key
+     would have removed the mutual exclusion that stops two concurrent writers
+     of that prefix. Split it when the bucket is environment-scoped; a guard
+     now fails if the environment is added to the key before then.
+  5. **A guard pins all of it.** `scripts/ci/test_workflow_regressions.py`
+     fails if the input loses its choice type, option list, `required` flag or
+     `dev` default, if the job stops resolving `environment:` and
+     `ENVIRONMENT` from it, if a literal environment reappears anywhere in
+     `320`, if the concurrency key gains the environment, or if `210`, `220`
+     and `320` spell the prod-to-`hub` mapping differently.
+  6. **The sibling is notified, not implied.** The dispatch input is a shared
+     surface and the `dev` default is a new divergence from the Azure `320`,
+     which declares no default: Azure
+     [#98](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/98)
+     carries the numbered actions and is on the CNA Total Workboard.
 - **The dispatch dialog's rollback could not reach the rollback-target resolver
   ([#53](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/53)).**
   `scripts/ci/resolve_rollback_target.py` picks the newest approved, healthy,
@@ -242,10 +259,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
      comment, or lets the four copies drift apart.
   **Residual, stated plainly:** the allow-list here is a *snapshot* of the
   core's `LOGGABLE_REQUEST_HEADERS`, read from the core's `main` on 2026-12-12.
-  Nothing in this repository can read the core at plan time or at CI time, so a
-  name added there and not mirrored here leaves this guard green while the hole
-  reopens for an operator who picks that new name. What closes it is the
-  `CLAUDE.md` cross-repo notification rule — a human obligation, not a control.
+  Nothing compares it against the core, so a name added there and not mirrored
+  here leaves this guard green while the hole reopens for an operator who picks
+  that new name. `300-validate` holds no token for the core, and giving the
+  pull-request gate a cross-repository fetch would put the core's availability
+  on every pull request's critical path. The repository *does* hold a
+  core-scoped read token (`GH_APP_ID` / `GH_APP_PRIVATE_KEY`, as `230` and `320`
+  use), so a **scheduled** drift detector that reads the core's allow-list and
+  files a board issue on divergence is buildable and is the right permanent fix.
+  It is not in this change. Until it exists, the mirror is the `CLAUDE.md`
+  cross-repo notification rule — a human obligation, not a control.
 - **CloudFront now proves it is *our* CloudFront, and the ALB refuses everything else
   (AWS ARCH-13, [#82](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/82)).**
   AWS ARCH-01 restricted the ALB security group to the AWS-managed

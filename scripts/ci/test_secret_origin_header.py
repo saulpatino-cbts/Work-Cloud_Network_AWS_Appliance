@@ -1323,16 +1323,23 @@ resource "aws_secretsmanager_secret_version" "origin_verify" {
 #
 # WHAT IT CANNOT PROVE, and this is the residual #131 leaves behind:
 #   The list below is a SNAPSHOT of the core's allow-list, read from the core's
-#   main branch on 2026-12-12. This repository cannot read the core at plan
-#   time or at CI time -- the core is a separate repository, reached only with
-#   a GitHub App token that `300-validate` does not hold, and making validation
-#   depend on a cross-repository fetch would add a network failure mode to
-#   every pull request. So if the core ADDS a name to `LOGGABLE_REQUEST_HEADERS`
-#   and nobody mirrors it here, this guard stays green while the hole reopens
-#   for an operator who then picks that new name. What closes that is the
-#   CLAUDE.md cross-repo notification rule, which is a human obligation, not a
-#   control. The guard pins the snapshot and its provenance so the drift is at
-#   least visible to a reader; it does not detect it.
+#   main branch on 2026-12-12. Nothing compares it against the core. If the
+#   core ADDS a name to `LOGGABLE_REQUEST_HEADERS` and nobody mirrors it here,
+#   this guard stays green while the hole reopens for an operator who then
+#   picks that new name. What closes that is the CLAUDE.md cross-repo
+#   notification rule, which is a human obligation, not a control.
+#
+#   Be exact about why, because "cannot" would be too strong. `300-validate`
+#   holds no token for the core, and giving the pull-request gate a
+#   cross-repository fetch would make every pull request depend on the core's
+#   availability -- a network failure mode on the critical path, for a
+#   condition that changes once a year. The repository DOES hold a
+#   core-scoped read token (`GH_APP_ID` / `GH_APP_PRIVATE_KEY`, as 230 and 320
+#   use), so a SCHEDULED drift detector that reads the core's allow-list and
+#   files a board issue on divergence is buildable and is the right permanent
+#   fix. It is not in this change, and until it exists the drift is a human
+#   obligation. The guard pins the snapshot and its provenance so a reader can
+#   see what it is compared against; it does not detect the drift.
 
 #: `LOGGABLE_REQUEST_HEADERS`, core apps/cna-web/lib/log-redaction.ts, read
 #: from the core's main branch on 2026-12-12. Lower-case, as the core compares
@@ -1382,14 +1389,37 @@ HEADER_NAME_LENGTH_REGEX = "^[A-Za-z0-9][A-Za-z0-9-]{2,39}$"
 #: to this guard too.
 DEFAULT_HEADER_NAME = "x-cna-origin-verify"
 
-#: Every declaration of the header-name variable in the tree. Four copies, so
-#: a constraint added to one and forgotten on another is a finding.
-HEADER_NAME_DECLARATIONS = (
-    (SECURITY_MODULE / "variables.tf", MODULE_HEADER_INPUT),
-    (COMPUTE_MODULE / "variables.tf", MODULE_HEADER_INPUT),
-    (WORKLOAD_ROOTS[0] / "variables.tf", ROOT_HEADER_VARIABLE),
-    (WORKLOAD_ROOTS[1] / "variables.tf", ROOT_HEADER_VARIABLE),
+#: The declarations this section expects to find. Four copies today, so a
+#: constraint added to one and forgotten on another is a finding.
+EXPECTED_HEADER_NAME_DECLARATIONS = frozenset(
+    {
+        (SECURITY_MODULE / "variables.tf", MODULE_HEADER_INPUT),
+        (COMPUTE_MODULE / "variables.tf", MODULE_HEADER_INPUT),
+        (WORKLOAD_ROOTS[0] / "variables.tf", ROOT_HEADER_VARIABLE),
+        (WORKLOAD_ROOTS[1] / "variables.tf", ROOT_HEADER_VARIABLE),
+    }
 )
+
+#: Matches any variable whose name ends in the module input's name, so a
+#: fifth copy -- a new environment root, a third module -- is discovered
+#: rather than silently unguarded.
+HEADER_NAME_VARIABLE_PATTERN = re.compile(
+    r'variable\s+"([A-Za-z0-9_]*' + re.escape(MODULE_HEADER_INPUT) + r')"'
+)
+
+
+def discovered_header_name_declarations():
+    """Every (file, variable) declaration of a header-name variable in the
+    Terraform tree, found rather than listed."""
+    found = set()
+    for path in terraform_files():
+        text = strip_comments(path.read_text(encoding="utf-8"))
+        for name in HEADER_NAME_VARIABLE_PATTERN.findall(text):
+            found.add((path, name))
+    return found
+
+
+HEADER_NAME_DECLARATIONS = tuple(sorted(EXPECTED_HEADER_NAME_DECLARATIONS))
 
 VALIDATION_HEADER = r"validation\s*\{"
 
@@ -1511,9 +1541,10 @@ def audit_header_name_constraint(text, variable_name):
     # The operator has to be able to read the constraint before applying, not
     # discover it from a failed plan or a comment in the source.
     description = literal(attribute(body, "description")) or ""
-    unstated = sorted(
-        name for name in CORE_LOGGABLE_REQUEST_HEADERS if name not in description.lower()
-    )
+    # Whole tokens, not substrings: `accept-encoding` in the text must not
+    # stand in for `accept`, and `ghost` must not stand in for `host`.
+    stated = set(re.split(r"[^a-z0-9-]+", description.lower()))
+    unstated = sorted(CORE_LOGGABLE_REQUEST_HEADERS - stated)
     if unstated:
         findings.append(
             "%s's description does not name the refused header(s) %s; an "
@@ -1540,6 +1571,19 @@ class HeaderNameCannotCollideWithTheCoreLogAllowListTests(unittest.TestCase):
         self.assertEqual(problems, [], "\n".join(problems))
         self.assertEqual(header, DEFAULT_HEADER_NAME)
         self.assertNotIn(header.lower(), CORE_LOGGABLE_REQUEST_HEADERS)
+
+    def test_no_declaration_escapes_the_audit(self):
+        """A fifth copy -- a new environment root, a third module -- would
+        otherwise be unguarded, which is the drift this section exists for."""
+        discovered = discovered_header_name_declarations()
+        missing = discovered - EXPECTED_HEADER_NAME_DECLARATIONS
+        gone = EXPECTED_HEADER_NAME_DECLARATIONS - discovered
+        self.assertEqual(
+            (sorted(str(p) for p, _ in missing), sorted(str(p) for p, _ in gone)),
+            ([], []),
+            "the set of header-name declarations changed; audit the new one or "
+            "drop the old one from EXPECTED_HEADER_NAME_DECLARATIONS",
+        )
 
     def test_the_four_declarations_refuse_the_same_names(self):
         """A constraint added to one copy and forgotten on another is the
@@ -1571,6 +1615,7 @@ def header_variable_fixture(
     length_regex=HEADER_NAME_LENGTH_REGEX,
     default=DEFAULT_HEADER_NAME,
     describe_loggable=True,
+    description_names=None,
 ):
     """A synthetic declaration in the shape of the real ones."""
     comparison = comparison or "lower(var.%s)" % variable_name
@@ -1580,8 +1625,9 @@ def header_variable_fixture(
 
     description = "Header CloudFront stamps on every origin request."
     if describe_loggable:
+        named = CORE_LOGGABLE_REQUEST_HEADERS if description_names is None else description_names
         description += " Must not be named after a header the core web tier is allowed to log (%s)." % ", ".join(
-            sorted(CORE_LOGGABLE_REQUEST_HEADERS)
+            sorted(named)
         )
     lines = [
         'variable "%s" {' % variable_name,
@@ -1665,6 +1711,25 @@ class GuardCatchesTheHeaderNameConstraintComingOffTests(unittest.TestCase):
     def test_catches_a_constraint_stated_only_in_a_comment(self):
         findings = self.audit(describe_loggable=False)
         self.assertTrue(any("description does not name" in f for f in findings), findings)
+
+    def test_catches_a_short_name_covered_only_by_a_longer_one(self):
+        """`accept-encoding` in the description must not stand in for `accept`:
+        the check is on whole tokens, not substrings."""
+        findings = self.audit(
+            description_names=CORE_LOGGABLE_REQUEST_HEADERS - {"accept"}
+        )
+        self.assertTrue(
+            any("refused header(s) accept;" in f for f in findings), findings
+        )
+
+    def test_catches_a_name_misspelt_into_a_longer_word(self):
+        """`ghost` must not satisfy `host`."""
+        findings = self.audit(
+            description_names=(CORE_LOGGABLE_REQUEST_HEADERS - {"host"}) | {"ghost"}
+        )
+        self.assertTrue(
+            any("description does not name" in f for f in findings), findings
+        )
 
     def test_a_commented_out_validation_does_not_count(self):
         findings = self.audit(comment_out_loggable=True)

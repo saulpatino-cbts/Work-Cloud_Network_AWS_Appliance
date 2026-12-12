@@ -2642,6 +2642,10 @@ class PublishSessionPolicyTests(unittest.TestCase):
 # 320's target environment is chosen, not written at a call site (board AWS
 # ARCH-18, #89).
 #
+# What the input selects is the GITHUB environment and the account assertion,
+# not the bucket or the publishing role: those are repository-level secrets
+# until AWS #60. A `prod` dispatch fails closed at the target-account check.
+#
 # Self-contained section: its own constants, so a merge with work on another
 # workflow touches nothing above this line.
 #
@@ -2689,8 +2693,11 @@ class PublishEnvironmentIsChosenNotPinnedTests(unittest.TestCase):
         self.assertEqual(
             spec.get("default"),
             ENVIRONMENT_DEFAULT,
-            "without an explicit default an API dispatch that omits the input "
-            "sends an empty string, and the run fails at job start",
+            "320 behaved as `dev` before the input existed, and must keep "
+            "behaving that way for anyone who does not choose. The default is "
+            "written out rather than left to whatever GitHub does with an "
+            "omitted choice input -- that fallback is not stated in the "
+            "workflow_dispatch documentation and is not relied on here",
         )
         self.assertTrue(spec.get("required"))
         self.assertTrue(str(spec.get("description", "")).strip())
@@ -2750,11 +2757,20 @@ class PublishEnvironmentIsChosenNotPinnedTests(unittest.TestCase):
                 "%s is written at a call site in %s" % (literal, PUBLISH_WORKFLOW),
             )
 
-    def test_the_concurrency_key_separates_the_environments(self):
-        workflow = publish_workflow()
-        group = workflow["concurrency"]["group"]
-        self.assertIn("${{ inputs.environment }}", group)
+    def test_the_concurrency_key_still_excludes_one_writer_per_prefix(self):
+        """The environment must stay OUT of the key while one bucket serves
+        both selections.
+
+        `CNA_PUBLISH_BUCKET` is repository-level with no environment-scoped
+        override, so a dev publish and a prod publish of one engagement write
+        the same s3://<bucket>/<engagement_id>/ prefix. Keying on the
+        environment would put them in different concurrency groups and let
+        them run at once. Split the key when the bucket is environment-scoped,
+        and change this test in the same breath.
+        """
+        group = publish_workflow()["concurrency"]["group"]
         self.assertIn("${{ inputs.engagement_id }}", group)
+        self.assertNotIn("inputs.environment", group)
 
 
 
