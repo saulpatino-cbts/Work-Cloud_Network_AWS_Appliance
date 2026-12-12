@@ -171,12 +171,12 @@ jobs:
             echo "::error::AWS_REGION and AWS_REGION_SHORT must be configured with valid values."
             FAILED=1
           fi
-          if [[ ! "$CORE_OWNER" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$ || ! "$CORE_REPO" =~ ^[A-Za-z0-9_.-]+$ ]]; then
-            echo "::error::CORE_OWNER and CORE_REPO must identify the actual upstream image publisher."
-            FAILED=1
-          fi
-          if [[ "$IMAGE_SIGNING_IDENTITY" != "https://github.com/${CORE_OWNER}/${CORE_REPO}/.github/workflows/200-build-images.yml@refs/heads/main" ]]; then
-            echo "::error::IMAGE_SIGNING_IDENTITY must identify the trusted CORE_OWNER/CORE_REPO 200-build-images workflow on main."
+          # The upstream producer and its signing identity are checked by the
+          # one shared guard — scripts/ci/validate_core_source.sh — so that this
+          # preflight cannot drift from 230 and 320 again. It did: the copy that
+          # used to sit here accepted a CORE_REPO of `.` or `..`, which the other
+          # two rejected (board AWS ARCH-17). Reads the checkout above.
+          if ! bash scripts/ci/validate_core_source.sh; then
             FAILED=1
           fi
           if [[ ! "$CNA_ENTRA_TENANT_ID" =~ ^[0-9A-Fa-f]{8}-([0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}$ || ! "$CNA_ENTRA_CLIENT_ID" =~ ^[0-9A-Fa-f]{8}-([0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}$ ]]; then
