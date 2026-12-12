@@ -1869,8 +1869,14 @@ class RollbackDecisionPathTests(_ShellStepTestCase):
         super().setUp()
         self.github_env = self.bin / "github-env"
         self.github_output = self.bin / "github-output"
+        self.github_summary = self.bin / "github-summary"
         self.jq_argv = self.bin / "jq-argv"
-        for recorder in (self.github_env, self.github_output, self.jq_argv):
+        for recorder in (
+            self.github_env,
+            self.github_output,
+            self.github_summary,
+            self.jq_argv,
+        ):
             recorder.write_text("", encoding="utf-8", newline="\n")
 
     def resolve(self, step_name, job, *, jq_output="", **inputs):
@@ -1899,6 +1905,7 @@ class RollbackDecisionPathTests(_ShellStepTestCase):
             "GITHUB_WORKSPACE": str(self.bin),
             "GITHUB_ENV": str(self.github_env),
             "GITHUB_OUTPUT": str(self.github_output),
+            "GITHUB_STEP_SUMMARY": str(self.github_summary),
             "MOCK_JQ_ARGV": str(self.jq_argv),
             "MOCK_JQ_OUTPUT": jq_output,
         }
@@ -2060,39 +2067,210 @@ class RollbackDecisionPathTests(_ShellStepTestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(written["EFFECTIVE_API_IMAGE"], pinned("api", "b"))
 
-    def test_the_policy_gates_refuse_a_rollback_with_no_previous_references(self):
+    def test_the_policy_gates_refuse_a_rollback_the_catalog_cannot_satisfy(self):
+        # Empty inputs AND an empty resolver result: the resolver either did
+        # not run or found no approved, healthy, promotion-ready record, and
+        # the resolver itself exits 1 in the second case. Either way the gates
+        # must refuse rather than plan an empty reference. Issue #53 relaxed
+        # where the references may come from; it relaxed nothing about what
+        # counts as a complete, pinned target.
         result, written, _ = self.gates(DEPLOY_MODE="rollback")
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("::error::", result.stdout)
         self.assertEqual(written, {})
 
-    def test_the_dispatch_rollback_still_cannot_reach_the_catalog_resolver(self):
-        """Board AWS issue #53 (AWS T-119), open and waiting on a human decision.
+    def test_the_policy_gates_accept_a_rollback_the_resolver_filled_in(self):
+        """Board AWS issue #53 (AWS T-119) / Azure #31 (AZURE T-110).
 
-        `policy-gates` exits 1 when both previous_* are empty, and the plan
-        job's resolver step runs only when at least one of them is empty -- so
-        the resolver is unreachable from the Run-workflow dialog. This test
-        pins that state rather than hiding it: when #53 is decided (let the
-        gates defer to the resolver, or delete the resolver and the comments
-        that promise it) this test is what has to change, in both appliances,
-        and its failure is the reminder.
+        The regression this whole change exists for. `policy-gates` used to
+        exit 1 whenever the previous_* inputs were empty, while the resolver
+        step -- in the plan job only -- ran in exactly that case, so
+        resolve_rollback_target.py was unreachable from the Run-workflow
+        dialog and the comments promised a behaviour the workflow could not
+        deliver. The resolver now runs in policy-gates too, before the gate
+        looks at the references, so a rollback launched with nothing pasted
+        reaches the plan.
+
+        This fixture is the state the gates see once that step has run: no
+        inputs, EFFECTIVE_* written to the environment by the resolver.
         """
-        refused, _, _ = self.gates(DEPLOY_MODE="rollback")
-        self.assertNotEqual(refused.returncode, 0, refused.stdout)
-        condition = workflow_step("210-deploy.yml", "plan", self.RESOLVER_STEP)["if"]
-        self.assertIn("inputs.deploy_mode == 'rollback'", condition)
-        self.assertIn("inputs.previous_api_image == ''", condition)
-        self.assertIn("inputs.previous_web_image == ''", condition)
+        result, written, _ = self.gates(
+            DEPLOY_MODE="rollback",
+            EFFECTIVE_API_IMAGE=pinned("api", "a"),
+            EFFECTIVE_WEB_IMAGE=pinned("web", "a"),
+            EFFECTIVE_MIGRATOR_IMAGE=pinned("migrator", "a"),
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for role in ("api", "web", "migrator"):
+            self.assertEqual(
+                written[f"EFFECTIVE_{role.upper()}_IMAGE"], pinned(role, "a")
+            )
+
+    def test_a_resolved_rollback_target_is_shown_before_the_apply_gate(self):
+        # Option A's condition in issue #53: a rollback launched with empty
+        # inputs targets whatever the catalog said was previous, so the
+        # operator must be able to see what they are about to deploy. The
+        # summary is written in policy-gates, which is the first job, long
+        # before the `hub` apply gate.
+        self.gates(
+            DEPLOY_MODE="rollback",
+            EFFECTIVE_API_IMAGE=pinned("api", "a"),
+            EFFECTIVE_WEB_IMAGE=pinned("web", "a"),
+            EFFECTIVE_MIGRATOR_IMAGE=pinned("migrator", "a"),
+        )
+        summary = self.github_summary.read_text(encoding="utf-8")
+        self.assertIn("Rollback target", summary)
+        self.assertIn("resolved from the release catalog", summary)
+        for role in ("api", "web", "migrator"):
+            self.assertIn(pinned(role, "a"), summary)
+
+    def test_a_pasted_rollback_target_is_shown_as_pasted(self):
+        # The same summary must not claim the catalog chose a target the
+        # operator typed in: that would make the audit trail wrong in the one
+        # direction that matters during an incident.
+        self.gates(
+            DEPLOY_MODE="rollback",
+            PREVIOUS_API_IMAGE=pinned("api", "b"),
+            PREVIOUS_WEB_IMAGE=pinned("web", "b"),
+            PREVIOUS_MIGRATOR_IMAGE=pinned("migrator", "b"),
+        )
+        summary = self.github_summary.read_text(encoding="utf-8")
+        self.assertIn("supplied as workflow inputs", summary)
+        self.assertNotIn("resolved from the release catalog", summary)
+
+    def test_a_half_filled_rollback_is_refused_rather_than_half_resolved(self):
+        # Found by an independent review of the issue #53 fix. The resolver's
+        # result takes precedence over the inputs, so if it ran on a dialog
+        # with one reference pasted and the other forgotten, it would silently
+        # discard the operator's reference and deploy the catalog's choice —
+        # while the run summary said nothing had been supplied. The resolver's
+        # condition is therefore AND, and this stays a hard error.
+        result, written, _ = self.gates(
+            DEPLOY_MODE="rollback",
+            PREVIOUS_API_IMAGE=pinned("api", "b"),
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(written, {})
+
+    def test_the_resolver_cannot_run_when_one_reference_was_pasted(self):
+        # The static half of the test above: the behavioural fixture cannot
+        # prove the step did not run, because the `if:` is evaluated by the
+        # runner, not by the shell.
+        for job in ("policy-gates", "plan"):
+            condition = workflow_step("210-deploy.yml", job, self.RESOLVER_STEP)["if"]
+            with self.subTest(job=job):
+                self.assertNotIn(
+                    "||",
+                    condition,
+                    "the rollback resolver in %s runs when EITHER reference is "
+                    "empty. Its result wins over the inputs, so on a half-filled "
+                    "dialog it discards the reference the operator pasted. The "
+                    "condition must be AND: %r" % (job, condition),
+                )
+                self.assertIn(
+                    "inputs.previous_api_image == '' && inputs.previous_web_image == ''",
+                    condition,
+                    "%s: the resolver must run only when BOTH references are "
+                    "empty: %r" % (job, condition),
+                )
+
+    def test_a_pasted_rollback_is_never_reported_as_catalog_resolved(self):
+        # Belt and braces for the summary's honesty: even if EFFECTIVE_* were
+        # somehow set, a run that carries pasted references must not claim the
+        # catalog chose them.
+        self.gates(
+            DEPLOY_MODE="rollback",
+            PREVIOUS_API_IMAGE=pinned("api", "b"),
+            PREVIOUS_WEB_IMAGE=pinned("web", "b"),
+            PREVIOUS_MIGRATOR_IMAGE=pinned("migrator", "b"),
+            EFFECTIVE_API_IMAGE=pinned("api", "a"),
+            EFFECTIVE_WEB_IMAGE=pinned("web", "a"),
+            EFFECTIVE_MIGRATOR_IMAGE=pinned("migrator", "a"),
+        )
+        summary = self.github_summary.read_text(encoding="utf-8")
+        self.assertIn("supplied as workflow inputs", summary)
+        self.assertNotIn("resolved from the release catalog", summary)
+
+    def test_a_release_writes_no_rollback_target_summary(self):
+        self.gates(
+            DEPLOY_MODE="release",
+            INPUT_API_IMAGE=pinned("api", "c"),
+            INPUT_WEB_IMAGE=pinned("web", "c"),
+            INPUT_MIGRATOR_IMAGE=pinned("migrator", "c"),
+        )
+        self.assertNotIn(
+            "Rollback target", self.github_summary.read_text(encoding="utf-8")
+        )
 
     # --- static wiring the behavioural tests cannot see --------------------
 
     def test_the_resolver_step_runs_the_real_resolver_under_python3(self):
-        step = workflow_step("210-deploy.yml", "plan", self.RESOLVER_STEP)
-        self.assertIn("scripts/ci/resolve_rollback_target.py", step["run"])
-        # `python3` is the interpreter on the runner image; `python` is not
-        # guaranteed to be there.
-        self.assertRegex(step["run"], r"\bpython3\b")
-        self.assertIn(".deployment-catalog/${{ inputs.environment }}", step["env"]["CATALOG_DIR"])
+        # Both jobs, not just the plan: a resolver wired into one of them is
+        # how issue #53 happened. Asserted per job so neither can be dropped.
+        for job in ("policy-gates", "plan"):
+            with self.subTest(job=job):
+                step = workflow_step("210-deploy.yml", job, self.RESOLVER_STEP)
+                self.assertIn("scripts/ci/resolve_rollback_target.py", step["run"])
+                # `python3` is the interpreter on the runner image; `python` is
+                # not guaranteed to be there.
+                self.assertRegex(step["run"], r"\bpython3\b")
+                self.assertIn(
+                    ".deployment-catalog/${{ inputs.environment }}",
+                    step["env"]["CATALOG_DIR"],
+                )
+
+    def test_both_jobs_resolve_the_rollback_target_under_the_same_condition(self):
+        # Two different conditions would let the gates judge one reference set
+        # and the plan deploy another -- the same class of defect as #53, with
+        # the gate and the plan disagreeing instead of the gate and the
+        # resolver.
+        conditions = {
+            job: workflow_step("210-deploy.yml", job, self.RESOLVER_STEP)["if"]
+            for job in ("policy-gates", "plan")
+        }
+        for job, condition in conditions.items():
+            with self.subTest(job=job):
+                self.assertIn("inputs.deploy_mode == 'rollback'", condition)
+                self.assertIn("inputs.previous_api_image == ''", condition)
+                self.assertIn("inputs.previous_web_image == ''", condition)
+        self.assertEqual(
+            conditions["policy-gates"],
+            conditions["plan"],
+            "the resolver's condition differs between policy-gates and plan, so "
+            "the gates can judge a reference set the plan will not resolve "
+            "(issue #53): %r" % conditions,
+        )
+
+    def test_the_resolver_runs_before_the_gate_that_used_to_reject_it(self):
+        # Step order is the whole fix. The resolver writing EFFECTIVE_* into
+        # $GITHUB_ENV after the gate has already exited 1 would change nothing.
+        workflow = yaml.safe_load((WORKFLOWS / "210-deploy.yml").read_text(encoding="utf-8"))
+        names = [
+            step.get("name") for step in workflow["jobs"]["policy-gates"]["steps"]
+        ]
+        self.assertIn(self.RESOLVER_STEP, names)
+        self.assertIn(self.POLICY_STEP, names)
+        self.assertLess(
+            names.index(self.RESOLVER_STEP),
+            names.index(self.POLICY_STEP),
+            "the rollback resolver must run before the step that rejects an "
+            "incomplete rollback, or it cannot supply what that step demands "
+            "(issue #53): %r" % names,
+        )
+
+    def test_the_gates_read_the_resolver_result_rather_than_only_the_inputs(self):
+        # The textual half of the behavioural test above: the gate's rollback
+        # branch must fall back from EFFECTIVE_* to the pasted inputs, exactly
+        # as the plan job does, so both jobs resolve identically.
+        script = workflow_step("210-deploy.yml", "policy-gates", self.POLICY_STEP)["run"]
+        for role in ("API", "WEB", "MIGRATOR"):
+            self.assertIn(
+                "${EFFECTIVE_%s_IMAGE:-$PREVIOUS_%s_IMAGE}" % (role, role),
+                script,
+                "the policy gates ignore the resolver's %s result, so a rollback "
+                "launched from the dispatch dialog with empty inputs is rejected "
+                "before the plan ever sees it (issue #53)." % role,
+            )
 
     def test_the_apply_job_deploys_exactly_what_the_plan_resolved(self):
         # A rollback that re-resolved its images in the apply job could apply

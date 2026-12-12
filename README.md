@@ -356,9 +356,13 @@ configure the required controls, and verify the effective settings (see board is
    `.deployment-catalog/<env>/latest.json`; this local evidence is not proof of client live
    readiness until the customer executes it in the target account. After deploying, perform the
    customer's DNS, TLS, authentication and application acceptance checks.
-4. Roll back images through `210` with `deploy_mode: rollback` and the previous pinned references
-   in the environment's release catalog. This is an application-image rollback, not a general
-   infrastructure rollback; review the plan before applying.
+4. Roll back images through `210` with `deploy_mode: rollback`. Leave **both** `previous_api_image`
+   and `previous_web_image` empty to target the newest approved, healthy, promotion-ready release
+   in the environment's catalog that is **older than the one deployed now**, or paste **both**
+   pinned references to target a specific release; one without the other is refused. Either way
+   the three references are printed in the run summary in the policy-gates job, in time for the
+   apply gate. This is an application-image rollback, not a general infrastructure rollback;
+   review the plan before applying.
 5. To tear down an environment, run `330 · Teardown`, type `DESTROY`, review the target and use
    `hub` approval for prod. Keep `destroy_tfstate_backend=false` unless the owner explicitly
    intends to irreversibly remove that environment's versioned backend after preserving any
@@ -455,9 +459,17 @@ An environment that has never been deployed is never touched by `230`.
 
 ### Everything else
 
-- **Rollback:** `210` with `deploy_mode: rollback` and the three `previous_*_image` references
-  from `.deployment-catalog/<env>/latest.json` (or a `<run_id>.json` archive); the migrator comes
-  from the same catalog record (`workflow_call` callers may pass `previous_migrator_image`).
+- **Rollback:** `210` with `deploy_mode: rollback`. With `previous_api_image` and
+  `previous_web_image` **both** empty, `scripts/ci/resolve_rollback_target.py` picks the newest
+  approved, healthy, promotion-ready record in `.deployment-catalog/<env>/` whose run id is lower
+  than the one `latest.json` names — the release that is deployed now is never a rollback target,
+  or the rollback would change nothing — and the run fails if there is none. Paste **both** pinned
+  references from a `<run_id>.json` archive to target a specific release instead; the migrator
+  then comes from the catalog record that deployed that api image (`workflow_call` callers may
+  pass `previous_migrator_image`). One reference without the other is refused. The three
+  references and their origin appear in the run summary in the policy-gates job, in time for the
+  apply gate; on prod that job itself sits behind the `hub` reviewer, so it is the apply approval
+  the summary informs.
 - **Emergency image swap:** `220` — fast, but it bypasses Terraform and the catalog; follow with a
   real `210` release.
 - **Drift:** `350` (dev, daily) and `360` (prod, manual) plan against the deployed images and

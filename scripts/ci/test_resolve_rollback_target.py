@@ -45,12 +45,21 @@ def record(run_id, digit, *, worker=False, approved=True):
 
 
 class ResolveRollbackTargetTests(unittest.TestCase):
-    def resolve(self, records):
+    def resolve(self, records, latest=None):
+        """Run the resolver over `records`, with `latest` as latest.json.
+
+        `latest` is the deployment that is running: 210 copies every
+        successful manifest to both <run_id>.json and latest.json. Most tests
+        below leave it None, which is a catalog no 210 run has written, and
+        then every record is a candidate.
+        """
         with tempfile.TemporaryDirectory() as directory:
             catalog = Path(directory) / "catalog"
             catalog.mkdir()
             for data in records:
                 (catalog / f"{data['workflow_run_id']}.json").write_text(json.dumps(data), encoding="utf-8")
+            if latest is not None:
+                (catalog / "latest.json").write_text(json.dumps(latest), encoding="utf-8")
             env_file = Path(directory) / "github_env"
             env_file.write_text("", encoding="utf-8")
             result = subprocess.run(
@@ -173,6 +182,79 @@ class ResolveRollbackTargetTests(unittest.TestCase):
             )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(env["EFFECTIVE_API_IMAGE"], ref("api", "a"))
+
+    # --- the running release is not a rollback target (reviewer F-02) ------
+
+    def test_the_currently_deployed_release_is_not_resolved(self):
+        # The defect this exclusion exists for. 210 marks the release it has
+        # just deployed approved, healthy and promotion-ready and copies it to
+        # latest.json, so the newest qualifying record IS the running release.
+        # Resolving it would make a rollback a no-op during the incident it
+        # was called for -- and on prod only after burning a `hub` approval.
+        running = record(900, "n")
+        previous = record(800, "p")
+        result, env = self.resolve([previous, running], latest=running)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(env["EFFECTIVE_API_IMAGE"], ref("api", "p"))
+        self.assertEqual(env["EFFECTIVE_WEB_IMAGE"], ref("web", "p"))
+        self.assertEqual(env["EFFECTIVE_MIGRATOR_IMAGE"], ref("migrator", "p"))
+
+    def test_a_catalog_holding_only_the_running_release_fails(self):
+        # Rolling back to what is already deployed is not a rollback; saying
+        # so is better than succeeding and changing nothing.
+        running = record(900, "n")
+        result, env = self.resolve([running], latest=running)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(env, {})
+        self.assertIn("nothing to roll back to", result.stderr)
+
+    def test_a_record_newer_than_the_running_release_is_not_a_target(self):
+        # A rollback must never roll the environment FORWARD into something
+        # that was never the live release -- a half-written archive, or a
+        # manifest restored out of order.
+        running = record(900, "n")
+        newer = record(950, "f")
+        previous = record(800, "p")
+        result, env = self.resolve([previous, running, newer], latest=running)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(env["EFFECTIVE_API_IMAGE"], ref("api", "p"))
+
+    def test_an_unreadable_latest_pointer_leaves_every_record_eligible(self):
+        # A corrupt latest.json must not silently narrow the candidate set to
+        # nothing: that would turn a bad pointer file into "no rollback is
+        # possible" during an incident.
+        with tempfile.TemporaryDirectory() as directory:
+            catalog = Path(directory) / "catalog"
+            catalog.mkdir()
+            (catalog / "latest.json").write_text("{ not json", encoding="utf-8")
+            (catalog / "830.json").write_text(json.dumps(record(830, "q")), encoding="utf-8")
+            env_file = Path(directory) / "github_env"
+            env_file.write_text("", encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(RESOLVER)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                env={**os.environ, "CATALOG_DIR": str(catalog), "GITHUB_ENV": str(env_file)},
+            )
+            env = dict(
+                line.split("=", 1) for line in env_file.read_text(encoding="utf-8").splitlines()
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(env["EFFECTIVE_API_IMAGE"], ref("api", "q"))
+
+    def test_a_latest_pointer_with_an_unreadable_run_id_excludes_nothing(self):
+        # run_id() returns 0 for a missing or non-numeric id. Treated as a
+        # real id that would exclude every record, since every run id is > 0.
+        running = record(900, "n")
+        del running["workflow_run_id"]
+        previous = record(800, "p")
+        # Fail open to the full candidate set, and say so: an unreadable
+        # pointer must not become "no rollback is possible" mid-incident.
+        result, env = self.resolve([previous], latest=running)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(env["EFFECTIVE_API_IMAGE"], ref("api", "p"))
+        self.assertIn("could not be excluded", result.stdout)
 
     def test_an_unreadable_record_does_not_stop_the_resolution(self):
         with tempfile.TemporaryDirectory() as directory:

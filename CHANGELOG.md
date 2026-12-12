@@ -11,6 +11,108 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **The dispatch dialog's rollback could not reach the rollback-target resolver
+  ([#53](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/53)).**
+  `scripts/ci/resolve_rollback_target.py` picks the newest approved, healthy,
+  promotion-ready release out of `.deployment-catalog/<env>/`, and
+  `scripts/ci/test_resolve_rollback_target.py` tested it thoroughly — but the
+  script only ran in the `plan` job, and the `policy-gates` job, which runs
+  first, rejected a rollback whose `previous_api_image` / `previous_web_image`
+  inputs were empty. The resolver was therefore unreachable from the dispatch
+  dialog: well-tested dead code. Nothing was testing *reachability*, which is
+  why the defect survived a tested script.
+  1. **The resolver now runs in `policy-gates` too**, before the gate that used
+     to reject the run, under a condition byte-identical to the `plan` job's.
+     The gate reads `${EFFECTIVE_*_IMAGE:-$PREVIOUS_*_IMAGE}` rather than the
+     inputs alone, so a catalog-resolved target satisfies it.
+  2. **A half-filled dialog is refused, not half-resolved.** The pre-existing
+     condition fired when *either* reference was empty, so pasting one reference
+     and leaving the other blank would have let the resolver overwrite the
+     pasted one. Both jobs now resolve only when **both** are empty; one without
+     the other is a hard error naming the two valid forms.
+  3. **The release that is currently deployed is no longer a rollback target.**
+     `resolve_rollback_target.py` now reads `latest.json` and keeps only records
+     older than the running `workflow_run_id`; "roll back" to the thing already
+     running is a no-op dressed as a recovery. A `latest.json` that is missing or
+     carries no usable run id leaves every record eligible and emits a warning —
+     it never empties the candidate set silently.
+  4. **The chosen target is printed before the apply gate**, as a run-summary
+     table naming each pinned digest reference and whether it came from the
+     catalog or from the inputs. On `prod` the `policy-gates` job itself runs
+     under the `hub` environment, so its reviewer approves before that summary
+     exists; the table is read by the *apply* reviewer.
+  5. **Reachability guards added** in `scripts/ci/test_workflow_regressions.py`
+     (`RollbackDecisionPathTests`, now 24 tests) and five new catalog tests in
+     `scripts/ci/test_resolve_rollback_target.py` (now 20). The test that pinned
+     the broken state — asserting the dispatch rollback *cannot* reach the
+     resolver — was deleted rather than inverted.
+  6. **Mutation-proved, nine ways**, with both source files verified
+     byte-identical afterwards: the resolver step removed from `policy-gates`;
+     the gate reading only the pasted inputs (the original defect, reproduced);
+     the condition reverted to `||` in both jobs; the two jobs' conditions made
+     to disagree; the run summary dropped; the summary always claiming catalog
+     resolution; the resolver moved after the gate it feeds; the running-release
+     exclusion removed; and a corrupt `latest.json` emptying the candidate set.
+     Each was caught by the named test. No `git stash` was used.
+
+  `resolve_rollback_target.py` is shared byte-identically with the Azure
+  appliance; the mirror is tracked as a linked issue, not assumed.
+- **Three prerequisite findings in `100-validate-prereqs.yml` reported a problem
+  and then let the step pass
+  ([#130](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/130),
+  mirror of Azure ARCH-04).** The "Verify AWS access" step emitted
+  `::error::` for a missing deploy-write policy and for both CloudFront
+  managed-prefix-list probes without ever calling `exit 1`, so a run with a
+  missing prerequisite ended green and the operator went on to `210`.
+  1. **One `check_role_policy` function, one `ACCESS_FAILED` flag, one exit.**
+     The deploy-write assertion is fatal; the legacy broad-policy warnings
+     (`ReadOnlyAccess`, `SecurityAudit`, `AWSBillingReadOnlyAccess`) stay
+     advisory, because the bootstrap attaches none of them and they can only
+     come from a hand-attached policy.
+  2. **A refused lookup is reported as unverified, never as a finding.** The
+     IAM listings used `2>/dev/null || echo ""`, which made `AccessDenied` read
+     as "no such policy" — the inverse of the Azure defect, and the reason a
+     naive fatal check would false-fail a correctly bootstrapped client. Exit
+     codes are now captured separately from the value; a failed listing sets
+     `UNVERIFIED=1`, marks every dependent row `⚠️ Unverified`, and the step's
+     success line says so. The prefix-list probes distinguish AWS CLI exit `254`
+     ("the service returned an error", a real denial —
+     <https://docs.aws.amazon.com/cli/latest/userguide/cli-usage-returncodes.html>,
+     read 2026-12-12) from any other non-zero, which is unverified.
+     Making these checks fatal is safe because the bootstrap's `IamScopedRead`
+     grants `iam:GetRole`, `iam:ListRolePolicies` and
+     `iam:ListAttachedRolePolicies` over `…:role/${namePrefix}-*` and the deploy
+     role is `${namePrefix}-github-deploy`, inside that family; `ec2:*` covers
+     both prefix-list calls.
+  3. **The permissions boundary (AWS ARCH-10) is now asserted** from
+     `iam get-role`'s `Role.PermissionsBoundary.PermissionsBoundaryArn`, treating
+     the literal `None` that `--output text` prints for an absent key as absent
+     (<https://docs.aws.amazon.com/cli/latest/userguide/cli-usage-output-format.html>).
+     A role without one is a fatal finding.
+  4. **`scripts/ci/test_prereq_role_checks.py` (new, 14 tests, run by
+     `300-validate.yml`)** cross-checks the workflow against the bootstrap: every
+     asserted policy must be one the bootstrap creates; every `aws` call in the
+     step must be backed by a bootstrap grant; the checked role must fall inside
+     the granted ARN family; the advisory policies must be ones the bootstrap
+     attaches to nobody; no lookup may swallow its own failure unless an
+     in-workflow `# ADVISORY-LOOKUP:` comment says why; and every fatal
+     annotation must reach the single exit, which must come last.
+  5. **Mutation-proved, twenty ways** — fifteen against the workflow and five
+     against the bootstrap, both files verified byte-identical afterwards. Two
+     mutations escaped the first version of the guard and were found by an
+     independent review: moving the `exit` above the prefix-list findings, and
+     silencing a fatal swallowing call with a decorative `# ADVISORY-LOOKUP:`
+     marker. Both are now caught.
+
+  **Azure's half of this is already correct** — Azure PR
+  [#92](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/pull/92)
+  landed the equivalent fix there — so no mirror of the workflow-100 change is
+  owed. The Azure defect "the workflow asserts a role the bootstrap grants to
+  nobody" **was not present here**: `deploy-write` is created by
+  `scripts/Initialize-CnaAwsGitHubSecrets.ps1` and by
+  `infra/terraform/modules/identity/main.tf` on both sides.
+
 ### Security
 - **The two copies of the deploy-write policy agreed only by habit; now a guard
   enforces it ([#129](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/129)).**

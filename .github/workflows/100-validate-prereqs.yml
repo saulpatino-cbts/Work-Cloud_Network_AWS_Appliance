@@ -9,7 +9,12 @@ name: "100 · Validate Prerequisites"
 #   2. Required GitHub Variables are set and not placeholder values
 #   3. AWS role assumption succeeds via OIDC (confirms the OIDC provider, the
 #      deploy role's trust policy and its policies are all correctly configured)
-#   4. Prints a pass/fail summary to the workflow step summary
+#   4. The deploy role carries its deploy-write policy and its ARCH-10
+#      permissions boundary, and the plan-time reads it depends on succeed.
+#      A missing prerequisite FAILS this workflow; a lookup that could not be
+#      performed is reported as unverified, never as a missing prerequisite
+#      (issue #130).
+#   5. Prints a pass/fail summary to the workflow step summary
 
 on:
   workflow_dispatch:
@@ -325,25 +330,149 @@ jobs:
             exit 1
           fi
 
-          # The deploy role needs its managed deploy-write policy, or the
-          # temporary inline bootstrap copy before the first Terraform apply.
+          ACCESS_FAILED=0
+
+          # ── Deploy-role policy checks ───────────────────────────────────────
+          #
+          # The AWS twin of Azure ARCH-04 (Azure issue #47 / PR #92, mirrored
+          # here as issue #130). Two defects were fixed together.
+          #
+          # 1. FATAL, NOT ADVISORY. The deploy-write branch printed an
+          #    `::error::` and fell through with no `exit 1`, so this step
+          #    announced "Terraform apply will be denied" and passed. Every
+          #    fatal finding now sets ACCESS_FAILED and the step exits on it
+          #    once, at the end, so an operator sees every problem in one run
+          #    instead of fixing them one failed workflow at a time.
+          #
+          # 2. A LOOKUP THAT CANNOT TELL "ABSENT" FROM "CANNOT ASK" MUST NEVER
+          #    FAIL A BUILD. The old `2>/dev/null || echo ""` swallowed the
+          #    call's own failure, so AccessDenied read exactly like "the
+          #    policy is not attached" — the same shape as the Microsoft Graph
+          #    lookup Azure had to replace. Here the two calls ARE permitted:
+          #    scripts/Initialize-CnaAwsGitHubSecrets.ps1's IamScopedRead
+          #    statement grants iam:ListAttachedRolePolicies, iam:ListRolePolicies
+          #    and iam:GetRole over
+          #    arn:<partition>:iam::<account>:role/<project>-<env>-<regionshort>-*,
+          #    and this role is <project>-<env>-<regionshort>-github-deploy, so
+          #    it falls inside that family; the same statements are in the
+          #    Terraform-managed policy (infra/terraform/modules/identity).
+          #    Making the check fatal is therefore safe. A call that fails
+          #    anyway means something other than "not attached", and the exit
+          #    code says so: the AWS CLI returns 0 only when the service
+          #    answered 200, and 254 or 255 when the service returned an error
+          #    such as AccessDenied —
+          #    https://docs.aws.amazon.com/cli/latest/userguide/cli-usage-returncodes.html
+          #    (checked 2026-12-12). A non-zero exit is reported as UNVERIFIED,
+          #    never as a finding about the installation.
+          #
+          # scripts/ci/test_prereq_role_checks.py compares every assertion made
+          # here against what the bootstrap actually grants, and fails the build
+          # on drift — that comparison is what nobody had made.
+          # UNVERIFIED counts the checks that could not be performed. It never
+          # fails the step — that is the whole point — but it does suppress the
+          # "verified" claim at the end, because a step that skipped a check
+          # and then printed a tick is how an operator is told to proceed to
+          # 210 on an account that cannot deploy.
+          UNVERIFIED=0
+          # stderr goes to /dev/null rather than into the variable. Capturing
+          # it with 2>&1 would, on a call that exits 0 but writes a warning,
+          # put that text into the value: a polluted grep haystack, and a
+          # BOUNDARY that is neither empty nor "None" reported as attached.
           ROLE_NAME="${DEPLOY_ROLE_ARN##*/}"
-          ATTACHED=$(aws iam list-attached-role-policies --role-name "$ROLE_NAME" --query 'AttachedPolicies[].PolicyName' --output text 2>/dev/null || echo "")
-          INLINE=$(aws iam list-role-policies --role-name "$ROLE_NAME" --query 'PolicyNames' --output text 2>/dev/null || echo "")
-          if grep -q "deploy-write" <<<"$ATTACHED $INLINE"; then
-            echo "| Deploy-write policy | Present | ✅ |" >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "| Deploy-write policy | ❌ Not found | |" >> "$GITHUB_STEP_SUMMARY"
-            echo "::error::No deploy-write policy (managed or inline bootstrap copy) on $ROLE_NAME — Terraform apply will be denied. Run scripts/Initialize-CnaAwsGitHubSecrets.ps1 (CNA Total Workboard, issue AWS R-003)."
+          ATTACHED_RC=0
+          INLINE_RC=0
+          ATTACHED=$(aws iam list-attached-role-policies --role-name "$ROLE_NAME" --query 'AttachedPolicies[].PolicyName' --output text 2>/dev/null) || ATTACHED_RC=$?
+          INLINE=$(aws iam list-role-policies --role-name "$ROLE_NAME" --query 'PolicyNames' --output text 2>/dev/null) || INLINE_RC=$?
+          POLICY_LISTING_OK=1
+          if [[ "$ATTACHED_RC" -ne 0 || "$INLINE_RC" -ne 0 ]]; then
+            POLICY_LISTING_OK=0
+            ATTACHED=""
+            INLINE=""
+            UNVERIFIED=1
+            echo "::warning::Could not list the policies of $ROLE_NAME (aws iam list-attached-role-policies exit $ATTACHED_RC, aws iam list-role-policies exit $INLINE_RC). Every policy check below is reported as unverified rather than as a finding: a refused listing is not evidence that a policy is missing."
           fi
-          for POLICY in ReadOnlyAccess SecurityAudit AWSBillingReadOnlyAccess; do
-            if grep -qw "$POLICY" <<<"$ATTACHED"; then
-              echo "::warning::Legacy broad policy $POLICY remains attached to $ROLE_NAME; review and remove it through the account's change-control process."
+
+          # check_role_policy <label> <policy name fragment> <fatal 0|1> <remediation>
+          # Looks for the fragment among the managed and inline policies of
+          # $ROLE_NAME, which were listed once above.
+          check_role_policy() {
+            local label="$1" fragment="$2" fatal="$3" remediation="$4"
+            if [[ "$POLICY_LISTING_OK" != "1" ]]; then
+              echo "| $label | ⚠️ Unverified — policy listing refused | |" >> "$GITHUB_STEP_SUMMARY"
+              echo "::warning::$label was not checked: the policy listing for $ROLE_NAME failed. This is not a finding about the installation."
+              UNVERIFIED=1
+              return 0
             fi
-          done
+            if grep -q -- "$fragment" <<<"$ATTACHED $INLINE"; then
+              echo "| $label | Present | ✅ |" >> "$GITHUB_STEP_SUMMARY"
+              return 0
+            fi
+            echo "| $label | ❌ Not found | |" >> "$GITHUB_STEP_SUMMARY"
+            if [[ "$fatal" == "1" ]]; then
+              echo "::error::$label: no policy matching '$fragment' on $ROLE_NAME. $remediation"
+              ACCESS_FAILED=1
+            else
+              echo "::warning::$label: no policy matching '$fragment' on $ROLE_NAME. $remediation"
+            fi
+          }
+
+          # Fatal: without it every Terraform apply, re-plan, drift plan and
+          # teardown destroy is denied, so a green 100 here would be a lie that
+          # costs a failed 210. The bootstrap puts the inline copy
+          # (<prefix>-bootstrap-deploy-write) on the role before the first
+          # apply and the first apply attaches the managed one
+          # (<prefix>-deploy-write); the fragment matches either.
+          check_role_policy \
+            "Deploy-write policy" \
+            "deploy-write" \
+            1 \
+            "Run scripts/Initialize-CnaAwsGitHubSecrets.ps1, which attaches the inline bootstrap copy; the first 210 apply attaches the Terraform-managed one (CNA Total Workboard, issue AWS R-003)."
+
+          # The permissions boundary is the whole of the AWS ARCH-10 control:
+          # the deploy role may create roles in its own name family, and only
+          # the boundary stops it creating one with AdministratorAccess and
+          # assuming it. Nothing checked that it was attached. The bootstrap
+          # attaches it on every run (iam:PutRolePermissionsBoundary at role
+          # creation and `put-role-permissions-boundary` when the role already
+          # exists), so its absence means this account was not bootstrapped by
+          # the current script and the control is simply off.
+          # `--output text` renders an absent key as the literal "None"
+          # (https://docs.aws.amazon.com/cli/latest/userguide/cli-usage-output-format.html,
+          # checked 2026-12-12), so "None" and "" both mean no boundary — but
+          # only when the call itself succeeded.
+          BOUNDARY_RC=0
+          BOUNDARY=$(aws iam get-role --role-name "$ROLE_NAME" --query 'Role.PermissionsBoundary.PermissionsBoundaryArn' --output text 2>/dev/null) || BOUNDARY_RC=$?
+          if [[ "$BOUNDARY_RC" -ne 0 ]]; then
+            echo "| Deploy-role permissions boundary | ⚠️ Unverified — get-role refused | |" >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::Permissions boundary not checked: aws iam get-role on $ROLE_NAME exited $BOUNDARY_RC. A refused read is not evidence that the boundary is missing."
+            UNVERIFIED=1
+          elif [[ -z "$BOUNDARY" || "$BOUNDARY" == "None" ]]; then
+            echo "| Deploy-role permissions boundary | ❌ Not attached | |" >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::No permissions boundary on $ROLE_NAME. The deploy role can create and re-policy roles in its own name family, and the boundary is what caps them (AWS ARCH-10). Re-run scripts/Initialize-CnaAwsGitHubSecrets.ps1, which creates and attaches it."
+            ACCESS_FAILED=1
+          else
+            echo "| Deploy-role permissions boundary | Attached | ✅ |" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          # Not the Azure ARCH-04 shape inverted: these three are AWS-managed
+          # policies the bootstrap attaches to NOTHING, so on a correctly
+          # bootstrapped account this loop is silent. It fires only when a
+          # human attached one by hand, which is a real finding and advisory on
+          # purpose — removing an account's broad policy is a change-control
+          # decision, not something a preflight should block a deploy over.
+          # test_prereq_role_checks.py asserts the bootstrap still grants none
+          # of them, so this can never become a permanent false warning.
+          if [[ "$POLICY_LISTING_OK" == "1" ]]; then
+            for POLICY in ReadOnlyAccess SecurityAudit AWSBillingReadOnlyAccess; do
+              if grep -qw "$POLICY" <<<"$ATTACHED"; then
+                echo "::warning::Legacy broad policy $POLICY remains attached to $ROLE_NAME; review and remove it through the account's change-control process."
+              fi
+            done
+          fi
 
           # Verify the state backend is reachable (only after workflow 000 / the bootstrap script has run)
           if [[ -n "$TFSTATE_BUCKET" && "$TFSTATE_BUCKET" != "none" ]]; then
+            # ADVISORY-LOOKUP: the bucket is workflow 000's job, not a prerequisite for this preflight, so denied and absent may share one warning.
             if aws s3api head-bucket --bucket "$TFSTATE_BUCKET" 2>/dev/null; then
               echo "| Tfstate bucket | \`$TFSTATE_BUCKET\` exists | ✅ |" >> "$GITHUB_STEP_SUMMARY"
             else
@@ -352,6 +481,7 @@ jobs:
             fi
           fi
           if [[ -n "$TFSTATE_LOCK_TABLE" && "$TFSTATE_LOCK_TABLE" != "none" ]]; then
+            # ADVISORY-LOOKUP: as above — the lock table is workflow 000's job.
             if aws dynamodb describe-table --table-name "$TFSTATE_LOCK_TABLE" --query 'Table.TableStatus' --output text >/dev/null 2>&1; then
               echo "| Tfstate lock table | \`$TFSTATE_LOCK_TABLE\` exists | ✅ |" >> "$GITHUB_STEP_SUMMARY"
             else
@@ -364,6 +494,7 @@ jobs:
           # region with no Terraform resource (REVIEW.md R-005) — the AWS twin of
           # Azure's resource-provider registration check. Only `ai_mode: saas`
           # needs it, so a miss is a warning here and again in 210's policy gates.
+          # ADVISORY-LOOKUP: only ai_mode=saas needs model access, 210's policy gates check it again, and the "unknown" branch already says the lookup itself failed.
           COUNT=$(aws bedrock list-foundation-models --by-inference-type ON_DEMAND \
             --query 'length(modelSummaries[?contains(modelId, `anthropic`)])' --output text 2>/dev/null || echo "unknown")
           case "$COUNT" in
@@ -388,22 +519,68 @@ jobs:
           # re-plan, the 350/360 drift plans, and 330's destroy, which would leave
           # an environment un-tearable. Probe both read-only here so the denial
           # surfaces before a prod plan rather than during one.
+          #
+          # These two probes are fatal, so they get the same exit-code
+          # treatment as the IAM lookups above and for the same reason: a
+          # throttle, a transient 5xx, an SCP or a partition without this
+          # managed prefix list all make the call fail, and
+          # `2>/dev/null || echo ""` would render every one of them as
+          # "your deploy role is missing ec2:DescribeManagedPrefixLists" and
+          # hard-fail a correctly bootstrapped client. Exit 0 with no id means
+          # absent, which is fatal; a non-zero exit means the question could
+          # not be asked, which is unverified.
           PREFIX_LIST_NAME="com.amazonaws.global.cloudfront.origin-facing"
+          DESCRIBE_PL_RC=0
           PREFIX_LIST_ID=$(aws ec2 describe-managed-prefix-lists \
             --filters "Name=prefix-list-name,Values=${PREFIX_LIST_NAME}" \
-            --query 'PrefixLists[0].PrefixListId' --output text 2>/dev/null || echo "")
-          if [[ -z "$PREFIX_LIST_ID" || "$PREFIX_LIST_ID" == "None" ]]; then
+            --query 'PrefixLists[0].PrefixListId' --output text 2>/dev/null) || DESCRIBE_PL_RC=$?
+          if [[ "$DESCRIBE_PL_RC" -ne 0 ]]; then
+            echo "| CloudFront prefix list | ⚠️ Unverified — describe call failed | |" >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::Could not ask for $PREFIX_LIST_NAME in $REGION: aws ec2 describe-managed-prefix-lists exited $DESCRIBE_PL_RC. That is not evidence the deploy role lacks ec2:DescribeManagedPrefixLists — re-run, and investigate the call itself if it persists (AWS ARCH-01)."
+            UNVERIFIED=1
+          elif [[ -z "$PREFIX_LIST_ID" || "$PREFIX_LIST_ID" == "None" ]]; then
             echo "| CloudFront prefix list | \`$PREFIX_LIST_NAME\` not resolvable | ❌ |" >> "$GITHUB_STEP_SUMMARY"
-            echo "::error::Could not resolve $PREFIX_LIST_NAME in $REGION with this identity. The deploy role needs ec2:DescribeManagedPrefixLists — without it every platform plan, re-plan, drift plan and teardown destroy fails (AWS ARCH-01)."
-          elif aws ec2 get-managed-prefix-list-entries --prefix-list-id "$PREFIX_LIST_ID" --max-results 1 >/dev/null 2>&1; then
-            echo "| CloudFront prefix list | \`$PREFIX_LIST_ID\` readable | ✅ |" >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::$PREFIX_LIST_NAME does not resolve in $REGION. The platform root reads it at plan time, so every platform plan, re-plan, drift plan and teardown destroy fails without it (AWS ARCH-01)."
+            ACCESS_FAILED=1
           else
-            echo "| CloudFront prefix list | \`$PREFIX_LIST_ID\` found, entries unreadable | ❌ |" >> "$GITHUB_STEP_SUMMARY"
-            echo "::error::ec2:GetManagedPrefixListEntries is denied for $PREFIX_LIST_ID. The platform plan reads this managed prefix list and needs both ec2:DescribeManagedPrefixLists and ec2:GetManagedPrefixListEntries (AWS ARCH-01)."
+            ENTRIES_PL_RC=0
+            aws ec2 get-managed-prefix-list-entries --prefix-list-id "$PREFIX_LIST_ID" --max-results 1 >/dev/null 2>&1 || ENTRIES_PL_RC=$?
+            if [[ "$ENTRIES_PL_RC" -eq 0 ]]; then
+              echo "| CloudFront prefix list | \`$PREFIX_LIST_ID\` readable | ✅ |" >> "$GITHUB_STEP_SUMMARY"
+            elif [[ "$ENTRIES_PL_RC" -eq 254 ]]; then
+              # 254 is the service answering with an error, which for a
+              # read this simple on an id that just resolved is a denial.
+              echo "| CloudFront prefix list | \`$PREFIX_LIST_ID\` found, entries refused | ❌ |" >> "$GITHUB_STEP_SUMMARY"
+              echo "::error::ec2:GetManagedPrefixListEntries is denied for $PREFIX_LIST_ID. The platform plan reads this managed prefix list and needs both ec2:DescribeManagedPrefixLists and ec2:GetManagedPrefixListEntries (AWS ARCH-01)."
+              ACCESS_FAILED=1
+            else
+              echo "| CloudFront prefix list | ⚠️ Unverified — entries call failed | |" >> "$GITHUB_STEP_SUMMARY"
+              echo "::warning::Could not read the entries of $PREFIX_LIST_ID: aws ec2 get-managed-prefix-list-entries exited $ENTRIES_PL_RC, which is not the service reporting a denial. Re-run before treating this as an IAM problem (AWS ARCH-01)."
+              UNVERIFIED=1
+            fi
+          fi
+
+          # One exit for every fatal finding above, at the end, so an operator
+          # sees all of them in a single run. Before issue #130 this step had
+          # three `::error::` annotations and no `exit 1` anywhere after the
+          # account-id mismatch, so it reported failures and passed.
+          if [[ "$ACCESS_FAILED" -eq 1 ]]; then
+            exit 1
           fi
 
           echo ""
-          echo "AWS access verified ✅"
+          if [[ "$UNVERIFIED" -eq 1 ]]; then
+            # No finding is not the same as verified, and the clients whose
+            # lookups get refused are exactly the ones least likely to be
+            # correctly bootstrapped. Saying "verified" here, followed by the
+            # final step's "if all checks are green, run 210", is how an
+            # operator is sent to a deploy that cannot work.
+            echo "AWS access: no finding, but one or more checks could not be performed — see the ⚠️ rows above before running 210."
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "> ⚠️ One or more AWS access checks could not be performed and are reported as unverified, not as passed." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "AWS access verified ✅"
+          fi
 
       - name: Final summary
         if: always()

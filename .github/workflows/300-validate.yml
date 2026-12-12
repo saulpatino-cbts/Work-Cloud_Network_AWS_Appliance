@@ -66,6 +66,13 @@ jobs:
           python3 scripts/ci/test_assessment_role_least_privilege.py
       - name: Deploy role least-privilege guard (ARCH-10)
         run: python3 scripts/ci/test_deploy_role_least_privilege.py
+      # Compares what 100-validate-prereqs asserts against what the bootstrap
+      # grants, so the preflight can never again demand something no correctly
+      # bootstrapped client has, nor make a check fatal on a call the deploy
+      # role cannot make (#130, the AWS mirror of Azure ARCH-04). Needs PyYAML,
+      # installed by the assessment-role step above.
+      - name: Preflight role/policy assertion guard (#130)
+        run: python3 scripts/ci/test_prereq_role_checks.py
       - name: ALB ingress restriction regression tests (ARCH-01)
         run: python3 scripts/ci/test_alb_ingress_restricted.py
       - name: Database tier network and VPC endpoint set guard (ARCH-07, ARCH-09)
