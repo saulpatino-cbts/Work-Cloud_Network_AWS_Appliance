@@ -2638,5 +2638,125 @@ class PublishSessionPolicyTests(unittest.TestCase):
             self.assertNotIn(f"-e {name}=", body)
 
 
+# ---------------------------------------------------------------------------
+# 320's target environment is chosen, not written at a call site (board AWS
+# ARCH-18, #89).
+#
+# Self-contained section: its own constants, so a merge with work on another
+# workflow touches nothing above this line.
+#
+# 320 used to carry `environment: dev` on the job and `ENVIRONMENT: dev` in
+# its env -- a customer-facing delivery action hard-wired to the development
+# account's publishing role and bucket, visible only to someone who read the
+# file. CLAUDE.md forbids the shape directly ("never hardcode a value at a
+# call site"), and AWS #60 will attach deployment reviewers to the very
+# environment the pin was freezing.
+#
+# The pin is NOT dropped: a GitHub environment is where a reviewer gate
+# attaches, so dropping it would remove the hook #60 exists to install. It is
+# driven from a choice input instead, and `prod` maps to `hub` exactly as 210
+# and 220 do, because no `prod` environment exists in either appliance and a
+# dispatch naming a missing environment fails at job start.
+# ---------------------------------------------------------------------------
+
+#: The workflows whose dispatch offers a client environment. They must offer
+#: the same choices: an operator who can pick `prod` in 210 and only `dev` in
+#: 320 has a deploy with no matching publish.
+ENVIRONMENT_CHOICE_WORKFLOWS = ("210-deploy.yml", "320-publish-portal.yml")
+#: The logical environments, in the order the dispatch form shows them.
+ENVIRONMENT_CHOICES = ["dev", "prod"]
+#: The one safe default: the behaviour 320 had before the input existed.
+ENVIRONMENT_DEFAULT = "dev"
+#: `prod` work runs under `hub`, the environment production reviewers attach
+#: to. Written exactly as 210 and 220 write it, so the three cannot drift.
+ENVIRONMENT_EXPRESSION = (
+    "${{ inputs.environment == 'prod' && 'hub' || inputs.environment }}"
+)
+
+
+def dispatch_inputs(workflow_file):
+    workflow = yaml.safe_load((WORKFLOWS / workflow_file).read_text(encoding="utf-8"))
+    # `on` is YAML 1.1 true; PyYAML gives the key back as the boolean.
+    triggers = workflow.get("on", workflow.get(True))
+    return triggers["workflow_dispatch"]["inputs"]
+
+
+class PublishEnvironmentIsChosenNotPinnedTests(unittest.TestCase):
+    def test_320_offers_the_environment_as_a_choice_with_a_safe_default(self):
+        spec = dispatch_inputs(PUBLISH_WORKFLOW)["environment"]
+        self.assertEqual(spec["type"], "choice")
+        self.assertEqual(spec["options"], ENVIRONMENT_CHOICES)
+        self.assertEqual(
+            spec.get("default"),
+            ENVIRONMENT_DEFAULT,
+            "without an explicit default an API dispatch that omits the input "
+            "sends an empty string, and the run fails at job start",
+        )
+        self.assertTrue(spec.get("required"))
+        self.assertTrue(str(spec.get("description", "")).strip())
+
+    def test_the_environment_choices_do_not_drift_between_workflows(self):
+        offered = {
+            name: dispatch_inputs(name)["environment"]["options"]
+            for name in ENVIRONMENT_CHOICE_WORKFLOWS
+        }
+        self.assertEqual(
+            len({tuple(options) for options in offered.values()}),
+            1,
+            "the dispatch workflows offer different environments: %s" % offered,
+        )
+
+    def test_the_job_resolves_both_the_environment_and_ENVIRONMENT_from_the_input(self):
+        jobs = publish_workflow()["jobs"]
+        (job,) = jobs.values()
+        self.assertEqual(
+            job["environment"],
+            ENVIRONMENT_EXPRESSION,
+            "320's job environment must be chosen, and `prod` must map to "
+            "`hub`: no `prod` environment exists in this repository",
+        )
+        self.assertEqual(job["env"]["ENVIRONMENT"], "${{ inputs.environment }}")
+
+    def test_the_prod_mapping_matches_the_deploy_workflows(self):
+        """210 and 220 already carry it; 320 must not invent a third spelling.
+
+        000 and 330 write the same mapping through `github.event.inputs`,
+        which resolves identically for a `workflow_dispatch`; they are out of
+        this section's scope and are not compared here.
+        """
+        spellings = set()
+        for name in ("210-deploy.yml", "220-fast-redeploy.yml", PUBLISH_WORKFLOW):
+            text = (WORKFLOWS / name).read_text(encoding="utf-8")
+            spellings.update(
+                line.split(":", 1)[1].strip()
+                for line in text.splitlines()
+                if "'prod' && 'hub'" in line and ":" in line
+            )
+        self.assertEqual(
+            spellings,
+            {ENVIRONMENT_EXPRESSION},
+            "the prod-to-hub mapping is written more than one way: %s" % sorted(spellings),
+        )
+
+    def test_no_literal_environment_is_left_anywhere_in_320(self):
+        text = (WORKFLOWS / PUBLISH_WORKFLOW).read_text(encoding="utf-8")
+        code = "\n".join(
+            line for line in text.splitlines() if not line.lstrip().startswith("#")
+        )
+        for literal in ("environment: dev", "environment: prod", "ENVIRONMENT: dev"):
+            self.assertNotIn(
+                literal,
+                code,
+                "%s is written at a call site in %s" % (literal, PUBLISH_WORKFLOW),
+            )
+
+    def test_the_concurrency_key_separates_the_environments(self):
+        workflow = publish_workflow()
+        group = workflow["concurrency"]["group"]
+        self.assertIn("${{ inputs.environment }}", group)
+        self.assertIn("${{ inputs.engagement_id }}", group)
+
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -81,7 +81,7 @@ variable "log_retention_days" {
 # fails the plan rather than shipping a distribution whose requests the ALB
 # will refuse.
 variable "origin_verify_header_name" {
-  description = "Request header CloudFront stamps on every origin request. Must match the header the ALB listener rule conditions on."
+  description = "Request header CloudFront stamps on every origin request. Must match the header the ALB listener rule conditions on. Must not be named after a header the core web tier is allowed to log (accept, accept-encoding, accept-language, content-length, content-type, host, user-agent, x-request-id, x-amzn-trace-id, x-azure-ref), compared case-insensitively: the ALB cannot strip this header, so it reaches the application on every request, and an allow-listed name would be written to the log in full."
   type        = string
 
   validation {
@@ -103,6 +103,36 @@ variable "origin_verify_header_name" {
       lower(var.origin_verify_header_name)
     ) && !can(regex("^(?i)(x-amz-|x-edge-)", var.origin_verify_header_name))
     error_message = "origin_verify_header_name must not be a header CloudFront refuses to add to an origin request (Host, Cookie, Range, Pragma, Via, Trailer, Upgrade, Connection, Expect, Proxy-Authorization, TE, Warning, X-Real-IP, X-Forwarded-For, Accept-Encoding, or anything beginning X-Amz- or X-Edge-)."
+  }
+
+  validation {
+    # LOG-BOUNDARY COLLISION (core #219, this repository's #131). The core web
+    # tier logs inbound request headers by an explicit allow-list and reports
+    # every other header as a bare count -- no name, no value, no length, no
+    # hash. That default-deny has exactly one hole and it is on this side: the
+    # ALB cannot strip this header, so it reaches the container on every
+    # request, and naming it after an allow-listed header would write the live
+    # origin-verify secret into CloudWatch in full. No core-side control can
+    # detect that, which is why it is refused here, at plan time.
+    #
+    # The list is a snapshot of LOGGABLE_REQUEST_HEADERS in the core's
+    # apps/cna-web/lib/log-redaction.ts, read from its main branch on
+    # 2026-12-12. Nothing in this repository can see the core at plan or CI
+    # time; a name added there has to be mirrored here by hand, under the
+    # CLAUDE.md cross-repo notification rule.
+    #
+    # HTTP header names are case-insensitive (RFC 9110 section 5.1), so the
+    # comparison is lower-cased: X-Request-Id is refused as surely as
+    # x-request-id.
+    condition = !contains(
+      [
+        "accept", "accept-encoding", "accept-language", "content-length",
+        "content-type", "host", "user-agent", "x-request-id",
+        "x-amzn-trace-id", "x-azure-ref",
+      ],
+      lower(var.origin_verify_header_name)
+    )
+    error_message = "origin_verify_header_name must not be a header the core web tier is allowed to log (accept, accept-encoding, accept-language, content-length, content-type, host, user-agent, x-request-id, x-amzn-trace-id, x-azure-ref) -- the origin-verify secret would be written to the log in full. Keep the default x-cna-origin-verify unless there is a reason to change it."
   }
 }
 
