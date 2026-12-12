@@ -62,6 +62,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The Azure appliance has the same class of uncited literal, tracked there as issue #75;
   it is not touched here.
 ### Security
+- **`320`'s publish container is no longer handed a session wider than the upload it performs
+  (AWS ARCH-19).** `320-publish-portal` assumes the client's publishing role and passes the
+  resulting session into the CNA CLI container. The role's policy is written by the client and
+  is not managed from this repository, so nothing here bounded what that session could do once
+  inside the container — the cosign and SLSA verification added by ARCH-11 bounds *which* image
+  receives the credentials, not *what they can do*. The role is now assumed with an inline
+  session policy, which STS intersects with the role's own identity-based policy
+  (`AssumeRoleWithWebIdentity`, `Policy`: "the resulting session's permissions are the
+  intersection of the role's identity-based policy and the session policies"), cut to exactly
+  the S3 calls `cna publish run --cloud aws` makes: `s3:PutObject`, `s3:GetObject`,
+  `s3:AbortMultipartUpload` and `s3:ListMultipartUploadParts` on
+  `arn:aws:s3:::<bucket>/<engagement_id>/*`, and `s3:PutBucketCORS` on the bucket. No
+  `s3:DeleteObject`, no `s3:ListBucket`, no second prefix, no other service. Each statement
+  traces to a call in the core's `cna/delivery_portal/s3_deployer.py`; the `Verify target
+  account` step still works because `sts:GetCallerIdentity` requires no permissions.
+  Pre-signing the upload outside the container — the stronger end state the finding asks for —
+  is not reachable from this repository: the CLI mints the portal's pre-signed `GET` URLs
+  itself and embeds them in the HTML it generates, chooses the object keys from the deliverable
+  manifest inside the container, and calls the bucket-level `PutBucketCors`, none of which a
+  pre-signed object URL can do. That is a core change; see the pull request for the detail.
+  `engagement_id` is a `workflow_dispatch` input and is now interpolated into a policy
+  document, so it is matched whole against `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$` and
+  `CNA_PUBLISH_BUCKET` against an S3 bucket name before either is used; a hostile value fails
+  before the role is assumed. The AWS credentials still reach the container by name-only
+  `docker run -e` passthrough, so no value is on a command line.
+  `scripts/ci/test_workflow_regressions.py` builds the policy by running the workflow's own
+  shell and asserts the exact action-to-resource map, so widening it fails the build. Three
+  mutations were run: removing the `inline-session-policy` input, adding `s3:DeleteObject`, and
+  widening the resource to the whole bucket each make a named test fail. Nothing was planned,
+  assumed or applied against an AWS account.
+- **`320` names the missing GitHub App secret instead of dying inside the token action
+  (AWS ARCH-25 gap 2).** `320` hard-requires `GH_APP_ID` and `GH_APP_PRIVATE_KEY` to read the
+  core's build manifest, and without them failed inside `actions/create-github-app-token` with
+  a message naming neither secret nor the reason. A preflight step before the token step now
+  checks both and emits an `::error::` naming both and pointing at README → Configuration.
+  Mutation run: deleting the step makes the named tests fail.
+- **`320` re-asserts the verified digest immediately before `docker run` (AWS ARCH-25 gap 3).**
+  Steps between the cosign verification and the container run can append to `$GITHUB_ENV`, and
+  `CLI_IMAGE` is read from the environment at every use. The run step now refuses to start the
+  container unless the reference still ends in `@sha256:<64 hex>`. The cosign verification,
+  `COSIGN_VERSION` and the `IMAGE_SIGNING_IDENTITY` check are untouched — they are core ↔
+  appliance contract item 5. Mutation run: deleting the re-assertion makes the named test fail.
+  Gap 1 of ARCH-25, `permission-contents: read` on the App-token step, was already in place on
+  `main` and was left alone.
 - **The database tier is now a closed tier: no default route, no egress, and the
   DynamoDB gateway endpoint is gone (AWS ARCH-07 and AWS ARCH-09, issues #76 and
   #78).** Both platform roots previously associated the database subnets with the
