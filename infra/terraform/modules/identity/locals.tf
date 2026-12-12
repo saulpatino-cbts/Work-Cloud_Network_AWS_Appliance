@@ -38,4 +38,46 @@ locals {
   state_objects_arn     = "${local.state_bucket_arn}/${var.environment}/*"
   state_lock_arn        = "arn:${data.aws_partition.current.partition}:dynamodb:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:table/${var.tfstate_lock_table_name}"
   state_lock_key_prefix = "${var.tfstate_bucket_name}/${var.environment}/"
+
+  # ─── Deploy-role IAM scoping (board AWS ARCH-10) ────────────────────────────
+  # The deploy role used to carry `iam:*` on `Resource: "*"` with no condition,
+  # which let it create a role, attach AdministratorAccess and assume it —
+  # account-wide self-elevation. The replacement is an allow-list built from the
+  # aws_iam_* resources this repository's Terraform actually declares, scoped to
+  # the one role/policy family those resources are named in, plus a permissions
+  # boundary every role it creates must carry.
+  #
+  # Every IAM role, customer-managed policy and OIDC provider in this stack is
+  # named ${name_prefix}-* (identity/locals.tf above, database/main.tf
+  # `monitoring`, and the `flow` role in each platform root), so one wildcard
+  # over that family covers them all and nothing else in the account.
+  iam_role_family_arn      = "arn:${data.aws_partition.current.partition}:iam::${data.aws_caller_identity.current.account_id}:role/${var.name_prefix}-*"
+  iam_policy_family_arn    = "arn:${data.aws_partition.current.partition}:iam::${data.aws_caller_identity.current.account_id}:policy/${var.name_prefix}-*"
+  iam_service_linked_roles = "arn:${data.aws_partition.current.partition}:iam::${data.aws_caller_identity.current.account_id}:role/aws-service-role/*"
+  github_oidc_provider_arn = "arn:${data.aws_partition.current.partition}:iam::${data.aws_caller_identity.current.account_id}:oidc-provider/token.actions.githubusercontent.com"
+
+  # The permissions boundary is created by scripts/Initialize-CnaAwsGitHubSecrets.ps1
+  # under this exact name, BEFORE the first apply, and is never managed here:
+  # a principal that can rewrite its own ceiling has no ceiling. The deny
+  # statements below keep the deploy role out of it even though its ARN falls
+  # inside local.iam_policy_family_arn.
+  permissions_boundary_name = "${var.name_prefix}-deploy-boundary"
+  permissions_boundary_arn  = "arn:${data.aws_partition.current.partition}:iam::${data.aws_caller_identity.current.account_id}:policy/${local.permissions_boundary_name}"
+
+  # The deploy role's own ARN. It falls inside local.iam_role_family_arn, so the
+  # role can reach itself; see the DenyInlineSelfPolicy statement in
+  # aws_iam_policy.deploy_iam for what that is allowed to mean.
+  deploy_role_arn = "arn:${data.aws_partition.current.partition}:iam::${data.aws_caller_identity.current.account_id}:role/${local.deploy_role_name}"
+
+  # The only services this stack hands a role to. Derived from the three
+  # service-assumed roles the Terraform declares:
+  #   ecs-tasks.amazonaws.com      modules/identity  ecs_task_execution, ecs_task
+  #   monitoring.rds.amazonaws.com modules/database  monitoring
+  #   vpc-flow-logs.amazonaws.com  environments/*/platform  flow
+  # Adding a service here is a deliberate widening; see README.
+  deploy_pass_role_services = [
+    "ecs-tasks.amazonaws.com",
+    "monitoring.rds.amazonaws.com",
+    "vpc-flow-logs.amazonaws.com",
+  ]
 }

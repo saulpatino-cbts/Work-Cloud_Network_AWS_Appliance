@@ -227,6 +227,61 @@ least-privilege policy still needs account-backed verification; its remaining br
 actions are listed in board issue AWS R-011 ([#64](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/64)). Do not treat the initializer's bootstrap policy as a
 production approval.
 
+#### The deploy role's permissions boundary (AWS ARCH-10)
+
+The initializer creates one extra IAM object before the deploy role: a
+customer-managed policy named `<project>-<env>-<region_short>-deploy-boundary`.
+It is a **permissions boundary**, not a grant — a ceiling that caps whatever an
+identity policy allows. Three things depend on it, so an operator should know it
+is there:
+
+1. **The deploy role's `iam:` grant is conditioned on it.** `iam:CreateRole`,
+   `iam:PutRolePolicy`, `iam:AttachRolePolicy` and the rest of the role-mutating
+   set are allowed only when the request carries
+   `iam:PermissionsBoundary = <that policy's ARN>`. The deploy role therefore
+   cannot create a role that outranks the boundary — which is what made the old
+   `iam:*` on `Resource: "*"` a self-elevation path: create a role, attach
+   `AdministratorAccess`, assume it.
+2. **Every `aws_iam_role` in this repository's Terraform sets
+   `permissions_boundary` to it.** That is not optional: with the condition in
+   place, creating a role without the boundary is denied and the apply fails.
+3. **The boundary must exist before the first `terraform apply`.** Run the
+   initializer first. It is re-run safe: because `aws iam create-policy` fails
+   when a policy of that name already exists, the script detects the existing
+   policy, publishes a **new default version** and prunes the oldest versions, so
+   re-running on an installed client actually replaces an older, wider boundary
+   instead of silently keeping it. It likewise re-attaches the boundary to a
+   deploy role created before this change.
+
+The deploy role is explicitly denied editing or deleting that policy, and denied
+`iam:DeleteRolePermissionsBoundary`, so it cannot lift its own ceiling.
+`scripts/ci/test_deploy_role_least_privilege.py` fails the build if the
+condition, the denies, the `iam:PassRole` service condition or the Terraform
+`permissions_boundary` arguments go missing, if an action is hidden behind a
+variable, if a managed policy grows past AWS's 6144-character limit, or if the
+script's inline copy and the Terraform-managed policy drift apart.
+
+**What this caps, and what it does not close.** The boundary ends the
+escalation to *account administrator*: a role the deploy role creates is capped
+by the boundary, and the boundary grants no `iam:` beyond the same scoped set
+and no `sts:`, so neither "attach `AdministratorAccess` and assume it" nor
+"rewrite a trust policy and assume it" reaches further. It does **not** make the
+ARN scopes and tag conditions inside `deploy_write` a hard boundary. Terraform
+manages the deploy role's own policies, so the role necessarily keeps
+`iam:AttachRolePolicy` and `iam:CreatePolicyVersion` over
+`policy/<name_prefix>-*` — and anything that can version its own managed policy
+can raise itself to its ceiling. The deploy role's true maximum privilege is
+therefore the boundary's own service list (all non-IAM services this stack uses,
+on `Resource: "*"`), scoped to the one AWS account that environment uses, which
+the bootstrap already forces to differ between dev and prod. `iam:PutRolePolicy`
+on the role's own ARN is denied as a cheap extra step, but closing this properly
+means taking the deploy role out of the Terraform it runs — a larger change, not
+attempted here.
+
+None of this has been exercised against a live AWS account — see the status note
+at the top of this file. The first `210` run is where an over-narrow action list
+would surface, as `AccessDenied`.
+
 Repository-level release protections are a separate owner gate. A read-only settings check found
 secret scanning and push protection disabled, no repository rulesets, and no branch-protection
 record for `main`; organization rulesets and effective organization permissions were not visible

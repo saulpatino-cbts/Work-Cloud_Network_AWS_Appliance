@@ -7,6 +7,9 @@
 # Zones that exist in var.region and need no opt-in; the locals take the first
 # az_count of them (names are returned sorted) unless var.availability_zones
 # pins a list.
+data "aws_partition" "current" {}
+data "aws_caller_identity" "current" {}
+
 data "aws_availability_zones" "available" {
   state = "available"
 
@@ -334,6 +337,10 @@ data "aws_iam_policy_document" "flow_assume" {
 resource "aws_iam_role" "flow" {
   name               = "${local.name_prefix}-vpc-flow-logs"
   assume_role_policy = data.aws_iam_policy_document.flow_assume.json
+
+  # Required by the deploy role's conditioned iam:CreateRole grant
+  # (board AWS ARCH-10); without it the create is denied.
+  permissions_boundary = local.permissions_boundary_arn
 
   tags = { Name = "${local.name_prefix}-vpc-flow-logs" }
 }

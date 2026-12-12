@@ -341,6 +341,228 @@ $namePrefix = "$ProjectName-$Environment-$RegionShort"
 $deployRoleName = "$namePrefix-github-deploy"
 $bootstrapPolicyName = "$namePrefix-bootstrap-deploy-write"
 $oidcProviderArn = "arn:${partition}:iam::${accountId}:oidc-provider/token.actions.githubusercontent.com"
+
+# ─── Deploy-role IAM scoping (board AWS ARCH-10) ────────────────────────
+# The InfraManagement statement below used to carry `iam:*` on Resource `*`
+# with no condition, so this role could create a role, attach
+# AdministratorAccess and assume it: account-wide self-elevation. It now
+# carries an allow-list derived from the aws_iam_* resources this repository's
+# Terraform actually declares, scoped to the one name family those resources
+# use, plus a permissions boundary every role it creates must carry.
+#
+# Sources, read 2026-12-12:
+#   AWS Service Authorization Reference, "Actions, resources, and condition keys
+#   for AWS Identity and Access Management (IAM)" -
+#   https://docs.aws.amazon.com/service-authorization/latest/reference/list_identityandaccessmanagement.html
+#     iam:PermissionsBoundary (type ARN) is listed for CreateRole, DeleteRole,
+#     UpdateRole, UpdateRoleDescription, UpdateAssumeRolePolicy,
+#     AttachRolePolicy, DetachRolePolicy, PutRolePolicy, DeleteRolePolicy and
+#     PutRolePermissionsBoundary. It is NOT listed for TagRole or UntagRole,
+#     so the condition must not be placed on those two: an absent condition
+#     key makes StringEquals false and the call is denied outright.
+#     iam:AWSServiceName is listed for CreateServiceLinkedRole.
+#   IAM User Guide, "IAM and AWS STS condition context keys" -
+#   https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_iam-condition-keys.html
+#     iam:PassedToService (type String, string operators): "This condition key
+#     applies to only the PassRole action in a policy."
+#   IAM User Guide, "Permissions boundaries for IAM entities" -
+#   https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies_boundaries.html
+#     the delegation example uses StringEquals with iam:PermissionsBoundary and
+#     pairs it with a Deny on editing the boundary policy itself and a Deny on
+#     removing the boundary. Both are reproduced below.
+#
+# This set MUST stay identical to the IAM statements in
+# infra/terraform/modules/identity/main.tf;
+# scripts/ci/test_deploy_role_least_privilege.py fails the build on drift.
+$boundaryPolicyName = "$namePrefix-deploy-boundary"
+$boundaryPolicyArn = "arn:${partition}:iam::${accountId}:policy/${boundaryPolicyName}"
+$iamRoleFamilyArn = "arn:${partition}:iam::${accountId}:role/${namePrefix}-*"
+$iamPolicyFamilyArn = "arn:${partition}:iam::${accountId}:policy/${namePrefix}-*"
+$iamServiceLinkedRoles = "arn:${partition}:iam::${accountId}:role/aws-service-role/*"
+# The deploy role's own ARN. It falls inside $iamRoleFamilyArn, so the role
+# can reach itself; see DenyInlineSelfPolicy below for what that may mean.
+$deployRoleArn = "arn:${partition}:iam::${accountId}:role/${deployRoleName}"
+
+# The only services this stack hands a role to:
+#   ecs-tasks.amazonaws.com       modules/identity  ecs_task_execution, ecs_task
+#   monitoring.rds.amazonaws.com  modules/database  monitoring
+#   vpc-flow-logs.amazonaws.com   environments/*/platform  flow
+$passRoleServices = @("ecs-tasks.amazonaws.com", "monitoring.rds.amazonaws.com", "vpc-flow-logs.amazonaws.com")
+
+$iamScopedStatements = @(
+    [ordered]@{
+        Sid      = "IamScopedRead"
+        Effect   = "Allow"
+        Action   = @(
+            "iam:GetRole", "iam:GetRolePolicy", "iam:ListRolePolicies",
+            "iam:ListAttachedRolePolicies", "iam:ListRoleTags",
+            "iam:ListInstanceProfilesForRole", "iam:GetPolicy", "iam:GetPolicyVersion",
+            "iam:ListPolicyVersions", "iam:ListPolicyTags", "iam:ListEntitiesForPolicy",
+            "iam:GetOpenIDConnectProvider", "iam:ListOpenIDConnectProviderTags"
+        )
+        Resource = @($iamRoleFamilyArn, $iamPolicyFamilyArn, $oidcProviderArn)
+    },
+    [ordered]@{
+        # The only IAM actions AWS gives no resource-level ARN for. They
+        # enumerate names and ARNs, return no policy document, and change nothing.
+        Sid      = "IamAccountWideRead"
+        Effect   = "Allow"
+        Action   = @("iam:ListRoles", "iam:ListPolicies", "iam:ListOpenIDConnectProviders")
+        Resource = @("*")
+    },
+    [ordered]@{
+        # Every action here supports iam:PermissionsBoundary, so a role this
+        # role creates or re-policies cannot exceed the boundary. This is what
+        # closes the create-role / attach-AdministratorAccess / assume-it path.
+        Sid       = "IamRoleLifecycleBounded"
+        Effect    = "Allow"
+        Action    = @(
+            "iam:CreateRole", "iam:DeleteRole", "iam:UpdateRole",
+            "iam:UpdateRoleDescription", "iam:UpdateAssumeRolePolicy",
+            "iam:AttachRolePolicy", "iam:DetachRolePolicy", "iam:PutRolePolicy",
+            "iam:DeleteRolePolicy", "iam:PutRolePermissionsBoundary"
+        )
+        Resource  = @($iamRoleFamilyArn)
+        Condition = @{ StringEquals = @{ "iam:PermissionsBoundary" = $boundaryPolicyArn } }
+    },
+    [ordered]@{
+        # TagRole and UntagRole do not support iam:PermissionsBoundary, so they
+        # are separate and ARN-scoped only. Neither creates a role nor widens one.
+        Sid      = "IamRoleTagging"
+        Effect   = "Allow"
+        Action   = @("iam:TagRole", "iam:UntagRole")
+        Resource = @($iamRoleFamilyArn)
+    },
+    [ordered]@{
+        # aws_iam_policy.deploy_write is a customer-managed policy Terraform
+        # creates and versions.
+        Sid      = "IamManagedPolicyLifecycle"
+        Effect   = "Allow"
+        Action   = @(
+            "iam:CreatePolicy", "iam:DeletePolicy", "iam:CreatePolicyVersion",
+            "iam:DeletePolicyVersion", "iam:SetDefaultPolicyVersion",
+            "iam:TagPolicy", "iam:UntagPolicy"
+        )
+        Resource = @($iamPolicyFamilyArn)
+    },
+    [ordered]@{
+        # aws_iam_openid_connect_provider.github. One fixed ARN: AWS permits
+        # exactly one provider per issuer per account.
+        Sid      = "IamGitHubOidcProvider"
+        Effect   = "Allow"
+        Action   = @(
+            "iam:CreateOpenIDConnectProvider", "iam:DeleteOpenIDConnectProvider",
+            "iam:UpdateOpenIDConnectProviderThumbprint",
+            "iam:AddClientIDToOpenIDConnectProvider",
+            "iam:RemoveClientIDFromOpenIDConnectProvider",
+            "iam:TagOpenIDConnectProvider", "iam:UntagOpenIDConnectProvider"
+        )
+        Resource = @($oidcProviderArn)
+    },
+    [ordered]@{
+        # Not declared in the Terraform: ECS, RDS, Elastic Load Balancing and
+        # Application Auto Scaling each create their service-linked role on first
+        # use, attributed to the calling principal. Without this the first apply
+        # fails with AccessDenied on iam:CreateServiceLinkedRole. The
+        # aws-service-role/ path is not an escalation route: AWS fixes those
+        # roles' trust and policies.
+        Sid       = "IamServiceLinkedRoles"
+        Effect    = "Allow"
+        Action    = @("iam:CreateServiceLinkedRole")
+        Resource  = @($iamServiceLinkedRoles)
+        Condition = @{
+            StringEquals = @{
+                "iam:AWSServiceName" = @(
+                    "ecs.amazonaws.com", "rds.amazonaws.com",
+                    "elasticloadbalancing.amazonaws.com",
+                    "ecs.application-autoscaling.amazonaws.com"
+                )
+            }
+        }
+    },
+    [ordered]@{
+        Sid       = "IamPassRoleToStackServices"
+        Effect    = "Allow"
+        Action    = @("iam:PassRole")
+        Resource  = @($iamRoleFamilyArn)
+        Condition = @{ StringEquals = @{ "iam:PassedToService" = $passRoleServices } }
+    },
+    [ordered]@{
+        # The boundary's ARN falls inside the policy family wildcard, so
+        # without this the role could version its own ceiling away.
+        Sid      = "DenyBoundaryPolicyEdit"
+        Effect   = "Deny"
+        Action   = @(
+            "iam:CreatePolicyVersion", "iam:DeletePolicy", "iam:DeletePolicyVersion",
+            "iam:SetDefaultPolicyVersion", "iam:TagPolicy", "iam:UntagPolicy"
+        )
+        Resource = @($boundaryPolicyArn)
+    },
+    [ordered]@{
+        # Removing a boundary is the other way round the condition above.
+        Sid      = "DenyBoundaryRemoval"
+        Effect   = "Deny"
+        Action   = @("iam:DeleteRolePermissionsBoundary")
+        Resource = @("*")
+    },
+    [ordered]@{
+        # The deploy role's own ARN is inside $iamRoleFamilyArn, so the role
+        # can re-policy itself up to the boundary. Nothing in this stack puts
+        # an inline policy on the deploy role - only the two managed policies
+        # are attached - so denying the cheapest self-grant costs nothing.
+        #
+        # This narrows, it does not close: iam:AttachRolePolicy and
+        # iam:CreatePolicyVersion over policy/<namePrefix>-* remain, because
+        # Terraform needs them to manage deploy_write and deploy_iam. The
+        # boundary is the role's real ceiling. See the residual-risk note in
+        # README.
+        Sid      = "DenyInlineSelfPolicy"
+        Effect   = "Deny"
+        Action   = @("iam:PutRolePolicy")
+        Resource = @($deployRoleArn)
+    },
+    [ordered]@{
+        # Nothing in this stack creates an IAM user, group, SAML provider or
+        # account alias. Denying them removes the escalation paths that action
+        # scoping alone would leave open.
+        Sid      = "DenyIamUserGroupAndAccountWrite"
+        Effect   = "Deny"
+        Action   = @(
+            "iam:CreateUser", "iam:CreateAccessKey", "iam:CreateLoginProfile",
+            "iam:UpdateLoginProfile", "iam:AttachUserPolicy", "iam:PutUserPolicy",
+            "iam:PutUserPermissionsBoundary", "iam:DeleteUserPermissionsBoundary",
+            "iam:AddUserToGroup", "iam:CreateGroup", "iam:AttachGroupPolicy",
+            "iam:PutGroupPolicy", "iam:CreateSAMLProvider", "iam:UpdateSAMLProvider",
+            "iam:UpdateAccountPasswordPolicy", "iam:CreateAccountAlias"
+        )
+        Resource = @("*")
+    }
+)
+
+# The ceiling every role in this stack is capped by. A role the deploy role
+# creates gets permissions = its own policy INTERSECTED with this document, so
+# attaching AdministratorAccess to a new role yields no more than this - and
+# this document carries the same three Deny statements. Service prefixes are
+# the union of what the deploy policy, the ECS task role, the ECS execution
+# role (AmazonECSTaskExecutionRolePolicy reaches ECR), the RDS monitoring role
+# and the VPC flow-logs role need; a prefix missing here becomes AccessDenied
+# at deploy time, so it is deliberately generous. The control is the IAM half.
+$boundaryPolicyDocument = [ordered]@{
+    Version   = "2012-10-17"
+    Statement = @(
+        [ordered]@{
+            Sid      = "ServiceCeiling"
+            Effect   = "Allow"
+            Action   = @(
+                "ec2:*", "ecs:*", "ecr:*", "elasticloadbalancing:*", "rds:*",
+                "secretsmanager:*", "cloudfront:*", "wafv2:*", "logs:*", "kms:*",
+                "cloudwatch:*", "application-autoscaling:*", "servicediscovery:*",
+                "bedrock:*", "sns:*", "xray:*", "tag:*", "s3:*", "dynamodb:*"
+            )
+            Resource = @("*")
+        }
+    ) + $iamScopedStatements
+}
 if ([string]::IsNullOrWhiteSpace($TfstateBucket)) {
     $TfstateBucket = "$ProjectName-$Environment-tfstate-$accountId-$RegionShort-$repoHash"
 }
@@ -406,6 +628,49 @@ if ($provider) {
     Write-Ok "Created provider: $oidcProviderArn"
 }
 
+# ─── 1b. Permissions boundary (board AWS ARCH-10) ───────────────────────
+# Created BEFORE the role, because the role's own IAM grant is conditioned on
+# it and Terraform sets it on every role it creates. Replacement is idempotent
+# in the way that matters: iam:create-policy FAILS when a policy of that name
+# already exists, so an installed client re-running this script would silently
+# keep an older, wider boundary. Instead the existing policy is re-versioned
+# and the new version is made the default, which is what actually remediates.
+Write-Step "Ensuring deploy-role permissions boundary $boundaryPolicyName"
+$boundaryFile = Write-TempJson -Document $boundaryPolicyDocument
+try {
+    $existingBoundary = Invoke-Aws -Arguments @("iam", "get-policy", "--policy-arn", $boundaryPolicyArn) -AllowFailure
+    if ($existingBoundary) {
+        # IAM allows at most five versions per managed policy. Delete the oldest
+        # non-default ones first so a re-run never fails on LimitExceeded.
+        $versions = Invoke-Aws -Arguments @("iam", "list-policy-versions", "--policy-arn", $boundaryPolicyArn)
+        $nonDefault = @($versions.Versions | Where-Object { -not $_.IsDefaultVersion } | Sort-Object CreateDate)
+        while ($nonDefault.Count -ge 4) {
+            $oldest = $nonDefault[0]
+            if ($PSCmdlet.ShouldProcess($boundaryPolicyArn, "delete policy version $($oldest.VersionId)")) {
+                Invoke-Aws -Arguments @("iam", "delete-policy-version", "--policy-arn", $boundaryPolicyArn, "--version-id", $oldest.VersionId) -NoOutput | Out-Null
+            }
+            $nonDefault = @($nonDefault | Select-Object -Skip 1)
+        }
+        if ($PSCmdlet.ShouldProcess($boundaryPolicyArn, "replace boundary with a new default version")) {
+            Invoke-Aws -Arguments @("iam", "create-policy-version", "--policy-arn", $boundaryPolicyArn, "--policy-document", "file://$boundaryFile", "--set-as-default") -NoOutput | Out-Null
+        }
+        Write-Ok "Boundary replaced (new default version): $boundaryPolicyArn"
+    } else {
+        if ($PSCmdlet.ShouldProcess($boundaryPolicyArn, "create permissions boundary policy")) {
+            Invoke-Aws -Arguments @(
+                "iam", "create-policy",
+                "--policy-name", $boundaryPolicyName,
+                "--policy-document", "file://$boundaryFile",
+                "--description", "Permissions boundary every IAM role in the CNA $Environment stack must carry (board AWS ARCH-10).",
+                "--tags", "Key=Name,Value=$boundaryPolicyName", "Key=Project,Value=$ProjectName", "Key=Environment,Value=$Environment"
+            ) -NoOutput | Out-Null
+        }
+        Write-Ok "Created boundary: $boundaryPolicyArn"
+    }
+} finally {
+    Remove-Item -Path $boundaryFile -Force -ErrorAction SilentlyContinue
+}
+
 # ─── 2. Deploy role — trust policy identical to modules/identity ──────────────
 Write-Step "Ensuring deploy role $deployRoleName"
 $trustPolicy = [ordered]@{
@@ -436,13 +701,19 @@ try {
         if ($PSCmdlet.ShouldProcess($deployRoleName, "update trust policy")) {
             Invoke-Aws -Arguments @("iam", "update-assume-role-policy", "--role-name", $deployRoleName, "--policy-document", "file://$trustFile") -NoOutput | Out-Null
         }
-        Write-Ok "Role exists; trust policy refreshed"
+        # Re-attach on every run: a client installed before AWS ARCH-10 has no
+        # boundary, and put-role-permissions-boundary is idempotent.
+        if ($PSCmdlet.ShouldProcess($deployRoleName, "attach permissions boundary $boundaryPolicyName")) {
+            Invoke-Aws -Arguments @("iam", "put-role-permissions-boundary", "--role-name", $deployRoleName, "--permissions-boundary", $boundaryPolicyArn) -NoOutput | Out-Null
+        }
+        Write-Ok "Role exists; trust policy refreshed and permissions boundary re-attached"
     } else {
         if ($PSCmdlet.ShouldProcess($deployRoleName, "create role")) {
             $role = Invoke-Aws -Arguments @(
                 "iam", "create-role",
                 "--role-name", $deployRoleName,
                 "--assume-role-policy-document", "file://$trustFile",
+                "--permissions-boundary", $boundaryPolicyArn,
                 "--description", "GitHub Actions OIDC deploy role for $Repo ($Environment)",
                 "--tags", "Key=Name,Value=$deployRoleName", "Key=Project,Value=$ProjectName", "Key=Environment,Value=$Environment"
             )
@@ -452,7 +723,6 @@ try {
 } finally {
     Remove-Item -Path $trustFile -Force -ErrorAction SilentlyContinue
 }
-$deployRoleArn = "arn:${partition}:iam::${accountId}:role/${deployRoleName}"
 $environmentTagValues = if ($Environment -eq "prod") { @("Prod", "prod") } else { @("Dev", "dev") }
 
 # Inline bootstrap copy of the module's deploy-write policy. Same three
@@ -486,9 +756,11 @@ $bootstrapPolicy = [ordered]@{
         [ordered]@{
             Sid      = "InfraManagement"
             Effect   = "Allow"
+            # `iam:*` was here. It is now the eleven scoped IAM statements in
+            # $iamScopedStatements, spliced in below (board AWS ARCH-10).
             Action   = @(
                 "ec2:*", "elasticloadbalancing:*", "rds:*", "secretsmanager:*",
-                "cloudfront:*", "wafv2:*", "logs:*", "iam:*", "kms:*", "cloudwatch:*",
+                "cloudfront:*", "wafv2:*", "logs:*", "kms:*", "cloudwatch:*",
                 "application-autoscaling:*", "bedrock:*", "sns:*", "xray:*", "tag:GetResources"
             )
             Resource = @("*")
@@ -551,7 +823,7 @@ $bootstrapPolicy = [ordered]@{
             )
             Condition = @{ StringEquals = @{ "aws:PrincipalTag/Environment" = $environmentTagValues } }
         }
-    )
+    ) + $iamScopedStatements
 }
 $policyFile = Write-TempJson -Document $bootstrapPolicy
 try {

@@ -127,3 +127,8 @@ variable "iam_database_authentication_enabled" {
   type        = bool
   default     = false
 }
+
+variable "permissions_boundary_arn" {
+  description = "ARN of the permissions boundary attached to the RDS enhanced-monitoring role. Required: the deploy role may only create a role that carries it (board AWS ARCH-10)."
+  type        = string
+}
