@@ -46,7 +46,7 @@ module "identity" {
   enable_xray              = var.enable_xray
 }
 
-# ─── Storage (S3 artifacts + static-site) ─────────────────────────────────────
+# ─── Storage (S3 artifacts + edge access logs) ────────────────────────────────
 module "storage" {
   source = "../../../modules/storage"
 
@@ -56,24 +56,49 @@ module "storage" {
   log_retention_days = var.log_retention_days
 }
 
+
+# The static-site bucket was removed with the unused CloudFront origin access
+# control and its bucket policy (board AWS ARCH-04): nothing wrote to it and no
+# origin served it. aws_s3_bucket is a type 210-deploy's
+# refuse_destructive_plan.py guard protects, so a plain removal would make every
+# apply refuse. This block takes it out of state without deleting it: the plan
+# shows "forget", not "delete"; any objects an environment happens to hold stay
+# in the account for a human to inspect and delete by hand. A no-op where the
+# bucket was never created. Delete this block once every environment has
+# applied it.
+#
+# `destroy = false` covers the DEPLOY path only. `terraform destroy` ignores it
+# and plans the deletion anyway (reproduced on Terraform 1.17.2), so 330-teardown
+# still empties <prefix>-static-* before it destroys — see the comment on its
+# "Lift deletion guards" step. Do not take that entry out of 330 on the strength
+# of this block.
+removed {
+  from = module.storage.aws_s3_bucket.static_site
+
+  lifecycle {
+    destroy = false
+  }
+}
+
 # ─── Database (RDS PostgreSQL) ────────────────────────────────────────────────
 module "database" {
   source = "../../../modules/database"
 
-  name_prefix            = local.name_prefix
-  tags                   = local.tags
-  subnet_ids             = var.database_subnet_ids
-  security_group_ids     = [var.database_security_group_id]
-  admin_username         = var.db_admin_username
-  admin_password         = var.db_admin_password
-  instance_class         = var.db_instance_class
-  allocated_storage_gb   = var.db_allocated_storage_gb
-  postgres_major_version = var.postgres_major_version
-  multi_az               = var.db_multi_az
-  backup_retention_days  = var.db_backup_retention_days
-  deletion_protection    = var.db_deletion_protection
-  skip_final_snapshot    = var.db_skip_final_snapshot
-  kms_key_id             = module.identity.kms_key_arn
+  name_prefix              = local.name_prefix
+  tags                     = local.tags
+  subnet_ids               = var.database_subnet_ids
+  security_group_ids       = [var.database_security_group_id]
+  admin_username           = var.db_admin_username
+  admin_password           = var.db_admin_password
+  instance_class           = var.db_instance_class
+  allocated_storage_gb     = var.db_allocated_storage_gb
+  postgres_major_version   = var.postgres_major_version
+  multi_az                 = var.db_multi_az
+  backup_retention_days    = var.db_backup_retention_days
+  deletion_protection      = var.db_deletion_protection
+  skip_final_snapshot      = var.db_skip_final_snapshot
+  kms_key_id               = module.identity.kms_key_arn
+  permissions_boundary_arn = module.identity.permissions_boundary_arn
 
   performance_insights_enabled        = var.db_performance_insights_enabled
   monitoring_interval                 = var.db_monitoring_interval
@@ -88,6 +113,18 @@ module "observability" {
   tags               = local.tags
   log_retention_days = var.log_retention_days
   kms_key_arn        = module.identity.kms_key_arn
+
+  # Board AWS ARCH-08 (#77). All three were module defaults the root never
+  # passed, so the alarms reached nobody, the two ALB alarms were never created
+  # and the dashboard was never created.
+  #
+  # alb_arn_suffix closes the loop with compute: compute reads this module's log
+  # group names, this module reads compute's ALB suffix. Terraform resolves that
+  # per resource, not per module, so aws_lb is created after the log groups and
+  # the ALB alarms after aws_lb — no cycle.
+  alarm_notification_email = var.alarm_notification_email
+  enable_dashboard         = var.enable_dashboard
+  alb_arn_suffix           = module.compute.alb_arn_suffix
 }
 
 # The worker service was retired with the cna-worker image (core REVIEW.md
@@ -100,6 +137,42 @@ module "observability" {
 # environment has applied it.
 removed {
   from = module.observability.aws_cloudwatch_log_group.worker
+
+  lifecycle {
+    destroy = false
+  }
+}
+
+# The Contributor Insights log group was an orphan: created on every deploy,
+# never written to, and read by no aws_cloudwatch_contributor_insight_rule
+# (board AWS ARCH-08 follow-up, #118 — see the note in
+# modules/observability/main.tf). Same shape as the worker group above: it is
+# an aws_cloudwatch_log_group, a type 210-deploy's refuse_destructive_plan.py
+# guard protects, so a plain removal would make every apply refuse. This block
+# takes it out of state without deleting it; the plan shows "forget", not
+# "delete". The group is empty by construction, so nothing is left behind but
+# the group itself, for a human to delete by hand. A no-op where it was never
+# created. Delete this block once every environment has applied it.
+#
+# `destroy = false` covers the DEPLOY path only. `terraform destroy` ignores it
+# and plans "delete" anyway — reproduced on Terraform 1.17.2 against a
+# hand-written state: `plan` reports `["forget"]` for the removed address while
+# `plan -destroy` reports `["delete"]` for the same address. Do not read this
+# block as protection during a teardown.
+#
+# 330-teardown needs no entry for this group either way, but mind WHICH
+# mechanism cleans it up, because it changes with time:
+#
+#   * BEFORE an environment applies the forget, the group is still in state, so
+#     `terraform destroy` deletes it. That is the wanted outcome for an empty
+#     group, and unlike <prefix>-static-* there is nothing to empty first.
+#   * AFTER the forget is applied, the address is gone from state and a destroy
+#     plans nothing for it. What removes it then is 330's "Delete drifted
+#     resources" step, which sweeps every /ecs/<prefix> log group — and only
+#     when the run is dispatched with delete_drifted_resources = true.
+#     Otherwise 330 lists it in the preview and leaves it for a human.
+removed {
+  from = module.observability.aws_cloudwatch_log_group.contributor_insights
 
   lifecycle {
     destroy = false
@@ -126,6 +199,11 @@ module "runtime" {
   # AWS ARCH-13: both origin-verify slots are generated here. Only the rotation
   # ids travel in; the values never do.
   origin_verify_slot_rotation_ids = var.alb_origin_verify_rotation_ids
+  # Encrypt the secrets with the stack's own key instead of the AWS-managed
+  # aws/secretsmanager key (board AWS ARCH-05). Both ECS roles already hold
+  # kms:Decrypt on this key, and the key policy's account-root statement is
+  # what lets those IAM grants take effect.
+  kms_key_arn = module.identity.kms_key_arn
 }
 
 # ─── Compute (ECS Fargate + ALB + Autoscaling) ────────────────────────────────
@@ -227,7 +305,7 @@ module "compute" {
   )
 }
 
-# ─── Security (edge: WAF us-east-1 + CloudFront + OAC) ────────────────────────
+# ─── Security (edge: WAF us-east-1 + CloudFront over the ALB) ─────────────────
 module "security" {
   source = "../../../modules/security"
 
@@ -236,14 +314,12 @@ module "security" {
     aws.us_east_1 = aws.us_east_1
   }
 
-  name_prefix            = local.name_prefix
-  tags                   = local.tags
-  alb_dns_name           = module.compute.alb_dns_name
-  waf_override_action    = var.waf_override_action
-  custom_domain_name     = var.custom_domain_name
-  acm_certificate_arn    = var.acm_certificate_arn
-  static_site_bucket_id  = module.storage.static_site_bucket_id
-  static_site_bucket_arn = module.storage.static_site_bucket_arn
+  name_prefix         = local.name_prefix
+  tags                = local.tags
+  alb_dns_name        = module.compute.alb_dns_name
+  waf_override_action = var.waf_override_action
+  custom_domain_name  = var.custom_domain_name
+  acm_certificate_arn = var.acm_certificate_arn
 
   enable_edge_logging    = var.enable_edge_logging
   log_bucket_domain_name = module.storage.logs_bucket_domain_name

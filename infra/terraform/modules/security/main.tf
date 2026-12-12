@@ -1,11 +1,49 @@
 # =============================================================================
-# Security (edge) — WAF, CloudFront, OAC, static-site bucket policy
+# Security (edge) — WAF + CloudFront over the single ALB origin
 # (source: migrate/cloudfront.tf). Mirrors the Azure security module (Front Door
 # + WAF). The WAF is CLOUDFRONT-scoped and therefore created in us-east-1 via
 # the aws.us_east_1 provider alias (spec §12.3).
 # =============================================================================
 
 # ─── WAFv2 web ACL (CLOUDFRONT scope, us-east-1) ──────────────────────────────
+#
+# AWS ARCH-27, no plan-time lookup — read this before adding one.
+#
+# ARCH-26 moved the CloudFront managed policies onto data sources so a wrong ID
+# fails at plan instead of mid-apply (see further down this file). The same
+# move is NOT available for the managed rule-group names in
+# local.waf_managed_rules at this repository's provider version, and the
+# attempt was made and reverted rather than guessed at:
+#
+#   * `aws_wafv2_rule_group` (data source) takes name, scope and region, and
+#     has no vendor_name. Its page says only "retrieves the summary of a WAFv2
+#     Rule Group" and never mentions ownership, so "it covers only
+#     CUSTOMER-managed groups" is an INFERENCE from the missing argument, not
+#     something the documentation states.
+#   * `aws_wafv2_managed_rule_group` (data source) is the right one — it takes
+#     name, vendor_name and scope, and calls DescribeManagedRuleGroup — but it
+#     first shipped in hashicorp/aws v6.29.0 (provider CHANGELOG, "6.29.0
+#     (January 28, 2026)", New Data Source). Every root here pins `~> 5.0`;
+#     adding the data source and running `terraform validate` on
+#     environments/dev/workload on 2026-12-12 was rejected outright: "The
+#     provider hashicorp/aws does not support data source
+#     aws_wafv2_managed_rule_group". That init resolved v5.100.0 locally — no
+#     .terraform.lock.hcl is committed anywhere in this repository, so `~> 5.0`
+#     floats and the exact 5.x is per-run, not a property of the tree.
+#     Crossing the 5.x -> 6.x major is a change to every root and both
+#     appliances, not part of ARCH-27. (Upstream is already at 6.75.0, so this
+#     gap is a consequence of a stale pin as much as of the provider.)
+#   * `managed_rule_group_statement` itself documents no provider-side
+#     validation of `name` — again an inference from its absence from the page,
+#     consistent with the observed validate behaviour.
+#
+# So a wrong rule-group name here is still only rejected at CreateWebACL, and
+# the OFFLINE guard scripts/ci/test_waf_managed_rule_groups.py is the whole of
+# the protection: it pins every name in the tree to the AWS page it was quoted
+# from. That guard also reads the provider constraint in every root, and the
+# moment one of them can resolve a provider carrying the data source it stops
+# accepting this note and demands the lookup instead — so the gap does not
+# outlive its reason.
 resource "aws_wafv2_web_acl" "platform" {
   provider    = aws.us_east_1
   name        = "${var.name_prefix}-waf"
@@ -314,6 +352,8 @@ resource "aws_wafv2_web_acl" "platform" {
 
       statement {
         managed_rule_group_statement {
+          # Not resolved at plan: see the ARCH-27 note at the top of this file
+          # for why, and for the one condition under which that changes.
           name        = rule.value.rule_group
           vendor_name = "AWS"
         }
@@ -371,14 +411,30 @@ resource "aws_wafv2_web_acl_logging_configuration" "platform" {
   }
 }
 
-# ─── Origin Access Control for the static-site bucket ─────────────────────────
-resource "aws_cloudfront_origin_access_control" "static" {
-  name                              = "${var.name_prefix}-static-oac"
-  description                       = "OAC for the ${var.name_prefix} static-site bucket"
-  origin_access_control_origin_type = "s3"
-  signing_behavior                  = "always"
-  signing_protocol                  = "sigv4"
-}
+# ─── No S3 origin, and therefore no origin access control ─────────────────────
+# This distribution has one origin, the ALB, and one behaviour that targets it.
+# Until AWS ARCH-04 it also declared an aws_cloudfront_origin_access_control and
+# an S3 bucket policy granting cloudfront.amazonaws.com s3:GetObject on a
+# static-site bucket. Nothing referenced either: no origin block carried an
+# origin_access_control_id, no behaviour targeted an S3 origin, and no producer
+# ever wrote to the bucket. Both were removed rather than wired up:
+#
+#   * The delivery portal is published by `cna publish` (workflow 320) to
+#     CNA_PUBLISH_BUCKET, which is configured outside this Terraform and served
+#     by its own time-limited URLs. The static-site bucket duplicated nothing
+#     that is actually delivered.
+#   * Wiring it up would have ADDED a path: an unauthenticated S3 behaviour on
+#     a distribution whose only other behaviour goes to the Entra-protected app.
+#     That is a new exposure invented to justify dead code, not a fix.
+#   * Dead security configuration is worse than none. An OAC and a
+#     cloudfront.amazonaws.com bucket grant read, to an auditor and to the next
+#     engineer, as "the static site is locked down to CloudFront" — a control
+#     over a bucket that is not served at all.
+#
+# scripts/ci/test_cloudfront_origin_wiring.py fails if an OAC or a CloudFront
+# bucket grant comes back without an origin that uses it. If the portal should
+# one day be served from S3, add the origin, the behaviour and the OAC in one
+# change; the guard is what makes "in one change" enforceable.
 
 # ─── AWS-managed CloudFront policies ──────────────────────────────────────────
 # Looked up by their documented ID rather than used as bare literals, so a wrong
@@ -474,6 +530,35 @@ resource "aws_cloudfront_distribution" "platform" {
     }
   }
 
+  # ─── Viewer TLS floor, and the condition under which it is TLSv1 ────────────
+  # Board AWS ARCH-10 (#79). The `TLSv1` arm is NOT a loosening anyone chose and
+  # NOT a setting this module can raise: with the default *.cloudfront.net
+  # certificate AWS fixes the viewer security policy itself. Verified against
+  # current AWS documentation on 2026-12-12:
+  #
+  #   "If the distribution uses the CloudFront domain name such as
+  #    d111111abcdef8.cloudfront.net (you set CloudFrontDefaultCertificate to
+  #    true), CloudFront automatically sets the security policy to TLSv1
+  #    regardless of the value that you set here."
+  #   https://docs.aws.amazon.com/cloudfront/latest/APIReference/API_ViewerCertificate.html
+  #
+  #   A policy such as TLSv1.2_2021 is selectable only with a custom certificate
+  #   and sni-only.
+  #   https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/DownloadDistValuesGeneral.html
+  #
+  # So the literal written here must stay `TLSv1` on the default-certificate
+  # arm. Writing `TLSv1.2_2021` on both arms would read as a hardened appliance
+  # and change nothing AWS does — the silently ineffective setting this finding
+  # was raised to prevent. The honest record is this comment plus
+  # scripts/ci/test_cloudfront_viewer_tls.py, which fails the build if either
+  # arm moves, and the operator-facing statement in README.md → "Viewer TLS
+  # floor on the CloudFront distribution".
+  #
+  # THE EXPOSURE, stated plainly: an appliance deployed WITHOUT
+  # var.acm_certificate_arn accepts TLSv1.0 and TLSv1.1 from viewers on its
+  # *.cloudfront.net name. Supplying a custom domain and a us-east-1 ACM
+  # certificate is the only way to raise that floor on a standard distribution.
+  # Whether prod must do so is board AWS R-004 (#57), a human decision.
   viewer_certificate {
     cloudfront_default_certificate = var.acm_certificate_arn == null
     acm_certificate_arn            = var.acm_certificate_arn
@@ -482,37 +567,4 @@ resource "aws_cloudfront_distribution" "platform" {
   }
 
   tags = merge(var.tags, { Name = "${var.name_prefix}-cdn" })
-}
-
-# ─── Static-site bucket policy (CloudFront OAC read access) ───────────────────
-# Lives here (not in storage) so the distribution ARN can be referenced without
-# creating a storage -> security cycle (spec §4).
-data "aws_iam_policy_document" "static_site" {
-  count = var.enable_cloudfront ? 1 : 0
-
-  statement {
-    sid     = "AllowCloudFrontOacRead"
-    effect  = "Allow"
-    actions = ["s3:GetObject"]
-    resources = [
-      "${var.static_site_bucket_arn}/*",
-    ]
-
-    principals {
-      type        = "Service"
-      identifiers = ["cloudfront.amazonaws.com"]
-    }
-
-    condition {
-      test     = "StringEquals"
-      variable = "AWS:SourceArn"
-      values   = [aws_cloudfront_distribution.platform[0].arn]
-    }
-  }
-}
-
-resource "aws_s3_bucket_policy" "static_site" {
-  count  = var.enable_cloudfront ? 1 : 0
-  bucket = var.static_site_bucket_id
-  policy = data.aws_iam_policy_document.static_site[0].json
 }

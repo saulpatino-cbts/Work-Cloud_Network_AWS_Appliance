@@ -126,6 +126,23 @@ or files.
   requires a matching CloudFront certificate in `us-east-1`. Without the ALB certificate the
   HTTPS-only CloudFront-to-ALB origin cannot serve requests (502); obtain and validate certificates
   before a deploy. Domain and DNS ownership remain the customer's.
+- Viewer TLS floor on the CloudFront distribution, and when it is TLSv1. Without a custom domain
+  and certificate the distribution serves its `*.cloudfront.net` name on the default CloudFront
+  certificate, and **AWS fixes the viewer security policy at `TLSv1`** — so the appliance accepts
+  TLSv1.0 and TLSv1.1 from viewers. This is not a setting this repository can raise: AWS documents
+  that with the default certificate "CloudFront automatically sets the security policy to TLSv1
+  regardless of the value that you set here"
+  ([ViewerCertificate](https://docs.aws.amazon.com/cloudfront/latest/APIReference/API_ViewerCertificate.html),
+  checked 2026-12-12), and a policy such as `TLSv1.2_2021` is selectable only with a custom
+  certificate and SNI
+  ([Distribution settings](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/DownloadDistValuesGeneral.html)).
+  Supply `CNA_CUSTOM_DOMAIN_NAME` and `CNA_CLOUDFRONT_CERTIFICATE_ARN` (ACM, `us-east-1`) and the
+  distribution moves to `TLSv1.2_2021`; leave them unset and the TLSv1 floor is what you have
+  accepted. The Terraform deliberately keeps the literal `TLSv1` on the default-certificate arm
+  rather than writing a stronger value AWS would ignore, and
+  `scripts/ci/test_cloudfront_viewer_tls.py` fails the build if either arm moves. Whether prod must
+  have a custom domain is tracked as AWS R-004
+  ([#57](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/57)).
 - CloudFront-only ALB ingress, and what it does and does not stop. By default the platform root
   admits ALB traffic only from CloudFront: `restrict_alb_ingress_to_cloudfront = true` allows TCP
   443 from the AWS-managed prefix list `com.amazonaws.global.cloudfront.origin-facing` and opens no
@@ -151,8 +168,8 @@ or files.
   again, or if any origin-verify value becomes a literal anywhere in the repository.
   The secret is **never typed, committed, passed as a workflow input or put on a command line**.
   Two values are generated in-infrastructure (`random_password` in the runtime module, slots `a`
-  and `b`) and written to Secrets Manager as `<name-prefix>/alb-origin-verify-a` and `-b`, under
-  the AWS-managed `aws/secretsmanager` key like every other secret here.
+  and `b`) and written to Secrets Manager as `<name-prefix>/alb-origin-verify-a` and `-b`, encrypted
+  with the platform customer-managed KMS key like every other secret here (AWS ARCH-05).
   Know where the value *is* readable, because it is more places than the two above and this is
   inherent to the AWS pattern rather than a defect in it:
   Terraform **state** (as for every generated secret), **Secrets Manager**,
@@ -265,6 +282,110 @@ least-privilege policy still needs account-backed verification; its remaining br
 actions are listed in board issue AWS R-011 ([#64](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/64)). Do not treat the initializer's bootstrap policy as a
 production approval.
 
+#### The deploy role's permissions boundary (AWS ARCH-10)
+
+The initializer creates one extra IAM object before the deploy role: a
+customer-managed policy named `<project>-<env>-<region_short>-deploy-boundary`.
+It is a **permissions boundary**, not a grant — a ceiling that caps whatever an
+identity policy allows. Three things depend on it, so an operator should know it
+is there:
+
+1. **The deploy role's `iam:` grant is conditioned on it.** `iam:CreateRole`,
+   `iam:PutRolePolicy`, `iam:AttachRolePolicy` and the rest of the role-mutating
+   set are allowed only when the request carries
+   `iam:PermissionsBoundary = <that policy's ARN>`. The deploy role therefore
+   cannot create a role that outranks the boundary — which is what made the old
+   `iam:*` on `Resource: "*"` a self-elevation path: create a role, attach
+   `AdministratorAccess`, assume it.
+2. **Every `aws_iam_role` in this repository's Terraform sets
+   `permissions_boundary` to it.** That is not optional: with the condition in
+   place, creating a role without the boundary is denied and the apply fails.
+3. **The boundary must exist before the first `terraform apply`.** Run the
+   initializer first. It is re-run safe: because `aws iam create-policy` fails
+   when a policy of that name already exists, the script detects the existing
+   policy, publishes a **new default version** and prunes the oldest versions, so
+   re-running on an installed client actually replaces an older, wider boundary
+   instead of silently keeping it. It likewise re-attaches the boundary to a
+   deploy role created before this change.
+
+The deploy role is explicitly denied editing or deleting that policy, and denied
+`iam:DeleteRolePermissionsBoundary`, so it cannot lift its own ceiling.
+`scripts/ci/test_deploy_role_least_privilege.py` fails the build if the
+condition, the denies, the `iam:PassRole` service condition or the Terraform
+`permissions_boundary` arguments go missing, if an action is hidden behind a
+variable, if a managed policy grows past AWS's 6144-character limit, or if the
+script's inline copy and the Terraform-managed policy drift apart.
+
+#### The two copies of the deploy-write policy (AWS #129)
+
+The deploy-write permissions exist in **two** places that must agree: the inline
+bootstrap policy in `scripts/Initialize-CnaAwsGitHubSecrets.ps1`, which is the
+role's only grant until the first `210` apply, and `aws_iam_policy.deploy_write`
+/ `.deploy_iam` in `infra/terraform/modules/identity/main.tf`, which replaces it.
+Two copies of one security policy that can silently diverge is a defect in its
+own right, and it bit once: the Terraform copy granted twelve
+`servicediscovery:*` actions the PowerShell copy did not, so a fresh-account
+first apply would have failed with `AccessDenied` on the Cloud Map namespace
+`modules/compute/main.tf` creates. The drift check added with ARCH-10 compared
+the IAM statements only, and `InfraManagement` names no `iam:` action, so it
+passed.
+
+The guard now compares the whole document: every statement's name, effect,
+actions, resources (after canonicalising the two copies' different spellings of
+the same ARN) and condition keys, operators and values. Because it reads the two
+files statically, it imposes three rules on how they may be written, and fails
+rather than guess when one is broken:
+
+- **Every statement carries a `Sid` on a line of its own.** An unnamed statement
+  cannot be paired with its counterpart; it used to be skipped entirely, which
+  made an unnamed `iam:*` on `Resource: "*"` invisible to the whole file.
+- **`Action` and `Resource` are a single literal list.** `@(...) + @(...)`,
+  `concat(...)` and a bare variable are rejected: the reader captures one
+  balanced bracket, so anything beyond it would be unchecked.
+- **The deploy role carries only `deploy_write` and `deploy_iam`.** A third
+  attached policy, or an inline one, is unreviewed permission; the guard
+  enumerates the attachments and the bootstrap's `put-role-policy` calls.
+
+One comparison gap is left and is deliberate: the **values** of
+`DeleteEnvironmentStateBackend`'s `aws:PrincipalTag/Environment` condition, which
+Terraform selects with an HCL ternary and the script with a PowerShell `if`. No
+static comparison equates those two, so that one pair is excluded by name and
+both lists must be changed by hand, together. Every other condition value is
+compared.
+
+`servicediscovery:UpdateService` was added to **both** copies at the same time,
+and is the one action here not derived from a resource this repository declares.
+AWS's own `AmazonECS_FullAccess` — the policy the Service Connect "create a
+service" prerequisite points the *caller* at — lists `servicediscovery`
+`CreateService`, `DeleteService` and `UpdateService`, and every `210` redeploy
+calls `ecs:UpdateService` on a Service Connect service. No AWS page states which
+of these the caller needs and which `AWSServiceRoleForECS` performs, so this
+follows AWS's documented caller policy rather than a guess. If a first apply
+fails with `AccessDenied` on a `servicediscovery:` action, compare against
+[AmazonECS_FullAccess](https://docs.aws.amazon.com/aws-managed-policy/latest/reference/AmazonECS_FullAccess.html)
+and add it to both copies.
+
+**What this caps, and what it does not close.** The boundary ends the
+escalation to *account administrator*: a role the deploy role creates is capped
+by the boundary, and the boundary grants no `iam:` beyond the same scoped set
+and no `sts:`, so neither "attach `AdministratorAccess` and assume it" nor
+"rewrite a trust policy and assume it" reaches further. It does **not** make the
+ARN scopes and tag conditions inside `deploy_write` a hard boundary. Terraform
+manages the deploy role's own policies, so the role necessarily keeps
+`iam:AttachRolePolicy` and `iam:CreatePolicyVersion` over
+`policy/<name_prefix>-*` — and anything that can version its own managed policy
+can raise itself to its ceiling. The deploy role's true maximum privilege is
+therefore the boundary's own service list (all non-IAM services this stack uses,
+on `Resource: "*"`), scoped to the one AWS account that environment uses, which
+the bootstrap already forces to differ between dev and prod. `iam:PutRolePolicy`
+on the role's own ARN is denied as a cheap extra step, but closing this properly
+means taking the deploy role out of the Terraform it runs — a larger change, not
+attempted here.
+
+None of this has been exercised against a live AWS account — see the status note
+at the top of this file. The first `210` run is where an over-narrow action list
+would surface, as `AccessDenied`.
+
 Repository-level release protections are a separate owner gate. A read-only settings check found
 secret scanning and push protection disabled, no repository rulesets, and no branch-protection
 record for `main`; organization rulesets and effective organization permissions were not visible
@@ -290,9 +411,13 @@ configure the required controls, and verify the effective settings (see board is
    `.deployment-catalog/<env>/latest.json`; this local evidence is not proof of client live
    readiness until the customer executes it in the target account. After deploying, perform the
    customer's DNS, TLS, authentication and application acceptance checks.
-4. Roll back images through `210` with `deploy_mode: rollback` and the previous pinned references
-   in the environment's release catalog. This is an application-image rollback, not a general
-   infrastructure rollback; review the plan before applying.
+4. Roll back images through `210` with `deploy_mode: rollback`. Leave **both** `previous_api_image`
+   and `previous_web_image` empty to target the newest approved, healthy, promotion-ready release
+   in the environment's catalog that is **older than the one deployed now**, or paste **both**
+   pinned references to target a specific release; one without the other is refused. Either way
+   the three references are printed in the run summary in the policy-gates job, in time for the
+   apply gate. This is an application-image rollback, not a general infrastructure rollback;
+   review the plan before applying.
 5. To tear down an environment, run `330 · Teardown`, type `DESTROY`, review the target and use
    `hub` approval for prod. Keep `destroy_tfstate_backend=false` unless the owner explicitly
    intends to irreversibly remove that environment's versioned backend after preserving any
@@ -389,9 +514,17 @@ An environment that has never been deployed is never touched by `230`.
 
 ### Everything else
 
-- **Rollback:** `210` with `deploy_mode: rollback` and the three `previous_*_image` references
-  from `.deployment-catalog/<env>/latest.json` (or a `<run_id>.json` archive); the migrator comes
-  from the same catalog record (`workflow_call` callers may pass `previous_migrator_image`).
+- **Rollback:** `210` with `deploy_mode: rollback`. With `previous_api_image` and
+  `previous_web_image` **both** empty, `scripts/ci/resolve_rollback_target.py` picks the newest
+  approved, healthy, promotion-ready record in `.deployment-catalog/<env>/` whose run id is lower
+  than the one `latest.json` names — the release that is deployed now is never a rollback target,
+  or the rollback would change nothing — and the run fails if there is none. Paste **both** pinned
+  references from a `<run_id>.json` archive to target a specific release instead; the migrator
+  then comes from the catalog record that deployed that api image (`workflow_call` callers may
+  pass `previous_migrator_image`). One reference without the other is refused. The three
+  references and their origin appear in the run summary in the policy-gates job, in time for the
+  apply gate; on prod that job itself sits behind the `hub` reviewer, so it is the apply approval
+  the summary informs.
 - **Emergency image swap:** `220` — fast, but it bypasses Terraform and the catalog; follow with a
   real `210` release.
 - **Drift:** `350` (dev, daily) and `360` (prod, manual) plan against the deployed images and
@@ -534,8 +667,8 @@ Configuration comes from three places, in this order of authority:
 | Kind | Name | Purpose |
 |---|---|---|
 | Secret | `AWS_DEPLOY_ROLE_ARN` | OIDC deploy role assumed by every workflow |
-| Secret | `CNA_AWS_ROLE_ARN`, `CNA_PUBLISH_BUCKET` | Client portal publishing role and bucket identifier (`320`, `dev` environment; separate from the deploy role) |
-| Secret | `GH_APP_ID`, `GH_APP_PRIVATE_KEY` | GitHub App used to read the core's build manifest (`230`) and to manage repository variables; installed on the core **and** on this repository (its tokens are scoped to one repository) |
+| Secret | `CNA_AWS_ROLE_ARN`, `CNA_PUBLISH_BUCKET` | Client portal publishing role and bucket identifier (`320`, `dev` environment; separate from the deploy role). The role's own policy is the client's; `320` does not rely on it alone — it assumes the role with an inline session policy that cuts the session down to `s3:PutObject`, `s3:GetObject`, `s3:AbortMultipartUpload` and `s3:ListMultipartUploadParts` under `<bucket>/<engagement_id>/`, plus `s3:PutBucketCORS` on the bucket, and nothing else. The session handed to the publish container can reach no other prefix, bucket or service, whatever the role allows |
+| Secret | `GH_APP_ID`, `GH_APP_PRIVATE_KEY` | GitHub App used to read the core's build manifest (`230` and `320`) and to manage repository variables; installed on the core **and** on this repository (its tokens are scoped to one repository). `320` fails with a message naming both if either is missing |
 | Secret | `DOCKERHUB_TOKEN` | Pull access for the private `cna` images |
 | Secret | `CNA_POSTGRES_ADMIN_PASSWORD`, `CNA_ENTRA_CLIENT_SECRET`, `CNA_NEXTAUTH_SECRET`, `CNA_CREDENTIAL_ENCRYPTION_KEY` | Runtime secrets Terraform writes to AWS Secrets Manager (`100` checks them) |
 | Variable | `CORE_OWNER`, `CORE_REPO` | Actual owner and repository of the upstream image publisher; not inferred from the client deployment repository |
@@ -549,6 +682,7 @@ Configuration comes from three places, in this order of authority:
 | Variable | `CNA_ENTRA_TENANT_ID`, `CNA_ENTRA_CLIENT_ID`, `CNA_NEXTAUTH_URL` | Environment wiring (the tenant is a variable here because AWS has no Azure OIDC secret to read it from) |
 | Variable | `CNA_ALB_CERTIFICATE_ARN` | Required ACM certificate in the target account and deployment region; without it the HTTPS-only origin cannot serve requests |
 | Variable | `CNA_CUSTOM_DOMAIN_NAME`, `CNA_CLOUDFRONT_CERTIFICATE_ARN` | Optional together; certificate must be in the same target account and `us-east-1` |
+| Variable | `CNA_ALARM_NOTIFICATION_EMAIL` | Optional: the address CloudWatch alarms are emailed to. Unset, the alarm SNS topic is still created and every alarm still points at it — the alarms fire and are visible in CloudWatch, nobody is emailed. Set, `210` and the drift workflows pass it as `-var="alarm_notification_email=..."` and Terraform subscribes it; AWS then emails the address a confirmation link that a human must accept before the first alarm is delivered. Prefer a monitored distribution list over an individual |
 | Variable | `CNA_AZURE_MCP_ENDPOINT`, `CNA_AZURE_MCP_TRANSPORT`, `CNA_AWS_MCP_ENDPOINT`, `CNA_AWS_MCP_TRANSPORT`, `CNA_DRAWIO_MCP_URL` | Optional MCP integrations (transports default to `streamable-http`) |
 | Environment variables | `CNA_AI_ENGINE_DEFAULT`, `CNA_BYO_AI_PROVIDERS` | Set in `dev` and `hub` when using BYO; the default engine must be in the non-empty JSON allowlist (e.g. `["anthropic"]`). Empty `[]` is the fail-closed placeholder and is rejected for a BYO plan |
 | Environment variable | `CNA_BEDROCK_MODEL_ID` | Required for `ai_mode: saas` in each environment; choose a current Region-supported on-demand model ID or exact system-defined inference-profile ARN. No product/model default is assumed; Terraform validates the input shape and the deployment probe checks live invocation |
@@ -577,6 +711,17 @@ The core's `.env.example` is the complete inventory of every runtime variable th
   default.
 - **Every GitHub Action is pinned to a SHA digest.** `detect-secrets` fails `300` on any finding not
   in `.secrets.baseline`.
+- **No credential on a command line.** A secret reaches a workflow step through `env:` and is read
+  as a variable; it is never interpolated into a `run:` body and never passed as a flag value.
+  `${{ }}` is substituted before the shell runs, so an interpolated secret lands in the runner's
+  script file and in `argv`, where world-readable `/proc/<pid>/cmdline` exposes it to every uid on
+  the host for the life of the process — and that is what a `ps` snapshot or a process-auditing
+  agent captures. `scripts/ci/test_no_secrets_on_command_lines.py` fails `300` on either shape;
+  `--password-stdin` and the AWS CLI's `file://` / `fileb://` indirection are the accepted forms.
+  The guard is **preventive**: this repository had no instance of the pattern when it was added
+  (board [#127](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/127),
+  a port of the Azure appliance's AZURE ARCH-19). Binding to `env:` does not hide the value from a
+  process running as the same uid, which can read the environment too.
 
 ---
 

@@ -11,6 +11,108 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **The dispatch dialog's rollback could not reach the rollback-target resolver
+  ([#53](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/53)).**
+  `scripts/ci/resolve_rollback_target.py` picks the newest approved, healthy,
+  promotion-ready release out of `.deployment-catalog/<env>/`, and
+  `scripts/ci/test_resolve_rollback_target.py` tested it thoroughly — but the
+  script only ran in the `plan` job, and the `policy-gates` job, which runs
+  first, rejected a rollback whose `previous_api_image` / `previous_web_image`
+  inputs were empty. The resolver was therefore unreachable from the dispatch
+  dialog: well-tested dead code. Nothing was testing *reachability*, which is
+  why the defect survived a tested script.
+  1. **The resolver now runs in `policy-gates` too**, before the gate that used
+     to reject the run, under a condition byte-identical to the `plan` job's.
+     The gate reads `${EFFECTIVE_*_IMAGE:-$PREVIOUS_*_IMAGE}` rather than the
+     inputs alone, so a catalog-resolved target satisfies it.
+  2. **A half-filled dialog is refused, not half-resolved.** The pre-existing
+     condition fired when *either* reference was empty, so pasting one reference
+     and leaving the other blank would have let the resolver overwrite the
+     pasted one. Both jobs now resolve only when **both** are empty; one without
+     the other is a hard error naming the two valid forms.
+  3. **The release that is currently deployed is no longer a rollback target.**
+     `resolve_rollback_target.py` now reads `latest.json` and keeps only records
+     older than the running `workflow_run_id`; "roll back" to the thing already
+     running is a no-op dressed as a recovery. A `latest.json` that is missing or
+     carries no usable run id leaves every record eligible and emits a warning —
+     it never empties the candidate set silently.
+  4. **The chosen target is printed before the apply gate**, as a run-summary
+     table naming each pinned digest reference and whether it came from the
+     catalog or from the inputs. On `prod` the `policy-gates` job itself runs
+     under the `hub` environment, so its reviewer approves before that summary
+     exists; the table is read by the *apply* reviewer.
+  5. **Reachability guards added** in `scripts/ci/test_workflow_regressions.py`
+     (`RollbackDecisionPathTests`, now 24 tests) and five new catalog tests in
+     `scripts/ci/test_resolve_rollback_target.py` (now 20). The test that pinned
+     the broken state — asserting the dispatch rollback *cannot* reach the
+     resolver — was deleted rather than inverted.
+  6. **Mutation-proved, nine ways**, with both source files verified
+     byte-identical afterwards: the resolver step removed from `policy-gates`;
+     the gate reading only the pasted inputs (the original defect, reproduced);
+     the condition reverted to `||` in both jobs; the two jobs' conditions made
+     to disagree; the run summary dropped; the summary always claiming catalog
+     resolution; the resolver moved after the gate it feeds; the running-release
+     exclusion removed; and a corrupt `latest.json` emptying the candidate set.
+     Each was caught by the named test. No `git stash` was used.
+
+  `resolve_rollback_target.py` is shared byte-identically with the Azure
+  appliance; the mirror is tracked as a linked issue, not assumed.
+- **Three prerequisite findings in `100-validate-prereqs.yml` reported a problem
+  and then let the step pass
+  ([#130](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/130),
+  mirror of Azure ARCH-04).** The "Verify AWS access" step emitted
+  `::error::` for a missing deploy-write policy and for both CloudFront
+  managed-prefix-list probes without ever calling `exit 1`, so a run with a
+  missing prerequisite ended green and the operator went on to `210`.
+  1. **One `check_role_policy` function, one `ACCESS_FAILED` flag, one exit.**
+     The deploy-write assertion is fatal; the legacy broad-policy warnings
+     (`ReadOnlyAccess`, `SecurityAudit`, `AWSBillingReadOnlyAccess`) stay
+     advisory, because the bootstrap attaches none of them and they can only
+     come from a hand-attached policy.
+  2. **A refused lookup is reported as unverified, never as a finding.** The
+     IAM listings used `2>/dev/null || echo ""`, which made `AccessDenied` read
+     as "no such policy" — the inverse of the Azure defect, and the reason a
+     naive fatal check would false-fail a correctly bootstrapped client. Exit
+     codes are now captured separately from the value; a failed listing sets
+     `UNVERIFIED=1`, marks every dependent row `⚠️ Unverified`, and the step's
+     success line says so. The prefix-list probes distinguish AWS CLI exit `254`
+     ("the service returned an error", a real denial —
+     <https://docs.aws.amazon.com/cli/latest/userguide/cli-usage-returncodes.html>,
+     read 2026-12-12) from any other non-zero, which is unverified.
+     Making these checks fatal is safe because the bootstrap's `IamScopedRead`
+     grants `iam:GetRole`, `iam:ListRolePolicies` and
+     `iam:ListAttachedRolePolicies` over `…:role/${namePrefix}-*` and the deploy
+     role is `${namePrefix}-github-deploy`, inside that family; `ec2:*` covers
+     both prefix-list calls.
+  3. **The permissions boundary (AWS ARCH-10) is now asserted** from
+     `iam get-role`'s `Role.PermissionsBoundary.PermissionsBoundaryArn`, treating
+     the literal `None` that `--output text` prints for an absent key as absent
+     (<https://docs.aws.amazon.com/cli/latest/userguide/cli-usage-output-format.html>).
+     A role without one is a fatal finding.
+  4. **`scripts/ci/test_prereq_role_checks.py` (new, 14 tests, run by
+     `300-validate.yml`)** cross-checks the workflow against the bootstrap: every
+     asserted policy must be one the bootstrap creates; every `aws` call in the
+     step must be backed by a bootstrap grant; the checked role must fall inside
+     the granted ARN family; the advisory policies must be ones the bootstrap
+     attaches to nobody; no lookup may swallow its own failure unless an
+     in-workflow `# ADVISORY-LOOKUP:` comment says why; and every fatal
+     annotation must reach the single exit, which must come last.
+  5. **Mutation-proved, twenty ways** — fifteen against the workflow and five
+     against the bootstrap, both files verified byte-identical afterwards. Two
+     mutations escaped the first version of the guard and were found by an
+     independent review: moving the `exit` above the prefix-list findings, and
+     silencing a fatal swallowing call with a decorative `# ADVISORY-LOOKUP:`
+     marker. Both are now caught.
+
+  **Azure's half of this is already correct** — Azure PR
+  [#92](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/pull/92)
+  landed the equivalent fix there — so no mirror of the workflow-100 change is
+  owed. The Azure defect "the workflow asserts a role the bootstrap grants to
+  nobody" **was not present here**: `deploy-write` is created by
+  `scripts/Initialize-CnaAwsGitHubSecrets.ps1` and by
+  `infra/terraform/modules/identity/main.tf` on both sides.
+
 ### Security
 - **CloudFront now proves it is *our* CloudFront, and the ALB refuses everything else
   (AWS ARCH-13, [#82](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/82)).**
@@ -76,6 +178,561 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   evidence is `terraform fmt`, `terraform validate` on both workload roots, and the offline guards.
   **No live request has ever been refused by this control; that it works is inference from the
   configuration and AWS documentation, not an observation.**
+- **The two copies of the deploy-write policy agreed only by habit; now a guard
+  enforces it ([#129](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/129)).**
+  The deploy-write permissions exist twice — the inline bootstrap policy in
+  `scripts/Initialize-CnaAwsGitHubSecrets.ps1`, which is the deploy role's only
+  grant until the first `210` apply, and `aws_iam_policy.deploy_write` /
+  `.deploy_iam` in `infra/terraform/modules/identity/main.tf`, which replaces it.
+  They had drifted: the Terraform copy's `InfraManagement` statement granted
+  twelve `servicediscovery:*` actions the PowerShell copy did not, so on a fresh
+  account the first apply would have failed with `AccessDenied` on the Cloud Map
+  HTTP namespace that `modules/compute/main.tf` declares and both ECS services
+  reference through `service_connect_configuration`. The drift check added with
+  AWS ARCH-10 compared the IAM statements only — `InfraManagement` names no
+  `iam:` action — so it passed while the policies disagreed.
+  1. **The PowerShell copy gains the servicediscovery actions.** The Terraform
+     copy was the correct one: this repository declares
+     `aws_service_discovery_http_namespace`, the PowerShell copy declared nothing
+     to match it. A full statement-by-statement diff of both documents found no
+     other difference, in either direction.
+  2. **`servicediscovery:UpdateService` is added to both copies.** It is the one
+     action here not derived from a resource this repository declares. AWS's own
+     `AmazonECS_FullAccess` (v22, read 2026-12-12) — the policy the Service
+     Connect "create a service" prerequisite points the *caller* at — lists
+     `servicediscovery` `CreateService`, `DeleteService` **and** `UpdateService`,
+     and every `210` redeploy calls `ecs:UpdateService` on a Service Connect
+     service. No AWS page states which of these the caller needs and which
+     `AWSServiceRoleForECS` performs on its behalf, so this follows AWS's
+     documented caller policy rather than a guess. Recorded in `README.md` with
+     the fallback if a first apply still fails on a `servicediscovery:` action.
+  3. **The guard now compares the whole document.**
+     `scripts/ci/test_deploy_role_least_privilege.py` matches the two copies
+     statement by statement on name, `Effect`, actions, resources and condition
+     keys, operators and values — every statement, not only those that mention
+     `iam:`. Resources and condition values are compared after canonicalisation,
+     because the copies reach the same ARN by different spellings
+     (`local.artifacts_bucket_arn` against
+     `arn:${partition}:s3:::${ProjectName}-${Environment}-${RegionShort}-artifacts-*`)
+     and reach the same list through differently-named variables
+     (`$passRoleServices`, `local.deploy_pass_role_services`); a reference the
+     guard cannot resolve is reported as a failure, never waved through.
+     **One comparison gap remains, named rather than categorical:** the values of
+     `DeleteEnvironmentStateBackend`'s `aws:PrincipalTag/Environment` condition,
+     which Terraform selects with an HCL ternary and the script with a PowerShell
+     `if`. That one pair is excluded by name in `CONDITION_VALUES_NOT_COMPARED`;
+     every other condition value is compared.
+  4. **Three ways the reader could still be blind were closed**, found by an
+     independent review of this change and each reproduced before being fixed:
+     - A statement with **no `Sid`** was skipped by the collector entirely, so an
+       unnamed `iam:*` on `Resource: "*"` added to both copies passed all 21
+       tests. Statements are now collected positionally and an unnamed one fails
+       the build.
+     - A value could **extend past the bracket the reader captured**:
+       `Action = @(...) + @("iam:*")` — PowerShell array concatenation, the idiom
+       the script itself uses two lines away — and `Action = concat(...)` both
+       passed. `Action`, `Resource` and `Condition` must now be a single literal
+       list or map, and anything else fails with the reason.
+     - The guard read **two named policies** and never asked what else the deploy
+       role carries, so a third `aws_iam_policy` attached to it, an
+       `aws_iam_role_policy` on it, or a second `iam put-role-policy` in the
+       bootstrap was unreviewed permission. All three are now enumerated.
+     `iam:AWSServiceName` values also gained an allow-list, the treatment
+     `iam:PassedToService` already had: a service added to **both** copies used to
+     pass the drift comparison unexamined.
+  5. **Mutation-proved, fifteen ways**, against scratch copies through the
+     guard's env-var overrides; both source files verified byte-identical by
+     SHA-256 before and after. Caught: the original drift reproduced exactly; a
+     non-IAM action in the Terraform copy only; the same in the PowerShell copy
+     only (the other direction); a non-IAM `Resource` widened to a wildcard on one
+     side; a `Condition` dropped on one side; a whole non-IAM statement deleted
+     from one copy; a `Resource` the guard cannot resolve; an unnamed `iam:*`
+     statement in both copies; PowerShell array concatenation; Terraform
+     `concat()`; a third managed policy attached to the deploy role; an inline
+     policy on it; a second bootstrap `put-role-policy`; a condition value widened
+     on one side; an extra `iam:AWSServiceName` service in both copies; and a
+     stale spelled-out statement count. No `git stash` was used.
+  6. **Policy sizes re-measured and now asserted for all four documents.**
+     `terraform console` on the rendered JSON (prod prefix, worst case):
+     `deploy_write` 3183 characters (was 3150), `deploy_iam` 3690, against AWS's
+     6144-character limit for a customer-managed policy. Issue #129 item 5 asked
+     for **both** documents, and the bootstrap script's two had no assertion at
+     all: the inline policy is capped at 10240 and the boundary, a customer-managed
+     policy, at 6144 (IAM quotas, read 2026-12-12). PowerShell renders at runtime,
+     so there is no `terraform console` equivalent; the guard now estimates every
+     document's rendered size from its parsed content — each action, each
+     resource with its placeholders counted at a realistic width, each condition —
+     and a self-check asserts that estimator does not understate the two
+     Terraform documents whose true sizes are known. It puts them at 3400 and
+     3736 against measured 3183 and 3690 (errs high, as it must), the inline
+     policy at 7041/10240 and the boundary at 4024/6144. A stale "roughly 6650"
+     in a comment, and two stale spelled-out statement counts ("nine", "eleven",
+     for twelve statements), are corrected and the counts are now guarded.
+  7. **A comment that claimed a scope the policy does not have is corrected.**
+     The `servicediscovery` actions were described as "scoped to the
+     namespace/service lifecycle"; the statement is `Resource = ["*"]` with no
+     condition, exactly like the `ec2:*` and `rds:*` grants beside it, so
+     `DeleteNamespace`, `DeleteService` and `UpdateService` reach every Cloud Map
+     namespace and service in the account. Tag-scoping them the way `ECSTagScoped`
+     scopes ECS is possible and is deliberately not attempted here; the comment
+     now says so instead of implying a control that does not exist.
+- **A credential cannot be put on a command line in a workflow
+  ([#127](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/127);
+  port of AZURE ARCH-19, [Azure #62](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/62) / [Azure PR #89](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/pull/89)).**
+  **This guard is preventive and fixed nothing: there was no instance of the
+  pattern in this repository when it was added.** Every `${{ secrets.* }}`
+  reference in `.github/workflows/` was already an `env:` or `with:` binding, and
+  no command line carried a credential-bearing flag with a value. Do not read
+  this entry as the record of a defect here. `${{ }}` is substituted before the
+  shell runs, so an interpolated secret lands in the runner's script file and in
+  `argv`, where world-readable `/proc/<pid>/cmdline` exposes it to every uid on
+  the host for the life of the process; log masking does not help, because the
+  exposure is the process table and the on-disk script, not the log. The new
+  `scripts/ci/test_no_secrets_on_command_lines.py` rejects a credential-shaped
+  `${{ secrets.NAME }}` inside a `run:` body (matching TOKEN, PASSWORD, PASSWD,
+  SECRET, KEY, CREDENTIAL, PAT, HASH — so `AWS_DEPLOY_ROLE_ARN`, `GH_APP_ID` and
+  `CNA_PUBLISH_BUCKET` are identifiers, not credentials), and rejects
+  `--secret-string`, `--secret-binary`, `--master-user-password`,
+  `--new-master-user-password`, `--password`, `--auth-token`,
+  `--authentication-token`, `--token`, `--client-secret`, and `--value` on
+  `aws ssm put-parameter`, accepting `--password-stdin` and the AWS CLI's
+  `file://` / `fileb://` indirection and a Secrets Manager ARN reference.
+  Azure's migration-manifest assertions are not ported: there is no Container
+  Apps job here, and no AWS workflow writes a secret-bearing manifest to disk.
+  Three corrections came from an independent review of the port:
+  the safe-value exemption is tested against **the flag's own value**, not the
+  rest of the command — `--secret-string "$V" --secret-id arn:aws:secretsmanager:…`
+  is the ordinary shape of a Secrets Manager write, and under the Azure
+  original's whole-remainder search the ARN excuses the plaintext value beside
+  it; `--auth-token` is ElastiCache's real flag and only the longer
+  `--authentication-token` had been listed, so the flag that exists was the one
+  not covered; and `--value` **is** carried over after all, scoped by
+  `VALUE_FLAG_COMMANDS` to `aws ssm put-parameter` (the AWS counterpart of
+  `az keyvault secret set --value`) rather than dropped on the mistaken
+  reasoning that AWS has no equivalent — scoping is what keeps
+  `210-deploy.yml`'s legitimate `pipx environment --value PIPX_BIN_DIR` from
+  being a false positive. The exemption over-reach exists verbatim in the Azure
+  copy and is filed back there as
+  [Azure #90](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/90).
+  Wired into `300-validate.yml` as its own `python3` step so a failure names the
+  guard. 42 tests, including negative fixtures for every pattern and a count
+  check so the guard cannot pass on an empty set. Mutation-proved against the
+  real tree:
+  `220-fast-redeploy.yml`'s `DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}`
+  `env:` binding was reverted to `docker login --password "${{ secrets.DOCKERHUB_TOKEN }}"`,
+  the guard reported both findings located at
+  `220-fast-redeploy.yml:refresh:step[3]`, and the file was restored to its exact
+  SHA-256. Binding to `env:` does not hide a value from a process running as the
+  same uid, which can read the environment too.
+
+### Notified
+- **[Azure #90](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/90)**
+  — the safe-value exemption fix above must travel back to the Azure appliance's
+  copy of the guard, where `az containerapp update --secrets "db-url=$DB_URL"`
+  beside a `keyvaultref:` on another flag is the equivalent shape. Numbered
+  steps in the issue; on the CNA Total Workboard.
+- **[Core #225](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/225)**
+  — record only. No core/appliance contract item changes (image tags,
+  `latest-build.json`, the `cna-image-published` dispatch, the runtime
+  environment contract, the signing identity, `COSIGN_VERSION`). It carries one
+  open question for the core: whether the same guard belongs in
+  `200-build-images` / `300-test-codebase`, which handle a Docker Hub token.
+  On the CNA Total Workboard.
+- **The deploy role no longer grants `iam:*` on `Resource: "*"` (AWS ARCH-10,
+  [#120](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/120); sibling of Azure ARCH-10,
+  [Azure #53](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/53) / [Azure PR #81](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/pull/81)).**
+  The `InfraManagement` statement — in `scripts/Initialize-CnaAwsGitHubSecrets.ps1`
+  and, identically, in `aws_iam_policy.deploy_write` in
+  `infra/terraform/modules/identity/main.tf` — carried `iam:*` on `Resource: "*"`
+  with no `Condition`. Unconditioned, that is a privilege-escalation path and not
+  merely a broad grant: the role could create a role, attach `AdministratorAccess`
+  and assume it, account-wide. The Azure sibling's deploy identity was at least
+  confined to one resource group; this one was not.
+  1. `iam:*` is replaced by an **allow-list derived from the `aws_iam_*` resources
+     this repository's Terraform actually declares** — five roles, one
+     customer-managed policy, one OIDC provider, all named `<name_prefix>-*` —
+     scoped to `arn:<partition>:iam::<account>:role/<name_prefix>-*` and the
+     matching `policy/` and `oidc-provider/` ARNs. Only the three read actions AWS
+     gives no resource-level ARN (`iam:ListRoles`, `iam:ListPolicies`,
+     `iam:ListOpenIDConnectProviders`) keep `Resource: "*"`, in a statement of
+     their own. It is an allow-list, not a deny-list: the next managed policy AWS
+     publishes cannot defeat it.
+  2. A **permissions boundary**, `<project>-<env>-<region_short>-deploy-boundary`,
+     created by the initializer, with `iam:CreateRole`, `iam:PutRolePolicy`,
+     `iam:AttachRolePolicy` and the rest of the role-mutating set conditioned on
+     `StringEquals` / `iam:PermissionsBoundary` equal to its ARN. Action scoping
+     alone would still have let the role create an unbounded role. Every
+     `aws_iam_role` in the Terraform now sets `permissions_boundary`, because with
+     the condition in place a role created without it is denied. `iam:TagRole` and
+     `iam:UntagRole` are deliberately kept *out* of the conditioned statement: AWS
+     does not list `iam:PermissionsBoundary` for them, and a condition key an
+     action does not support denies the call outright — an outage, not a control.
+  3. `iam:PassRole` is conditioned on `iam:PassedToService`, limited to the three
+     services this stack passes a role to — `ecs-tasks.amazonaws.com`,
+     `monitoring.rds.amazonaws.com` and `vpc-flow-logs.amazonaws.com`.
+  4. Two `Deny` statements, as in AWS's own delegation example: the role may not
+     version, retag or delete the boundary policy (whose ARN falls inside the
+     policy-family wildcard it can otherwise manage), and may not call
+     `iam:DeleteRolePermissionsBoundary`. A third denies IAM user, group, SAML and
+     account-alias writes, none of which this stack performs.
+  5. **The bootstrap now replaces rather than skips.** `aws iam create-policy`
+     fails when a policy of that name already exists, so a re-run on an installed
+     client would have kept an older, wider boundary. The script now publishes a
+     new default version, prunes the oldest versions against IAM's five-version
+     limit, and re-attaches the boundary to a deploy role that pre-dates this
+     change. The inline deploy-write policy was already replaced on every run,
+     because `put-role-policy` overwrites.
+  6. New guard `scripts/ci/test_deploy_role_least_privilege.py`, wired into
+     `300-validate.yml`. It fails on a wildcard `iam:` action, on `Resource: "*"`
+     in any `Allow` statement that names an `iam:` action outside the one
+     read-only statement, on a missing boundary condition, on a bounded action AWS
+     does not document as supporting the key, on `iam:PassRole` without its
+     service condition, on an `aws_iam_role` with no `permissions_boundary` or
+     the wrong one, on an action hidden behind a variable, on a managed policy
+     grown past AWS's size limit, and on drift between the PowerShell and
+     Terraform copies of the grant. Nine mutations were run against it and all
+     nine failed the build.
+  7. **The Terraform grant is split across two managed policies**,
+     `<name_prefix>-deploy-write` and `<name_prefix>-deploy-iam`, both attached
+     to the same role. One document holding both halves renders to 6650
+     characters against AWS's 6144-character limit for a customer-managed
+     policy — measured with `terraform console` on the rendered JSON using the
+     longer `prod` prefix — so the first `terraform apply` would have failed
+     with `LimitExceeded`. `terraform validate` does not catch this, and the
+     inline bootstrap copy would not have failed first because an inline role
+     policy is allowed 10240 characters. After the split the two render to
+     3150 and 3538 characters, and the guard now asserts the size.
+
+  **Residual risk, stated plainly.** The boundary ends escalation to account
+  administrator, but it does not make the ARN scopes and tag conditions inside
+  the deploy policy a hard boundary. Terraform manages the deploy role's own
+  policies, so the role keeps `iam:AttachRolePolicy` and
+  `iam:CreatePolicyVersion` over `policy/<name_prefix>-*`; anything that can
+  version its own managed policy can raise itself to its ceiling. The role's
+  true maximum privilege is the boundary's service list — all non-IAM services
+  this stack uses, on `Resource: "*"`, within the one account that environment
+  uses. A `DenyInlineSelfPolicy` statement blocks the cheapest version of this
+  (`iam:PutRolePolicy` on the role's own ARN); closing it properly means taking
+  the deploy role out of the Terraform it runs, which is not attempted here.
+
+  Condition-key semantics were verified on 2026-12-12 against the AWS Service
+  Authorization Reference and the IAM User Guide, cited inline at each statement.
+  **Nothing was applied to a live AWS account and no policy was simulated** — the
+  AWS account issues (AWS R-001 – R-003) are still open, so there is no installed
+  client to break today, and `terraform validate` plus the offline guards are the
+  only execution evidence. Once a client exists, the initializer must be re-run
+  before the next `210` so the boundary is in place; an action removed here that
+  some apply path actually needs would surface as `AccessDenied` on that run.
+
+### Added
+- **The CloudFront viewer TLS floor is now documented and guarded, and no code fix is claimed (AWS ARCH-10, [#79](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/79)).**
+  The finding was real and the `[VERIFY]` note on it is now verified: with the default
+  `*.cloudfront.net` certificate the distribution's viewer floor is TLSv1, so TLSv1.0 and
+  TLSv1.1 are accepted. **There is no setting in this repository that changes that.** AWS
+  documents that with the default certificate "CloudFront automatically sets the security
+  policy to TLSv1 regardless of the value that you set here"
+  ([ViewerCertificate](https://docs.aws.amazon.com/cloudfront/latest/APIReference/API_ViewerCertificate.html),
+  read 2026-12-12), and a policy such as `TLSv1.2_2021` is selectable only with a custom
+  certificate and SNI
+  ([Distribution settings](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/DownloadDistValuesGeneral.html),
+  read 2026-12-12). Writing `TLSv1.2_2021` on both arms would read as a hardened appliance
+  and change nothing AWS does, so the Terraform deliberately keeps the literal `TLSv1` on
+  the default-certificate arm.
+  1. `modules/security/main.tf` states the condition and cites both pages above the
+     `viewer_certificate` block.
+  2. `README.md` gains an operator-facing prerequisite, "Viewer TLS floor on the CloudFront
+     distribution, and when it is TLSv1", naming the two inputs
+     (`CNA_CUSTOM_DOMAIN_NAME`, `CNA_CLOUDFRONT_CERTIFICATE_ARN`) that raise the floor.
+  3. New guard `scripts/ci/test_cloudfront_viewer_tls.py`, wired into `300-validate.yml`:
+     it fails if the custom-certificate arm weakens below `TLSv1.2_2021`, if the
+     default-certificate arm is changed to any value AWS would ignore, if the two arms stop
+     tracking the same variable, if `ssl_support_method` moves off `sni-only`, or if the
+     README drops the statement.
+  **Not decided here:** whether prod must have a custom domain and certificate remains AWS
+  R-004 ([#57](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/57)),
+  a human decision. No prod validation was added.
+- **A guard for the origin-protection contract, after the Azure sibling notification (AWS ARCH-24, [#96](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/96)).**
+  Azure asked whether this appliance has the equivalent of its new private-origin CI guard
+  and README section. **It already did, and no new Terraform was needed:**
+  `scripts/ci/test_alb_ingress_restricted.py` (AWS ARCH-01, PR
+  [#85](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/pull/85))
+  asserts the origin-protection values in both platform roots and in the module defaults
+  and is already a `300-validate` step, and `README.md` already carries "CloudFront-only
+  ALB ingress, and what it does and does not stop", which answers the notification's
+  question 2 in writing — the restriction is a narrowing, the managed prefix list covers
+  every CloudFront distribution worldwide, and closing that needs a secret origin header
+  (AWS ARCH-03, [#72](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/72)).
+  What was missing was anything stopping that evidence from going stale, so new guard
+  `scripts/ci/test_origin_protection_contract.py` pins both halves: every
+  `scripts/ci/test_*` guard, Python and shell, must have its own step in
+  `300-validate.yml` that can still fail the build — dropping the ARCH-01 step, or
+  leaving it in place under `continue-on-error`, an `if:`, a `|| true` or a `bash -n`,
+  would reopen the finding without touching a `.tf` file and nothing else would notice —
+  and the README must keep the phrases that carry the residual exposure.
+  **#96 is resolved on evidence rather than by a change**; it closes with this pull
+  request, and the decision to close it that way was the repository owner's, recorded here.
+- **The three AWS-managed WAF rule-group names are now cited and guarded (AWS ARCH-27).**
+  Unlike ARCH-26, **nothing was wrong**: all three names in
+  `infra/terraform/modules/security/locals.tf` —
+  `AWSManagedRulesCommonRuleSet`, `AWSManagedRulesKnownBadInputsRuleSet` and
+  `AWSManagedRulesSQLiRuleSet` — were read off the AWS managed-rule-group pages on
+  2026-12-12 and all three match the published strings character for character. No
+  defect was found and none is claimed. What was missing was the citation and the check:
+  AWS publishes these names, the repository does not choose them, nothing resolved them,
+  and WAF rejects an unknown one only at `CreateWebACL` — so the *next* one added could
+  have been wrong with nothing to see it, exactly as happened in ARCH-26.
+  1. Each name now carries, on the comment line directly above it, the AWS page it was
+     quoted from, and a note that the value is verbatim and not inferred from the
+     group's human-readable title. The guard checks that comment per entry rather than
+     per file, so a fourth group from an already-cited page still has to cite it.
+  2. New guard `scripts/ci/test_waf_managed_rule_groups.py`, wired into
+     `300-validate.yml` beside the ARCH-26 guard. Same deny-by-value discipline: every
+     `AWSManagedRules*` token anywhere under `infra/terraform/` must be one the
+     repository has verified against a named AWS page, plus a near-miss sweep that also
+     catches a mangled prefix (`AWSManagedRuleCommonRuleSet`,
+     `awsmanagedrulescommonruleset`, `AWS_ManagedRules…`). A real-but-uncited group such
+     as `AWSManagedRulesLinuxRuleSet` fails too — the rule is "cited", not "plausible".
+     The sweep also reads `.github/workflows/*.yml`, because `210-deploy.yml` passes
+     around thirty `-var=` arguments and a name could reach a variable that has no
+     default without ever appearing in a `.tf` file.
+  3. **No plan-time validation was added, because none is available at this repository's
+     provider version.** `aws_wafv2_rule_group` has no `vendor_name` and so does not
+     appear to cover AWS-published groups (an inference from the argument list; its page
+     does not discuss ownership). The right data source,
+     `aws_wafv2_managed_rule_group`, first shipped in `hashicorp/aws` v6.29.0; every
+     root pins `~> 5.0`, and adding the data source and running `terraform validate` on
+     `environments/dev/workload` on 2026-12-12 was rejected with "the provider
+     hashicorp/aws does not support data source aws_wafv2_managed_rule_group" — observed
+     locally, not assumed. The names therefore remain apply-time values and the offline
+     guard is the whole of the protection. So the gap cannot outlive its reason, the
+     guard parses the provider constraint in every root: while none can resolve a
+     provider carrying the data source it requires the explanation in the module; as
+     soon as one can, it requires the data source instead.
+  Known limits, stated rather than implied: rule names inside a group
+  (`rule_action_override`, e.g. `SizeRestrictions_BODY`) are an adjacent class of
+  AWS-published literal with the same apply-time failure mode and are **not** covered —
+  none exists in the tree today, and the checks deliberately step over nested blocks so
+  that adding one does not raise a finding that cannot be satisfied. A managed rule
+  group's `version` pin and `managed_rule_group_configs` are likewise uncovered, and a
+  name assembled by `join`/`format` from fragments, or originating entirely outside the
+  repository, is beyond any offline check.
+  Nothing was planned or applied against AWS, and no AWS account was contacted: the
+  names are verified against documentation, not against the service.
+  The Azure appliance has the same class of uncited literal, tracked there as issue #75;
+  it is not touched here.
+
+### Removed
+- **The orphan Contributor Insights log group (AWS ARCH-08 follow-up, [#118](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/118)).**
+  `modules/observability` created `/ecs/<prefix>/contributor-insights` behind
+  `var.enable_contributor_insights`, which defaulted to `true`, under a comment promising
+  rules for "top requesters, top error paths, top slow endpoints". No
+  `aws_cloudwatch_contributor_insight_rule` was ever written, nothing wrote a line to the
+  group, and no output exported it: it was created on every deploy and stayed empty.
+  Removed rather than wired up, because a Contributor Insights rule reads an *existing*
+  log group and never needs one of its own — the three contributions the comment named
+  would read `/ecs/<prefix>/api` and `/ecs/<prefix>/web`, so even a full implementation
+  would leave this group orphaned — and because rules are billed per rule and per matched
+  log event, where the empty group costs nothing.
+  1. The resource and `var.enable_contributor_insights` are gone from the module. No root
+     ever passed the variable, so no root's call changes.
+  2. Both workload roots carry a `removed` block with `lifecycle { destroy = false }`, the
+     same shape as the retired worker log group beside it.
+     `aws_cloudwatch_log_group` is in `210-deploy`'s `PROTECTED_RESOURCE_TYPES`, so a plain
+     deletion would make `scripts/ci/refuse_destructive_plan.py` refuse every apply.
+     **What each command does, reproduced on Terraform 1.17.2 against a hand-written
+     state:** `terraform plan` reports `["forget"]` for the address — the group leaves state
+     and is not deleted, the guard sees no `delete` and the apply proceeds; `terraform plan
+     -destroy` reports `["delete"]` for the same address, because `destroy = false` covers
+     the deploy path only and a destroy ignores it.
+     **`330-teardown` needs no new entry, but by two different mechanisms depending on
+     when it runs.** Before an environment applies the forget, the group is still in state
+     and `terraform destroy` deletes it — the wanted outcome for an empty group, and unlike
+     `<prefix>-static-*` there is nothing to empty first. After the forget is applied the
+     address is no longer in state, so a destroy plans nothing for it and what removes it
+     is `330`'s "Delete drifted resources" step, which sweeps every `/ecs/<prefix>` log
+     group and runs only when the workflow is dispatched with
+     `delete_drifted_resources = true`; otherwise `330` lists it in the preview and leaves
+     it for a human. Delete the blocks once every environment has applied them.
+  4. **Until each environment applies**, the pending forget is a non-empty plan, so the
+     scheduled drift workflows (`350`, `360`, which treat `plan -detailed-exitcode` = 2 as
+     drift) will report drift for that environment. Same behaviour as the worker log
+     group's existing `removed` block; not a new finding.
+  3. New guard `scripts/ci/test_log_group_consumers.py`, wired into `300-validate.yml`:
+     every `aws_cloudwatch_log_group` under `infra/terraform` must be referenced by a
+     writer or a reader — a metric or subscription filter, a logging configuration, a flow
+     log destination, an IAM policy naming its ARN, or a module output that another module
+     or resource actually consumes. A `removed` block is not a consumer, and a root output
+     that only re-exports the name to a human is not a consumer.
+- **The unused CloudFront origin access control, the static-site bucket policy and
+  the static-site bucket itself (AWS ARCH-04, issue #73).** The distribution has one
+  origin, the ALB, and one behaviour that targets it. Nothing referenced the OAC: no
+  origin block carried an `origin_access_control_id`, no behaviour targeted an S3
+  origin, and no producer ever wrote to the bucket — the delivery portal is published
+  by `cna publish` (workflow 320) to `CNA_PUBLISH_BUCKET`, configured outside this
+  Terraform. They were removed rather than wired up: wiring would have *added* an
+  unauthenticated S3 behaviour to a distribution whose only other behaviour reaches
+  the Entra-protected app, inventing an exposure to justify dead code. Dead security
+  configuration is worse than none — an OAC and a `cloudfront.amazonaws.com` bucket
+  grant read, to an auditor and to the next engineer, as "the static site is locked
+  down to CloudFront", a control over a bucket that is not served at all.
+  1. Gone: `aws_cloudfront_origin_access_control.static`,
+     `data.aws_iam_policy_document.static_site`, `aws_s3_bucket_policy.static_site`,
+     the two `static_site_bucket_*` security-module inputs, the storage module's
+     bucket, its SSE / versioning / public-access-block resources, its two outputs,
+     and the `<prefix>-static-*` grant in the deploy role — in
+     `modules/identity/locals.tf` *and* in the bootstrap script's inline copy of that
+     same policy, `scripts/Initialize-CnaAwsGitHubSecrets.ps1`, which an independent
+     review found had been missed. `330-teardown` keeps its `-static-` sweep entry;
+     see item 2.
+  2. **Nothing is destroyed on the deploy path.** `aws_s3_bucket` is a protected type
+     in `refuse_destructive_plan.py`, so both workload roots carry a `removed` block
+     with `lifecycle { destroy = false }` — the same pattern the retired worker log
+     group uses. An environment that already applied the bucket *forgets* it: the plan
+     shows "forget", not "delete", and any objects stay in the account for a human.
+     No environment of this appliance has been applied against a live account yet.
+     **`terraform destroy` is the exception and ignores `destroy = false`** — verified
+     on Terraform 1.17.2 against a `removed` block over a hand-written state, where
+     `plan` reported "forget" and `plan -destroy` reported "will be destroyed". So
+     `330-teardown` keeps emptying `<prefix>-static-*` before it destroys; dropping it
+     from that sweep would have turned a teardown into a `BucketNotEmpty` failure on
+     the versioned bucket. An independent review caught this; the first version of the
+     change had it wrong in three comments and in this entry.
+  3. New guard `scripts/ci/test_cloudfront_origin_wiring.py`, wired into
+     `300-validate.yml`: an origin access control may come back only together with an
+     origin that uses it. It also fails on a CloudFront bucket grant with no wired
+     control, an origin nothing consumes, a behaviour targeting no origin, and a
+     reference that names nothing. After an independent review it also covers the
+     legacy `aws_cloudfront_origin_access_identity`, a grant written inline on an
+     `aws_s3_bucket_policy` rather than in a policy document, and `origin_group`
+     members; a trailing `#` comment no longer reads as a missing attribute, a
+     principal named in a comment is not read as a grant, and a `dynamic "origin"`
+     block is reported as CANNOT VERIFY instead of being mis-read. 23 cases, offline,
+     sharing the ALB guard's HCL lexer rather than copying it.
+
+### Security
+- **Secrets Manager secrets now use the stack's customer-managed key (AWS ARCH-05,
+  issue #74).** All six secrets in `infra/terraform/modules/runtime` were created with
+  no `kms_key_id`, so AWS encrypted them with the account's `aws/secretsmanager` key —
+  whose policy this repository cannot read or change, and whose use leaves no
+  CloudTrail record against a key the deployment owns. The stack already created a
+  customer-managed key whose own description listed Secrets Manager as a consumer.
+  1. New required `kms_key_arn` input on the runtime module (no default, validated to
+     be a KMS key ARN), set on all six secrets and wired from both workload roots as
+     `module.identity.kms_key_arn`.
+  2. **The key policy needed no new statement, and deliberately did not get one.**
+     Secrets Manager performs `GenerateDataKey` and `Decrypt` as the *calling*
+     principal, not under a `secretsmanager.amazonaws.com` service principal, so what
+     authorises a read is the reader's IAM policy plus the key policy's account-root
+     delegation statement. Every principal that touches these secrets already has
+     both: the ECS execution role (`kms:Decrypt`), the ECS task role (`kms:Decrypt`,
+     `kms:GenerateDataKey`) and the GitHub deploy role (`kms:*`). A
+     `secretsmanager.amazonaws.com` statement would have granted nothing real while
+     reading as a control that exists.
+  3. `scripts/ci/test_kms_key_policy.py` extended rather than duplicated: it now fails
+     if any `aws_secretsmanager_secret` omits `kms_key_id` (or writes it as `null` or
+     `""`), if a key policy loses its account-root `kms:*` statement, if either ECS
+     role loses its KMS actions *on the key resource* (a grant on `*` does not count),
+     or if the deploy role loses `kms:*`. The secret check reads every `.tf` file under
+     `infra/terraform`, not only the modules. The deploy-role check is the weakest of
+     the four: that policy is built with `jsonencode`, which the guard does not parse,
+     so the action is located by text — comments are stripped and a `Deny` or
+     `NotAction` placement is rejected, but it is not a policy evaluation. The six
+     secrets also join the external-CMK consumer inventory tripwire. 53 cases, offline.
+  4. Switching the key on an existing secret is an **in-place update, not a
+     replacement**: `kms_key_id` carries no `ForceNew` in the AWS provider's
+     `aws_secretsmanager_secret` schema and a change is applied through `UpdateSecret`,
+     and AWS re-encrypts the `AWSCURRENT`, `AWSPENDING` and `AWSPREVIOUS` versions.
+     Secret ARNs and version ids are kept. Not verified against a live account.
+
+- **`320`'s publish container is no longer handed a session wider than the upload it performs
+  (AWS ARCH-19).** `320-publish-portal` assumes the client's publishing role and passes the
+  resulting session into the CNA CLI container. The role's policy is written by the client and
+  is not managed from this repository, so nothing here bounded what that session could do once
+  inside the container — the cosign and SLSA verification added by ARCH-11 bounds *which* image
+  receives the credentials, not *what they can do*. The role is now assumed with an inline
+  session policy, which STS intersects with the role's own identity-based policy
+  (`AssumeRoleWithWebIdentity`, `Policy`: "the resulting session's permissions are the
+  intersection of the role's identity-based policy and the session policies"), cut to exactly
+  the S3 calls `cna publish run --cloud aws` makes: `s3:PutObject`, `s3:GetObject`,
+  `s3:AbortMultipartUpload` and `s3:ListMultipartUploadParts` on
+  `arn:aws:s3:::<bucket>/<engagement_id>/*`, and `s3:PutBucketCORS` on the bucket. No
+  `s3:DeleteObject`, no `s3:ListBucket`, no second prefix, no other service. Each statement
+  traces to a call in the core's `cna/delivery_portal/s3_deployer.py`; the `Verify target
+  account` step still works because `sts:GetCallerIdentity` requires no permissions.
+  Pre-signing the upload outside the container — the stronger end state the finding asks for —
+  is not reachable from this repository: the CLI mints the portal's pre-signed `GET` URLs
+  itself and embeds them in the HTML it generates, chooses the object keys from the deliverable
+  manifest inside the container, and calls the bucket-level `PutBucketCors`, none of which a
+  pre-signed object URL can do. That is a core change; see the pull request for the detail.
+  `engagement_id` is a `workflow_dispatch` input and is now interpolated into a policy
+  document, so it is matched whole against `^[A-Za-z0-9][A-Za-z0-9._-]{0127}$` and
+  `CNA_PUBLISH_BUCKET` against an S3 bucket name before either is used; a hostile value fails
+  before the role is assumed. The AWS credentials still reach the container by name-only
+  `docker run -e` passthrough, so no value is on a command line.
+  `scripts/ci/test_workflow_regressions.py` builds the policy by running the workflow's own
+  shell and asserts the exact action-to-resource map, so widening it fails the build. Three
+  mutations were run: removing the `inline-session-policy` input, adding `s3:DeleteObject`, and
+  widening the resource to the whole bucket each make a named test fail. Nothing was planned,
+  assumed or applied against an AWS account.
+- **`320` names the missing GitHub App secret instead of dying inside the token action
+  (AWS ARCH-25 gap 2).** `320` hard-requires `GH_APP_ID` and `GH_APP_PRIVATE_KEY` to read the
+  core's build manifest, and without them failed inside `actions/create-github-app-token` with
+  a message naming neither secret nor the reason. A preflight step before the token step now
+  checks both and emits an `::error::` naming both and pointing at README → Configuration.
+  Mutation run: deleting the step makes the named tests fail.
+- **`320` re-asserts the verified digest immediately before `docker run` (AWS ARCH-25 gap 3).**
+  Steps between the cosign verification and the container run can append to `$GITHUB_ENV`, and
+  `CLI_IMAGE` is read from the environment at every use. The run step now refuses to start the
+  container unless the reference still ends in `@sha256:<64 hex>`. The cosign verification,
+  `COSIGN_VERSION` and the `IMAGE_SIGNING_IDENTITY` check are untouched — they are core ↔
+  appliance contract item 5. Mutation run: deleting the re-assertion makes the named test fail.
+  Gap 1 of ARCH-25, `permission-contents: read` on the App-token step, was already in place on
+  `main` and was left alone.
+- **The database tier is now a closed tier: no default route, no egress, and the
+  DynamoDB gateway endpoint is gone (AWS ARCH-07 and AWS ARCH-09, issues #76 and
+  #78).** Both platform roots previously associated the database subnets with the
+  shared private route tables, so the database tier carried a default route to the
+  NAT gateway, and `aws_vpc_security_group_egress_rule.database_all` allowed all
+  outbound traffic to `0.0.0.0/0`. The database subnets now have their own
+  `aws_route_table.database` with no routes beyond the VPC's implicit local route,
+  the egress rule is removed (`aws_security_group.database` declares no inline
+  `egress` block, so Terraform revokes the default allow-all rule and the group has
+  no outbound rule at all), and the endpoint group's `vpce_https_from_db` rule — a
+  443 path for a caller that cannot exist — is removed with it. Every capability the
+  instance has was checked for a client-side call before the path was closed:
+  Enhanced Monitoring, Performance Insights, automated backups and snapshots, KMS
+  encryption at rest, the `postgresql` CloudWatch Logs export and Multi-AZ standby
+  replication are all carried out by the RDS service, not by the instance; no
+  Secrets Manager rotation Lambda exists here; and IAM database authentication is
+  off and is the client's call in any case. AWS states the rule directly — "the
+  outbound traffic rules typically don't apply to DB instances. Outbound traffic
+  rules apply only if the DB instance acts as a client" — and the documented cases
+  where a DB instance *is* a client (RDS Custom, Oracle outbound database links, the
+  Aurora `aws_s3` / `aws_lambda` extensions) do not apply to a plain
+  `aws_db_instance` with engine `postgres`, no parameter group and no extension.
+  Separately, the DynamoDB gateway endpoint is removed from both roots and from the
+  `enable_vpc_endpoints` description: the only DynamoDB client is Terraform's state
+  lock, reached by `terraform init -backend-config=dynamodb_table=` from
+  GitHub-hosted runners in `000`, `210`, `330`, `350` and `360`; the only principal
+  with DynamoDB actions is the GitHub deploy role in `modules/identity` (the ECS
+  task role has none); and `320-publish-portal` runs the CLI image with `docker run`
+  on `ubuntu-latest`, outside the VPC. A gateway endpoint installs prefix-list
+  routes in every table it is attached to, so it was not inert.
+  A new guard, `scripts/ci/test_database_tier_network.py`, is wired into
+  `300-validate` and fails the build if a database-tier security group declares
+  unrestricted egress (including through a variable whose default is open, and
+  including the `0.0.0.0/1` + `128.0.0.0/1` split), if a route table a database
+  subnet is associated with gains a default route to any next hop, if the database
+  subnets stop using their dedicated table, if the set of VPC endpoints differs from
+  the pinned set (DynamoDB is named separately so the specific regression reports
+  itself), or if the endpoint group admits the database tier. It reports what it
+  cannot resolve offline rather than passing it, and it reuses the HCL lexer in
+  `test_alb_ingress_restricted.py`. All three mutations were run against the
+  pre-fix text and each makes the matching test fail.
+  **Nothing has ever been applied from this repository**, so no live behaviour
+  changes: this removes paths from a configuration that has not yet been deployed,
+  and the first `210` run is where it is proven against an account. The AWS
+  documentation behind the claims above was read on 2026-12-12.
 - **The ALB's X-Forwarded-For processing mode is now pinned to `append` (AWS ARCH-27).**
   The core's break-glass admin rate limiter derives its bucket key from `X-Forwarded-For`,
   second element from the right — the viewer IP CloudFront appended. That selection is sound
@@ -96,7 +753,148 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Application Load Balancer documentation and the `aws_lb` provider documentation on
   2026-12-12.
 
+### Added
+- **The `210-deploy` rollback path's decision logic is now exercised in CI (AWS ARCH-30, from
+  CORE T-716).** A rollback cannot be driven against live AWS from CI and must not be, so what
+  is covered is what decides *whether* a rollback proceeds and *to what*:
+  `scripts/ci/test_resolve_rollback_target.py` grows from 4 cases to 15 over the catalog
+  resolver (a record that failed any single validation check, a record with no checks block,
+  an unhealthy record and a previous rollback are all refused as targets; `latest.json` and
+  `deployment-manifest.json` are not read as records; an unparseable file does not stop the
+  resolution; run ids are ordered as numbers rather than as text; a record with no migrator
+  resolves an empty migrator rather than inventing one; `$GITHUB_ENV` is appended to, not
+  replaced; the three references always come from one record), and
+  `scripts/ci/test_workflow_regressions.py::RollbackDecisionPathTests` runs `210`'s two
+  image-resolution steps as written, with `jq` stubbed, to prove a rollback deploys what the
+  resolver wrote, falls back to the `previous_*` references when it did not run, never deploys
+  the release inputs, refuses a floating, wrong-role or foreign-namespace reference, reads the
+  migrator from the catalog record that deployed the api and fails when no record matches —
+  and that the apply job deploys exactly the references the plan job resolved. Six mutations
+  of the resolver and of `210` were applied and each makes the named tests fail. Both files
+  already run in `300-validate`'s `repository-guardrails` job, so no workflow change was
+  needed. **This proves the resolver and the guards behave; it does not prove that a rollback
+  succeeds against AWS.** No Terraform runs, no ECS service is updated and no cloud call is
+  made by these tests. `210`'s execution half — `terraform apply` with the rolled-back images,
+  the migrator task and the post-apply verification — remains unexercised, and exercising it
+  needs a deployed environment and its own authorization.
+- **The known gap in AWS issue #53 is pinned by a test rather than only described.**
+  `policy-gates` refuses a rollback whose `previous_*` inputs are both empty, while the plan
+  job's catalog-resolver step runs only when at least one of them *is* empty, so the resolver
+  is unreachable from the Run-workflow dialog.
+  `RollbackDecisionPathTests::test_the_dispatch_rollback_still_cannot_reach_the_catalog_resolver`
+  records that state; whichever way #53 is decided, that test is what has to change, in both
+  appliances. The decision itself is still open and is not made here.
+
 ### Fixed
+- **`220-fast-redeploy` declared success when its post-update health probe failed or was
+  skipped (AWS ARCH-29).** The step took a single `curl --max-time 15` at the CloudFront edge
+  immediately after the ECS service update and annotated both bad outcomes as `::warning::`
+  without exiting non-zero: a non-200 answer warned and passed, and a CloudFront distribution
+  the lookup did not find warned, `exit 0`-ed and verified nothing at all. The one-shot timing
+  made it noisy on healthy redeploys as well, since a single attempt that early usually
+  catches the service mid-replacement. The step now polls 20 times at 15-second intervals,
+  accepting `200|302|307|401|403` — the same acceptance set `210-deploy` and the Azure
+  sibling's `220` use, so the three cannot drift — and fails the run with `::error::` when the
+  app never answers, when the CloudFront distribution is absent, and when the ALB cannot be
+  found. A window of nothing but `502` names `CNA_ALB_CERTIFICATE_ARN`, as `210` already does.
+  The ECS waiter stays a warning: it can time out on a service that settles seconds later, and
+  the HTTP probe is the gate. The Azure sibling already made this change in its ARCH-11 rework
+  (`51367e4`), so this is AWS reaching parity and nothing is owed back to it.
+  `scripts/ci/test_workflow_regressions.py::FastRedeployHealthGateTests` executes the step's
+  real shell under `bash` against stub `aws`, `curl` and `sleep` executables and asserts exit
+  codes rather than text; reverting the workflow to its pre-fix body fails 8 of its 12 tests.
+  Nothing was dispatched and nothing ran against an AWS account: this is declared behaviour,
+  not observed behaviour.
+- **CloudWatch alarms were declared so that they could notify nobody, and three of the
+  nine resources were declared so that no root could create them (AWS ARCH-08,
+  [#77](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/77)).**
+  Nothing has ever been applied, so this describes declared configuration, not observed
+  behaviour. Four things were wrong in the declaration. The alarm topic had no
+  subscription, so even a delivered notification reached no address.
+  `local.alarm_actions` in `infra/terraform/modules/observability/locals.tf` was
+  `local.alarms_topic_arn != null ? [local.alarms_topic_arn] : []`, an empty-action branch
+  in the configuration. The two ALB alarms (`alb_5xx`, `alb_latency_p99`) are gated on
+  `var.alb_arn_suffix`, which defaults to null and which neither workload root passed, so
+  neither alarm would have been created. The dashboard was gated on `var.enable_dashboard`,
+  which defaulted to `false` and which neither root passed, so it would never have been
+  created either.
+  Now: `aws_sns_topic_subscription.alarms_email` subscribes the address in the new
+  `alarm_notification_email` variable, which is declared with an empty default in the module
+  and in both workload roots and supplied through the `CNA_ALARM_NOTIFICATION_EMAIL`
+  repository variable by `210-deploy`, `350-drift-dev` and `360-drift-prod` — never as a
+  literal at a call site. The deliberate choice for an appliance deployed without an address
+  is that the topic is still created and every alarm still points at it: the alarms fire and
+  stay visible in CloudWatch, and nobody is emailed. `local.alarm_actions` is now
+  unconditionally `[local.alarms_topic_arn]`, which is never null because the topic is created
+  whenever no external topic ARN is supplied. Both workload roots now pass
+  `alb_arn_suffix = module.compute.alb_arn_suffix`, `enable_dashboard` and
+  `alarm_notification_email`, and the module's `enable_dashboard` default is `true`.
+  The topic was already encrypted with the customer-managed key from `modules/identity`
+  (falling back to `alias/aws/sns` when none is supplied), and that key's policy already
+  grants `cloudwatch.amazonaws.com` — the extra blocker the issue raised was closed by
+  AWS ARCH-02 and is asserted by `scripts/ci/test_kms_key_policy.py`.
+  The new guard `scripts/ci/test_alarm_delivery.py`, wired into `300-validate`, fails the
+  build if any `aws_cloudwatch_metric_alarm` in the tree omits `alarm_actions` or `ok_actions`
+  or can resolve either to an empty list, if any alarm or the dashboard is unreachable under
+  a workload root's defaults, if a root stops passing one of the three arguments, or if the
+  subscription endpoint becomes a literal address. An expression outside its grammar is
+  reported as CANNOT RESOLVE OFFLINE and fails, never passes quietly. It was run against the
+  pre-fix tree and failed on all four defects.
+  Costs: one SNS topic and its email deliveries (the first 1000 email notifications a month
+  are free), two more alarms, and one dashboard (the first three dashboards are free). Nothing
+  was planned or applied against an AWS account, and no SNS confirmation has been accepted, so
+  delivery itself is unverified.
+- **The `CORE_REPO` guard in `100-validate-prereqs` accepted `.` and `..`, which `230` and
+  `320` rejected (AWS ARCH-17).** The same value was validated in three workflows by three
+  hand-written copies of one pattern, and one copy fell behind: `100` tested only
+  `^[A-Za-z0-9_.-]+$`, which `.` and `..` both match, while `230-image-update` and
+  `320-publish-portal` excluded them explicitly. The practical impact was low — `CORE_REPO` is
+  a repository variable set by an admin, not untrusted input, and it is interpolated into a
+  `https://api.github.com/repos/…` path rather than a filesystem path — so this is an
+  inconsistency fixed at its cause, not an exploited hole. Nothing was deployed or run against
+  GitHub to demonstrate a failure; the defect and the fix are established by reading the
+  workflow files and by executing the guard locally.
+  The pattern is no longer written out anywhere. `scripts/ci/validate_core_source.sh` (new) is
+  the single guard, and all three workflows call it after their checkout and before any
+  GitHub App token is requested. It encodes GitHub's own documented rules for a repository
+  name — ASCII letters, digits, `.`, `-`, `_`, at most 100 characters, per
+  <https://docs.github.com/en/repositories/creating-and-managing-repositories/creating-a-new-repository>
+  — and excludes `.` and `..` separately, with a comment saying why: GitHub refuses both, but
+  that refusal is **not** documented, and bash's ERE has no negative lookahead to fold it into
+  the pattern. The 39-character single-hyphen `CORE_OWNER` login pattern is carried over
+  unchanged and is likewise marked as observed, not documented. Adding the 100-character bound
+  makes `230` and `320` stricter than before; no case they rejected is now accepted.
+  Five tests in `scripts/ci/test_workflow_regressions.py` hold it there. One runs the real
+  script over `.`, `..`, the empty string, a value with an embedded newline, leading and
+  trailing newlines around a good value, path traversal in two encodings, a slash, a space,
+  shell punctuation, a command substitution and 101 characters — and asserts the real producer
+  name and a 100-character name are accepted. One sweeps every workflow and every
+  `scripts/**/*.sh` and fails on any line that *decides* something about `CORE_OWNER`,
+  `CORE_REPO` or `IMAGE_SIGNING_IDENTITY` instead of passing it on, and on any workflow that
+  rebuilds the expected signing identity itself. Two more pin that sweep from both sides: ten
+  working re-implementations of the guard it must catch, and seven innocent lines it must not
+  fire on. The last requires every job that reads the values to run the guard, after its
+  checkout, before its App token, with all three variables bound.
+  An independent review is why the sweep is shaped that way: the first version matched only
+  `"$CORE_REPO" =~` and missed an unquoted left side, reversed operands, `case`, POSIX `[ ]`,
+  a `grep` pipeline and every mention of `IMAGE_SIGNING_IDENTITY` — including the `grep` form
+  the script's own comment warns against.
+  Verified by mutation, three times. Restoring the pre-fix pattern inside the shared script
+  fails the behavioural test on `.`, `..` and 101 characters. Restoring `100`'s pre-fix inline
+  block fails the sweep and the consumer test — the first attempt at that mutation also showed
+  that a *comment* naming the script satisfied a substring check, so the consumer test now
+  ignores comments when it asks whether a step runs the guard. Dropping the `CORE_OWNER`
+  binding from `230`'s guard step fails the consumer test.
+  Also fixed here: the bash-executing tests resolved `bash` through `PATH`, which on Windows
+  can be the WSL launcher — it answers every call with exit 1, so positive fixtures failed and,
+  more seriously, negative fixtures passed without the guard ever running. They now probe for a
+  bash that returns the exit code it is asked for, and skip rather than pretend when none is
+  found. This is a local-developer fix; CI was never affected.
+  Shared surface: `230`'s and `320`'s guard bodies are meant to match the sibling appliance's.
+  The Azure appliance's `100` and `230` already reject `.` and `..`, so it does **not** carry
+  this defect, but it now lacks the shared script and the 100-character bound — a linked issue
+  asks it to mirror this change. Its `320` has no upstream-source guard at all; that is the
+  separate, already-recorded ARCH-11 gap, untouched here.
 - **Both AWS-managed CloudFront policy IDs were wrong, and the first `terraform apply`
   of the appliance would have failed because of it (AWS ARCH-26).** `CachingDisabled` was
   `4135ea2d-6724-…` where AWS documents `4135ea2d-6df8-44a3-9df3-4b5a84be39ad`, and
@@ -519,7 +1317,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   each now sets `repositories: ${{ github.event.repository.name }}`. `230` still names the core
   repository on purpose. The App must therefore be installed on this repository as well as the core.
 - **The `210` plan job publishes action counts only, never plan text** (mirrors Azure `TODO.md` →
-  T-108). The job summary used to carry up to 2,000 lines of `terraform show` output. Provider-generated
+  T-108). The job summary used to carry up to 2000 lines of `terraform show` output. Provider-generated
   values and future schema mistakes may not carry a sensitivity marker, so only `create`/`update`/
   `delete` counts are published. Trade-off: the apply approver no longer reads the plan text in the
   summary; the apply job re-plans after approval, and binding the approval to the applied plan stays

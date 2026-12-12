@@ -1,5 +1,5 @@
 # =============================================================================
-# Storage — artifacts + static-site S3 buckets (source: migrate/s3.tf).
+# Storage — artifacts + edge access-log S3 buckets (source: migrate/s3.tf).
 # Mirrors the Azure storage account (one account, four containers).
 # =============================================================================
 
@@ -78,50 +78,21 @@ resource "aws_s3_bucket_lifecycle_configuration" "artifacts" {
   }
 }
 
-# ─── Static-site bucket (served via CloudFront OAC) ───────────────────────────
-# The bucket policy granting CloudFront read access lives in the security module
-# so the distribution ARN can be referenced without creating a cycle (spec §4).
-resource "aws_s3_bucket" "static_site" {
-  bucket = local.static_site_bucket_name
-
-  tags = merge(var.tags, { Name = "${var.name_prefix}-static" })
-}
-
-# Left with SSE-S3 (the S3 default), NOT SSE-KMS: CloudFront OAC reads would
-# otherwise need kms:Decrypt on the customer-managed key, adding key-policy
-# coupling. Matches migrate/s3.tf, where the static bucket is unencrypted-by-KMS.
-# Encryption at rest is still declared explicitly (AES256) rather than relying on
-# the implicit account default, so the intended posture is auditable and cannot
-# drift if the account's default-encryption setting changes.
-resource "aws_s3_bucket_server_side_encryption_configuration" "static_site" {
-  bucket = aws_s3_bucket.static_site.id
-
-  rule {
-    apply_server_side_encryption_by_default {
-      sse_algorithm = "AES256"
-    }
-    bucket_key_enabled = true
-  }
-}
-
-# Versioning protects the served static site against accidental overwrite or
-# deletion (a bad deploy can be rolled back to a prior object version). It does
-# not interfere with CloudFront OAC reads, which resolve the current version.
-resource "aws_s3_bucket_versioning" "static_site" {
-  bucket = aws_s3_bucket.static_site.id
-
-  versioning_configuration {
-    status = "Enabled"
-  }
-}
-
-resource "aws_s3_bucket_public_access_block" "static_site" {
-  bucket                  = aws_s3_bucket.static_site.id
-  block_public_acls       = true
-  block_public_policy     = true
-  ignore_public_acls      = true
-  restrict_public_buckets = true
-}
+# ─── No static-site bucket ────────────────────────────────────────────────────
+# This module used to create a <prefix>-static-<suffix> bucket "served via
+# CloudFront OAC". It was not served: the CloudFront distribution in
+# modules/security has one origin, the ALB, and the origin access control and
+# bucket policy that would have fronted this bucket were never referenced by an
+# origin. Nothing wrote to it either — the delivery portal is published by
+# `cna publish` (workflow 320) to CNA_PUBLISH_BUCKET, outside this Terraform.
+# Removed under board AWS ARCH-04; the reasoning is recorded in full next to
+# the removed OAC in modules/security/main.tf.
+#
+# The workload roots carry a `removed` block with `destroy = false` for it, so
+# an environment that already applied the bucket forgets it rather than deleting
+# it. Do not re-add the bucket on its own: if the portal should be served from
+# S3, the bucket, an S3 origin, a cache behaviour and the OAC land together, and
+# scripts/ci/test_cloudfront_origin_wiring.py enforces that.
 
 # ─── Edge access-log bucket (CloudFront standard logs) ────────────────────────
 # Written to by CloudFront standard logging (security module → logging_config).

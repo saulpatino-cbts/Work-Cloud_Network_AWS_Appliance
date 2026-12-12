@@ -52,17 +52,33 @@ resource "aws_xray_sampling_rule" "platform" {
   tags = merge(var.tags, { Name = "${var.name_prefix}-xray-sampling" })
 }
 
-# ─── CloudWatch Contributor Insights rules ────────────────────────────────────
-# Mirrors Azure's Application Insights "top contributors" analytics. Identifies
-# top requesters, top error paths, and top slow endpoints from ECS structured logs.
-resource "aws_cloudwatch_log_group" "contributor_insights" {
-  count             = var.enable_contributor_insights ? 1 : 0
-  name              = "/ecs/${var.name_prefix}/contributor-insights"
-  retention_in_days = var.log_retention_days
-  kms_key_id        = var.kms_key_arn
-
-  tags = merge(var.tags, { Name = "${var.name_prefix}-contributor-insights" })
-}
+# ─── No Contributor Insights log group ────────────────────────────────────────
+# Until board AWS ARCH-08 follow-up (#118) this module created
+# /ecs/<prefix>/contributor-insights behind var.enable_contributor_insights,
+# which defaulted to true. The comment above it promised rules for "top
+# requesters, top error paths, top slow endpoints"; no
+# aws_cloudwatch_contributor_insight_rule was ever written, and nothing — no
+# task definition, no metric filter, no subscription filter — ever wrote a line
+# to the group. It was created on every deploy and stayed empty.
+#
+# Removed rather than wired up:
+#
+#   * A Contributor Insights rule reads an EXISTING log group; it does not need
+#     and cannot use a log group of its own. The three contributions the comment
+#     named would read /ecs/<prefix>/api and /ecs/<prefix>/web, the groups
+#     declared above, so even a full implementation would leave this group
+#     orphaned.
+#   * Rules are billed per rule and per matched log event. The empty group costs
+#     nothing; inventing three rules to justify it would start a recurring charge
+#     on an appliance that has never run against a live account.
+#   * An empty log group reads, to an auditor and to the next engineer, as
+#     "top-N analytics are in place". Dead observability configuration is worse
+#     than none: it is a signal that reports nothing while looking like it does.
+#
+# scripts/ci/test_log_group_consumers.py fails the build if any
+# aws_cloudwatch_log_group in the tree comes back without a writer or a reader.
+# If Contributor Insights is wanted one day, add the rules over the api and web
+# groups in one change; the guard is what makes "in one change" enforceable.
 
 # ─── Metric filters (application-level signals from structured logs) ──────────
 # These extract application metrics from the ECS logs, mirroring Azure App
@@ -185,6 +201,27 @@ resource "aws_sns_topic" "alarms" {
   tags = merge(var.tags, { Name = "${var.name_prefix}-alarms" })
 }
 
+# ─── Alarm delivery (board AWS ARCH-08, #77) ──────────────────────────────────
+# The topic alone delivers nothing. This subscription is what puts an alarm in
+# front of a person. It is created only when an address is supplied, and the
+# topic is created either way — see the decision recorded in the variable's
+# description: an appliance deployed without an address still raises alarms and
+# still shows them in CloudWatch, it just emails nobody. The alternative
+# (gating the topic and the alarm actions off) would leave alarms with no
+# action at all, which is the defect this fixes.
+#
+# SNS email subscriptions are CONFIRMED BY THE RECIPIENT: after the apply the
+# address receives an AWS confirmation mail and the subscription stays
+# "PendingConfirmation" until someone clicks it. Terraform reports the
+# subscription as created regardless, so a green apply is not proof of
+# delivery; confirm the first one by hand.
+resource "aws_sns_topic_subscription" "alarms_email" {
+  count     = var.alarm_notification_email != "" ? 1 : 0
+  topic_arn = local.alarms_topic_arn
+  protocol  = "email"
+  endpoint  = var.alarm_notification_email
+}
+
 # ─── ECS alarms (per service) ─────────────────────────────────────────────────
 resource "aws_cloudwatch_metric_alarm" "ecs_cpu" {
   for_each = local.alarm_services
@@ -278,8 +315,11 @@ resource "aws_cloudwatch_metric_alarm" "rds_free_storage" {
 }
 
 # ─── ALB alarm ────────────────────────────────────────────────────────────────
-# Gated on alb_arn_suffix because the ALB lives in the compute module (deployed
-# after observability); wire the suffix back in once compute has applied.
+# Gated on alb_arn_suffix because the ALB lives in the compute module. The
+# workload roots now pass module.compute.alb_arn_suffix, so this alarm and the
+# p99-latency one above are created. Terraform orders this after aws_lb; the
+# reverse edge (compute reading the log-group names) is to different resources,
+# so the two directions do not form a cycle.
 resource "aws_cloudwatch_metric_alarm" "alb_5xx" {
   count = var.enable_alarms && var.alb_arn_suffix != null ? 1 : 0
 

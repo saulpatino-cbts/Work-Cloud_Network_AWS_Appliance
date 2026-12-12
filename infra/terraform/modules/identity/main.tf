@@ -10,7 +10,7 @@ data "aws_region" "current" {}
 
 # ─── Customer-managed KMS key ─────────────────────────────────────────────────
 resource "aws_kms_key" "this" {
-  description             = "${var.name_prefix} customer-managed key (S3, RDS, CloudWatch Logs, SNS)"
+  description             = "${var.name_prefix} customer-managed key (S3, RDS, CloudWatch Logs, SNS, Secrets Manager)"
   enable_key_rotation     = true
   deletion_window_in_days = var.kms_deletion_window_days
 
@@ -37,9 +37,23 @@ resource "aws_kms_alias" "this" {
 # a service that uses the key under its own service principal: CloudWatch Logs
 # and SNS read the KEY policy, and an IAM policy on a role cannot substitute.
 # Without the two service statements below, associating this key with a log group
-# or with the alarm topic is unsupported. (Secrets Manager is NOT in that list:
-# modules/runtime sets no kms_key_id on any secret, so the secrets use the
-# AWS-managed aws/secretsmanager key — board AWS issue #74.)
+# or with the alarm topic is unsupported.
+#
+# Secrets Manager is deliberately NOT given a service statement of its own, even
+# though modules/runtime now encrypts all six secrets with this key (board AWS
+# ARCH-05). It does not need one: Secrets Manager performs GenerateDataKey and
+# Decrypt as the CALLING principal, not under a secretsmanager.amazonaws.com
+# service principal, so what authorises a secret read is the reader's IAM policy
+# plus the EnableIamUserPermissions statement below that lets IAM delegate at
+# all. Every principal that touches these secrets already has it:
+#   * aws_iam_role.ecs_task_execution — kms:Decrypt (ReadNamespacedSecrets
+#     fetches the container secrets at task start);
+#   * aws_iam_role.ecs_task          — kms:Decrypt, kms:GenerateDataKey;
+#   * aws_iam_role.github_deploy     — kms:* in InfraManagement, which is what
+#     CreateSecret/UpdateSecret/PutSecretValue need to wrap the data key.
+# Adding a secretsmanager.amazonaws.com statement would grant nothing real and
+# would read as a control that exists; scripts/ci/test_kms_key_policy.py pins
+# the three IAM grants above instead.
 #
 # If this policy is ever removed from the configuration, AWS reverts the key to
 # the default policy (account root only), which silently breaks every
@@ -143,8 +157,9 @@ data "aws_iam_policy_document" "ecs_assume" {
 # ─── ECS task execution role ──────────────────────────────────────────────────
 # Used by the ECS agent to pull images, write logs, and fetch secrets.
 resource "aws_iam_role" "ecs_task_execution" {
-  name               = local.execution_role_name
-  assume_role_policy = data.aws_iam_policy_document.ecs_assume.json
+  name                 = local.execution_role_name
+  assume_role_policy   = data.aws_iam_policy_document.ecs_assume.json
+  permissions_boundary = local.permissions_boundary_arn
 
   tags = merge(var.tags, { Name = local.execution_role_name })
 }
@@ -178,8 +193,9 @@ resource "aws_iam_role_policy" "ecs_task_execution_secrets" {
 
 # ─── ECS task role (application identity) ─────────────────────────────────────
 resource "aws_iam_role" "ecs_task" {
-  name               = local.task_role_name
-  assume_role_policy = data.aws_iam_policy_document.ecs_assume.json
+  name                 = local.task_role_name
+  assume_role_policy   = data.aws_iam_policy_document.ecs_assume.json
+  permissions_boundary = local.permissions_boundary_arn
 
   tags = merge(var.tags, { Name = local.task_role_name })
 }
@@ -318,8 +334,9 @@ data "aws_iam_policy_document" "github_assume" {
 }
 
 resource "aws_iam_role" "github_deploy" {
-  name               = local.deploy_role_name
-  assume_role_policy = data.aws_iam_policy_document.github_assume.json
+  name                 = local.deploy_role_name
+  assume_role_policy   = data.aws_iam_policy_document.github_assume.json
+  permissions_boundary = local.permissions_boundary_arn
 
   tags = merge(var.tags, { Name = local.deploy_role_name })
 }
@@ -383,13 +400,49 @@ resource "aws_iam_policy" "deploy_write" {
           "cloudfront:*",
           "wafv2:*",
           "logs:*",
-          "iam:*",
+          # `iam:*` was here. It is now the twelve scoped IAM statements below
+          # (board AWS ARCH-10): on Resource "*" with no condition it let this
+          # role create a role, attach AdministratorAccess and assume it —
+          # account-wide self-elevation.
           "kms:*",
           "cloudwatch:*",
           "application-autoscaling:*",
           # ECS Service Connect registers the api in a Cloud Map HTTP namespace
-          # the compute module creates (web -> api private path). Scoped to
-          # the namespace/service lifecycle Terraform and ECS actually drive.
+          # the compute module creates (web -> api private path). These are an
+          # ACTION allow-list, not a resource scope: this statement is
+          # `Resource = ["*"]` with no condition, so DeleteNamespace,
+          # DeleteService and UpdateService reach every Cloud Map namespace and
+          # service in the account — exactly like the ec2:*, rds:* and
+          # cloudfront:* grants beside them. A previous version of this comment
+          # claimed the actions were "scoped to the namespace/service
+          # lifecycle", which they are not; do not restore that wording.
+          # Tag-scoping them the way ECSTagScoped scopes ECS is possible —
+          # DeleteNamespace, DeleteService, GetNamespace, GetService and
+          # UpdateService all take resource-level ARNs and support
+          # aws:ResourceTag, and modules/compute/main.tf tags the namespace —
+          # and is deliberately not attempted here, because CreateHttpNamespace
+          # and the List* calls carry no resource and would need their own
+          # statement in two documents already at the size limit. Board item.
+          #
+          # Every name below was read verbatim from the AWS Service
+          # Authorization Reference, "Actions, resources, and condition keys for
+          # AWS Cloud Map" (service prefix `servicediscovery`), 2026-12-12:
+          # https://docs.aws.amazon.com/service-authorization/latest/reference/list_awscloudmap.html
+          #
+          # The namespace half is this repository's own:
+          # modules/compute/main.tf declares aws_service_discovery_http_namespace
+          # and both ECS services reference its ARN in service_connect_configuration.
+          # The service half is ECS's: AWS's own AmazonECS_FullAccess — the policy
+          # the Service Connect "create a service" prerequisite points the CALLER
+          # at — carries servicediscovery CreateService, DeleteService, UpdateService,
+          # GetNamespace, GetOperation, GetService, ListNamespaces and ListServices
+          # (AWS Managed Policy Reference, AmazonECS_FullAccess v22, read 2026-12-12:
+          # https://docs.aws.amazon.com/aws-managed-policy/latest/reference/AmazonECS_FullAccess.html).
+          # UpdateService is in that list and was NOT in this one; it is added here
+          # because every 210 redeploy calls ecs:UpdateService on a Service
+          # Connect service. See the README note: no AWS page states which of
+          # these the caller needs versus AWSServiceRoleForECS, so this follows
+          # AWS's own caller policy rather than a guess.
           "servicediscovery:CreateHttpNamespace",
           "servicediscovery:GetNamespace",
           "servicediscovery:DeleteNamespace",
@@ -397,6 +450,7 @@ resource "aws_iam_policy" "deploy_write" {
           "servicediscovery:GetOperation",
           "servicediscovery:CreateService",
           "servicediscovery:GetService",
+          "servicediscovery:UpdateService",
           "servicediscovery:DeleteService",
           "servicediscovery:ListServices",
           "servicediscovery:TagResource",
@@ -409,6 +463,7 @@ resource "aws_iam_policy" "deploy_write" {
         ]
         Resource = ["*"]
       },
+
       {
         Sid    = "DeploymentBuckets"
         Effect = "Allow"
@@ -416,8 +471,6 @@ resource "aws_iam_policy" "deploy_write" {
         Resource = [
           local.artifacts_bucket_arn,
           local.artifacts_objects_arn,
-          local.static_bucket_arn,
-          local.static_objects_arn,
           local.logs_bucket_arn,
           local.logs_objects_arn,
         ]
@@ -472,6 +525,254 @@ resource "aws_iam_policy" "deploy_write" {
       },
     ]
   })
+}
+
+
+# The IAM half of the deploy grant, split out of deploy_write because the two
+# together render to roughly 6873 characters and AWS caps a customer-managed
+# policy at 6144 (measured with `terraform console` on the rendered document,
+# 2026-12-12, using the longer `prod` name prefix). Splitting keeps both under
+# the limit; scripts/ci/test_deploy_role_least_privilege.py asserts the sizes so
+# the next statement added cannot quietly break the first apply. The two
+# policies are one logical grant and are attached to the same role.
+resource "aws_iam_policy" "deploy_iam" {
+  name = "${var.name_prefix}-deploy-iam"
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      # ─── IAM, scoped (board AWS ARCH-10) ──────────────────────────────────
+      # Sources verified 2026-12-12, AWS Service Authorization Reference,
+      # "Actions, resources, and condition keys for AWS Identity and Access
+      # Management (IAM)":
+      # https://docs.aws.amazon.com/service-authorization/latest/reference/list_identityandaccessmanagement.html
+      #   iam:PermissionsBoundary  type ARN. Supported by CreateRole, DeleteRole,
+      #     UpdateRole, UpdateRoleDescription, UpdateAssumeRolePolicy,
+      #     AttachRolePolicy, DetachRolePolicy, PutRolePolicy, DeleteRolePolicy,
+      #     PutRolePermissionsBoundary, DeleteRolePermissionsBoundary.
+      #     NOT supported by TagRole or UntagRole — those rows list only the tag
+      #     keys — so the condition must not be put on them: an absent key makes
+      #     StringEquals false and the call would be denied outright.
+      #   iam:PassedToService  type String. "This condition key applies to only
+      #     the PassRole action in a policy." (IAM User Guide, "IAM and AWS STS
+      #     condition context keys",
+      #     https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_iam-condition-keys.html)
+      #   iam:AWSServiceName  listed for CreateServiceLinkedRole.
+      # The StringEquals operator with iam:PermissionsBoundary, and the
+      # NoBoundaryPolicyEdit / boundary-removal denies, follow the delegation
+      # example in "Permissions boundaries for IAM entities" (IAM User Guide,
+      # https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies_boundaries.html,
+      # read 2026-12-12).
+      {
+        Sid    = "IamScopedRead"
+        Effect = "Allow"
+        Action = [
+          "iam:GetRole",
+          "iam:GetRolePolicy",
+          "iam:ListRolePolicies",
+          "iam:ListAttachedRolePolicies",
+          "iam:ListRoleTags",
+          "iam:ListInstanceProfilesForRole",
+          "iam:GetPolicy",
+          "iam:GetPolicyVersion",
+          "iam:ListPolicyVersions",
+          "iam:ListPolicyTags",
+          "iam:ListEntitiesForPolicy",
+          "iam:GetOpenIDConnectProvider",
+          "iam:ListOpenIDConnectProviderTags",
+        ]
+        Resource = [
+          local.iam_role_family_arn,
+          local.iam_policy_family_arn,
+          local.github_oidc_provider_arn,
+        ]
+      },
+      {
+        # The only IAM actions AWS gives no resource-level ARN for. They
+        # enumerate names and ARNs; they return no policy document and change
+        # nothing. Every other read above is ARN-scoped.
+        Sid    = "IamAccountWideRead"
+        Effect = "Allow"
+        Action = [
+          "iam:ListRoles",
+          "iam:ListPolicies",
+          "iam:ListOpenIDConnectProviders",
+        ]
+        Resource = ["*"]
+      },
+      {
+        # The role-creating and role-mutating set. Every one of these supports
+        # iam:PermissionsBoundary, so a role this deploy role creates or
+        # re-policies cannot exceed the boundary — which is what closes the
+        # create-role / attach-AdministratorAccess / assume-it path.
+        Sid    = "IamRoleLifecycleBounded"
+        Effect = "Allow"
+        Action = [
+          "iam:CreateRole",
+          "iam:DeleteRole",
+          "iam:UpdateRole",
+          "iam:UpdateRoleDescription",
+          "iam:UpdateAssumeRolePolicy",
+          "iam:AttachRolePolicy",
+          "iam:DetachRolePolicy",
+          "iam:PutRolePolicy",
+          "iam:DeleteRolePolicy",
+          "iam:PutRolePermissionsBoundary",
+        ]
+        Resource = [local.iam_role_family_arn]
+        Condition = {
+          StringEquals = { "iam:PermissionsBoundary" = local.permissions_boundary_arn }
+        }
+      },
+      {
+        # TagRole and UntagRole do not support iam:PermissionsBoundary (see the
+        # reference above), so they are separate and ARN-scoped only. They
+        # cannot create a role or widen one's policy.
+        Sid      = "IamRoleTagging"
+        Effect   = "Allow"
+        Action   = ["iam:TagRole", "iam:UntagRole"]
+        Resource = [local.iam_role_family_arn]
+      },
+      {
+        # aws_iam_policy.deploy_write, this very policy, is a customer-managed
+        # policy Terraform creates and versions.
+        Sid    = "IamManagedPolicyLifecycle"
+        Effect = "Allow"
+        Action = [
+          "iam:CreatePolicy",
+          "iam:DeletePolicy",
+          "iam:CreatePolicyVersion",
+          "iam:DeletePolicyVersion",
+          "iam:SetDefaultPolicyVersion",
+          "iam:TagPolicy",
+          "iam:UntagPolicy",
+        ]
+        Resource = [local.iam_policy_family_arn]
+      },
+      {
+        # aws_iam_openid_connect_provider.github. One fixed ARN: AWS permits
+        # exactly one provider per issuer per account.
+        Sid    = "IamGitHubOidcProvider"
+        Effect = "Allow"
+        Action = [
+          "iam:CreateOpenIDConnectProvider",
+          "iam:DeleteOpenIDConnectProvider",
+          "iam:UpdateOpenIDConnectProviderThumbprint",
+          "iam:AddClientIDToOpenIDConnectProvider",
+          "iam:RemoveClientIDFromOpenIDConnectProvider",
+          "iam:TagOpenIDConnectProvider",
+          "iam:UntagOpenIDConnectProvider",
+        ]
+        Resource = [local.github_oidc_provider_arn]
+      },
+      {
+        # Not declared in the Terraform: ECS, RDS, Elastic Load Balancing and
+        # Application Auto Scaling each create their service-linked role on
+        # first use, and the create is attributed to the calling principal.
+        # Without this the first apply fails with AccessDenied on
+        # iam:CreateServiceLinkedRole. The aws-service-role/ path is not an
+        # escalation route — AWS fixes those roles' trust and policies, and the
+        # iam:AWSServiceName condition names the four services.
+        Sid      = "IamServiceLinkedRoles"
+        Effect   = "Allow"
+        Action   = ["iam:CreateServiceLinkedRole"]
+        Resource = [local.iam_service_linked_roles]
+        Condition = {
+          StringEquals = {
+            "iam:AWSServiceName" = [
+              "ecs.amazonaws.com",
+              "rds.amazonaws.com",
+              "elasticloadbalancing.amazonaws.com",
+              "ecs.application-autoscaling.amazonaws.com",
+            ]
+          }
+        }
+      },
+      {
+        Sid      = "IamPassRoleToStackServices"
+        Effect   = "Allow"
+        Action   = ["iam:PassRole"]
+        Resource = [local.iam_role_family_arn]
+        Condition = {
+          StringEquals = { "iam:PassedToService" = local.deploy_pass_role_services }
+        }
+      },
+      {
+        # The boundary's ARN falls inside local.iam_policy_family_arn, so
+        # without this the role could version its own ceiling away. Same shape
+        # as the NoBoundaryPolicyEdit statement in the AWS delegation example.
+        Sid    = "DenyBoundaryPolicyEdit"
+        Effect = "Deny"
+        Action = [
+          "iam:CreatePolicyVersion",
+          "iam:DeletePolicy",
+          "iam:DeletePolicyVersion",
+          "iam:SetDefaultPolicyVersion",
+          "iam:TagPolicy",
+          "iam:UntagPolicy",
+        ]
+        Resource = [local.permissions_boundary_arn]
+      },
+      {
+        # Removing a boundary is the other way round the condition above.
+        Sid      = "DenyBoundaryRemoval"
+        Effect   = "Deny"
+        Action   = ["iam:DeleteRolePermissionsBoundary"]
+        Resource = ["*"]
+      },
+      {
+        # The deploy role's own ARN is inside local.iam_role_family_arn, so the
+        # role can re-policy itself up to the boundary. Nothing in this stack
+        # puts an inline policy on the deploy role — only the two managed
+        # policies are attached — so denying the cheapest self-grant costs
+        # nothing and removes one step.
+        #
+        # This narrows, it does not close: the role keeps
+        # iam:AttachRolePolicy and iam:CreatePolicyVersion over
+        # policy/<name_prefix>-*, which Terraform needs to manage deploy_write
+        # and deploy_iam themselves. A role that can version its own managed
+        # policy can always reach its own boundary. The boundary is therefore
+        # the role's real ceiling, and closing this properly means taking the
+        # deploy role out of its own Terraform — tracked separately, see the
+        # residual-risk note in README.
+        Sid      = "DenyInlineSelfPolicy"
+        Effect   = "Deny"
+        Action   = ["iam:PutRolePolicy"]
+        Resource = [local.deploy_role_arn]
+      },
+      {
+        # Nothing in this stack creates an IAM user, group, SAML provider or
+        # account alias. Denying them outright removes the escalation paths
+        # action-scoping alone would leave open.
+        Sid    = "DenyIamUserGroupAndAccountWrite"
+        Effect = "Deny"
+        Action = [
+          "iam:CreateUser",
+          "iam:CreateAccessKey",
+          "iam:CreateLoginProfile",
+          "iam:UpdateLoginProfile",
+          "iam:AttachUserPolicy",
+          "iam:PutUserPolicy",
+          "iam:PutUserPermissionsBoundary",
+          "iam:DeleteUserPermissionsBoundary",
+          "iam:AddUserToGroup",
+          "iam:CreateGroup",
+          "iam:AttachGroupPolicy",
+          "iam:PutGroupPolicy",
+          "iam:CreateSAMLProvider",
+          "iam:UpdateSAMLProvider",
+          "iam:UpdateAccountPasswordPolicy",
+          "iam:CreateAccountAlias",
+        ]
+        Resource = ["*"]
+      },
+    ]
+  })
+}
+
+resource "aws_iam_role_policy_attachment" "deploy_iam" {
+  role       = aws_iam_role.github_deploy.name
+  policy_arn = aws_iam_policy.deploy_iam.arn
 }
 
 resource "aws_iam_role_policy_attachment" "deploy_write" {

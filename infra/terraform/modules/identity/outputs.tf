@@ -37,3 +37,8 @@ output "github_deploy_role_arn" {
   description = "ARN of the GitHub Actions OIDC deploy role."
   value       = aws_iam_role.github_deploy.arn
 }
+
+output "permissions_boundary_arn" {
+  description = "ARN of the deploy-role permissions boundary every IAM role in this stack must carry (board AWS ARCH-10). Created by scripts/Initialize-CnaAwsGitHubSecrets.ps1, never by Terraform."
+  value       = local.permissions_boundary_arn
+}

@@ -198,6 +198,7 @@ jobs:
           TFSTATE_LOCK_TABLE: ${{ vars.TFSTATE_LOCK_TABLE }}
           ALB_CERTIFICATE_ARN: ${{ vars.CNA_ALB_CERTIFICATE_ARN }}
           CUSTOM_DOMAIN_NAME: ${{ vars.CNA_CUSTOM_DOMAIN_NAME }}
+          ALARM_NOTIFICATION_EMAIL: ${{ vars.CNA_ALARM_NOTIFICATION_EMAIL }}
           CLOUDFRONT_CERTIFICATE_ARN: ${{ vars.CNA_CLOUDFRONT_CERTIFICATE_ARN }}
           VAR_AI_ENGINE_DEFAULT: ${{ vars.CNA_AI_ENGINE_DEFAULT }}
           VAR_BYO_AI_PROVIDERS: ${{ vars.CNA_BYO_AI_PROVIDERS }}
@@ -258,6 +259,7 @@ jobs:
           AWS_MCP_TRANSPORT=$(optional_var "$VAR_AWS_MCP_TRANSPORT")
           DRAWIO_MCP_URL=$(optional_var "$VAR_DRAWIO_MCP_URL")
           CUSTOM_DOMAIN_NAME=$(optional_var "$CUSTOM_DOMAIN_NAME")
+          ALARM_NOTIFICATION_EMAIL=$(optional_var "$ALARM_NOTIFICATION_EMAIL")
           CLOUDFRONT_CERTIFICATE_ARN=$(optional_var "$CLOUDFRONT_CERTIFICATE_ARN")
 
           # The AWS workload takes the platform outputs as variables (Azure looks
@@ -304,6 +306,7 @@ jobs:
             -var="github_repository=${GITHUB_REPOSITORY_NAME}" \
             -var="alb_certificate_arn=${ALB_CERTIFICATE_ARN}" \
             -var="custom_domain_name=${CUSTOM_DOMAIN_NAME}" \
+            -var="alarm_notification_email=${ALARM_NOTIFICATION_EMAIL}" \
             "${OPTIONAL_TERRAFORM_ARGS[@]}" \
             || EXIT=$?
           if [ "${EXIT:-0}" -eq 2 ]; then

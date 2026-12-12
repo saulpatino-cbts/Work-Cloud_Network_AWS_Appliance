@@ -50,6 +50,10 @@ jobs:
           bash -n scripts/ci/verify_image_signature.sh
           bash -n scripts/ci/test_verify_image_signature.sh
           bash scripts/ci/test_verify_image_signature.sh
+      - name: Upstream source guard syntax
+        # Its behaviour is covered by test_workflow_regressions.py below; this
+        # only catches a syntax error before three workflows inherit it.
+        run: bash -n scripts/ci/validate_core_source.sh
       - name: Documentation model regression tests
         run: python3 scripts/ci/test_validate_documentation_model.py
       - name: Destructive plan guard regression tests
@@ -60,18 +64,46 @@ jobs:
         run: |
           pip install "pyyaml==6.0.3"
           python3 scripts/ci/test_assessment_role_least_privilege.py
+      - name: Deploy role least-privilege guard (ARCH-10)
+        run: python3 scripts/ci/test_deploy_role_least_privilege.py
+      # Compares what 100-validate-prereqs asserts against what the bootstrap
+      # grants, so the preflight can never again demand something no correctly
+      # bootstrapped client has, nor make a check fatal on a call the deploy
+      # role cannot make (#130, the AWS mirror of Azure ARCH-04). Needs PyYAML,
+      # installed by the assessment-role step above.
+      - name: Preflight role/policy assertion guard (#130)
+        run: python3 scripts/ci/test_prereq_role_checks.py
       - name: ALB ingress restriction regression tests (ARCH-01)
         run: python3 scripts/ci/test_alb_ingress_restricted.py
       - name: Secret origin header guard (ARCH-13)
         run: python3 scripts/ci/test_secret_origin_header.py
-      - name: KMS key policy guard regression tests
+      - name: Database tier network and VPC endpoint set guard (ARCH-07, ARCH-09)
+        run: python3 scripts/ci/test_database_tier_network.py
+      - name: KMS key policy and Secrets Manager CMK guard (ARCH-02, ARCH-05)
         run: python3 scripts/ci/test_kms_key_policy.py
       - name: CloudFront managed policy ID guard (ARCH-26)
         run: python3 scripts/ci/test_cloudfront_managed_policies.py
+      - name: CloudFront origin and OAC wiring guard (ARCH-04)
+        run: python3 scripts/ci/test_cloudfront_origin_wiring.py
+      - name: CloudFront viewer TLS floor guard (ARCH-10)
+        run: python3 scripts/ci/test_cloudfront_viewer_tls.py
+      - name: Origin protection wiring and statement guard (ARCH-24)
+        run: python3 scripts/ci/test_origin_protection_contract.py
+      - name: WAF managed rule-group name guard (ARCH-27)
+        run: python3 scripts/ci/test_waf_managed_rule_groups.py
+      - name: Alarm delivery and reachability guard (ARCH-08)
+        run: python3 scripts/ci/test_alarm_delivery.py
+      - name: Log group writer/reader guard (ARCH-08 follow-up)
+        run: python3 scripts/ci/test_log_group_consumers.py
       - name: Workflow regression tests (duplicate keys, App token scope and permissions, manifest value injection, workspace checkout, credentials off the command line)
         run: |
           pip install "pyyaml==6.0.3"
           python3 scripts/ci/test_workflow_regressions.py
+      - name: Secrets-on-a-command-line guard (#127)
+        # Its own step, so a failure names this guard rather than the workflow
+        # suite above. Needs the PyYAML the step before installed. Preventive:
+        # the repository had no instance of the pattern when it was added.
+        run: python3 scripts/ci/test_no_secrets_on_command_lines.py
       - name: Verify BYO AI configuration regression cases
         run: |
           bash -n scripts/ci/resolve_byo_ai_config.sh

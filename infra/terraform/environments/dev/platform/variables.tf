@@ -115,7 +115,7 @@ variable "flow_log_retention_days" {
 }
 
 variable "enable_vpc_endpoints" {
-  description = "Create VPC endpoints for S3, DynamoDB, Secrets Manager, CloudWatch Logs, Bedrock, STS and X-Ray (plus ECR when enable_ecr_endpoints is set). Keeps service traffic within the VPC (mirrors Azure private endpoints). Enabled by default."
+  description = "Create VPC endpoints for S3, Secrets Manager, CloudWatch Logs, Bedrock, STS and X-Ray (plus ECR when enable_ecr_endpoints is set). Keeps service traffic within the VPC (mirrors Azure private endpoints). Enabled by default. There is deliberately no DynamoDB endpoint: the only DynamoDB client is Terraform's state lock, which runs on GitHub-hosted runners outside the VPC (AWS ARCH-09)."
   type        = bool
   default     = true
 }

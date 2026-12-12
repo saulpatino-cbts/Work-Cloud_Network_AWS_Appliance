@@ -17,4 +17,13 @@ locals {
   # tables track the NAT count: a single shared table when single_nat_gateway,
   # otherwise one per AZ so each private subnet egresses via its zonal NAT.
   nat_gateway_count = var.single_nat_gateway ? 1 : local.az_count
+
+  # ─── Deploy-role permissions boundary (board AWS ARCH-10) ──────────────────
+  # Every IAM role this stack creates must carry this boundary: the deploy
+  # role's iam:CreateRole grant is conditioned on iam:PermissionsBoundary
+  # equalling exactly this ARN (modules/identity/main.tf), so a role created
+  # without it is denied. The policy itself is created, and kept out of the
+  # deploy role's reach, by scripts/Initialize-CnaAwsGitHubSecrets.ps1 before
+  # the first apply — Terraform never manages its own ceiling.
+  permissions_boundary_arn = "arn:${data.aws_partition.current.partition}:iam::${data.aws_caller_identity.current.account_id}:policy/${local.name_prefix}-deploy-boundary"
 }

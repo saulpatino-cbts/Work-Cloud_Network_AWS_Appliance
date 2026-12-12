@@ -31,6 +31,109 @@ CURL_USER_ARGUMENT = re.compile(r"(?:^|[\s(])(?:-u|--user)\s+[\"']?[^\s\"']*\$")
 SHELL_PATTERN_DECLARATION = re.compile(r"^\s*(RE_[A-Z0-9_]+)=(.+)$", re.MULTILINE)
 INTERPOLATED_NAMESPACE = "${DOCKERHUB_NAMESPACE}"
 
+#: The single guard on the upstream image producer. Every workflow that trusts
+#: `vars.CORE_OWNER` / `vars.CORE_REPO` calls this one script: inline copies
+#: drifted once already -- 100's accepted a CORE_REPO of `.` and `..` while
+#: 230's and 320's rejected them (board AWS ARCH-17) -- and must not come back.
+CORE_SOURCE_GUARD = "scripts/ci/validate_core_source.sh"
+#: The three values the guard owns. Matched as whole identifiers, so
+#: `CORE_REPO_URL` in verify_image_signature.sh is not one of them.
+CORE_SOURCE_VARIABLE = re.compile(
+    r"(?<![A-Z0-9_])(?:CORE_OWNER|CORE_REPO|IMAGE_SIGNING_IDENTITY)(?![A-Z0-9_])"
+)
+#: Any construct that *decides something* about a value, rather than merely
+#: passing it on. The first version of this guard looked only for
+#: `"$CORE_REPO" =~`, and an independent review showed it missed every other
+#: way the same check can be written -- an unquoted left side, reversed
+#: operands, `case`, POSIX `[ ]`, and a `grep` pipeline, which is the very form
+#: the guard script's own comment warns against. Deny the whole family.
+#: `\s=\s` is the POSIX `[ "$x" = "y" ]` form. A shell assignment never has
+#: spaces around its `=`, so this does not fire on one.
+VALUE_DECISION = re.compile(r"=~|==|!=|\s=\s|\bgrep\b|\bcase\b|\s-eq\b|\s-ne\b|\bexpr\b")
+#: Re-deriving the expected signing identity is the other half of what drifted,
+#: and it needs no comparison operator to do it. A plain `=` would be far too
+#: noisy -- `?ref=main` inside the manifest URL, and reading the variable into a
+#: local -- so match the identity itself. Only the guard may build this string.
+IDENTITY_DERIVATION = re.compile(r"200-build-images\.yml@refs/heads/\w+")
+#: Files the inline-guard sweep reads. The guard script is the one place the
+#: patterns are allowed to live; this file has to spell the shapes out to
+#: detect them; CHANGELOG.md is a history and must keep quoting the old code.
+INLINE_SWEEP_EXCLUDED = frozenset(
+    {CORE_SOURCE_GUARD, "scripts/ci/test_workflow_regressions.py"}
+)
+#: A workflow that binds either variable from a repository variable is a
+#: workflow that trusts the upstream producer, so it must run the guard.
+CORE_SOURCE_CONSUMER = re.compile(r"\$\{\{\s*vars\.CORE_(?:OWNER|REPO)\s*\}\}")
+#: The same trust, reached through a shell variable -- what a workflow-level
+#: `env:` binding looks like from inside a job that only reads it.
+SHELL_CORE_READ = re.compile(r"\$\{?CORE_(?:OWNER|REPO)(?![A-Z0-9_])")
+#: The real upstream producer, from CLAUDE.md. The guard must accept it.
+REAL_CORE_OWNER = "saulpatino-cbts"
+REAL_CORE_REPO = "Work-Cloud_Network_Core"
+
+
+def _resolve_bash():
+    """A bash that can actually start a process, or None.
+
+    On Windows a bare `bash` can resolve to the WSL launcher, which answers
+    every invocation with `execvpe(/bin/bash) failed` and exit 1. That turns
+    every positive fixture below into a false failure and -- worse -- every
+    negative one into a false pass, so a guard regression would look green.
+    Probe for a bash that returns the exit code it was asked for, and skip
+    rather than pretend when none is found.
+    """
+    seen = []
+    for candidate in (
+        shutil.which("bash"),
+        "/bin/bash",
+        r"C:\Program Files\Git\bin\bash.exe",
+    ):
+        if not candidate or candidate in seen:
+            continue
+        seen.append(candidate)
+        try:
+            probe = subprocess.run(
+                [candidate, "-c", "exit 7"], capture_output=True, timeout=10
+            )
+        except OSError:
+            continue
+        if probe.returncode == 7:
+            return candidate
+    return None
+
+
+BASH = _resolve_bash()
+
+
+def invokes_core_source_guard(step):
+    """True when the step *runs* the guard, not merely mentions it.
+
+    Every call site carries a comment naming the script, and a mutation test
+    showed that a `in step["run"]` check is satisfied by the comment alone --
+    so reverting the call while leaving the comment looked compliant.
+    """
+    body = str(step.get("run", ""))
+    return any(
+        CORE_SOURCE_GUARD in line.split("#", 1)[0] for line in body.splitlines()
+    )
+
+
+def run_core_source_guard(owner, repo, identity):
+    """Run the real guard script with the three variables the workflows give it."""
+    return subprocess.run(
+        [BASH, str(ROOT / CORE_SOURCE_GUARD)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        cwd=str(ROOT),
+        env={
+            **os.environ,
+            "CORE_OWNER": owner,
+            "CORE_REPO": repo,
+            "IMAGE_SIGNING_IDENTITY": identity,
+        },
+    )
+
 
 def github_output(text):
     """Parse a $GITHUB_OUTPUT file the way the Actions runner does.
@@ -361,6 +464,8 @@ class WorkflowRegressionTests(unittest.TestCase):
         self.assertEqual(duplicate_keys("env:\n  A: 1\n  B: 2\n"), [])
 
     def test_preflight_secret_punctuation_and_placeholder_rejection(self):
+        if BASH is None:
+            self.skipTest("no bash on this host that can start a process")
         workflow = (WORKFLOWS / "100-validate-prereqs.yml").read_text(encoding="utf-8")
         body = workflow.split("          check_secret() {", 1)[1].split("\n          }", 1)[0]
         function = "check_secret() {" + body + "\n}\n"
@@ -375,7 +480,7 @@ class WorkflowRegressionTests(unittest.TestCase):
             for value, expected in cases:
                 with self.subTest(value=value):
                     result = subprocess.run(
-                        ["bash", "-e", "-c", function + 'FAILED=0; check_secret fixture "$FIXTURE"; exit "$FAILED"'],
+                        [BASH, "-e", "-c", function + 'FAILED=0; check_secret fixture "$FIXTURE"; exit "$FAILED"'],
                         capture_output=True,
                         text=True,
                         timeout=10,
@@ -393,7 +498,12 @@ class WorkflowRegressionTests(unittest.TestCase):
         token = next(n for n, step in enumerate(steps) if str(step.get("uses", "")).startswith("actions/create-github-app-token@"))
         self.assertLess(index, token, "validation must run before the App token is requested")
         self.assertNotIn("if", steps[index], "validation must run on every trigger, including repository_dispatch")
-        script = steps[index]["run"]
+        self.assertTrue(
+            invokes_core_source_guard(steps[index]),
+            f"230 must validate through {CORE_SOURCE_GUARD}, not an inline copy of the pattern",
+        )
+        if BASH is None:
+            self.skipTest("no bash on this host that can start a process")
 
         def identity(owner, repo):
             return f"https://github.com/{owner}/{repo}/.github/workflows/200-build-images.yml@refs/heads/main"
@@ -421,19 +531,195 @@ class WorkflowRegressionTests(unittest.TestCase):
         )
         for owner, repo, ident, expected in cases:
             with self.subTest(owner=owner, repo=repo, identity=ident):
-                result = subprocess.run(
-                    ["bash", "-e", "-o", "pipefail", "-c", script],
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                    env={
-                        **os.environ,
-                        "CORE_OWNER": owner,
-                        "CORE_REPO": repo,
-                        "IMAGE_SIGNING_IDENTITY": ident,
-                    },
-                )
+                result = run_core_source_guard(owner, repo, ident)
                 self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+
+    def inline_core_source_decisions(self, text, identity=True):
+        """Lines that decide something about a guarded value instead of passing it on.
+
+        `identity` turns off the expected-identity sweep for `scripts/`, where
+        `verify_image_signature.sh` and its fixtures legitimately carry the
+        string. No workflow does, and no workflow may.
+        """
+        found = []
+        for number, line in enumerate(text.splitlines(), start=1):
+            code = line.split("#", 1)[0]
+            decided = CORE_SOURCE_VARIABLE.search(code) and VALUE_DECISION.search(code)
+            if decided or (identity and IDENTITY_DERIVATION.search(code)):
+                found.append((number, line.strip()))
+        return found
+
+    def test_no_file_decides_anything_about_the_core_variables_outside_the_guard(self):
+        # AWS ARCH-17: the pattern was written out by hand in three workflows
+        # and one copy fell behind, so a CORE_REPO of `.` or `..` passed 100 and
+        # failed 230. A fourth hand-rolled copy would reopen exactly that gap,
+        # so no file but the guard may compare, match, case, grep or assign any
+        # of the three values -- naming one and passing it on is still fine.
+        candidates = sorted(WORKFLOWS.glob("*.yml")) + sorted(WORKFLOWS.glob("*.yaml"))
+        candidates += sorted((ROOT / "scripts").rglob("*.sh"))
+        offenders = []
+        read = 0
+        for path in candidates:
+            relative = path.relative_to(ROOT).as_posix()
+            if relative in INLINE_SWEEP_EXCLUDED:
+                continue
+            read += 1
+            found = self.inline_core_source_decisions(
+                path.read_text(encoding="utf-8"),
+                identity=relative.startswith(".github/workflows/"),
+            )
+            for number, line in found:
+                offenders.append(f"{relative}:{number}: {line}")
+        self.assertGreater(read, 10, "the sweep must actually be reading the workflows and scripts")
+        self.assertEqual(
+            offenders,
+            [],
+            f"only {CORE_SOURCE_GUARD} may validate CORE_OWNER, CORE_REPO or "
+            "IMAGE_SIGNING_IDENTITY; these decide about one inline: " + "; ".join(offenders),
+        )
+
+    def test_the_inline_sweep_catches_every_shape_the_guard_can_be_rewritten_in(self):
+        # The first version of this sweep looked only for `"$CORE_REPO" =~` and
+        # missed all of these; an independent review found them. Each one is a
+        # working re-implementation of the guard, so each must be detected.
+        shapes = (
+            'if [[ ! "$CORE_REPO" =~ ^[A-Za-z0-9_.-]+$ ]]; then',
+            'if [[ $CORE_REPO == "." ]]; then',
+            'if [[ "." == "$CORE_REPO" ]]; then',
+            'case "$CORE_REPO" in .|..) exit 1;; esac',
+            'if [ "$CORE_REPO" = "." ]; then',
+            'echo "$CORE_REPO" | grep -qE \'^[A-Za-z0-9_.-]+$\'',
+            'repo="$CORE_REPO"; [[ ! "$repo" =~ ^[A-Za-z0-9_.-]+$ ]]',
+            'if [[ "$IMAGE_SIGNING_IDENTITY" != "https://github.com/x/y" ]]; then',
+            'EXPECTED_IDENTITY="https://github.com/${CORE_OWNER}/${CORE_REPO}'
+            '/.github/workflows/200-build-images.yml@refs/heads/main"',
+            'if [[ ! "$CORE_OWNER" =~ ^[A-Za-z0-9-]+$ ]]; then',
+        )
+        for shape in shapes:
+            with self.subTest(shape=shape):
+                self.assertTrue(self.inline_core_source_decisions(shape), "not detected")
+
+    def test_the_inline_sweep_leaves_alone_the_lines_that_only_pass_the_values_on(self):
+        # A sweep that fired on an `env:` binding or a presence check would be
+        # turned off within a week, so prove it does not.
+        innocent = (
+            "          CORE_REPO: ${{ vars.CORE_REPO }}",
+            "          owner: ${{ vars.CORE_OWNER }}",
+            '          check_var "CORE_REPO"           "$CORE_REPO"',
+            '          emit "$GITHUB_OUTPUT" source_repo "${CORE_OWNER}/${CORE_REPO:-x}" "$RE"',
+            '# if [[ "$CORE_REPO" == "." ]]; then  -- a comment quoting the old code',
+            '            "https://api.github.com/repos/${CORE_OWNER}/${CORE_REPO}/contents/x" \\',
+            'CORE_REPO_URL="${IDENTITY%%/.github/*}"',
+        )
+        for line in innocent:
+            with self.subTest(line=line):
+                self.assertEqual(self.inline_core_source_decisions(line), [], "false positive")
+
+    def test_every_workflow_that_trusts_the_core_variables_runs_the_guard(self):
+        # Reading vars.CORE_OWNER/CORE_REPO means trusting them. The guard has
+        # to run in the same job, and before the App token that those variables
+        # scope -- a bad value must stop the run, not reach the core's API.
+        checked = []
+        for path in sorted(WORKFLOWS.glob("*.yml")) + sorted(WORKFLOWS.glob("*.yaml")):
+            text = path.read_text(encoding="utf-8")
+            if not CORE_SOURCE_CONSUMER.search(text):
+                continue
+            workflow = yaml.safe_load(text)
+            for job_name, job in (workflow.get("jobs") or {}).items():
+                steps = job.get("steps") or []
+                # `width` defaults to 80 and folds a plain scalar at a space,
+                # which would split `${{ vars.CORE_OWNER }}` across two lines
+                # and hide the job from this sweep.
+                job_text = yaml.safe_dump(job, width=10**9)
+                # Either the job binds the repository variable itself, or it
+                # reads the value as a shell variable -- which is what a
+                # workflow-level `env:` binding looks like from inside a job.
+                if not CORE_SOURCE_CONSUMER.search(job_text) and not SHELL_CORE_READ.search(job_text):
+                    continue
+                if not steps:
+                    continue
+                guard = next(
+                    (n for n, step in enumerate(steps) if invokes_core_source_guard(step)),
+                    None,
+                )
+                self.assertIsNotNone(
+                    guard,
+                    f"{path.name}:{job_name} reads the core variables without running {CORE_SOURCE_GUARD}",
+                )
+                checkout = next(
+                    (n for n, step in enumerate(steps) if str(step.get("uses", "")).startswith("actions/checkout@")),
+                    None,
+                )
+                self.assertIsNotNone(checkout, f"{path.name}:{job_name} must check out before running the guard")
+                self.assertLess(checkout, guard, f"{path.name}:{job_name} runs the guard before the checkout")
+                token = next(
+                    (n for n, step in enumerate(steps) if str(step.get("uses", "")).startswith(APP_TOKEN_ACTION)),
+                    None,
+                )
+                if token is not None:
+                    self.assertLess(
+                        guard, token, f"{path.name}:{job_name} requests an App token before validating the core variables"
+                    )
+                # The guard reads all three values out of the environment. A
+                # binding it is missing fails closed -- the empty string never
+                # matches -- but it fails for the wrong reason, with an error
+                # that blames the repository variable instead of the workflow.
+                visible = dict((workflow.get("env") or {}), **(job.get("env") or {}))
+                visible.update(steps[guard].get("env") or {})
+                for name in ("CORE_OWNER", "CORE_REPO", "IMAGE_SIGNING_IDENTITY"):
+                    self.assertIn(
+                        name,
+                        visible,
+                        f"{path.name}:{job_name} runs the guard without binding {name}",
+                    )
+                checked.append(f"{path.name}:{job_name}")
+        self.assertEqual(
+            sorted(checked),
+            [
+                "100-validate-prereqs.yml:validate",
+                "230-image-update.yml:detect",
+                "320-publish-portal.yml:publish",
+            ],
+            "exactly these three jobs trust the core variables; a new one must run the guard too",
+        )
+
+    def test_the_shared_guard_rejects_every_illegal_core_repo(self):
+        # The cases AWS ARCH-17 named, plus the real producer, which must pass.
+        # https://docs.github.com/en/repositories/creating-and-managing-repositories/creating-a-new-repository
+        # : ASCII letters, digits, `.`, `-`, `_`, at most 100 characters. `.`
+        # and `..` match that set but GitHub refuses them as repository names.
+        if BASH is None:
+            self.skipTest("no bash on this host that can start a process")
+        cases = (
+            (REAL_CORE_REPO, 0, "the real upstream producer"),
+            ("a", 0, "a one-character name is legal"),
+            ("x" * 100, 0, "100 characters is the documented maximum"),
+            (".", 1, "`.` is not a repository name"),
+            ("..", 1, "`..` is not a repository name"),
+            ("", 1, "an unset or empty variable"),
+            ("core\nextra", 1, "an embedded newline must not be matched line-wise"),
+            ("\n" + REAL_CORE_REPO, 1, "a leading newline in front of a good value"),
+            (REAL_CORE_REPO + "\n", 1, "a trailing newline after a good value"),
+            ("../../etc/passwd", 1, "path traversal"),
+            ("..%2F..%2Fetc", 1, "percent-encoded path traversal"),
+            ("core/sub", 1, "a slash is not legal in a repository name"),
+            ("core repo", 1, "a space is not legal"),
+            ("x" * 101, 1, "101 characters is past the documented maximum"),
+            ("core;rm -rf /", 1, "shell punctuation"),
+            ("$(id)", 1, "a command substitution"),
+        )
+        for repo, expected, why in cases:
+            with self.subTest(repo=repo, why=why):
+                identity = (
+                    f"https://github.com/{REAL_CORE_OWNER}/{repo}"
+                    "/.github/workflows/200-build-images.yml@refs/heads/main"
+                )
+                result = run_core_source_guard(REAL_CORE_OWNER, repo, identity)
+                self.assertEqual(
+                    result.returncode,
+                    expected,
+                    f"{why}: " + result.stdout + result.stderr,
+                )
 
     def test_publish_portal_runs_a_verified_digest_not_a_floating_tag(self):
         # 320 hands the CNA CLI container this workflow's AWS session credentials.
@@ -1332,6 +1618,1024 @@ class WorkflowNumberReferenceTests(unittest.TestCase):
         self.assertGreater(
             seen, 50, "the scan found almost no workflow references; it is not reading the files"
         )
+
+
+def workflow_step(file_name, job, step_name):
+    """One named step of one job, parsed from a workflow file."""
+    workflow = yaml.safe_load((WORKFLOWS / file_name).read_text(encoding="utf-8"))
+    for step in workflow["jobs"][job]["steps"]:
+        if step.get("name") == step_name:
+            return step
+    raise AssertionError(f"{file_name}: {job} has no step named {step_name!r}")
+
+
+class _ShellStepTestCase(unittest.TestCase):
+    """Base for tests that run a workflow step's real shell body under bash.
+
+    Grepping a workflow for `exit 1` proves only that the characters are
+    present. These tests execute the step with stub executables ahead of it on
+    PATH, so a step that annotates and returns 0 is caught by its exit code.
+    """
+
+    def setUp(self):
+        # BASH comes from _resolve_bash(): on Windows a bare `bash` is often
+        # the WSL stub that fails every invocation, which would turn each
+        # negative fixture below into a false pass.
+        if BASH is None:
+            if os.environ.get("CI"):
+                self.fail("CI is set but no usable bash was found: these guards would skip silently.")
+            self.skipTest("no usable bash (this is an error under CI)")
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        self.bin = Path(directory)
+
+    def stub(self, name, body):
+        """Install an executable stub ahead of the real tool on PATH."""
+        path = self.bin / name
+        path.write_text("#!/usr/bin/env bash\n" + body, encoding="utf-8", newline="\n")
+        path.chmod(0o755)
+        return path
+
+    def run_script(self, script, env):
+        return subprocess.run(
+            [BASH, "-e", "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            cwd=str(self.bin),
+            env={
+                **os.environ,
+                "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
+                **env,
+            },
+        )
+
+
+#: Synthetic references in the shape validate_image_ref accepts. Not real
+#: digests: seven and sixty-four repeated hex characters.
+FIXTURE_NAMESPACE = "synthetic-namespace"
+
+
+def pinned(role, digit):
+    return f"docker.io/{FIXTURE_NAMESPACE}/cna:{role}-sha-{digit * 7}@sha256:{digit * 64}"
+
+
+class FastRedeployHealthGateTests(_ShellStepTestCase):
+    """Board AWS ARCH-29.
+
+    220's post-update probe used to annotate and return 0 on every bad
+    outcome: a failed probe was a `::warning::`, and a missing CloudFront
+    distribution was a `::warning::` plus `exit 0`. A redeploy that left the
+    web tier down therefore finished green. It was also a single
+    `--max-time 15` attempt taken immediately after an ECS service update,
+    which catches the service mid-replacement and so fired on healthy deploys
+    too -- noisy on success and silent on failure at once.
+
+    These tests run the step's real shell with stub `aws`, `curl` and `sleep`
+    executables, so they assert the exit code rather than the text.
+    """
+
+    STEP = "Verify cna-web health after update"
+    PREFIX = "cna-dev-use1"
+    ALB_DNS = "synthetic-alb-1234567890.us-east-1.elb.amazonaws.com"
+    EDGE_HOST = "d1synthetic9edge.cloudfront.net"
+
+    def script(self):
+        step = workflow_step("220-fast-redeploy.yml", "refresh", self.STEP)
+        script = step["run"]
+        # The body must read everything from env, or it is not testable as
+        # written -- and an expanded `${{ }}` would be input injected into
+        # shell source, which CLAUDE.md forbids.
+        self.assertNotIn("${{", script)
+        # The step only runs when a web image was given.
+        self.assertEqual(step.get("if"), "inputs.web_image != ''")
+        return script
+
+    def probe(self, *, codes="200", wait_status=0, alb_dns=None, edge_host=None):
+        """Run the health step against stubbed AWS and HTTP.
+
+        `codes` is a space-separated list of HTTP codes the stub `curl`
+        returns, one per call, the last repeating; `fail` makes curl exit
+        non-zero without printing, which is what a connection failure looks
+        like to the step.
+        """
+        self.stub(
+            "aws",
+            'printf "%s\\n" "$*" >> "$MOCK_AWS_ARGV"\n'
+            'case "$1 $2" in\n'
+            '  "ecs wait") exit "$MOCK_ECS_WAIT_STATUS" ;;\n'
+            '  "elbv2 describe-load-balancers") printf "%s\\n" "$MOCK_ALB_DNS" ;;\n'
+            '  "cloudfront list-distributions") printf "%s\\n" "$MOCK_EDGE_HOST" ;;\n'
+            "  *) exit 64 ;;\n"
+            "esac\n",
+        )
+        self.stub(
+            "curl",
+            'printf "%s\\n" "$*" >> "$MOCK_CURL_ARGV"\n'
+            'COUNT=$(wc -l < "$MOCK_CURL_ARGV")\n'
+            'read -r -a CODES <<< "$MOCK_CURL_CODES"\n'
+            "INDEX=$((COUNT - 1))\n"
+            '[ "$INDEX" -ge "${#CODES[@]}" ] && INDEX=$(( ${#CODES[@]} - 1 ))\n'
+            'CODE="${CODES[$INDEX]}"\n'
+            '[ "$CODE" = "fail" ] && exit 7\n'
+            'printf "%s" "$CODE"\n',
+        )
+        # Without this the failing cases would sleep for five real minutes.
+        self.stub("sleep", 'printf "%s\\n" "$*" >> "$MOCK_SLEEP_ARGV"\n')
+        self.aws_argv = self.bin / "aws-argv"
+        self.curl_argv = self.bin / "curl-argv"
+        self.sleep_argv = self.bin / "sleep-argv"
+        for recorder in (self.aws_argv, self.curl_argv, self.sleep_argv):
+            recorder.write_text("", encoding="utf-8", newline="\n")
+        return self.run_script(
+            self.script(),
+            {
+                "CLUSTER": f"{self.PREFIX}-cluster",
+                "SERVICE": f"{self.PREFIX}-web",
+                "PREFIX": self.PREFIX,
+                "MOCK_ECS_WAIT_STATUS": str(wait_status),
+                "MOCK_ALB_DNS": self.ALB_DNS if alb_dns is None else alb_dns,
+                "MOCK_EDGE_HOST": self.EDGE_HOST if edge_host is None else edge_host,
+                "MOCK_CURL_CODES": codes,
+                "MOCK_AWS_ARGV": str(self.aws_argv),
+                "MOCK_CURL_ARGV": str(self.curl_argv),
+                "MOCK_SLEEP_ARGV": str(self.sleep_argv),
+            },
+        )
+
+    def calls(self, recorder):
+        return [line for line in recorder.read_text(encoding="utf-8").splitlines() if line]
+
+    def test_a_healthy_probe_passes_on_the_first_attempt(self):
+        result = self.probe(codes="200")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("::error::", result.stdout)
+        self.assertEqual(len(self.calls(self.curl_argv)), 1, result.stdout)
+
+    def test_the_probe_is_taken_against_the_cloudfront_host(self):
+        # Not the ALB: the ALB can be restricted to CloudFront (ARCH-01), so
+        # probing it directly would fail every redeploy.
+        self.probe(codes="200")
+        probed = self.calls(self.curl_argv)[0]
+        self.assertIn(f"https://{self.EDGE_HOST}/api/health", probed)
+        self.assertNotIn(self.ALB_DNS, probed)
+
+    def test_the_probe_retries_until_the_service_answers(self):
+        # The defect's other half: one attempt right after an ECS update
+        # catches the service mid-replacement.
+        result = self.probe(codes="503 503 000 200")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len(self.calls(self.curl_argv)), 4, result.stdout)
+        self.assertEqual(len(self.calls(self.sleep_argv)), 3, result.stdout)
+
+    def test_a_probe_that_never_succeeds_fails_the_run(self):
+        result = self.probe(codes="503")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("::error::", result.stdout)
+        self.assertEqual(len(self.calls(self.curl_argv)), 20, result.stdout)
+
+    def test_a_curl_that_cannot_connect_fails_the_run(self):
+        result = self.probe(codes="fail")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("::error::", result.stdout)
+        self.assertIn("000", result.stdout)
+
+    def test_an_auth_wall_counts_as_reachable(self):
+        # 401/403 means the app answered; the acceptance set is the same one
+        # 210 and the sibling's 220 use, so the three cannot drift.
+        for code in ("302", "307", "401", "403"):
+            with self.subTest(code=code):
+                result = self.probe(codes=code)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_missing_cloudfront_distribution_fails_the_run(self):
+        # The old step warned and exited 0 here, having verified nothing.
+        result = self.probe(edge_host="None", codes="200")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("::error::", result.stdout)
+        self.assertEqual(
+            self.calls(self.curl_argv), [], "no probe was possible, so none should be claimed"
+        )
+
+    def test_an_empty_cloudfront_lookup_fails_the_run(self):
+        result = self.probe(edge_host="", codes="200")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("::error::", result.stdout)
+
+    def test_a_missing_load_balancer_fails_the_run(self):
+        result = self.probe(alb_dns="None", codes="200")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("::error::", result.stdout)
+        self.assertEqual(self.calls(self.curl_argv), [])
+
+    def test_an_unstable_waiter_alone_does_not_fail_the_run(self):
+        # The waiter can time out on a service that settles seconds later, so
+        # it stays a warning; the probe is the gate.
+        result = self.probe(wait_status=255, codes="200")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("::warning::", result.stdout)
+
+    def test_a_window_of_nothing_but_502_names_the_certificate(self):
+        # The same hard gate 210 draws: a persistent 502 behind healthy
+        # targets is a missing HTTPS listener, not a slow app.
+        result = self.probe(codes="502")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("CNA_ALB_CERTIFICATE_ARN", result.stdout)
+
+    def test_the_step_has_no_path_that_returns_success_unverified(self):
+        # Static backstop for the behavioural cases above: the old step's
+        # `exit 0` on a missing distribution is exactly the shape to forbid.
+        self.assertNotIn("exit 0", self.script())
+
+
+class RollbackDecisionPathTests(_ShellStepTestCase):
+    """Board AWS ARCH-30 (from CORE T-716).
+
+    A rollback against live AWS cannot be exercised here and must not be. What
+    is exercised is the decision logic: which references a rollback resolves,
+    which it refuses, and whether the guards can be reached at all. These
+    tests run 210's two image-resolution steps as written, with `jq` stubbed,
+    and assert the resolved references and exit codes.
+
+    They do not prove that a rollback succeeds against AWS: no Terraform runs,
+    no ECS service is updated and no cloud call is made.
+    """
+
+    POLICY_STEP = "Resolve Docker Hub image defaults"
+    PLAN_STEP = "Resolve and validate image references"
+    RESOLVER_STEP = "Resolve rollback targets from release catalog"
+
+    def setUp(self):
+        super().setUp()
+        self.github_env = self.bin / "github-env"
+        self.github_output = self.bin / "github-output"
+        self.github_summary = self.bin / "github-summary"
+        self.jq_argv = self.bin / "jq-argv"
+        for recorder in (
+            self.github_env,
+            self.github_output,
+            self.github_summary,
+            self.jq_argv,
+        ):
+            recorder.write_text("", encoding="utf-8", newline="\n")
+
+    def resolve(self, step_name, job, *, jq_output="", **inputs):
+        # `jq` is not installed on every development machine, and stubbing it
+        # also makes the catalog lookup deterministic. What the step asked for
+        # is asserted from the recorded argv; jq's own behaviour is not under
+        # test here.
+        self.stub(
+            "jq", 'printf "%s\\n" "$*" >> "$MOCK_JQ_ARGV"\nprintf "%s" "$MOCK_JQ_OUTPUT"\n'
+        )
+        script = workflow_step("210-deploy.yml", job, step_name)["run"]
+        self.assertNotIn("${{", script)
+        env = {
+            "DEPLOY_MODE": "release",
+            "INPUT_API_IMAGE": "",
+            "INPUT_WEB_IMAGE": "",
+            "INPUT_MIGRATOR_IMAGE": "",
+            "PREVIOUS_API_IMAGE": "",
+            "PREVIOUS_WEB_IMAGE": "",
+            "PREVIOUS_MIGRATOR_IMAGE": "",
+            "EFFECTIVE_API_IMAGE": "",
+            "EFFECTIVE_WEB_IMAGE": "",
+            "EFFECTIVE_MIGRATOR_IMAGE": "",
+            "ENVIRONMENT": "dev",
+            "DOCKERHUB_NAMESPACE": FIXTURE_NAMESPACE,
+            "GITHUB_WORKSPACE": str(self.bin),
+            "GITHUB_ENV": str(self.github_env),
+            "GITHUB_OUTPUT": str(self.github_output),
+            "GITHUB_STEP_SUMMARY": str(self.github_summary),
+            "MOCK_JQ_ARGV": str(self.jq_argv),
+            "MOCK_JQ_OUTPUT": jq_output,
+        }
+        env.update(inputs)
+        result = self.run_script(script, env)
+        written = github_output(self.github_env.read_text(encoding="utf-8"))
+        outputs = github_output(self.github_output.read_text(encoding="utf-8"))
+        return result, written, outputs
+
+    def plan(self, **kwargs):
+        return self.resolve(self.PLAN_STEP, "plan", **kwargs)
+
+    def gates(self, **kwargs):
+        return self.resolve(self.POLICY_STEP, "policy-gates", **kwargs)
+
+    # --- what a rollback resolves ------------------------------------------
+
+    def test_a_rollback_deploys_what_the_catalog_resolver_wrote(self):
+        # resolve_rollback_target.py writes EFFECTIVE_* into $GITHUB_ENV before
+        # this step; those values must win over anything else in scope.
+        result, written, outputs = self.plan(
+            DEPLOY_MODE="rollback",
+            EFFECTIVE_API_IMAGE=pinned("api", "a"),
+            EFFECTIVE_WEB_IMAGE=pinned("web", "a"),
+            EFFECTIVE_MIGRATOR_IMAGE=pinned("migrator", "a"),
+            PREVIOUS_API_IMAGE=pinned("api", "b"),
+            PREVIOUS_WEB_IMAGE=pinned("web", "b"),
+            PREVIOUS_MIGRATOR_IMAGE=pinned("migrator", "b"),
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(outputs["api_image"], pinned("api", "a"))
+        self.assertEqual(outputs["web_image"], pinned("web", "a"))
+        self.assertEqual(outputs["migrator_image"], pinned("migrator", "a"))
+        self.assertEqual(written["EFFECTIVE_API_IMAGE"], pinned("api", "a"))
+
+    def test_a_rollback_without_a_resolver_result_uses_the_previous_references(self):
+        result, _, outputs = self.plan(
+            DEPLOY_MODE="rollback",
+            PREVIOUS_API_IMAGE=pinned("api", "b"),
+            PREVIOUS_WEB_IMAGE=pinned("web", "b"),
+            PREVIOUS_MIGRATOR_IMAGE=pinned("migrator", "b"),
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(outputs["api_image"], pinned("api", "b"))
+        self.assertEqual(outputs["migrator_image"], pinned("migrator", "b"))
+
+    def test_a_rollback_never_deploys_the_release_inputs(self):
+        # The regression that would make a rollback a no-op: resolving the
+        # forward images while the run reports itself as a rollback.
+        result, _, outputs = self.plan(
+            DEPLOY_MODE="rollback",
+            INPUT_API_IMAGE=pinned("api", "c"),
+            INPUT_WEB_IMAGE=pinned("web", "c"),
+            INPUT_MIGRATOR_IMAGE=pinned("migrator", "c"),
+            PREVIOUS_API_IMAGE=pinned("api", "b"),
+            PREVIOUS_WEB_IMAGE=pinned("web", "b"),
+            PREVIOUS_MIGRATOR_IMAGE=pinned("migrator", "b"),
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(
+            set(outputs.values()), {pinned(role, "b") for role in ("api", "web", "migrator")}
+        )
+        self.assertNotIn("c" * 7, self.github_output.read_text(encoding="utf-8"))
+
+    def test_a_release_ignores_the_previous_references(self):
+        result, _, outputs = self.plan(
+            DEPLOY_MODE="release",
+            INPUT_API_IMAGE=pinned("api", "c"),
+            INPUT_WEB_IMAGE=pinned("web", "c"),
+            INPUT_MIGRATOR_IMAGE=pinned("migrator", "c"),
+            PREVIOUS_API_IMAGE=pinned("api", "b"),
+            PREVIOUS_WEB_IMAGE=pinned("web", "b"),
+            PREVIOUS_MIGRATOR_IMAGE=pinned("migrator", "b"),
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(outputs["api_image"], pinned("api", "c"))
+
+    # --- what a rollback refuses -------------------------------------------
+
+    def test_a_rollback_refuses_a_floating_previous_reference(self):
+        result, _, outputs = self.plan(
+            DEPLOY_MODE="rollback",
+            PREVIOUS_API_IMAGE=f"docker.io/{FIXTURE_NAMESPACE}/cna:api-latest",
+            PREVIOUS_WEB_IMAGE=pinned("web", "b"),
+            PREVIOUS_MIGRATOR_IMAGE=pinned("migrator", "b"),
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("::error::", result.stdout)
+        self.assertEqual(outputs, {})
+
+    def test_a_rollback_refuses_a_reference_for_the_wrong_role(self):
+        # An api reference pasted into the web field would redeploy the wrong
+        # container behind the right service name.
+        result, _, _ = self.plan(
+            DEPLOY_MODE="rollback",
+            PREVIOUS_API_IMAGE=pinned("api", "b"),
+            PREVIOUS_WEB_IMAGE=pinned("api", "b"),
+            PREVIOUS_MIGRATOR_IMAGE=pinned("migrator", "b"),
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+
+    def test_a_rollback_refuses_a_reference_from_another_namespace(self):
+        result, _, _ = self.plan(
+            DEPLOY_MODE="rollback",
+            PREVIOUS_API_IMAGE=pinned("api", "b").replace(FIXTURE_NAMESPACE, "someone-else"),
+            PREVIOUS_WEB_IMAGE=pinned("web", "b"),
+            PREVIOUS_MIGRATOR_IMAGE=pinned("migrator", "b"),
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+
+    # --- the migrator a rollback has to find for itself --------------------
+
+    def test_a_rollback_reads_the_migrator_from_the_record_that_deployed_the_api(self):
+        # workflow_dispatch has no previous_migrator_image input, so the step
+        # looks the migrator up in the catalog by matching api_image.
+        result, _, outputs = self.plan(
+            DEPLOY_MODE="rollback",
+            PREVIOUS_API_IMAGE=pinned("api", "b"),
+            PREVIOUS_WEB_IMAGE=pinned("web", "b"),
+            jq_output=pinned("migrator", "b"),
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(outputs["migrator_image"], pinned("migrator", "b"))
+        asked = self.jq_argv.read_text(encoding="utf-8").replace("\\", "/")
+        self.assertIn(pinned("api", "b"), asked)
+        self.assertIn(".deployment-catalog/dev", asked)
+
+    def test_a_rollback_with_no_matching_catalog_record_fails(self):
+        # Deploying api and web from one release with a migrator from another
+        # is a schema mismatch; refusing is the only safe answer.
+        result, _, outputs = self.plan(
+            DEPLOY_MODE="rollback",
+            PREVIOUS_API_IMAGE=pinned("api", "b"),
+            PREVIOUS_WEB_IMAGE=pinned("web", "b"),
+            jq_output="",
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(outputs, {})
+
+    def test_the_catalog_lookup_is_not_attempted_for_a_release(self):
+        self.plan(
+            DEPLOY_MODE="release",
+            INPUT_API_IMAGE=pinned("api", "c"),
+            INPUT_WEB_IMAGE=pinned("web", "c"),
+            INPUT_MIGRATOR_IMAGE=pinned("migrator", "c"),
+            PREVIOUS_API_IMAGE=pinned("api", "b"),
+        )
+        self.assertEqual(self.jq_argv.read_text(encoding="utf-8"), "")
+
+    # --- the guard in front of the whole path ------------------------------
+
+    def test_the_policy_gates_accept_a_complete_rollback_request(self):
+        result, written, _ = self.gates(
+            DEPLOY_MODE="rollback",
+            PREVIOUS_API_IMAGE=pinned("api", "b"),
+            PREVIOUS_WEB_IMAGE=pinned("web", "b"),
+            PREVIOUS_MIGRATOR_IMAGE=pinned("migrator", "b"),
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(written["EFFECTIVE_API_IMAGE"], pinned("api", "b"))
+
+    def test_the_policy_gates_refuse_a_rollback_the_catalog_cannot_satisfy(self):
+        # Empty inputs AND an empty resolver result: the resolver either did
+        # not run or found no approved, healthy, promotion-ready record, and
+        # the resolver itself exits 1 in the second case. Either way the gates
+        # must refuse rather than plan an empty reference. Issue #53 relaxed
+        # where the references may come from; it relaxed nothing about what
+        # counts as a complete, pinned target.
+        result, written, _ = self.gates(DEPLOY_MODE="rollback")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("::error::", result.stdout)
+        self.assertEqual(written, {})
+
+    def test_the_policy_gates_accept_a_rollback_the_resolver_filled_in(self):
+        """Board AWS issue #53 (AWS T-119) / Azure #31 (AZURE T-110).
+
+        The regression this whole change exists for. `policy-gates` used to
+        exit 1 whenever the previous_* inputs were empty, while the resolver
+        step -- in the plan job only -- ran in exactly that case, so
+        resolve_rollback_target.py was unreachable from the Run-workflow
+        dialog and the comments promised a behaviour the workflow could not
+        deliver. The resolver now runs in policy-gates too, before the gate
+        looks at the references, so a rollback launched with nothing pasted
+        reaches the plan.
+
+        This fixture is the state the gates see once that step has run: no
+        inputs, EFFECTIVE_* written to the environment by the resolver.
+        """
+        result, written, _ = self.gates(
+            DEPLOY_MODE="rollback",
+            EFFECTIVE_API_IMAGE=pinned("api", "a"),
+            EFFECTIVE_WEB_IMAGE=pinned("web", "a"),
+            EFFECTIVE_MIGRATOR_IMAGE=pinned("migrator", "a"),
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for role in ("api", "web", "migrator"):
+            self.assertEqual(
+                written[f"EFFECTIVE_{role.upper()}_IMAGE"], pinned(role, "a")
+            )
+
+    def test_a_resolved_rollback_target_is_shown_before_the_apply_gate(self):
+        # Option A's condition in issue #53: a rollback launched with empty
+        # inputs targets whatever the catalog said was previous, so the
+        # operator must be able to see what they are about to deploy. The
+        # summary is written in policy-gates, which is the first job, long
+        # before the `hub` apply gate.
+        self.gates(
+            DEPLOY_MODE="rollback",
+            EFFECTIVE_API_IMAGE=pinned("api", "a"),
+            EFFECTIVE_WEB_IMAGE=pinned("web", "a"),
+            EFFECTIVE_MIGRATOR_IMAGE=pinned("migrator", "a"),
+        )
+        summary = self.github_summary.read_text(encoding="utf-8")
+        self.assertIn("Rollback target", summary)
+        self.assertIn("resolved from the release catalog", summary)
+        for role in ("api", "web", "migrator"):
+            self.assertIn(pinned(role, "a"), summary)
+
+    def test_a_pasted_rollback_target_is_shown_as_pasted(self):
+        # The same summary must not claim the catalog chose a target the
+        # operator typed in: that would make the audit trail wrong in the one
+        # direction that matters during an incident.
+        self.gates(
+            DEPLOY_MODE="rollback",
+            PREVIOUS_API_IMAGE=pinned("api", "b"),
+            PREVIOUS_WEB_IMAGE=pinned("web", "b"),
+            PREVIOUS_MIGRATOR_IMAGE=pinned("migrator", "b"),
+        )
+        summary = self.github_summary.read_text(encoding="utf-8")
+        self.assertIn("supplied as workflow inputs", summary)
+        self.assertNotIn("resolved from the release catalog", summary)
+
+    def test_a_half_filled_rollback_is_refused_rather_than_half_resolved(self):
+        # Found by an independent review of the issue #53 fix. The resolver's
+        # result takes precedence over the inputs, so if it ran on a dialog
+        # with one reference pasted and the other forgotten, it would silently
+        # discard the operator's reference and deploy the catalog's choice —
+        # while the run summary said nothing had been supplied. The resolver's
+        # condition is therefore AND, and this stays a hard error.
+        result, written, _ = self.gates(
+            DEPLOY_MODE="rollback",
+            PREVIOUS_API_IMAGE=pinned("api", "b"),
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(written, {})
+
+    def test_the_resolver_cannot_run_when_one_reference_was_pasted(self):
+        # The static half of the test above: the behavioural fixture cannot
+        # prove the step did not run, because the `if:` is evaluated by the
+        # runner, not by the shell.
+        for job in ("policy-gates", "plan"):
+            condition = workflow_step("210-deploy.yml", job, self.RESOLVER_STEP)["if"]
+            with self.subTest(job=job):
+                self.assertNotIn(
+                    "||",
+                    condition,
+                    "the rollback resolver in %s runs when EITHER reference is "
+                    "empty. Its result wins over the inputs, so on a half-filled "
+                    "dialog it discards the reference the operator pasted. The "
+                    "condition must be AND: %r" % (job, condition),
+                )
+                self.assertIn(
+                    "inputs.previous_api_image == '' && inputs.previous_web_image == ''",
+                    condition,
+                    "%s: the resolver must run only when BOTH references are "
+                    "empty: %r" % (job, condition),
+                )
+
+    def test_a_pasted_rollback_is_never_reported_as_catalog_resolved(self):
+        # Belt and braces for the summary's honesty: even if EFFECTIVE_* were
+        # somehow set, a run that carries pasted references must not claim the
+        # catalog chose them.
+        self.gates(
+            DEPLOY_MODE="rollback",
+            PREVIOUS_API_IMAGE=pinned("api", "b"),
+            PREVIOUS_WEB_IMAGE=pinned("web", "b"),
+            PREVIOUS_MIGRATOR_IMAGE=pinned("migrator", "b"),
+            EFFECTIVE_API_IMAGE=pinned("api", "a"),
+            EFFECTIVE_WEB_IMAGE=pinned("web", "a"),
+            EFFECTIVE_MIGRATOR_IMAGE=pinned("migrator", "a"),
+        )
+        summary = self.github_summary.read_text(encoding="utf-8")
+        self.assertIn("supplied as workflow inputs", summary)
+        self.assertNotIn("resolved from the release catalog", summary)
+
+    def test_a_release_writes_no_rollback_target_summary(self):
+        self.gates(
+            DEPLOY_MODE="release",
+            INPUT_API_IMAGE=pinned("api", "c"),
+            INPUT_WEB_IMAGE=pinned("web", "c"),
+            INPUT_MIGRATOR_IMAGE=pinned("migrator", "c"),
+        )
+        self.assertNotIn(
+            "Rollback target", self.github_summary.read_text(encoding="utf-8")
+        )
+
+    # --- static wiring the behavioural tests cannot see --------------------
+
+    def test_the_resolver_step_runs_the_real_resolver_under_python3(self):
+        # Both jobs, not just the plan: a resolver wired into one of them is
+        # how issue #53 happened. Asserted per job so neither can be dropped.
+        for job in ("policy-gates", "plan"):
+            with self.subTest(job=job):
+                step = workflow_step("210-deploy.yml", job, self.RESOLVER_STEP)
+                self.assertIn("scripts/ci/resolve_rollback_target.py", step["run"])
+                # `python3` is the interpreter on the runner image; `python` is
+                # not guaranteed to be there.
+                self.assertRegex(step["run"], r"\bpython3\b")
+                self.assertIn(
+                    ".deployment-catalog/${{ inputs.environment }}",
+                    step["env"]["CATALOG_DIR"],
+                )
+
+    def test_both_jobs_resolve_the_rollback_target_under_the_same_condition(self):
+        # Two different conditions would let the gates judge one reference set
+        # and the plan deploy another -- the same class of defect as #53, with
+        # the gate and the plan disagreeing instead of the gate and the
+        # resolver.
+        conditions = {
+            job: workflow_step("210-deploy.yml", job, self.RESOLVER_STEP)["if"]
+            for job in ("policy-gates", "plan")
+        }
+        for job, condition in conditions.items():
+            with self.subTest(job=job):
+                self.assertIn("inputs.deploy_mode == 'rollback'", condition)
+                self.assertIn("inputs.previous_api_image == ''", condition)
+                self.assertIn("inputs.previous_web_image == ''", condition)
+        self.assertEqual(
+            conditions["policy-gates"],
+            conditions["plan"],
+            "the resolver's condition differs between policy-gates and plan, so "
+            "the gates can judge a reference set the plan will not resolve "
+            "(issue #53): %r" % conditions,
+        )
+
+    def test_the_resolver_runs_before_the_gate_that_used_to_reject_it(self):
+        # Step order is the whole fix. The resolver writing EFFECTIVE_* into
+        # $GITHUB_ENV after the gate has already exited 1 would change nothing.
+        workflow = yaml.safe_load((WORKFLOWS / "210-deploy.yml").read_text(encoding="utf-8"))
+        names = [
+            step.get("name") for step in workflow["jobs"]["policy-gates"]["steps"]
+        ]
+        self.assertIn(self.RESOLVER_STEP, names)
+        self.assertIn(self.POLICY_STEP, names)
+        self.assertLess(
+            names.index(self.RESOLVER_STEP),
+            names.index(self.POLICY_STEP),
+            "the rollback resolver must run before the step that rejects an "
+            "incomplete rollback, or it cannot supply what that step demands "
+            "(issue #53): %r" % names,
+        )
+
+    def test_the_gates_read_the_resolver_result_rather_than_only_the_inputs(self):
+        # The textual half of the behavioural test above: the gate's rollback
+        # branch must fall back from EFFECTIVE_* to the pasted inputs, exactly
+        # as the plan job does, so both jobs resolve identically.
+        script = workflow_step("210-deploy.yml", "policy-gates", self.POLICY_STEP)["run"]
+        for role in ("API", "WEB", "MIGRATOR"):
+            self.assertIn(
+                "${EFFECTIVE_%s_IMAGE:-$PREVIOUS_%s_IMAGE}" % (role, role),
+                script,
+                "the policy gates ignore the resolver's %s result, so a rollback "
+                "launched from the dispatch dialog with empty inputs is rejected "
+                "before the plan ever sees it (issue #53)." % role,
+            )
+
+    def test_the_apply_job_deploys_exactly_what_the_plan_resolved(self):
+        # A rollback that re-resolved its images in the apply job could apply
+        # something the plan never showed a human.
+        workflow = yaml.safe_load((WORKFLOWS / "210-deploy.yml").read_text(encoding="utf-8"))
+        plan_outputs = workflow["jobs"]["plan"]["outputs"]
+        apply_env = workflow["jobs"]["apply"]["env"]
+        for role in ("api", "web", "migrator"):
+            self.assertEqual(
+                plan_outputs[f"{role}_image"],
+                f"${{{{ steps.resolve_images.outputs.{role}_image }}}}",
+            )
+            self.assertEqual(
+                apply_env[f"EFFECTIVE_{role.upper()}_IMAGE"],
+                f"${{{{ needs.plan.outputs.{role}_image }}}}",
+            )
+# ---------------------------------------------------------------------------
+# 320-publish-portal hardening (board AWS ARCH-19 and ARCH-25).
+#
+# Self-contained section: its own helpers and constants, so a merge with work
+# on another workflow touches nothing above this line.
+#
+# Three properties, each proved by running the workflow's own shell rather
+# than by matching its text:
+#   1. the GitHub App credential preflight (ARCH-25 gap 2)
+#   2. the digest re-assertion before `docker run` (ARCH-25 gap 3)
+#   3. the inline session policy that narrows the AWS session handed to the
+#      container to this engagement's prefix (ARCH-19)
+# ---------------------------------------------------------------------------
+
+PUBLISH_WORKFLOW = "320-publish-portal.yml"
+#: The exact S3 actions `cna publish run --cloud aws` makes, from the core's
+#: cna/delivery_portal/s3_deployer.py. The session policy must grant these and
+#: nothing else -- an added s3:DeleteObject, s3:* or a second service fails
+#: `test_session_policy_grants_exactly_the_calls_the_cli_makes`.
+PUBLISH_OBJECT_ACTIONS = frozenset(
+    {
+        "s3:PutObject",
+        "s3:GetObject",
+        "s3:AbortMultipartUpload",
+        "s3:ListMultipartUploadParts",
+    }
+)
+PUBLISH_BUCKET_ACTIONS = frozenset({"s3:PutBucketCORS"})
+#: STS caps an inline session policy's plaintext length
+#: (AssumeRoleWithWebIdentity, `Policy`). A policy over the cap is rejected at
+#: AssumeRole time, which would break the workflow rather than loosen it --
+#: but it would break it only on a live run, so check it here.
+SESSION_POLICY_MAX_PLAINTEXT = 2 * 1024
+#: Not a credential: a synthetic bucket name and engagement id for fixtures.
+FIXTURE_BUCKET = "synthetic-portal-bucket"
+FIXTURE_ENGAGEMENT = "acme-20260305-a3f2"
+#: The preflight only tests emptiness, so the fixtures carry no credential-
+#: shaped literal -- a quoted value beside GH_APP_PRIVATE_KEY trips
+#: detect-secrets, and this repository does not enable the inline pragma.
+FIXTURE_NONEMPTY = "nonempty"
+
+
+def publish_workflow():
+    """The parsed 320 workflow."""
+    return yaml.safe_load((WORKFLOWS / PUBLISH_WORKFLOW).read_text(encoding="utf-8"))
+
+
+def publish_steps():
+    """320's single job's steps, in order."""
+    jobs = publish_workflow()["jobs"]
+    (job,) = jobs.values()
+    return job["steps"]
+
+
+def publish_step(predicate, description):
+    """The one step matching `predicate`, or a clear failure naming what was sought."""
+    matches = [step for step in publish_steps() if predicate(step)]
+    if len(matches) != 1:
+        raise AssertionError(
+            f"expected exactly one {PUBLISH_WORKFLOW} step {description}, found {len(matches)}"
+        )
+    return matches[0]
+
+
+def run_shell(script, env):
+    """Run a workflow shell body under the probed bash, with a $GITHUB_OUTPUT."""
+    with tempfile.TemporaryDirectory() as workdir:
+        output = Path(workdir) / "github_output"
+        output.write_text("", encoding="utf-8")
+        script_path = Path(workdir) / "step.sh"
+        script_path.write_text(script, encoding="utf-8", newline="\n")
+        completed = subprocess.run(
+            [BASH, str(script_path)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            cwd=workdir,
+            env={**os.environ, "GITHUB_OUTPUT": str(output), **env},
+        )
+        return completed, output.read_text(encoding="utf-8")
+
+
+@unittest.skipUnless(BASH, "no bash that can execute a script")
+class PublishAppCredentialPreflightTests(unittest.TestCase):
+    """320 hard-requires GH_APP_ID and GH_APP_PRIVATE_KEY (board AWS ARCH-25 gap 2).
+
+    Without the preflight the run dies inside actions/create-github-app-token
+    with a message that names neither secret nor the reason, and an operator
+    has to read the workflow to find out what is missing.
+    """
+
+    @staticmethod
+    def preflight_step():
+        return publish_step(
+            lambda step: "GH_APP_ID" in str(step.get("env") or {})
+            and "run" in step,
+            "that preflights the App credentials",
+        )
+
+    def test_the_preflight_runs_before_the_token_is_minted(self):
+        """A check after the failing step would never execute."""
+        steps = publish_steps()
+        preflight = steps.index(self.preflight_step())
+        token = next(
+            index
+            for index, step in enumerate(steps)
+            if APP_TOKEN_ACTION in str(step.get("uses", ""))
+        )
+        self.assertLess(
+            preflight,
+            token,
+            "the App-credential preflight must run before actions/create-github-app-token",
+        )
+
+    def test_both_secrets_present_passes(self):
+        completed, _ = run_shell(
+            self.preflight_step()["run"],
+            {"GH_APP_ID": FIXTURE_NONEMPTY, "GH_APP_PRIVATE_KEY": FIXTURE_NONEMPTY},
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+
+    def test_each_missing_secret_fails_and_is_named(self):
+        """Removing the preflight makes every case below exit 0 instead."""
+        cases = {
+            "GH_APP_ID": {"GH_APP_ID": "", "GH_APP_PRIVATE_KEY": FIXTURE_NONEMPTY},
+            "GH_APP_PRIVATE_KEY": {"GH_APP_ID": FIXTURE_NONEMPTY, "GH_APP_PRIVATE_KEY": ""},
+        }
+        for named, env in cases.items():
+            with self.subTest(missing=named):
+                completed, _ = run_shell(self.preflight_step()["run"], env)
+                self.assertNotEqual(completed.returncode, 0)
+                self.assertIn(f"::error::Secret {named} is not set.", completed.stdout)
+
+    def test_the_failure_names_both_secrets_and_points_at_the_readme(self):
+        completed, _ = run_shell(
+            self.preflight_step()["run"], {"GH_APP_ID": "", "GH_APP_PRIVATE_KEY": ""}
+        )
+        self.assertNotEqual(completed.returncode, 0)
+        for expected in ("GH_APP_ID", "GH_APP_PRIVATE_KEY", "README"):
+            self.assertIn(expected, completed.stdout)
+
+
+class PublishDigestReassertionTests(unittest.TestCase):
+    """The reference that runs must still be the digest cosign verified (gap 3).
+
+    Steps between `Verify image signature and provenance` and `Run cna publish`
+    can append to $GITHUB_ENV, and CLI_IMAGE is read from the environment at
+    every use. The run step re-asserts the digest form before it starts a
+    container holding an AWS session.
+    """
+
+    @staticmethod
+    def run_step():
+        return publish_step(
+            lambda step: "docker run" in str(step.get("run", "")),
+            "that runs the CLI container",
+        )
+
+    def prelude(self):
+        """Everything the run step does before it builds the CLI arguments."""
+        body = self.run_step()["run"]
+        lines = body.splitlines()
+        cut = next(
+            (index for index, line in enumerate(lines) if line.strip().startswith("ARGS=(")),
+            None,
+        )
+        self.assertIsNotNone(cut, "the run step no longer builds ARGS=( ... )")
+        self.assertIn(
+            "CLI_IMAGE",
+            "\n".join(lines[:cut]),
+            "nothing checks CLI_IMAGE before the container is started",
+        )
+        return "\n".join(lines[:cut])
+
+    def test_the_container_reference_comes_from_the_verified_variable(self):
+        """A literal or a second source would sidestep the check entirely."""
+        body = self.run_step()["run"]
+        self.assertIn('"$CLI_IMAGE"', body)
+        self.assertNotIn("${{ inputs.", body.split("docker run", 1)[1])
+
+    @unittest.skipUnless(BASH, "no bash that can execute a script")
+    def test_a_verified_digest_reference_is_accepted(self):
+        digest = "a" * 64
+        completed, _ = run_shell(
+            self.prelude(),
+            {"CLI_IMAGE": f"docker.io/ns/cna:sha-0123abc@sha256:{digest}"},
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+
+    @unittest.skipUnless(BASH, "no bash that can execute a script")
+    def test_anything_that_is_not_a_digest_reference_is_refused(self):
+        """Each case exits 0 if the re-assertion is deleted."""
+        rejected = {
+            "a floating tag": "docker.io/ns/cna:latest",
+            "an immutable tag with no digest": "docker.io/ns/cna:sha-0123abc",
+            "a short digest": "docker.io/ns/cna@sha256:" + "a" * 63,
+            "an upper-case digest": "docker.io/ns/cna@sha256:" + "A" * 64,
+            "a digest with a suffix": "docker.io/ns/cna@sha256:" + "a" * 64 + "x",
+            "empty": "",
+        }
+        prelude = self.prelude()
+        for description, reference in rejected.items():
+            with self.subTest(reference=description):
+                completed, _ = run_shell(prelude, {"CLI_IMAGE": reference})
+                self.assertNotEqual(
+                    completed.returncode,
+                    0,
+                    f"{description} was accepted as a verified reference",
+                )
+
+
+class PublishSessionPolicyTests(unittest.TestCase):
+    """The AWS session handed to the container is narrowed (board AWS ARCH-19).
+
+    320 runs an image the core built, but it also hands that container live
+    AWS session credentials. The client's publishing role is not managed from
+    this repository, so the ceiling is set here instead: an inline session
+    policy, which STS intersects with the role's own policy, cut to exactly
+    the S3 calls `cna publish run --cloud aws` makes on this engagement's
+    prefix. Reverting the policy, widening its actions or widening its
+    resources each fails a test below.
+    """
+
+    @staticmethod
+    def login_step():
+        return publish_step(
+            lambda step: "configure-aws-credentials" in str(step.get("uses", "")),
+            "that assumes the AWS publishing role",
+        )
+
+    @staticmethod
+    def scope_step():
+        return publish_step(
+            lambda step: step.get("id") == "scope",
+            "that builds the session scope",
+        )
+
+    def test_the_role_is_assumed_with_an_inline_session_policy(self):
+        """The narrowing is an input on the login step, not a comment."""
+        inputs = self.login_step()["with"]
+        self.assertIn(
+            "inline-session-policy",
+            inputs,
+            "the AWS session handed to the publish container is no longer narrowed",
+        )
+        self.assertIn("steps.scope.outputs.session_policy", str(inputs["inline-session-policy"]))
+
+    def test_the_scope_is_built_before_the_role_is_assumed(self):
+        steps = publish_steps()
+        self.assertLess(steps.index(self.scope_step()), steps.index(self.login_step()))
+
+    def build_policy(self, engagement=FIXTURE_ENGAGEMENT, bucket=FIXTURE_BUCKET):
+        completed, output = run_shell(
+            self.scope_step()["run"],
+            {"ENGAGEMENT_ID": engagement, "PUBLISH_BUCKET": bucket},
+        )
+        return completed, output
+
+    @unittest.skipUnless(BASH, "no bash that can execute a script")
+    def test_session_policy_grants_exactly_the_calls_the_cli_makes(self):
+        completed, output = self.build_policy()
+        self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+        raw = github_output(output)["session_policy"]
+        self.assertLessEqual(len(raw), SESSION_POLICY_MAX_PLAINTEXT)
+        policy = json.loads(raw)
+
+        bucket_arn = f"arn:aws:s3:::{FIXTURE_BUCKET}"
+        granted = {}
+        for statement in policy["Statement"]:
+            self.assertEqual(statement["Effect"], "Allow", statement)
+            actions = statement["Action"]
+            resources = statement["Resource"]
+            actions = [actions] if isinstance(actions, str) else actions
+            resources = [resources] if isinstance(resources, str) else resources
+            for resource in resources:
+                granted.setdefault(resource, set()).update(actions)
+
+        self.assertEqual(
+            granted,
+            {
+                f"{bucket_arn}/{FIXTURE_ENGAGEMENT}/*": set(PUBLISH_OBJECT_ACTIONS),
+                bucket_arn: set(PUBLISH_BUCKET_ACTIONS),
+            },
+            "the publish session policy no longer matches the calls cna publish run makes",
+        )
+
+    @unittest.skipUnless(BASH, "no bash that can execute a script")
+    def test_session_policy_reaches_no_other_bucket_prefix_or_service(self):
+        """Belt and braces: no wildcard can creep in beside the exact grants."""
+        _, output = self.build_policy()
+        policy = json.loads(github_output(output)["session_policy"])
+        for statement in policy["Statement"]:
+            actions = statement["Action"]
+            actions = [actions] if isinstance(actions, str) else actions
+            for action in actions:
+                self.assertTrue(action.startswith("s3:"), action)
+                self.assertNotIn("*", action)
+            resources = statement["Resource"]
+            resources = [resources] if isinstance(resources, str) else resources
+            for resource in resources:
+                self.assertTrue(
+                    resource.startswith(f"arn:aws:s3:::{FIXTURE_BUCKET}"), resource
+                )
+                self.assertNotIn("*", resource.rsplit("/", 1)[0])
+
+    @unittest.skipUnless(BASH, "no bash that can execute a script")
+    def test_the_prefix_follows_the_engagement(self):
+        """A second engagement's objects are outside the session's reach."""
+        _, output = self.build_policy(engagement="other-20260101-0000")
+        self.assertIn("/other-20260101-0000/*", github_output(output)["session_policy"])
+        self.assertNotIn(FIXTURE_ENGAGEMENT, github_output(output)["session_policy"])
+
+    @unittest.skipUnless(BASH, "no bash that can execute a script")
+    def test_a_hostile_engagement_id_cannot_reshape_the_policy(self):
+        """engagement_id is a dispatch input interpolated into a JSON document."""
+        hostile = {
+            "closes the JSON string": 'a","Resource":"*',
+            "a wildcard": "*",
+            "a path escape": "../other",
+            "a slash": "a/b",
+            "a quote": 'a"b',
+            "a newline": "a\nb",
+            "empty": "",
+        }
+        for description, engagement in hostile.items():
+            with self.subTest(engagement=description):
+                completed, _ = self.build_policy(engagement=engagement)
+                self.assertNotEqual(
+                    completed.returncode, 0, f"{description} was accepted as an engagement_id"
+                )
+
+    @unittest.skipUnless(BASH, "no bash that can execute a script")
+    def test_an_unset_or_malformed_bucket_fails_before_the_role_is_assumed(self):
+        for description, bucket in {
+            "unset": "",
+            "an ARN": "arn:aws:s3:::bucket",
+            "a wildcard": "*",
+            "upper case": "Bucket",
+        }.items():
+            with self.subTest(bucket=description):
+                completed, _ = self.build_policy(bucket=bucket)
+                self.assertNotEqual(completed.returncode, 0, description)
+
+    def test_the_credentials_still_reach_the_container_by_name_only(self):
+        """CLAUDE.md: a secret value never travels on a command line."""
+        body = PublishDigestReassertionTests.run_step()["run"]
+        for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
+            self.assertIn(f"-e {name}", body)
+            self.assertNotIn(f"-e {name}=", body)
 
 
 if __name__ == "__main__":

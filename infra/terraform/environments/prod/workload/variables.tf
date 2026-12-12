@@ -386,6 +386,19 @@ variable "log_retention_days" {
   default     = 30
 }
 
+variable "alarm_notification_email" {
+  description = "Address subscribed to the CloudWatch alarm topic. Empty (the default) creates the topic and wires every alarm to it, but subscribes nobody: a customer deployment that supplies no address still raises alarms, it just does not deliver them. Supplied through the CNA_ALARM_NOTIFICATION_EMAIL repository variable; prefer a monitored distribution list."
+  type        = string
+  default     = ""
+  nullable    = false
+}
+
+variable "enable_dashboard" {
+  description = "Create the platform CloudWatch dashboard (ECS and RDS CPU)."
+  type        = bool
+  default     = true
+}
+
 # ─── X-Ray / Observability ────────────────────────────────────────────────────
 variable "enable_xray" {
   description = "Enable X-Ray distributed tracing. Mirrors Azure Application Insights."

@@ -16,8 +16,15 @@ locals {
 
   alarm_services = var.enable_alarms ? local.services : {}
 
+  # One of the two branches always has a value: aws_sns_topic.alarms is created
+  # whenever var.sns_topic_arn is null, so the topic ARN is never null and
+  # local.alarm_actions is never the empty list. That is the point of board AWS
+  # ARCH-08 (#77) — an alarm with no action notifies nobody while still reading
+  # as monitoring. The earlier `!= null ? [...] : []` form left an empty-action
+  # path in the configuration; scripts/ci/test_alarm_delivery.py now fails the
+  # build if the actions of any alarm can resolve to [].
   alarms_topic_arn = var.sns_topic_arn != null ? var.sns_topic_arn : one(aws_sns_topic.alarms[*].arn)
-  alarm_actions    = local.alarms_topic_arn != null ? [local.alarms_topic_arn] : []
+  alarm_actions    = [local.alarms_topic_arn]
 
   # Custom metric namespace for application-level metric filters (mirrors
   # Azure Application Insights custom metrics).
