@@ -32,7 +32,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Application Load Balancer documentation and the `aws_lb` provider documentation on
   2026-12-12.
 
+### Added
+- **The `210-deploy` rollback path's decision logic is now exercised in CI (AWS ARCH-30, from
+  CORE T-716).** A rollback cannot be driven against live AWS from CI and must not be, so what
+  is covered is what decides *whether* a rollback proceeds and *to what*:
+  `scripts/ci/test_resolve_rollback_target.py` grows from 4 cases to 15 over the catalog
+  resolver (a record that failed any single validation check, a record with no checks block,
+  an unhealthy record and a previous rollback are all refused as targets; `latest.json` and
+  `deployment-manifest.json` are not read as records; an unparseable file does not stop the
+  resolution; run ids are ordered as numbers rather than as text; a record with no migrator
+  resolves an empty migrator rather than inventing one; `$GITHUB_ENV` is appended to, not
+  replaced; the three references always come from one record), and
+  `scripts/ci/test_workflow_regressions.py::RollbackDecisionPathTests` runs `210`'s two
+  image-resolution steps as written, with `jq` stubbed, to prove a rollback deploys what the
+  resolver wrote, falls back to the `previous_*` references when it did not run, never deploys
+  the release inputs, refuses a floating, wrong-role or foreign-namespace reference, reads the
+  migrator from the catalog record that deployed the api and fails when no record matches —
+  and that the apply job deploys exactly the references the plan job resolved. Six mutations
+  of the resolver and of `210` were applied and each makes the named tests fail. Both files
+  already run in `300-validate`'s `repository-guardrails` job, so no workflow change was
+  needed. **This proves the resolver and the guards behave; it does not prove that a rollback
+  succeeds against AWS.** No Terraform runs, no ECS service is updated and no cloud call is
+  made by these tests. `210`'s execution half — `terraform apply` with the rolled-back images,
+  the migrator task and the post-apply verification — remains unexercised, and exercising it
+  needs a deployed environment and its own authorization.
+- **The known gap in AWS issue #53 is pinned by a test rather than only described.**
+  `policy-gates` refuses a rollback whose `previous_*` inputs are both empty, while the plan
+  job's catalog-resolver step runs only when at least one of them *is* empty, so the resolver
+  is unreachable from the Run-workflow dialog.
+  `RollbackDecisionPathTests::test_the_dispatch_rollback_still_cannot_reach_the_catalog_resolver`
+  records that state; whichever way #53 is decided, that test is what has to change, in both
+  appliances. The decision itself is still open and is not made here.
+
 ### Fixed
+- **`220-fast-redeploy` declared success when its post-update health probe failed or was
+  skipped (AWS ARCH-29).** The step took a single `curl --max-time 15` at the CloudFront edge
+  immediately after the ECS service update and annotated both bad outcomes as `::warning::`
+  without exiting non-zero: a non-200 answer warned and passed, and a CloudFront distribution
+  the lookup did not find warned, `exit 0`-ed and verified nothing at all. The one-shot timing
+  made it noisy on healthy redeploys as well, since a single attempt that early usually
+  catches the service mid-replacement. The step now polls 20 times at 15-second intervals,
+  accepting `200|302|307|401|403` — the same acceptance set `210-deploy` and the Azure
+  sibling's `220` use, so the three cannot drift — and fails the run with `::error::` when the
+  app never answers, when the CloudFront distribution is absent, and when the ALB cannot be
+  found. A window of nothing but `502` names `CNA_ALB_CERTIFICATE_ARN`, as `210` already does.
+  The ECS waiter stays a warning: it can time out on a service that settles seconds later, and
+  the HTTP probe is the gate. The Azure sibling already made this change in its ARCH-11 rework
+  (`51367e4`), so this is AWS reaching parity and nothing is owed back to it.
+  `scripts/ci/test_workflow_regressions.py::FastRedeployHealthGateTests` executes the step's
+  real shell under `bash` against stub `aws`, `curl` and `sleep` executables and asserts exit
+  codes rather than text; reverting the workflow to its pre-fix body fails 8 of its 12 tests.
+  Nothing was dispatched and nothing ran against an AWS account: this is declared behaviour,
+  not observed behaviour.
 - **The `CORE_REPO` guard in `100-validate-prereqs` accepted `.` and `..`, which `230` and
   `320` rejected (AWS ARCH-17).** The same value was validated in three workflows by three
   hand-written copies of one pattern, and one copy fell behind: `100` tested only

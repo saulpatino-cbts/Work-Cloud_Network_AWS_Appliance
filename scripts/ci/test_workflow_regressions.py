@@ -1620,5 +1620,496 @@ class WorkflowNumberReferenceTests(unittest.TestCase):
         )
 
 
+def workflow_step(file_name, job, step_name):
+    """One named step of one job, parsed from a workflow file."""
+    workflow = yaml.safe_load((WORKFLOWS / file_name).read_text(encoding="utf-8"))
+    for step in workflow["jobs"][job]["steps"]:
+        if step.get("name") == step_name:
+            return step
+    raise AssertionError(f"{file_name}: {job} has no step named {step_name!r}")
+
+
+class _ShellStepTestCase(unittest.TestCase):
+    """Base for tests that run a workflow step's real shell body under bash.
+
+    Grepping a workflow for `exit 1` proves only that the characters are
+    present. These tests execute the step with stub executables ahead of it on
+    PATH, so a step that annotates and returns 0 is caught by its exit code.
+    """
+
+    def setUp(self):
+        # BASH comes from _resolve_bash(): on Windows a bare `bash` is often
+        # the WSL stub that fails every invocation, which would turn each
+        # negative fixture below into a false pass.
+        if BASH is None:
+            if os.environ.get("CI"):
+                self.fail("CI is set but no usable bash was found: these guards would skip silently.")
+            self.skipTest("no usable bash (this is an error under CI)")
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory, True)
+        self.bin = Path(directory)
+
+    def stub(self, name, body):
+        """Install an executable stub ahead of the real tool on PATH."""
+        path = self.bin / name
+        path.write_text("#!/usr/bin/env bash\n" + body, encoding="utf-8", newline="\n")
+        path.chmod(0o755)
+        return path
+
+    def run_script(self, script, env):
+        return subprocess.run(
+            [BASH, "-e", "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            cwd=str(self.bin),
+            env={
+                **os.environ,
+                "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
+                **env,
+            },
+        )
+
+
+#: Synthetic references in the shape validate_image_ref accepts. Not real
+#: digests: seven and sixty-four repeated hex characters.
+FIXTURE_NAMESPACE = "synthetic-namespace"
+
+
+def pinned(role, digit):
+    return f"docker.io/{FIXTURE_NAMESPACE}/cna:{role}-sha-{digit * 7}@sha256:{digit * 64}"
+
+
+class FastRedeployHealthGateTests(_ShellStepTestCase):
+    """Board AWS ARCH-29.
+
+    220's post-update probe used to annotate and return 0 on every bad
+    outcome: a failed probe was a `::warning::`, and a missing CloudFront
+    distribution was a `::warning::` plus `exit 0`. A redeploy that left the
+    web tier down therefore finished green. It was also a single
+    `--max-time 15` attempt taken immediately after an ECS service update,
+    which catches the service mid-replacement and so fired on healthy deploys
+    too -- noisy on success and silent on failure at once.
+
+    These tests run the step's real shell with stub `aws`, `curl` and `sleep`
+    executables, so they assert the exit code rather than the text.
+    """
+
+    STEP = "Verify cna-web health after update"
+    PREFIX = "cna-dev-use1"
+    ALB_DNS = "synthetic-alb-1234567890.us-east-1.elb.amazonaws.com"
+    EDGE_HOST = "d1synthetic9edge.cloudfront.net"
+
+    def script(self):
+        step = workflow_step("220-fast-redeploy.yml", "refresh", self.STEP)
+        script = step["run"]
+        # The body must read everything from env, or it is not testable as
+        # written -- and an expanded `${{ }}` would be input injected into
+        # shell source, which CLAUDE.md forbids.
+        self.assertNotIn("${{", script)
+        # The step only runs when a web image was given.
+        self.assertEqual(step.get("if"), "inputs.web_image != ''")
+        return script
+
+    def probe(self, *, codes="200", wait_status=0, alb_dns=None, edge_host=None):
+        """Run the health step against stubbed AWS and HTTP.
+
+        `codes` is a space-separated list of HTTP codes the stub `curl`
+        returns, one per call, the last repeating; `fail` makes curl exit
+        non-zero without printing, which is what a connection failure looks
+        like to the step.
+        """
+        self.stub(
+            "aws",
+            'printf "%s\\n" "$*" >> "$MOCK_AWS_ARGV"\n'
+            'case "$1 $2" in\n'
+            '  "ecs wait") exit "$MOCK_ECS_WAIT_STATUS" ;;\n'
+            '  "elbv2 describe-load-balancers") printf "%s\\n" "$MOCK_ALB_DNS" ;;\n'
+            '  "cloudfront list-distributions") printf "%s\\n" "$MOCK_EDGE_HOST" ;;\n'
+            "  *) exit 64 ;;\n"
+            "esac\n",
+        )
+        self.stub(
+            "curl",
+            'printf "%s\\n" "$*" >> "$MOCK_CURL_ARGV"\n'
+            'COUNT=$(wc -l < "$MOCK_CURL_ARGV")\n'
+            'read -r -a CODES <<< "$MOCK_CURL_CODES"\n'
+            "INDEX=$((COUNT - 1))\n"
+            '[ "$INDEX" -ge "${#CODES[@]}" ] && INDEX=$(( ${#CODES[@]} - 1 ))\n'
+            'CODE="${CODES[$INDEX]}"\n'
+            '[ "$CODE" = "fail" ] && exit 7\n'
+            'printf "%s" "$CODE"\n',
+        )
+        # Without this the failing cases would sleep for five real minutes.
+        self.stub("sleep", 'printf "%s\\n" "$*" >> "$MOCK_SLEEP_ARGV"\n')
+        self.aws_argv = self.bin / "aws-argv"
+        self.curl_argv = self.bin / "curl-argv"
+        self.sleep_argv = self.bin / "sleep-argv"
+        for recorder in (self.aws_argv, self.curl_argv, self.sleep_argv):
+            recorder.write_text("", encoding="utf-8", newline="\n")
+        return self.run_script(
+            self.script(),
+            {
+                "CLUSTER": f"{self.PREFIX}-cluster",
+                "SERVICE": f"{self.PREFIX}-web",
+                "PREFIX": self.PREFIX,
+                "MOCK_ECS_WAIT_STATUS": str(wait_status),
+                "MOCK_ALB_DNS": self.ALB_DNS if alb_dns is None else alb_dns,
+                "MOCK_EDGE_HOST": self.EDGE_HOST if edge_host is None else edge_host,
+                "MOCK_CURL_CODES": codes,
+                "MOCK_AWS_ARGV": str(self.aws_argv),
+                "MOCK_CURL_ARGV": str(self.curl_argv),
+                "MOCK_SLEEP_ARGV": str(self.sleep_argv),
+            },
+        )
+
+    def calls(self, recorder):
+        return [line for line in recorder.read_text(encoding="utf-8").splitlines() if line]
+
+    def test_a_healthy_probe_passes_on_the_first_attempt(self):
+        result = self.probe(codes="200")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("::error::", result.stdout)
+        self.assertEqual(len(self.calls(self.curl_argv)), 1, result.stdout)
+
+    def test_the_probe_is_taken_against_the_cloudfront_host(self):
+        # Not the ALB: the ALB can be restricted to CloudFront (ARCH-01), so
+        # probing it directly would fail every redeploy.
+        self.probe(codes="200")
+        probed = self.calls(self.curl_argv)[0]
+        self.assertIn(f"https://{self.EDGE_HOST}/api/health", probed)
+        self.assertNotIn(self.ALB_DNS, probed)
+
+    def test_the_probe_retries_until_the_service_answers(self):
+        # The defect's other half: one attempt right after an ECS update
+        # catches the service mid-replacement.
+        result = self.probe(codes="503 503 000 200")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(len(self.calls(self.curl_argv)), 4, result.stdout)
+        self.assertEqual(len(self.calls(self.sleep_argv)), 3, result.stdout)
+
+    def test_a_probe_that_never_succeeds_fails_the_run(self):
+        result = self.probe(codes="503")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("::error::", result.stdout)
+        self.assertEqual(len(self.calls(self.curl_argv)), 20, result.stdout)
+
+    def test_a_curl_that_cannot_connect_fails_the_run(self):
+        result = self.probe(codes="fail")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("::error::", result.stdout)
+        self.assertIn("000", result.stdout)
+
+    def test_an_auth_wall_counts_as_reachable(self):
+        # 401/403 means the app answered; the acceptance set is the same one
+        # 210 and the sibling's 220 use, so the three cannot drift.
+        for code in ("302", "307", "401", "403"):
+            with self.subTest(code=code):
+                result = self.probe(codes=code)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_missing_cloudfront_distribution_fails_the_run(self):
+        # The old step warned and exited 0 here, having verified nothing.
+        result = self.probe(edge_host="None", codes="200")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("::error::", result.stdout)
+        self.assertEqual(
+            self.calls(self.curl_argv), [], "no probe was possible, so none should be claimed"
+        )
+
+    def test_an_empty_cloudfront_lookup_fails_the_run(self):
+        result = self.probe(edge_host="", codes="200")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("::error::", result.stdout)
+
+    def test_a_missing_load_balancer_fails_the_run(self):
+        result = self.probe(alb_dns="None", codes="200")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("::error::", result.stdout)
+        self.assertEqual(self.calls(self.curl_argv), [])
+
+    def test_an_unstable_waiter_alone_does_not_fail_the_run(self):
+        # The waiter can time out on a service that settles seconds later, so
+        # it stays a warning; the probe is the gate.
+        result = self.probe(wait_status=255, codes="200")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("::warning::", result.stdout)
+
+    def test_a_window_of_nothing_but_502_names_the_certificate(self):
+        # The same hard gate 210 draws: a persistent 502 behind healthy
+        # targets is a missing HTTPS listener, not a slow app.
+        result = self.probe(codes="502")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("CNA_ALB_CERTIFICATE_ARN", result.stdout)
+
+    def test_the_step_has_no_path_that_returns_success_unverified(self):
+        # Static backstop for the behavioural cases above: the old step's
+        # `exit 0` on a missing distribution is exactly the shape to forbid.
+        self.assertNotIn("exit 0", self.script())
+
+
+class RollbackDecisionPathTests(_ShellStepTestCase):
+    """Board AWS ARCH-30 (from CORE T-716).
+
+    A rollback against live AWS cannot be exercised here and must not be. What
+    is exercised is the decision logic: which references a rollback resolves,
+    which it refuses, and whether the guards can be reached at all. These
+    tests run 210's two image-resolution steps as written, with `jq` stubbed,
+    and assert the resolved references and exit codes.
+
+    They do not prove that a rollback succeeds against AWS: no Terraform runs,
+    no ECS service is updated and no cloud call is made.
+    """
+
+    POLICY_STEP = "Resolve Docker Hub image defaults"
+    PLAN_STEP = "Resolve and validate image references"
+    RESOLVER_STEP = "Resolve rollback targets from release catalog"
+
+    def setUp(self):
+        super().setUp()
+        self.github_env = self.bin / "github-env"
+        self.github_output = self.bin / "github-output"
+        self.jq_argv = self.bin / "jq-argv"
+        for recorder in (self.github_env, self.github_output, self.jq_argv):
+            recorder.write_text("", encoding="utf-8", newline="\n")
+
+    def resolve(self, step_name, job, *, jq_output="", **inputs):
+        # `jq` is not installed on every development machine, and stubbing it
+        # also makes the catalog lookup deterministic. What the step asked for
+        # is asserted from the recorded argv; jq's own behaviour is not under
+        # test here.
+        self.stub(
+            "jq", 'printf "%s\\n" "$*" >> "$MOCK_JQ_ARGV"\nprintf "%s" "$MOCK_JQ_OUTPUT"\n'
+        )
+        script = workflow_step("210-deploy.yml", job, step_name)["run"]
+        self.assertNotIn("${{", script)
+        env = {
+            "DEPLOY_MODE": "release",
+            "INPUT_API_IMAGE": "",
+            "INPUT_WEB_IMAGE": "",
+            "INPUT_MIGRATOR_IMAGE": "",
+            "PREVIOUS_API_IMAGE": "",
+            "PREVIOUS_WEB_IMAGE": "",
+            "PREVIOUS_MIGRATOR_IMAGE": "",
+            "EFFECTIVE_API_IMAGE": "",
+            "EFFECTIVE_WEB_IMAGE": "",
+            "EFFECTIVE_MIGRATOR_IMAGE": "",
+            "ENVIRONMENT": "dev",
+            "DOCKERHUB_NAMESPACE": FIXTURE_NAMESPACE,
+            "GITHUB_WORKSPACE": str(self.bin),
+            "GITHUB_ENV": str(self.github_env),
+            "GITHUB_OUTPUT": str(self.github_output),
+            "MOCK_JQ_ARGV": str(self.jq_argv),
+            "MOCK_JQ_OUTPUT": jq_output,
+        }
+        env.update(inputs)
+        result = self.run_script(script, env)
+        written = github_output(self.github_env.read_text(encoding="utf-8"))
+        outputs = github_output(self.github_output.read_text(encoding="utf-8"))
+        return result, written, outputs
+
+    def plan(self, **kwargs):
+        return self.resolve(self.PLAN_STEP, "plan", **kwargs)
+
+    def gates(self, **kwargs):
+        return self.resolve(self.POLICY_STEP, "policy-gates", **kwargs)
+
+    # --- what a rollback resolves ------------------------------------------
+
+    def test_a_rollback_deploys_what_the_catalog_resolver_wrote(self):
+        # resolve_rollback_target.py writes EFFECTIVE_* into $GITHUB_ENV before
+        # this step; those values must win over anything else in scope.
+        result, written, outputs = self.plan(
+            DEPLOY_MODE="rollback",
+            EFFECTIVE_API_IMAGE=pinned("api", "a"),
+            EFFECTIVE_WEB_IMAGE=pinned("web", "a"),
+            EFFECTIVE_MIGRATOR_IMAGE=pinned("migrator", "a"),
+            PREVIOUS_API_IMAGE=pinned("api", "b"),
+            PREVIOUS_WEB_IMAGE=pinned("web", "b"),
+            PREVIOUS_MIGRATOR_IMAGE=pinned("migrator", "b"),
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(outputs["api_image"], pinned("api", "a"))
+        self.assertEqual(outputs["web_image"], pinned("web", "a"))
+        self.assertEqual(outputs["migrator_image"], pinned("migrator", "a"))
+        self.assertEqual(written["EFFECTIVE_API_IMAGE"], pinned("api", "a"))
+
+    def test_a_rollback_without_a_resolver_result_uses_the_previous_references(self):
+        result, _, outputs = self.plan(
+            DEPLOY_MODE="rollback",
+            PREVIOUS_API_IMAGE=pinned("api", "b"),
+            PREVIOUS_WEB_IMAGE=pinned("web", "b"),
+            PREVIOUS_MIGRATOR_IMAGE=pinned("migrator", "b"),
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(outputs["api_image"], pinned("api", "b"))
+        self.assertEqual(outputs["migrator_image"], pinned("migrator", "b"))
+
+    def test_a_rollback_never_deploys_the_release_inputs(self):
+        # The regression that would make a rollback a no-op: resolving the
+        # forward images while the run reports itself as a rollback.
+        result, _, outputs = self.plan(
+            DEPLOY_MODE="rollback",
+            INPUT_API_IMAGE=pinned("api", "c"),
+            INPUT_WEB_IMAGE=pinned("web", "c"),
+            INPUT_MIGRATOR_IMAGE=pinned("migrator", "c"),
+            PREVIOUS_API_IMAGE=pinned("api", "b"),
+            PREVIOUS_WEB_IMAGE=pinned("web", "b"),
+            PREVIOUS_MIGRATOR_IMAGE=pinned("migrator", "b"),
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(
+            set(outputs.values()), {pinned(role, "b") for role in ("api", "web", "migrator")}
+        )
+        self.assertNotIn("c" * 7, self.github_output.read_text(encoding="utf-8"))
+
+    def test_a_release_ignores_the_previous_references(self):
+        result, _, outputs = self.plan(
+            DEPLOY_MODE="release",
+            INPUT_API_IMAGE=pinned("api", "c"),
+            INPUT_WEB_IMAGE=pinned("web", "c"),
+            INPUT_MIGRATOR_IMAGE=pinned("migrator", "c"),
+            PREVIOUS_API_IMAGE=pinned("api", "b"),
+            PREVIOUS_WEB_IMAGE=pinned("web", "b"),
+            PREVIOUS_MIGRATOR_IMAGE=pinned("migrator", "b"),
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(outputs["api_image"], pinned("api", "c"))
+
+    # --- what a rollback refuses -------------------------------------------
+
+    def test_a_rollback_refuses_a_floating_previous_reference(self):
+        result, _, outputs = self.plan(
+            DEPLOY_MODE="rollback",
+            PREVIOUS_API_IMAGE=f"docker.io/{FIXTURE_NAMESPACE}/cna:api-latest",
+            PREVIOUS_WEB_IMAGE=pinned("web", "b"),
+            PREVIOUS_MIGRATOR_IMAGE=pinned("migrator", "b"),
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("::error::", result.stdout)
+        self.assertEqual(outputs, {})
+
+    def test_a_rollback_refuses_a_reference_for_the_wrong_role(self):
+        # An api reference pasted into the web field would redeploy the wrong
+        # container behind the right service name.
+        result, _, _ = self.plan(
+            DEPLOY_MODE="rollback",
+            PREVIOUS_API_IMAGE=pinned("api", "b"),
+            PREVIOUS_WEB_IMAGE=pinned("api", "b"),
+            PREVIOUS_MIGRATOR_IMAGE=pinned("migrator", "b"),
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+
+    def test_a_rollback_refuses_a_reference_from_another_namespace(self):
+        result, _, _ = self.plan(
+            DEPLOY_MODE="rollback",
+            PREVIOUS_API_IMAGE=pinned("api", "b").replace(FIXTURE_NAMESPACE, "someone-else"),
+            PREVIOUS_WEB_IMAGE=pinned("web", "b"),
+            PREVIOUS_MIGRATOR_IMAGE=pinned("migrator", "b"),
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+
+    # --- the migrator a rollback has to find for itself --------------------
+
+    def test_a_rollback_reads_the_migrator_from_the_record_that_deployed_the_api(self):
+        # workflow_dispatch has no previous_migrator_image input, so the step
+        # looks the migrator up in the catalog by matching api_image.
+        result, _, outputs = self.plan(
+            DEPLOY_MODE="rollback",
+            PREVIOUS_API_IMAGE=pinned("api", "b"),
+            PREVIOUS_WEB_IMAGE=pinned("web", "b"),
+            jq_output=pinned("migrator", "b"),
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(outputs["migrator_image"], pinned("migrator", "b"))
+        asked = self.jq_argv.read_text(encoding="utf-8").replace("\\", "/")
+        self.assertIn(pinned("api", "b"), asked)
+        self.assertIn(".deployment-catalog/dev", asked)
+
+    def test_a_rollback_with_no_matching_catalog_record_fails(self):
+        # Deploying api and web from one release with a migrator from another
+        # is a schema mismatch; refusing is the only safe answer.
+        result, _, outputs = self.plan(
+            DEPLOY_MODE="rollback",
+            PREVIOUS_API_IMAGE=pinned("api", "b"),
+            PREVIOUS_WEB_IMAGE=pinned("web", "b"),
+            jq_output="",
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(outputs, {})
+
+    def test_the_catalog_lookup_is_not_attempted_for_a_release(self):
+        self.plan(
+            DEPLOY_MODE="release",
+            INPUT_API_IMAGE=pinned("api", "c"),
+            INPUT_WEB_IMAGE=pinned("web", "c"),
+            INPUT_MIGRATOR_IMAGE=pinned("migrator", "c"),
+            PREVIOUS_API_IMAGE=pinned("api", "b"),
+        )
+        self.assertEqual(self.jq_argv.read_text(encoding="utf-8"), "")
+
+    # --- the guard in front of the whole path ------------------------------
+
+    def test_the_policy_gates_accept_a_complete_rollback_request(self):
+        result, written, _ = self.gates(
+            DEPLOY_MODE="rollback",
+            PREVIOUS_API_IMAGE=pinned("api", "b"),
+            PREVIOUS_WEB_IMAGE=pinned("web", "b"),
+            PREVIOUS_MIGRATOR_IMAGE=pinned("migrator", "b"),
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(written["EFFECTIVE_API_IMAGE"], pinned("api", "b"))
+
+    def test_the_policy_gates_refuse_a_rollback_with_no_previous_references(self):
+        result, written, _ = self.gates(DEPLOY_MODE="rollback")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("::error::", result.stdout)
+        self.assertEqual(written, {})
+
+    def test_the_dispatch_rollback_still_cannot_reach_the_catalog_resolver(self):
+        """Board AWS issue #53 (AWS T-119), open and waiting on a human decision.
+
+        `policy-gates` exits 1 when both previous_* are empty, and the plan
+        job's resolver step runs only when at least one of them is empty -- so
+        the resolver is unreachable from the Run-workflow dialog. This test
+        pins that state rather than hiding it: when #53 is decided (let the
+        gates defer to the resolver, or delete the resolver and the comments
+        that promise it) this test is what has to change, in both appliances,
+        and its failure is the reminder.
+        """
+        refused, _, _ = self.gates(DEPLOY_MODE="rollback")
+        self.assertNotEqual(refused.returncode, 0, refused.stdout)
+        condition = workflow_step("210-deploy.yml", "plan", self.RESOLVER_STEP)["if"]
+        self.assertIn("inputs.deploy_mode == 'rollback'", condition)
+        self.assertIn("inputs.previous_api_image == ''", condition)
+        self.assertIn("inputs.previous_web_image == ''", condition)
+
+    # --- static wiring the behavioural tests cannot see --------------------
+
+    def test_the_resolver_step_runs_the_real_resolver_under_python3(self):
+        step = workflow_step("210-deploy.yml", "plan", self.RESOLVER_STEP)
+        self.assertIn("scripts/ci/resolve_rollback_target.py", step["run"])
+        # `python3` is the interpreter on the runner image; `python` is not
+        # guaranteed to be there.
+        self.assertRegex(step["run"], r"\bpython3\b")
+        self.assertIn(".deployment-catalog/${{ inputs.environment }}", step["env"]["CATALOG_DIR"])
+
+    def test_the_apply_job_deploys_exactly_what_the_plan_resolved(self):
+        # A rollback that re-resolved its images in the apply job could apply
+        # something the plan never showed a human.
+        workflow = yaml.safe_load((WORKFLOWS / "210-deploy.yml").read_text(encoding="utf-8"))
+        plan_outputs = workflow["jobs"]["plan"]["outputs"]
+        apply_env = workflow["jobs"]["apply"]["env"]
+        for role in ("api", "web", "migrator"):
+            self.assertEqual(
+                plan_outputs[f"{role}_image"],
+                f"${{{{ steps.resolve_images.outputs.{role}_image }}}}",
+            )
+            self.assertEqual(
+                apply_env[f"EFFECTIVE_{role.upper()}_IMAGE"],
+                f"${{{{ needs.plan.outputs.{role}_image }}}}",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
