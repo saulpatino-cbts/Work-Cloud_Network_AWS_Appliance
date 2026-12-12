@@ -12,6 +12,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- **`320-publish-portal` was left on cosign `v3.1.3` by the bump that moved `210` and `220`,
+  and nothing noticed.** When `320` gained its digest-resolution and signature gate it also
+  gained a `COSIGN_VERSION` pin — written in the **job's** `env`. `CosignPinInventoryTests`
+  read only the **workflow's** `env`, so the inventory never saw that pin: `PINNED_WORKFLOWS`
+  stayed at two, `CLAUDE.md` went on saying **six** when the platform held seven, and the
+  cosign bump to `v3.1.6` moved the two the guard knew about and left `320` behind. Every check
+  stayed green.
+  The consequence is not cosmetic. `320` resolves the CLI digest from the core manifest, hands
+  the container an AWS session, and verifies the signature and SLSA provenance first — and
+  [GHSA-m887-h3mp-ww97](https://github.com/sigstore/cosign/security/advisories/GHSA-m887-h3mp-ww97),
+  fixed in `v3.1.4`, is an attack on exactly that check: for a legacy-format attestation,
+  cosign decoded the DSSE envelope with two different JSON decoders, so an envelope carrying
+  both `payload` and `Payload` is signature-checked on one reading and policy-checked on the
+  other. The reporter's proof of concept defeats a policy requiring `predicate.builder.id` to
+  be the organisation's builder — the check `verify_image_signature.sh` makes. So this workflow
+  spent that window verifying with a release vulnerable to the attack it was verifying against.
+  `320` now pins **`v3.1.6`** at workflow level, where the convention puts it and where the
+  inventory looks.
+  **Fixes so this cannot recur:** `_pins()` reads `COSIGN_VERSION` at workflow, job *and* step
+  level — a pin anywhere in the file counts, and a file pinning two different releases is an
+  error. `PINNED_WORKFLOWS` includes `320`, the platform total is **eight** (three here, three
+  in the sibling, two in the core), and `CLAUDE.md` says so. `test_publish_portal_runs_a_verified_digest_not_a_floating_tag`
+  accepts `IMAGE_SIGNING_IDENTITY` from either scope for the same reason — asserting on one
+  block is how this was missed.
+  Verified by mutation: with the fix in place, restoring the **real** pre-fix `320` fails
+  `test_the_pins_in_this_repository_agree`. The guard would have caught the drift that happened.
 - **cosign `v3.1.3` → `v3.1.6` in `210-deploy` and `220-fast-redeploy`.** These two workflows
   verify every image signature and SLSA provenance before a deploy, so they run the cosign
   release named in the core's contract item 5 — one of six pins that move together, and this
