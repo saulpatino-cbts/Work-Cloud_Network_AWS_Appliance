@@ -55,6 +55,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import tf_source  # noqa: E402
+
 from test_alb_ingress_restricted import _blocks, normalise  # noqa: E402
 
 COMMENT = re.compile(r'"(?:[^"\\\n]|\\.)*"|#[^\n]*|//[^\n]*|/\*.*?\*/', re.DOTALL)
@@ -297,9 +299,8 @@ def audit(sources):
 
 def terraform_sources():
     return {
-        path.relative_to(ROOT).as_posix(): path.read_text(encoding="utf-8")
-        for path in sorted(TERRAFORM_DIR.rglob("*.tf"))
-        if ".terraform" not in path.parts
+        path.relative_to(ROOT).as_posix(): tf_source.read(path)
+        for path in tf_source.terraform_files(TERRAFORM_DIR)
     }
 
 

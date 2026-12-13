@@ -6,10 +6,15 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import tf_source  # noqa: E402
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -1205,7 +1210,7 @@ class RetiredWorkerTests(unittest.TestCase):
     def test_terraform_declares_no_worker_except_the_log_group_removal(self):
         # The only worker left in Terraform is the `removed` block that takes the
         # log group out of state without deleting it (comments around it aside).
-        files = [path for path in sorted(TERRAFORM.rglob("*.tf")) if ".terraform" not in path.parts]
+        files = tf_source.terraform_files(TERRAFORM)
         self.assertTrue(files)
         for path in files:
             with self.subTest(path=path.relative_to(ROOT).as_posix()):

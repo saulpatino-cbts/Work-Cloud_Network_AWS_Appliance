@@ -88,7 +88,12 @@ Sources for the condition-key facts, read 2026-12-12:
 import os
 import re
 import unittest
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import tf_source  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -239,7 +244,10 @@ WILDCARD_ACTION = re.compile(r"^(?:\*|[a-z0-9-]*:?\*|iam:[A-Za-z]*\*)$")
 def read(path, label):
     if not path.is_file():
         raise AssertionError(f"{label} not found: {path}")
-    return path.read_text(encoding="utf-8")
+    # Normalised line endings: this repository has no `.gitattributes` and its
+    # working trees are mixed, so an anchor written against CRLF is green on
+    # Windows and red on `ubuntu-latest` (AWS #140).
+    return tf_source.normalise_newlines(path.read_text(encoding="utf-8"))
 
 
 def balanced(text, open_at, opener="{", closer="}"):
@@ -259,7 +267,16 @@ def balanced(text, open_at, opener="{", closer="}"):
 
 
 def strip_comments(text):
-    """Blank out `#` comments so a commented-out action is never counted."""
+    """Blank out `#` comments so a commented-out action is never counted.
+
+    POWERSHELL ONLY. `#` is the whole of the bootstrap script's line-comment
+    syntax, and `//` and `/*` are ordinary characters there. HCL has all
+    three, so every Terraform call site uses `tf_source.strip_comments`
+    instead: this reader left a `/* ... */` around an `aws_iam_role`'s
+    `permissions_boundary` looking like live configuration, and the guard
+    below passed on a role that Terraform would create with no boundary
+    (AWS #140, confirmed by execution before it was fixed).
+    """
     out = []
     for line in text.splitlines():
         hashed = line.find("#")
@@ -628,7 +645,7 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
         cls.script_raw = read(SCRIPT, "bootstrap script")
         cls.script = strip_comments(cls.script_raw)
         cls.identity_raw = read(IDENTITY_TF, "identity module")
-        cls.identity = strip_comments(cls.identity_raw)
+        cls.identity = tf_source.strip_comments(cls.identity_raw)
         cls.locals_raw = read(
             IDENTITY_TF.with_name("locals.tf"), "identity module locals"
         )
@@ -758,8 +775,8 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
         role = "aws_iam_role.github_deploy"
         allowed = {f"aws_iam_policy.{name}.arn" for name in TF_POLICY_RESOURCES}
         unexpected = []
-        for path in sorted(TERRAFORM_DIR.rglob("*.tf")):
-            text = strip_comments(path.read_text(encoding="utf-8"))
+        for path in tf_source.terraform_files(TERRAFORM_DIR):
+            text = tf_source.strip_comments(tf_source.read(path))
             rel = os.path.relpath(path, TERRAFORM_DIR).replace(os.sep, "/")
             pattern = r'resource\s+"(aws_iam_role_policy_attachment|aws_iam_role_policy)"\s+"([\w-]+)"'
             for match in re.finditer(pattern, text):
@@ -1155,8 +1172,8 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
 
     def test_every_terraform_iam_role_sets_a_permissions_boundary(self):
         missing = []
-        for path in sorted(TERRAFORM_DIR.rglob("*.tf")):
-            text = strip_comments(path.read_text(encoding="utf-8"))
+        for path in tf_source.terraform_files(TERRAFORM_DIR):
+            text = tf_source.strip_comments(tf_source.read(path))
             for match in re.finditer(r'resource\s+"aws_iam_role"\s+"([\w-]+)"', text):
                 start, stop = balanced(text, match.end(), "{", "}")
                 if not re.search(r"(?m)^\s*permissions_boundary\s*=", text[start:stop]):
@@ -1174,8 +1191,8 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
     def test_every_terraform_iam_role_names_the_right_boundary(self):
         """`permissions_boundary = <some other ARN>` is denied at apply time."""
         wrong = []
-        for path in sorted(TERRAFORM_DIR.rglob("*.tf")):
-            text = strip_comments(path.read_text(encoding="utf-8"))
+        for path in tf_source.terraform_files(TERRAFORM_DIR):
+            text = tf_source.strip_comments(tf_source.read(path))
             for match in re.finditer(r'resource\s+"aws_iam_role"\s+"([\w-]+)"', text):
                 start, stop = balanced(text, match.end(), "{", "}")
                 value = field(text[start:stop], "permissions_boundary")

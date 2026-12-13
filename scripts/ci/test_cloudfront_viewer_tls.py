@@ -65,7 +65,12 @@ Python standard library only; no Terraform, no cloud, no init.
 
 import re
 import unittest
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import tf_source  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 TERRAFORM_DIR = ROOT / "infra" / "terraform"
@@ -222,9 +227,7 @@ def attribute_expression(body, attribute):
 
 
 def terraform_files():
-    return sorted(
-        path for path in TERRAFORM_DIR.rglob("*.tf") if ".terraform" not in path.parts
-    )
+    return tf_source.terraform_files(TERRAFORM_DIR)
 
 
 # ─── The grammar: `<cond> ? <then> : <else>` and the pieces around it ────────

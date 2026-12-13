@@ -82,6 +82,10 @@ import unittest
 
 import yaml
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import tf_source  # noqa: E402
+
 
 GUARD = Path(__file__).with_name("refuse_destructive_plan.py")
 ROOT = Path(__file__).resolve().parents[2]
@@ -274,8 +278,7 @@ def _terraform_sources(directory=TERRAFORM_DIR):
     """Every .tf file in the tree, as {relative path: text}."""
     return {
         str(path.relative_to(ROOT)).replace("\\", "/"): path.read_text(encoding="utf-8")
-        for path in sorted(directory.rglob("*.tf"))
-        if ".terraform" not in path.parts
+        for path in tf_source.terraform_files(directory)
     }
 
 
@@ -509,7 +512,7 @@ def identity_sources():
     sibling file — `modules/identity/deploy_extra.tf` — would otherwise never
     be read, and the contract below would not require 330 to cover it.
     """
-    return sorted((TERRAFORM_DIR / "modules" / "identity").glob("*.tf"))
+    return tf_source.terraform_files(TERRAFORM_DIR / "modules" / "identity")
 
 
 def declared_deploy_identity_addresses(sources=None):

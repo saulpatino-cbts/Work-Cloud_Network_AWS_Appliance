@@ -12,6 +12,95 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- **Four ways past this repository's Terraform guards, each confirmed by
+  running it rather than by reading the code
+  ([#140](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/140)).**
+  Fifteen guards under `scripts/ci/` assert security properties of
+  `infra/terraform` by reading the `.tf` files as text. The Azure sibling had
+  just found three evasion classes that are properties of that shape rather
+  than of Azure ([Azure #83](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/83)),
+  and explicitly had not checked ours. All three reached us, and a fourth
+  spelling of the first did too. Each was executed against the tree as it
+  stood: every one left every guard exiting 0 on a configuration Terraform
+  would have applied with the control gone.
+  1. **A multi-line `/* … */` comment.** Wrapping an `aws_iam_role`'s
+     `permissions_boundary` in one removed it from the configuration while
+     `test_deploy_role_least_privilege.py` still read the line as live: its
+     `strip_comments` knew only `#`, and the attribute kept its own line, so
+     the guard's `^\s*permissions_boundary\s*=` anchor still matched. (The
+     one-line spelling was already caught, but only by the accident that
+     `/* permissions_boundary` no longer starts the line — not by anything
+     that knew it was a comment.)
+  2. **`*.tf.json`.** Terraform parses JSON as a first-class configuration
+     format; a guard globbing `*.tf` never opens it. An
+     `aws_vpc_security_group_egress_rule` to `0.0.0.0/0` on the database
+     tier — the exact thing `test_database_tier_network.py` exists to
+     refuse — was invisible to all fifteen.
+  3. **`override.tf` and `*_override.tf`.** Terraform merges these over the
+     files it has already read, so a guard that names `main.tf` asserts
+     against values that no longer apply. A `main_override.tf` granting the
+     deploy role `"Action": "*"` was invisible to all fifteen.
+  4. **`count = 0` and an empty `for_each`.** A resource that is declared and
+     never instantiated satisfies every guard that asks whether it is
+     declared. `count = 0` on an `aws_s3_bucket_public_access_block` passed
+     the whole suite.
+
+  The fixes, in the same order:
+  1. **`scripts/ci/tf_source.py` is now the one reader** behind every guard
+     that parses the tree. Its comment stripper is quote-, heredoc- and
+     block-comment aware, because it classifies each character in one pass
+     rather than running a regex: a `"/*"` inside a string literal stays
+     code and a `/auth/*` inside a comment stays a comment. The sibling's
+     first stripper was a single regex and swallowed whole files on exactly
+     those two inputs, which is why they are regression cases here
+     (`scripts/ci/test_tf_source.py`). It also normalises line endings on
+     every read — neither appliance has a `.gitattributes` and both working
+     trees are mixed, so a guard anchored on CRLF is green on Windows and red
+     on `ubuntu-latest`.
+  2. and 3. **are refused, not parsed.** `tf_source.terraform_files()` raises
+     on an override or `.tf.json` anywhere in the tree it is given, so the
+     eleven guards whose discovery goes through it now fail closed instead of
+     reporting a green tree they had not fully read; and the new
+     `scripts/ci/test_terraform_source_integrity.py` fails the build for the
+     whole tree once, on behalf of all of them. The appliance writes neither
+     format, so refusing is both simpler than a second parser and stronger
+     than one — it cannot fall behind what Terraform accepts.
+  4. **`test_terraform_source_integrity.py` also refuses a literal
+     `count = 0` or an empty `for_each`** on any `resource`, `data` or
+     `module` in the tree. An expression such as `count = var.x ? 1 : 0` is
+     untouched; only the forms that can never instantiate anything are
+     reported, so the rule never guesses.
+     `test_refuse_destructive_plan.py` already applied the same rule to the
+     deploy-identity resources it protects; this extends it to the tree.
+
+  **`scripts/ci/test_terraform_guard_mutations.py`** is the evidence. It
+  writes one evading construct into a sandboxed copy of the tree, runs every
+  Terraform guard against that copy, and asserts set EQUALITY between the
+  guards that go red and the guards the case names — so a defence that stops
+  firing turns its own case red, and one that fires on everything turns every
+  other case red at once. It also asserts each failure arrives through the
+  named assertion rather than through some unrelated breakage, that an
+  unmutated copy is green (otherwise a red proves nothing), that a deliberately
+  broken tree does go red (otherwise the runner proves nothing), and that
+  every case behaves identically under LF and CRLF. One case is a tree with
+  nothing wrong with it — a variable whose default is the string `"/*"` — and
+  it must stay green: a reader that over-strips could only pass it by reading
+  less of the file.
+
+  Not covered, stated so the next reader does not assume it: none of this runs
+  `terraform plan`, so it is a source-tree result and says nothing about what
+  is deployed. The guards' own subject-matter assertions are unchanged — no
+  existing assertion was weakened to make anything pass.
+
+  The same four classes apply to the Azure appliance's guards by construction.
+  Azure has fixed its private-origin guard; the rest of its `scripts/ci/` tree
+  needs the same sweep, and the mirror is tracked separately.
+
+  `300-validate` gains three steps for the new guards, and the
+  `repository-guardrails` job's timeout goes from 5 to 15 minutes to hold the
+  mutation suite. No workflow was renumbered or renamed, no input changed, and
+  nothing in the core ↔ appliance contract items 1–5 is affected.
+
 - **Every `terraform` command CI ran used whatever HashiCorp had released that
   morning, with providers resolved fresh from the registry
   ([#138](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/138)).**

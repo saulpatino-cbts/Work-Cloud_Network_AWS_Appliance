@@ -47,7 +47,12 @@ No Terraform, no cloud, Python standard library only: it reads the tree as text.
 
 import re
 import unittest
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import tf_source  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 TERRAFORM_DIR = ROOT / "infra" / "terraform"
@@ -532,8 +537,8 @@ MODULE_SOURCE = re.compile(r'(?m)^source\s*=\s*"([^"]+)"')
 def module_inputs(root_dir, module_dir):
     """Every expression the root passes to the module at module_dir, by input."""
     passed = {}
-    for path in sorted(root_dir.glob("*.tf")):
-        text = path.read_text(encoding="utf-8")
+    for path in tf_source.terraform_files(root_dir):
+        text = tf_source.read(path)
         for _, body in blocks(text, MODULE_HEADER):
             normalised = normalise(body)
             source = MODULE_SOURCE.search(normalised)
@@ -550,8 +555,8 @@ def module_inputs(root_dir, module_dir):
 
 def root_defaults(root_dir):
     merged = {}
-    for path in sorted(root_dir.glob("*.tf")):
-        merged.update(variable_defaults(path.read_text(encoding="utf-8")))
+    for path in tf_source.terraform_files(root_dir):
+        merged.update(variable_defaults(tf_source.read(path)))
     return merged
 
 
@@ -561,8 +566,8 @@ LOCALS_HEADER = r"(?m)^locals\s*\{"
 def declared_locals(directory):
     """Every top-level `name = expression` in the directory's locals blocks."""
     merged = {}
-    for path in sorted(directory.glob("*.tf")):
-        text = path.read_text(encoding="utf-8")
+    for path in tf_source.terraform_files(directory):
+        text = tf_source.read(path)
         for _, body in blocks(text, LOCALS_HEADER):
             for line in normalise(body).splitlines():
                 assignment = re.match(r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$", line)
@@ -708,7 +713,7 @@ def tree_header_name():
 
 
 def terraform_files():
-    return sorted(p for p in TERRAFORM_DIR.rglob("*.tf") if ".terraform" not in p.parts)
+    return tf_source.terraform_files(TERRAFORM_DIR)
 
 
 def value_files():

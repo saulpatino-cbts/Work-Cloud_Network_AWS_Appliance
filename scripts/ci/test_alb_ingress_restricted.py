@@ -32,7 +32,12 @@ No Terraform, no cloud, Python standard library only: it reads the tree as text.
 import ipaddress
 import re
 import unittest
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import tf_source  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 TERRAFORM_DIR = ROOT / "infra" / "terraform"
@@ -433,7 +438,7 @@ def audit_workflow_wiring(workflow_text):
 
 
 def terraform_files():
-    return sorted(p for p in TERRAFORM_DIR.rglob("*.tf") if ".terraform" not in p.parts)
+    return tf_source.terraform_files(TERRAFORM_DIR)
 
 
 # ── Tests over the real tree ──────────────────────────────────────────────────
@@ -442,7 +447,7 @@ class RepositoryTests(unittest.TestCase):
         files = terraform_files()
         self.assertTrue(files, f"no .tf files found under {TERRAFORM_DIR}")
         for path in files:
-            defaults = collect_variable_defaults(sorted(path.parent.glob("*.tf")))
+            defaults = collect_variable_defaults(tf_source.terraform_files(path.parent))
             findings = audit_alb_ingress(path.read_text(encoding="utf-8"), defaults)
             with self.subTest(file=path.relative_to(ROOT).as_posix()):
                 self.assertEqual(findings, [], "\n".join(findings))
@@ -477,7 +482,7 @@ class RepositoryTests(unittest.TestCase):
             if not LB_HEADER.search(text):
                 continue
             seen += 1
-            defaults = collect_variable_defaults(sorted(path.parent.glob("*.tf")))
+            defaults = collect_variable_defaults(tf_source.terraform_files(path.parent))
             findings = audit_xff_processing(text, defaults)
             with self.subTest(file=path.relative_to(ROOT).as_posix()):
                 self.assertEqual(findings, [], "\n".join(findings))

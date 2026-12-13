@@ -60,7 +60,12 @@ Python standard library only; no Terraform, no cloud, no init.
 
 import re
 import unittest
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import tf_source  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 TERRAFORM_DIR = ROOT / "infra" / "terraform"
@@ -222,16 +227,12 @@ def documents(directory):
     """Every .tf file in one directory, concatenated (locals, variables and
     resources of a module or root are visible to each other)."""
     return "\n".join(
-        path.read_text(encoding="utf-8")
-        for path in sorted(directory.glob("*.tf"))
-        if ".terraform" not in path.parts
+        tf_source.read(path) for path in tf_source.terraform_files(directory)
     )
 
 
 def terraform_files():
-    return sorted(
-        path for path in TERRAFORM_DIR.rglob("*.tf") if ".terraform" not in path.parts
-    )
+    return tf_source.terraform_files(TERRAFORM_DIR)
 
 
 # ─── Terraform shapes ────────────────────────────────────────────────────────

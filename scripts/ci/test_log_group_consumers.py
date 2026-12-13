@@ -76,7 +76,12 @@ Python standard library only; no Terraform, no cloud, no init.
 
 import re
 import unittest
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import tf_source  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 TERRAFORM_DIR = ROOT / "infra" / "terraform"
@@ -207,19 +212,13 @@ def collapse(expression):
 def documents(directory):
     """Every .tf file in one directory, concatenated."""
     return "\n".join(
-        path.read_text(encoding="utf-8")
-        for path in sorted(directory.glob("*.tf"))
-        if ".terraform" not in path.parts
+        tf_source.read(path) for path in tf_source.terraform_files(directory)
     )
 
 
 def terraform_directories():
     """Every directory under infra/terraform that holds at least one .tf."""
-    found = {
-        path.parent
-        for path in TERRAFORM_DIR.rglob("*.tf")
-        if ".terraform" not in path.parts
-    }
+    found = {path.parent for path in tf_source.terraform_files(TERRAFORM_DIR)}
     return sorted(found)
 
 

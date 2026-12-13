@@ -81,7 +81,12 @@ standard library only.
 
 import re
 import unittest
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import tf_source  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 TERRAFORM_DIR = ROOT / "infra" / "terraform"
@@ -205,8 +210,7 @@ def module_names():
 
 def module_source(module):
     return "\n".join(
-        path.read_text(encoding="utf-8")
-        for path in sorted((MODULES / module).glob("*.tf"))
+        tf_source.read(path) for path in tf_source.terraform_files(MODULES / module)
     )
 
 
@@ -932,7 +936,7 @@ class KmsKeyPolicyGuardTests(unittest.TestCase):
         # the comment in modules/runtime tells the next engineer it would be.
         paths = [
             path
-            for path in sorted(TERRAFORM_DIR.rglob("*.tf"))
+            for path in tf_source.terraform_files(TERRAFORM_DIR)
             if ".terraform" not in path.parts
         ]
         self.assertTrue(paths, f"no .tf files found under {TERRAFORM_DIR}")

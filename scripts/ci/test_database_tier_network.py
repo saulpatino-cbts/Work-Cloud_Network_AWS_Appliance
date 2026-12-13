@@ -51,6 +51,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import tf_source  # noqa: E402
+
 from test_alb_ingress_restricted import (  # noqa: E402
     _blocks,
     collect_variable_defaults,
@@ -422,7 +424,7 @@ def audit_endpoint_group_ingress(text):
 
 
 def terraform_files():
-    return sorted(p for p in TERRAFORM_DIR.rglob("*.tf") if ".terraform" not in p.parts)
+    return tf_source.terraform_files(TERRAFORM_DIR)
 
 
 # ── Tests over the real tree ──────────────────────────────────────────────────
@@ -431,7 +433,7 @@ class RepositoryTests(unittest.TestCase):
         files = terraform_files()
         self.assertTrue(files, f"no .tf files found under {TERRAFORM_DIR}")
         for path in files:
-            defaults = collect_variable_defaults(sorted(path.parent.glob("*.tf")))
+            defaults = collect_variable_defaults(tf_source.terraform_files(path.parent))
             findings = audit_database_egress(path.read_text(encoding="utf-8"), defaults)
             with self.subTest(file=path.relative_to(ROOT).as_posix()):
                 self.assertEqual(findings, [], "\n".join(findings))
