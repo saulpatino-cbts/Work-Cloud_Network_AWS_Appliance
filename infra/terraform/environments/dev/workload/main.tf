@@ -247,6 +247,13 @@ module "compute" {
   alb_certificate_arn = var.alb_certificate_arn
   enable_autoscaling  = true
 
+  # AWS ARCH-06 (#75): encryption in transit on the web -> api Service Connect
+  # hop. Off by default; true provisions an AWS Private CA that bills monthly.
+  # The boundary is passed unconditionally so the module never creates an
+  # unbounded role; it is unused while the flag is false.
+  enable_service_connect_tls = var.enable_service_connect_tls
+  permissions_boundary_arn   = module.identity.permissions_boundary_arn
+
   # AWS ARCH-13: the HTTPS listener's default action is a 403 and the only rule
   # that reaches the web target group conditions on this header. Both slots are
   # accepted so a rotation never has to be ordered against the distribution.

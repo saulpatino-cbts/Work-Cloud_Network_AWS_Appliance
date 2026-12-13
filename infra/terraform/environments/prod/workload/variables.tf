@@ -399,6 +399,14 @@ variable "enable_dashboard" {
   default     = true
 }
 
+# ─── Encryption in transit inside the VPC (AWS ARCH-06, board #75) ────────────
+variable "enable_service_connect_tls" {
+  description = "Encrypt the web -> api ECS Service Connect hop, which carries the CNA_API_TOKEN bearer token. COSTS MONEY: provisions an AWS Private CA in short-lived mode, $50 per private CA per month (https://aws.amazon.com/private-ca/pricing/, read 2026-12-12). Enabling it also needs the deploy role and its permissions boundary widened; see \"Encryption in transit inside the VPC\" in README.md."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
 # ─── X-Ray / Observability ────────────────────────────────────────────────────
 variable "enable_xray" {
   description = "Enable X-Ray distributed tracing. Mirrors Azure Application Insights."

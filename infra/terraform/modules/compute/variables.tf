@@ -327,3 +327,38 @@ variable "autoscaling_scale_out_cooldown" {
   type        = number
   default     = 60
 }
+
+# ─── Encryption in transit inside the VPC (AWS ARCH-06, board #75) ────────────
+variable "enable_service_connect_tls" {
+  description = <<-EOT
+    Encrypt the web -> api hop over ECS Service Connect, the hop that carries the
+    CNA_API_TOKEN bearer token.
+
+    COSTS MONEY WHEN TRUE. It provisions an AWS Private CA in short-lived
+    certificate mode, billed at $50 per private CA per month plus $0.058 per
+    certificate, pro-rated for partial months, with the first CA in a Region free
+    for 30 days. Read from https://aws.amazon.com/private-ca/pricing/ on
+    2026-12-12; AWS changes prices, so re-check before enabling. General-purpose
+    mode is $400 per CA per month — this module always asks for short-lived mode,
+    which is what AWS recommends for Service Connect.
+
+    Certificates rotate every five days by default and no application change is
+    needed: the Service Connect proxy terminates TLS, so CNA_API_INTERNAL_URL
+    stays http://api:<port>.
+
+    Turning this on is NOT only this flag. See "Encryption in transit inside the
+    VPC" in README.md: the GitHub deploy role and its permissions boundary carry
+    no acm-pca or iam:PassRole-to-ecs.amazonaws.com grant today, so an apply with
+    this set will fail with AccessDenied until both are widened. That widening is
+    a separate decision and is deliberately not bundled into this flag.
+  EOT
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "permissions_boundary_arn" {
+  description = "ARN of the permissions boundary every IAM role this module creates must carry. Required when enable_service_connect_tls is true; the deploy role's iam:CreateRole grant is conditioned on it."
+  type        = string
+  default     = null
+}

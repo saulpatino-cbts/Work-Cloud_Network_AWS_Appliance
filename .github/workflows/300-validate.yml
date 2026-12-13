@@ -103,6 +103,8 @@ jobs:
         run: python3 scripts/ci/test_cloudfront_origin_wiring.py
       - name: CloudFront viewer TLS floor guard (ARCH-10)
         run: python3 scripts/ci/test_cloudfront_viewer_tls.py
+      - name: In-VPC encryption in transit guard (ARCH-06)
+        run: python3 scripts/ci/test_service_connect_tls.py
       - name: Origin protection wiring and statement guard (ARCH-24)
         run: python3 scripts/ci/test_origin_protection_contract.py
       - name: WAF managed rule-group name guard (ARCH-27)

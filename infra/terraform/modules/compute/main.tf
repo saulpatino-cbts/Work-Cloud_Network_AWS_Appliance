@@ -345,6 +345,24 @@ resource "aws_ecs_service" "api" {
         port     = var.api_target_port
         dns_name = local.api_discovery_name
       }
+
+      # AWS ARCH-06 (#75). Encrypts the web -> api hop, the one that carries the
+      # CNA_API_TOKEN bearer token. Empty, and so absent from the plan, unless
+      # var.enable_service_connect_tls is set; see service_connect_tls.tf for
+      # what that provisions and what it costs. The client side needs nothing:
+      # the web service is client-only and `tls` exists only on a service that
+      # publishes a port.
+      dynamic "tls" {
+        for_each = aws_acmpca_certificate_authority.service_connect
+
+        content {
+          role_arn = aws_iam_role.service_connect_tls[0].arn
+
+          issuer_cert_authority {
+            aws_pca_authority_arn = tls.value.arn
+          }
+        }
+      }
     }
   }
 
@@ -354,7 +372,17 @@ resource "aws_ecs_service" "api" {
     ignore_changes = [desired_count]
   }
 
-  depends_on = [aws_vpc_security_group_ingress_rule.app_to_api]
+  # The CA must hold its own signed certificate and the role must hold its
+  # policy before ECS tries to issue an end-entity certificate through either;
+  # on destroy the ordering reverses, which is what AWS asks for: "Your AWS KMS
+  # key, if provided, IAM role, and AWS Private CA dependencies should be
+  # deleted after your Amazon ECS service." Both lists are empty when
+  # var.enable_service_connect_tls is false.
+  depends_on = [
+    aws_vpc_security_group_ingress_rule.app_to_api,
+    aws_acmpca_certificate_authority_certificate.service_connect,
+    aws_iam_role_policy_attachment.service_connect_tls,
+  ]
 }
 
 resource "aws_ecs_service" "web" {

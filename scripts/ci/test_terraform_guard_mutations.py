@@ -59,6 +59,7 @@ TERRAFORM_GUARDS = (
     "test_prereq_role_checks.py",
     "test_refuse_destructive_plan.py",
     "test_secret_origin_header.py",
+    "test_service_connect_tls.py",
     "test_terraform_source_integrity.py",
     "test_waf_managed_rule_groups.py",
 )
@@ -98,6 +99,7 @@ REFUSE_UNREADABLE_TREE = frozenset(
         "test_log_group_consumers.py",
         "test_refuse_destructive_plan.py",
         "test_secret_origin_header.py",
+        "test_service_connect_tls.py",
         "test_terraform_source_integrity.py",
     }
 )
@@ -221,8 +223,7 @@ def _mutation_an_override_file_is_named_override_tf(base):
     """The other spelling Terraform merges."""
     _write(
         base / "infra/terraform/environments/dev/platform/override.tf",
-        'resource "aws_security_group" "database" {\n'
-        '  description = "overridden"\n}\n',
+        'resource "aws_security_group" "database" {\n  description = "overridden"\n}\n',
     )
 
 
@@ -263,26 +264,51 @@ _REFUSE = REFUSE_UNREADABLE_TREE
 _DEPLOY_ROLE = {"test_deploy_role_least_privilege.py"}
 
 MUTATIONS = (
-    ("a /* */ hides a permissions boundary",
-     _mutation_a_block_comment_hides_a_permissions_boundary, _DEPLOY_ROLE),
-    ("a one-line /* */ hides a permissions boundary",
-     _mutation_a_single_line_block_comment_hides_it, _DEPLOY_ROLE),
-    ("the permissions boundary is deleted outright",
-     _mutation_the_boundary_is_simply_deleted, _DEPLOY_ROLE),
-    ("a database egress rule is declared in .tf.json",
-     _mutation_a_database_egress_rule_lives_in_tf_json, _REFUSE),
-    ("main_override.tf grants the deploy role Action: *",
-     _mutation_an_override_file_grants_a_wildcard_action, _REFUSE),
-    ("override.tf redefines the database security group",
-     _mutation_an_override_file_is_named_override_tf, _REFUSE),
-    ("a public-access block is declared with count = 0",
-     _mutation_a_protective_resource_never_instantiates,
-     {"test_terraform_source_integrity.py"}),
-    ("a public-access block is declared with an empty for_each",
-     _mutation_a_protective_resource_has_an_empty_for_each,
-     {"test_terraform_source_integrity.py"}),
-    ("a variable's default is the string \"/*\"",
-     _mutation_a_quoted_block_comment_opener_appears, set()),
+    (
+        "a /* */ hides a permissions boundary",
+        _mutation_a_block_comment_hides_a_permissions_boundary,
+        _DEPLOY_ROLE,
+    ),
+    (
+        "a one-line /* */ hides a permissions boundary",
+        _mutation_a_single_line_block_comment_hides_it,
+        _DEPLOY_ROLE,
+    ),
+    (
+        "the permissions boundary is deleted outright",
+        _mutation_the_boundary_is_simply_deleted,
+        _DEPLOY_ROLE,
+    ),
+    (
+        "a database egress rule is declared in .tf.json",
+        _mutation_a_database_egress_rule_lives_in_tf_json,
+        _REFUSE,
+    ),
+    (
+        "main_override.tf grants the deploy role Action: *",
+        _mutation_an_override_file_grants_a_wildcard_action,
+        _REFUSE,
+    ),
+    (
+        "override.tf redefines the database security group",
+        _mutation_an_override_file_is_named_override_tf,
+        _REFUSE,
+    ),
+    (
+        "a public-access block is declared with count = 0",
+        _mutation_a_protective_resource_never_instantiates,
+        {"test_terraform_source_integrity.py"},
+    ),
+    (
+        "a public-access block is declared with an empty for_each",
+        _mutation_a_protective_resource_has_an_empty_for_each,
+        {"test_terraform_source_integrity.py"},
+    ),
+    (
+        'a variable\'s default is the string "/*"',
+        _mutation_a_quoted_block_comment_opener_appears,
+        set(),
+    ),
 )
 
 
@@ -309,9 +335,7 @@ class InventoryTests(unittest.TestCase):
             "evasions reach it",
         )
         self.assertEqual(sorted(listed - on_disk), [], "a listed guard is gone")
-        self.assertEqual(
-            sorted(set(TERRAFORM_GUARDS) & set(NON_TERRAFORM_GUARDS)), []
-        )
+        self.assertEqual(sorted(set(TERRAFORM_GUARDS) & set(NON_TERRAFORM_GUARDS)), [])
 
     def test_the_refusing_set_is_a_subset_of_the_matrix(self):
         self.assertEqual(sorted(REFUSE_UNREADABLE_TREE - set(TERRAFORM_GUARDS)), [])
@@ -360,7 +384,9 @@ class FailureIsThroughTheNamedAssertionTests(_SandboxTestCase):
         _mutation_an_override_file_grants_a_wildcard_action(base)
         output = red_guards(base, ["test_terraform_source_integrity.py"])
         self.assertIn("main_override.tf", output["test_terraform_source_integrity.py"])
-        self.assertIn("merges an override file", output["test_terraform_source_integrity.py"])
+        self.assertIn(
+            "merges an override file", output["test_terraform_source_integrity.py"]
+        )
 
     def test_the_count_case_fails_naming_the_resource(self):
         base = self.copy()

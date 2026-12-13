@@ -11,6 +11,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Encryption in transit on the web → api hop, written and gated off; the ALB
+  hop recorded as cross-repo
+  ([#75](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/75)).**
+  Two hops inside the VPC were plain HTTP. The owner's answer was "fix now,
+  would prefer HTTPS", and the two hops turned out to need opposite treatments.
+
+  **web → api, over ECS Service Connect — implemented, off by default.** This
+  is the hop that carries the `CNA_API_TOKEN` bearer token, so it is the one
+  that mattered. Private subnets and `aws_vpc_security_group_ingress_rule.app_to_api`
+  decide *who can reach* the api port; they do not encrypt what crosses it, and
+  a VPC traffic mirror or a compromised sidecar in either task reads the token
+  in clear. `infra/terraform/modules/compute/service_connect_tls.tf` now
+  provisions an AWS Private CA (self-signed root), an ECS infrastructure role
+  carrying
+  `AmazonECSInfrastructureRolePolicyForServiceConnectTransportLayerSecurity`,
+  and a `tls` block on the api service's Service Connect `service` block.
+
+  Every resource counts off `var.enable_service_connect_tls`, which **defaults
+  to `false`**, because a private CA bills from the moment it exists: $50 per
+  private CA per month in short-lived certificate mode plus $0.058 per
+  certificate (<https://aws.amazon.com/private-ca/pricing/>, read 2026-12-12).
+  The module always asks for `SHORT_LIVED_CERTIFICATE`, the mode AWS recommends
+  for Service Connect; general-purpose mode is $400 per CA per month for no
+  benefit here. No customer-managed KMS key is created — ECS uses an AWS owned
+  key, which costs nothing extra and needs no key policy.
+
+  **No application or image change is needed.** The Service Connect proxy
+  sidecar terminates TLS, not the container, so `CNA_API_INTERNAL_URL` stays
+  `http://api:<port>`: that scheme names the hop from the api container to its
+  *own* proxy, inside one task, which is never on the wire. The provider schema
+  agrees — `tls` exists only under a Service Connect `service` block, and the
+  web service is client-only and has none.
+
+  **Flipping the flag is not sufficient on its own, and the README says so.**
+  The deploy role and its permissions boundary carry no `acm-pca` grant and no
+  `iam:PassRole` to `ecs.amazonaws.com`, so an apply with the flag set fails
+  with `AccessDenied` until both are widened in
+  `scripts/Initialize-CnaAwsGitHubSecrets.ps1` and
+  `infra/terraform/modules/identity/main.tf` together. That widening enlarges
+  the deploy role's blast radius and is deliberately left as a separate
+  decision rather than granted quietly by a flag that is off.
+
+  **ALB → web — not fixable here.** For the ALB to speak HTTPS to the web
+  tasks the core `cna:web-*` image would have to terminate TLS. That is a core
+  change and reaches both appliances, so it cannot land in this repository
+  alone. The target group and its health check stay `HTTP` **on purpose**:
+  pointing an HTTPS target group at a container that serves plain HTTP gives an
+  ALB whose health checks never pass and Terraform that reads as fixed — the
+  same silently-ineffective-hardening trap `test_cloudfront_viewer_tls.py`
+  records for the viewer TLS floor.
+
+  `scripts/ci/test_service_connect_tls.py` (54 cases) pins all of it: the
+  gate's default and its price in the description, the CA's `usage_mode` and
+  its required `AmazonECSManaged` tag, that no resource slips the gate and no
+  `aws_acmpca_*` resource lives outside the one gated file, the `tls` block's
+  wiring, the role's permissions boundary, **and the two hops that must stay
+  plain**. Twelve mutations of the real tree were executed against it and all
+  twelve were caught. Nothing here has been applied: no plan, no AWS call, and
+  the flag has never been true in an account.
+
 ### Changed
 - **The Foundry recommendation agent is addressed by name, not by id, and a
   guard keeps the old spelling out of this appliance
