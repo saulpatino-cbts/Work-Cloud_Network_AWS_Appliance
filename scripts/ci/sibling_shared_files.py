@@ -91,6 +91,7 @@ cannot check, which is stated here and asserted by
 import argparse
 import hashlib
 from pathlib import Path
+import subprocess
 import sys
 
 
@@ -103,11 +104,24 @@ SIBLING_REPOSITORY = "saulpatino-cbts/Work-Cloud_Network_Azure_Appliance"
 #: Path -> (sha256 of the LF-normalised bytes, why it is known to be shared).
 #:
 #: Every entry was verified byte-identical against the sibling's `origin/main`
-#: when this manifest was written (git blob ids compared across both
-#: checkouts, AWS `5d030f9`). The reason column is evidence, not assertion:
-#: each names where the sharing is already written down. Trivially identical
-#: files that carry no logic -- `LICENSE`, the two `.gitkeep` files -- are
-#: deliberately absent; they are not shared, they are empty or boilerplate.
+#: when this manifest was written, and again after the AWS #160 / AZURE #120
+#: docstring fix merged in both repositories and moved the resolver's digest
+#: (AWS `c9238c7`, Azure `a8e62fb`). The reason column is evidence, not assertion:
+#: each names where the sharing is already written down.
+#:
+#: `LICENSE` and the two `.gitkeep` files are byte-identical across the two
+#: repositories too and are deliberately absent. Not because they are not
+#: copies -- they are -- but because divergence in an empty marker file or a
+#: licence text is harmless, and a row that can only ever produce noise makes
+#: the real rows easier to ignore.
+#:
+#: Read this list for what it is: membership by observation, taken once. It
+#: records what was identical when it was written, not a set anyone designed.
+#: Three more files are one comment line away from identical --
+#: `.pre-commit-config.yaml` and `.qlty/qlty.toml` differ by a single issue
+#: reference, `test_resolve_rollback_target.py` by nine comment lines -- and a
+#: file edited out of identity on one side simply never joins this list.
+#: Nothing detects that, here or in the sibling.
 SHARED_WITH_SIBLING = {
     ".github/ISSUE_TEMPLATE/update-available.md": (
         "e7b1-3f87-6c54-21ad-dcac-6a88-7218-73d8-08a5-4c5e-54c1-e2c0-3371-e077-3ac1-6c6a",
@@ -126,7 +140,7 @@ SHARED_WITH_SIBLING = {
         "Cloud-neutral by construction: it reads AZURE_MONITOR_HEALTH_THRESHOLD here.",
     ),
     "scripts/ci/resolve_rollback_target.py": (
-        "b4fa-c321-adde-4d15-1326-4362-d617-4017-d18d-b834-fefe-b15b-afbe-e345-fce2-bef7",
+        "d42d-d9a0-cff6-1932-2d9b-52ac-5e8a-650f-1a9f-f42f-2733-4a55-11ff-aa44-d739-51a4",
         "Its own closing line: keep byte-identical across both (AWS #159).",
     ),
     "scripts/ci/test_validate_documentation_model.py": (
@@ -189,35 +203,68 @@ def digest(path):
     docstring. The value is the full 256 bits either way -- remove the dashes
     to get what `sha256sum` prints.
     """
-    bare = hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+    return grouped(hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest())
+
+
+def grouped(bare):
+    """A 64-character hex digest written in groups of `GROUP`."""
     return "-".join(bare[index : index + GROUP] for index in range(0, len(bare), GROUP))
 
 
-def discover_marked_files(root=ROOT):
-    """Every tracked-source path under `root` whose text carries the marker.
+#: The folders discovery reads. Where a shared file can live: there is no
+#: shared Terraform (it is this cloud's) and no shared document (CHANGELOG is
+#: a history and CLAUDE.md is this repository's rules).
+MARKER_SEARCH_ROOTS = ("scripts", ".github/workflows")
 
-    Searched where shared files actually live. Three exclusions, each because
-    the marker there is a quotation rather than a declaration: this manifest,
-    which names the marker in order to search for it; `CHANGELOG.md` and the
-    other documents, which are not searched at all; and `test_*` files, which
-    assert the marker's presence in some *other* file. A shared `test_*` file
-    is still listed in the manifest by hand -- `test_verify_image_signature.sh`
-    is -- it just cannot be discovered this way.
+#: The fewest files discovery must read before its result means anything.
+#: 28 are in scope today. A run that reads a handful has been pointed at the
+#: wrong tree or had its scope broken, and "no marker found" from such a run
+#: is not evidence -- it is the skipped-but-green shape. Set below today's
+#: count so ordinary churn never trips it, far enough above zero to catch a
+#: search that has stopped searching.
+MINIMUM_FILES_SCANNED = 20
+
+
+def discover_marked_files(root=ROOT):
+    """`(paths carrying the marker, how many files were read)`.
+
+    The count is returned, not discarded, because the caller has to be able to
+    tell "searched everything, found one" from "searched almost nothing, found
+    one" -- the shape of every skipped-but-green check this repository has hit.
+
+    Reads TRACKED files only, through `git ls-files`, which is the idiom
+    `test_workflow_regressions.py` already uses: walking the filesystem reads
+    `__pycache__` and anything else gitignored, none of which is source. A
+    `git` that cannot list is a broken search and raises.
+
+    Three exclusions, each because the marker there is a quotation rather than
+    a declaration: this manifest, which names the marker in order to search
+    for it; the documents, which are outside the roots above; and `test_*`
+    files, which assert the marker's presence in some *other* file. A shared
+    `test_*` file is still listed in the manifest by hand --
+    `test_verify_image_signature.sh` is -- it just cannot be discovered this
+    way.
     """
+    ok, listing = _git(root, "ls-files", "-z", *MARKER_SEARCH_ROOTS)
+    if not ok:
+        raise RuntimeError(f"could not list tracked files in {root}: {listing}")
+    this_file = Path(__file__).resolve()
     found = set()
-    for folder in (root / "scripts", root / ".github" / "workflows"):
-        for path in sorted(folder.rglob("*")):
-            if not path.is_file() or path.name == Path(__file__).name:
-                continue
-            if path.name.startswith("test_"):
-                continue
-            try:
-                text = path.read_text(encoding="utf-8")
-            except (UnicodeDecodeError, OSError):
-                continue
-            if BYTE_IDENTITY_MARKER in text:
-                found.add(path.relative_to(root).as_posix())
-    return found
+    scanned = 0
+    for relative in sorted(entry for entry in listing.split("\0") if entry):
+        path = root / relative
+        if not path.is_file() or path.resolve() == this_file:
+            continue
+        if path.name.startswith("test_"):
+            continue
+        # No except: a tracked file under these roots that does not decode is
+        # a broken search and must say so rather than shrink the scope in
+        # silence.
+        text = path.read_text(encoding="utf-8")
+        scanned += 1
+        if BYTE_IDENTITY_MARKER in text:
+            found.add(relative)
+    return found, scanned
 
 
 def verify_local_copies(root=ROOT):
@@ -243,30 +290,103 @@ def verify_local_copies(root=ROOT):
     return problems
 
 
-def compare_with_sibling(sibling):
-    """Problems found against a sibling checkout. Fails closed: never silent.
+#: The sibling comparison reads this revision there, not its working tree.
+#: Parity is a property of the two `main` branches. A dirty, stale or
+#: mid-rebase clone otherwise produces false reds, which teach people to
+#: ignore the tool, and -- the dangerous direction -- an unpushed local revert
+#: there produces a false green. Overridable with --sibling-ref for a branch
+#: under review.
+SIBLING_DEFAULT_REF = "origin/main"
 
-    A missing sibling, a missing file there, or an unreadable one is a
-    problem, not a skip. There is no path through this function that returns
-    an empty list without having read every shared file's bytes on both sides.
+#: The repository name a checkout must carry on one of its remotes before it
+#: is accepted as the sibling. Without this, `--sibling .` or a tab-completed
+#: path landing on THIS repository compares the tree with itself and reports
+#: perfect parity, which is the strongest possible green over no evidence.
+SIBLING_REPOSITORY_NAME = "Work-Cloud_Network_Azure_Appliance"
+
+
+def _git(repository, *arguments, binary=False):
+    """`(ok, output)` from a read-only git command. Never raises."""
+    try:
+        completed = subprocess.run(
+            ["git", "-C", str(repository), *arguments],
+            capture_output=True,
+            check=False,
+        )
+    except OSError as error:  # git missing or unexecutable
+        return False, f"could not run git: {error}"
+    if completed.returncode != 0:
+        return False, completed.stderr.decode("utf-8", "replace").strip()
+    return True, completed.stdout if binary else completed.stdout.decode("utf-8").strip()
+
+
+def identify_sibling(sibling, ref=SIBLING_DEFAULT_REF):
+    """`(resolved path, commit, problems)` for a candidate sibling checkout.
+
+    Every way this can fail is a problem, never a skip: not a directory, the
+    same tree as this repository, not a git repository, a repository that is
+    not the sibling, or a revision that does not resolve there.
     """
-    sibling = Path(sibling).resolve()
-    if not sibling.is_dir():
-        return [f"sibling checkout not found: {sibling}"]
+    resolved = Path(sibling).resolve()
+    if not resolved.is_dir():
+        return resolved, None, [f"sibling checkout not found: {resolved}"]
+    if resolved == ROOT:
+        return (
+            resolved,
+            None,
+            [
+                f"--sibling points at THIS repository ({resolved}). Comparing a tree "
+                "with itself always matches and proves nothing; pass a checkout of "
+                f"{SIBLING_REPOSITORY}."
+            ],
+        )
+    ok, remotes = _git(resolved, "remote", "-v")
+    if not ok:
+        return resolved, None, [f"{resolved} is not a readable git repository: {remotes}"]
+    if SIBLING_REPOSITORY_NAME not in remotes:
+        return (
+            resolved,
+            None,
+            [
+                f"{resolved} has no remote naming {SIBLING_REPOSITORY_NAME}, so it "
+                "cannot be confirmed to be the sibling appliance. Refusing rather "
+                "than comparing against an unidentified tree."
+            ],
+        )
+    ok, commit = _git(resolved, "rev-parse", ref)
+    if not ok:
+        return resolved, None, [f"{ref} does not resolve in {resolved}: {commit}"]
+    return resolved, commit, []
+
+
+def compare_with_sibling(sibling, ref=SIBLING_DEFAULT_REF):
+    """Problems found against the sibling repository. Fails closed: never silent.
+
+    An unidentifiable sibling, a missing file there, a revision that does not
+    resolve, or a comparison that covered fewer rows than the manifest holds
+    is a problem rather than a skip. There is no path through this function
+    that returns an empty list without having read every shared file's bytes
+    from BOTH repositories -- and the sibling must be a different tree that
+    identifies itself as the sibling before any of it runs.
+    """
     if not SHARED_WITH_SIBLING:
         return ["the shared-file manifest is empty, so this comparison proves nothing"]
-    problems = []
+    resolved, commit, problems = identify_sibling(sibling, ref)
+    if problems:
+        return problems
+    print(f"Comparing this working tree against {resolved} at {ref} ({commit[:12]}).")
     compared = 0
     for relative in sorted(SHARED_WITH_SIBLING):
         here = ROOT / relative
-        there = sibling / relative
         if not here.is_file():
             problems.append(f"{relative}: missing in this repository")
             continue
-        if not there.is_file():
-            problems.append(f"{relative}: missing in the sibling checkout at {there}")
+        ok, blob = _git(resolved, "show", f"{ref}:{relative}", binary=True)
+        if not ok:
+            problems.append(f"{relative}: not readable at {ref} in the sibling: {blob}")
             continue
-        mine, theirs = digest(here), digest(there)
+        mine = digest(here)
+        theirs = grouped(hashlib.sha256(blob.replace(b"\r\n", b"\n")).hexdigest())
         compared += 1
         if mine != theirs:
             problems.append(
@@ -282,33 +402,49 @@ def compare_with_sibling(sibling):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument(
+    # Mutually exclusive on purpose. --write returns before any check runs, so
+    # `--write --sibling ../Azure` would exit 0 having compared nothing while
+    # reading as though it had: a green exit over no evidence.
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--sibling",
         metavar="PATH",
         help="also compare against a checkout of the Azure appliance",
     )
-    parser.add_argument(
+    mode.add_argument(
         "--write",
         action="store_true",
         help="print manifest rows for the tree as it stands, for pasting after an edit",
+    )
+    parser.add_argument(
+        "--sibling-ref",
+        metavar="REV",
+        default=SIBLING_DEFAULT_REF,
+        help=f"the revision read in the sibling (default {SIBLING_DEFAULT_REF})",
     )
     args = parser.parse_args(argv)
 
     if args.write:
         for relative, (_expected, why) in sorted(SHARED_WITH_SIBLING.items()):
-            print(f'    "{relative}": (\n        "{digest(ROOT / relative)}",\n        "{why}",\n    ),')
+            print(f'    "{relative}": (')
+            print(f'        "{digest(ROOT / relative)}",')
+            print(f'        "{why}",')
+            print("    ),")
         return 0
 
     problems = verify_local_copies()
     if args.sibling:
-        problems += compare_with_sibling(args.sibling)
+        problems += compare_with_sibling(args.sibling, args.sibling_ref)
     for problem in problems:
         print(f"::error::{problem}", file=sys.stderr)
     if problems:
         return 1
     checked = len(SHARED_WITH_SIBLING)
     if args.sibling:
-        print(f"{checked} shared files match the sibling checkout byte for byte.")
+        print(
+            f"{checked} shared files match {SIBLING_REPOSITORY} at "
+            f"{args.sibling_ref} byte for byte."
+        )
     else:
         print(f"{checked} shared files match their recorded digests (local check only).")
     return 0

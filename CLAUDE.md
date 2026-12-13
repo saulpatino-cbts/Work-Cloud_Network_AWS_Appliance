@@ -231,7 +231,9 @@ core and is mirrored into both appliances by the core's own `CLAUDE.md` rule:
   nothing. That guard is offline and proves only that **this** copy is
   unchanged; the parity check is
   `python3 scripts/ci/sibling_shared_files.py --sibling <azure checkout>`,
-  run from a session holding both, and it is still a human step. Definition of done here, on the
+  run from a session holding both, and it is still a human step. It reads the
+  sibling's `origin/main`, not its working tree, and refuses a tree that is
+  this repository or that carries no remote naming the Azure appliance. Definition of done here, on the
   final tree — the gates `300-validate` runs: `pre-commit run detect-secrets
   --all-files` (the hook rewrites line numbers in `.secrets.baseline` — stage
   it and re-run); `scripts/validate_documentation_model.py`;

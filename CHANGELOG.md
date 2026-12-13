@@ -11,6 +11,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **The shared rollback resolver's docstring described a two-reference
+  condition that has been a three-reference condition since
+  [#136](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/136)
+  ([#160](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/160),
+  paired with [Azure #120](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/120)).**
+  `scripts/ci/resolve_rollback_target.py` said it runs "only when BOTH
+  previous_api_image and previous_web_image were left empty", and `210`'s
+  precedence comment repeated it. `previous_migrator_image` joined that
+  condition when the rollback was made fail-closed, so a `workflow_call`
+  passing the migrator alone is refused rather than silently displaced —
+  which was the point of that change. Nothing behaved wrongly; the prose
+  understated the condition it described, which is how the next reader forms
+  a wrong model of when the resolver runs.
+
+  The resolver is kept **byte-identical** with the Azure appliance, so
+  correcting it moves the shared hash and the two repositories had to change
+  together: `920871d3…` → `b4fac321…` (the fail-closed fix) → **`d42dd9a0…`**
+  (this change), verified equal in both checkouts after the edit. `210`'s
+  comment is not shared; each appliance cites its own issue number. Nothing
+  enforces that byte identity, which is
+  [#159](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/159).
+
 ### Added
 - **The files shared byte-identically with the Azure appliance are named, and
   guarded
@@ -38,10 +61,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hook. Neither is right for this — the baseline holds hand-audited false
   positives and is worth less for every row that is not one, the exclude list
   is the scanner's path scope, and the digest of a file anyone can read is not
-  a secret. Grouping loses no bits and keeps the value readable. `scripts/ci/test_sibling_shared_files.py`
-  gates it in `300-validate`. The resolver's recorded digest is
-  `b4fac321…2bef7`, the number #159 quotes, so it is directly comparable with
-  the hand check recorded there.
+  a secret. Grouping loses no bits and keeps the value readable.
+  `scripts/ci/test_sibling_shared_files.py` gates it in `300-validate`, and
+  refuses four things besides a changed digest: a manifest whose row count no
+  longer matches the number stated in `CLAUDE.md`, in the manifest's docstring
+  and in the `300-validate` step comment — without that, deleting one
+  four-line row removed a file from coverage for good with every check green —
+  a marker-carrying file dropped from the manifest, an empty manifest, and a
+  marker search that read fewer files than it should have.
 
   **What this catches:** an edit to a shared file by someone who did not know
   it was shared. That build now goes red here, offline, with a message naming
@@ -72,13 +99,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Until then the real comparison is one offline command for whoever holds both
   checkouts, which `CLAUDE.md` already describes as the normal way this
   repository is worked: `python3 scripts/ci/sibling_shared_files.py --sibling
-  ../Work-Cloud_Network_Azure_Appliance`. It fails closed in the way the
-  scheduled check would not: a missing sibling path, a missing file there, or
-  a partial comparison is a non-zero exit, and the function has no success
-  path that does not read every shared file's bytes on both sides. Run against
-  the sibling checkout while this change was written, it reported the AWS #160
-  / Azure #120 docstring edit as a live divergence — the first thing it was
-  pointed at, it found.
+  ../Work-Cloud_Network_Azure_Appliance`. It reads the sibling's `origin/main`
+  rather than its working tree (`--sibling-ref` overrides) and prints which
+  revision each side came from: parity is a property of the two `main`
+  branches, and a dirty or mid-rebase clone otherwise gives false reds — or,
+  in the direction that matters, an unpushed local revert there gives a false
+  green. It fails closed in the way the scheduled check would not. A missing
+  sibling path, a missing file there, a revision that does not resolve or a
+  partial comparison is a non-zero exit. So is a sibling that is **this**
+  repository, or any tree that carries no remote naming the Azure appliance:
+  before that refusal existed, `--sibling .` printed "11 shared files match
+  the sibling checkout byte for byte" and exited 0, both sides being one side.
+  And `--write` is now mutually exclusive with `--sibling`, because it
+  returned 0 before any check ran.
+
+  Those four refusals, and the row-count guard above, come from an adversarial
+  review of this change that executed the holes rather than reasoning about
+  them. The self-comparison one is the fifth instance in this project of a
+  check reporting success over nothing.
+
+  **It has already fired on a real change.** Pointed at the sibling the first
+  time, it reported the AWS #160 / Azure #120 docstring edit as a live
+  divergence. Both halves then merged (AWS `c9238c7`, Azure `a8e62fb`), this
+  branch rebased, and the guard went red on the resolver's moved digest — the
+  merge-order consequence this design predicts. One row was updated to
+  `d42dd9a0…51a4` after confirming, file by file against the sibling's
+  `origin/main`, that exactly one of the eleven had changed and that both
+  repositories agreed on its new value.
 
   No core ↔ appliance contract item changed. This is shared surface, so
   sibling and core notification issues are open; the manifest and its guard

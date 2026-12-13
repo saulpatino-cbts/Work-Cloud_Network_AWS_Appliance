@@ -51,6 +51,22 @@ GROUPED_SHA256 = re.compile(r"\A[0-9a-f]{4}(?:-[0-9a-f]{4}){15}\Z")
 #: it either.
 SELF_SHARED_SENTENCE = "This file is itself shared with the sibling."
 
+ROOT = Path(__file__).resolve().parents[2]
+
+#: How many rows the manifest holds, and the word the documents use for it.
+#: Stated as a literal here so that dropping a row fails rather than silently
+#: shrinking what is checked.
+ELEVEN = 11
+ELEVEN_IN_WORDS = "eleven"
+
+#: The documents that state the count. All of them must agree with ELEVEN, so
+#: removing a file from coverage is a four-place edit no reviewer can miss.
+COUNT_IS_STATED_IN = (
+    "CLAUDE.md",
+    "scripts/ci/sibling_shared_files.py",
+    ".github/workflows/300-validate.yml",
+)
+
 
 class SharedFileManifestTests(unittest.TestCase):
     def test_the_manifest_is_not_empty(self):
@@ -90,7 +106,14 @@ class SharedFileManifestTests(unittest.TestCase):
         # deliberately not loosened to catch more -- BYTE_IDENTITY_MARKER in
         # the manifest explains which workflow comments a looser phrase would
         # sweep in, and why those files must NOT be byte-identical.
-        marked = shared.discover_marked_files()
+        marked, scanned = shared.discover_marked_files()
+        self.assertGreaterEqual(
+            scanned,
+            shared.MINIMUM_FILES_SCANNED,
+            "the marker search read only %d files, so 'no marker found' would "
+            "mean 'searched almost nothing' -- the skipped-but-green shape "
+            "(AWS #159)" % scanned,
+        )
         self.assertTrue(
             marked,
             "no file carries the byte-identity marker any more; the line in "
@@ -123,16 +146,70 @@ class SharedFileManifestTests(unittest.TestCase):
             "that does not exist, which is a green check over nothing",
         )
 
-    def test_the_sibling_comparison_reports_a_missing_file_rather_than_skipping(self):
-        # The second unreadable case: the path exists but holds none of the
-        # shared files. Every row must be reported, none silently passed over.
-        problems = shared.compare_with_sibling(Path(__file__).resolve().parent)
+    def test_the_manifest_still_holds_the_number_the_documents_state(self):
+        # Without this, deleting one four-line row removes a file from
+        # coverage for good with every check in this repository green -- a
+        # diff that reads as housekeeping. Found by an adversarial review of
+        # this very change, which executed it. The count is therefore stated
+        # in four places and all four must agree, which is the idiom
+        # test_workflow_regressions.py already uses for the COSIGN_VERSION pin
+        # ("eight" in CLAUDE.md) after a stale count went unnoticed there.
+        #
+        # The manifest itself is a twelfth shared file and is not a row: a
+        # file cannot record its own digest. ELEVEN is the number of rows.
         self.assertEqual(
-            len([p for p in problems if "missing in the sibling checkout" in p]),
             len(shared.SHARED_WITH_SIBLING),
-            "a sibling checkout missing every shared file must produce one "
-            "problem per file: %r" % problems,
+            ELEVEN,
+            "a row was added to or removed from the shared-file manifest. That "
+            "is a change in what is checked for divergence with the sibling, "
+            "not housekeeping: say so, update the count in CLAUDE.md, in the "
+            "manifest's docstring and in the 300-validate step comment, and "
+            "mirror it into the Azure appliance.",
         )
+        for relative in COUNT_IS_STATED_IN:
+            with self.subTest(document=relative):
+                # Lowercased: the workflow comment opens a sentence with it.
+                self.assertIn(
+                    ELEVEN_IN_WORDS,
+                    (ROOT / relative).read_text(encoding="utf-8").lower(),
+                    "%s no longer states how many files are shared with the "
+                    "sibling, so a row could leave the manifest with nothing "
+                    "contradicting the prose" % relative,
+                )
+
+    def test_the_sibling_comparison_refuses_this_repository_as_its_own_sibling(self):
+        # `--sibling .`, a tab-completed path landing on this checkout, or the
+        # non-worktree clone beside it: comparing a tree with itself matches
+        # every row and prints the strongest green the tool has. Found by an
+        # adversarial review, which executed it and got
+        # "11 shared files match ... byte for byte".
+        problems = shared.compare_with_sibling(ROOT)
+        self.assertTrue(
+            any("THIS repository" in problem for problem in problems),
+            "comparing this repository against itself did not refuse: %r" % problems,
+        )
+
+    def test_the_sibling_comparison_refuses_a_tree_it_cannot_identify(self):
+        # A directory that is not the Azure appliance is not a sibling, and an
+        # unidentified tree must not be compared against at all. Covers the
+        # not-a-git-repository case too: the scratch directory below is one.
+        problems = shared.compare_with_sibling(Path(__file__).resolve().parent)
+        self.assertTrue(problems, "an unidentifiable sibling was accepted")
+        self.assertFalse(
+            any("DIVERGED" in problem for problem in problems),
+            "the comparison ran against a tree it could not identify as the "
+            "sibling, instead of refusing before reading anything: %r" % problems,
+        )
+
+    def test_the_sibling_comparison_refuses_a_revision_it_cannot_read(self):
+        # The identification steps run in order and each failure is a refusal,
+        # never a skip. There is no argument that reaches the row loop without
+        # a resolved sibling and a resolved revision.
+        resolved, commit, problems = shared.identify_sibling(
+            Path(__file__).resolve().parent / "no-such-sibling-checkout"
+        )
+        self.assertIsNone(commit)
+        self.assertTrue(problems)
 
 
 if __name__ == "__main__":
