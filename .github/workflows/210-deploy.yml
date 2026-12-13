@@ -1285,11 +1285,30 @@ jobs:
       # refused even if the change set happened to come out the same. A
       # greenfield workload has no state yet; both jobs then record `none` and
       # still agree.
+      #
+      # PLAN_NEUTRALISED_VARIABLES must be spelled identically in the applying
+      # job, and a guard in scripts/ci/test_workflow_regressions.py asserts it
+      # is. `github_token` is the only input these two jobs cannot agree on:
+      # each runs its own `Generate GitHub App Token` step, so each mints a
+      # different installation token, and `terraform show -json` records every
+      # root variable's value in `variables` -- `sensitive = true` included,
+      # because `sensitive` suppresses printing and not the JSON document. The
+      # digest therefore never matched and every deploy that reached this gate
+      # -- dev as well as prod, since both jobs run for either -- failed it
+      # closed (AWS #169). Nothing else is folded out: both plan steps are
+      # byte-identical, both jobs carry the same job-level `env:`, and every
+      # other input comes from `vars`, `secrets`, `inputs`, the `github`
+      # context, `$GITHUB_ENV` or an earlier job's output, so it is the same in
+      # both jobs. Note this covers the plan's *inputs* only -- the digest also
+      # covers `before`/`after` read from a refresh against live AWS in each
+      # job, so a resource that is still settling between the two plans can
+      # still fail the gate. That is the binding working, not a defect.
       - name: Fingerprint the workload plan for approval
         id: workload_plan
         working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
         env:
           PLAN_LABEL: ${{ inputs.environment }}/workload
+          PLAN_NEUTRALISED_VARIABLES: github_token
         run: |
           set -euo pipefail
           FINGERPRINT=$(terraform show -json tfplan | python3 "$GITHUB_WORKSPACE/scripts/ci/plan_fingerprint.py")
@@ -1534,6 +1553,15 @@ jobs:
           APPROVED_FINGERPRINT: ${{ needs.apply_platform.outputs.workload_plan_fingerprint }}
           APPROVED_STATE_LINEAGE: ${{ needs.apply_platform.outputs.workload_state_lineage }}
           APPROVED_STATE_SERIAL: ${{ needs.apply_platform.outputs.workload_state_serial }}
+          # Exactly as the publishing job spells it (AWS #169), or the two
+          # digests are taken over different material and this comparison
+          # means nothing while still looking green.
+          PLAN_NEUTRALISED_VARIABLES: github_token
+          # This step re-runs plan_fingerprint.py, which appends its summary
+          # block whenever GITHUB_STEP_SUMMARY is set. Without a label the
+          # block this job publishes is headed "plan"; name the root so the
+          # second block is at least readable.
+          PLAN_LABEL: ${{ inputs.environment }}/workload
         run: |
           set -euo pipefail
           if [ -z "$APPROVED_FINGERPRINT" ]; then

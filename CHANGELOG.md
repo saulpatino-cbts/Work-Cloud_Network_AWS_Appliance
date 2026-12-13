@@ -12,6 +12,75 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- **The production approval gate could never pass, because `github_token` is
+  minted per job
+  ([#169](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/169),
+  notified from [Azure #126](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/126)).**
+  [#166](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/pull/166)
+  split the production deploy so that `apply_platform` publishes a SHA-256
+  fingerprint of the final workload plan and `apply` re-plans and refuses
+  anything that does not fingerprint to it. `scripts/ci/plan_fingerprint.py`
+  hashed `plan["variables"]` wholesale, and both jobs run their own
+  `Generate GitHub App Token` step, so each passed a different
+  `TF_VAR_github_token` into its own plan. `terraform show -json` records
+  every root variable's value in `variables`, `sensitive = true` ones
+  included — `sensitive` suppresses printing, not the JSON document — so the
+  two digests could never match and `210` failed at *Refuse a workload plan
+  the approval did not cover* on every run that reached the gate — `dev` as
+  well as `prod`, since both jobs run for either environment. It failed
+  closed, so nothing unapproved was ever applied; but a gate that fires on
+  nothing real is a gate that gets removed.
+
+  The mechanism is ported unchanged from the Azure appliance's
+  [PR #128](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/pull/128):
+  `PLAN_NEUTRALISED_VARIABLES`, set identically in both plan steps, replaces
+  each named variable's value with a stable `<neutralised:NAME>` token — in
+  its own `variables` entry and as a substring anywhere else in the hashed
+  material — before hashing, and the published step summary names what the
+  digest does not cover. Values shorter than seven characters are replaced
+  only in their own entry, never substituted across the document.
+
+  AWS folds out **`github_token` alone**. Azure additionally folds out
+  `deploy_runner_ip`; this appliance declares no such root variable and must
+  not grow one, and `scripts/ci/test_workflow_regressions.py` now asserts
+  that too. Everything else the two jobs pass comes from `vars`, `secrets`,
+  `inputs` or an earlier job's output and is identical in both, and the two
+  `Terraform plan (workload) — post-platform` steps remain byte-identical
+  down to their `env:` blocks. A future time- or runner-derived input is to
+  be pinned once by the publishing job and adopted through a job output, not
+  added to this list: pinning preserves the binding, folding out weakens it.
+
+  AWS adds one hardening the sibling does not yet carry: the token is an
+  unescaped sentinel, so a planned attribute whose value is literally
+  `<neutralised:github_token>` would have fingerprinted the same as one
+  carrying the real token — two different plans, one digest. The script now
+  refuses such a plan outright rather than publishing a digest two plans
+  could share. Nothing plans that value today; it costs nothing and it stays
+  free for whoever later adds a `github_*` resource.
+
+  New guards: both steps must name exactly the same fold-out list (a drift
+  that would make the two digests cover different material while still
+  reporting green), the list read from the workflow must be `github_token`
+  and nothing else, the two jobs' **job-level `env:`** and their *Resolve
+  Terraform backend targets* steps must match as well as the plan step —
+  several `-var` values come from outside the step the old guard compared —
+  two plans differing only in the token must fingerprint alike, a real change
+  (a different value, action, variable or resource) must still break the
+  gate, and a plan carrying the sentinel is refused.
+
+  What the fold-out costs, recorded in the script's own docstring: the
+  variable's entry is rewritten whatever its type, so the digest is blind to
+  that one variable's presence, type and value together; and the
+  cross-document substitution is length-gated rather than structure-aware, so
+  folding out a short structured value (a region, an account id) would erase
+  it from every ARN and tag embedding it. Both are fine for an opaque
+  per-job token that reaches no attribute, and neither is fine for an input
+  that identifies a resource.
+
+  The two appliances' copies of `plan_fingerprint.py` are **not**
+  byte-identical after this change (each docstring argues from its own
+  appliance's inputs), so neither is added to
+  `scripts/ci/sibling_shared_files.py`, which stays at eleven files.
 - **The shared rollback resolver's docstring described a two-reference
   condition that has been a three-reference condition since
   [#136](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/136)

@@ -4240,6 +4240,13 @@ FINGERPRINT_SCRIPT = "scripts/ci/plan_fingerprint.py"
 TERRAFORM_APPLY = re.compile(r"\bterraform\s+apply\b")
 #: The workload root, wherever a step names it.
 WORKLOAD_DIRECTORY = "/workload"
+#: The root variables folded out of the digest because the publishing job and
+#: the applying job cannot agree on them (AWS #169). `github_token` is a
+#: per-job GitHub App installation token; nothing else in this appliance's
+#: workload plan differs between the two jobs. Both steps must name exactly
+#: this, byte for byte -- a longer list silently narrows what the approval
+#: covers, and two different lists make the comparison meaningless.
+BINDING_NEUTRALISED = "github_token"
 
 
 def _deploy_workflow():
@@ -4405,6 +4412,103 @@ class ApprovedPlanBindingStructureTests(unittest.TestCase):
             "${{ needs.%s.outputs.workload_state_serial }}" % PUBLISHING_JOB,
         )
 
+    def test_both_jobs_fold_out_exactly_the_same_variables(self):
+        # AWS #169. `github_token` is minted per job, so hashing it failed
+        # every production deploy closed. Folding it out is only safe while
+        # both steps fold out the identical list: if they named different
+        # sets, the two digests would be taken over different material and the
+        # gate would compare nothing while still reporting green.
+        workflow = _deploy_workflow()
+        publishing = next(
+            s
+            for s in workflow["jobs"][PUBLISHING_JOB]["steps"]
+            if s.get("id") == "workload_plan"
+        )
+        applying = workflow_step("210-deploy.yml", APPLYING_JOB, BINDING_STEP)
+        published_list = (publishing.get("env") or {}).get("PLAN_NEUTRALISED_VARIABLES")
+        applied_list = (applying.get("env") or {}).get("PLAN_NEUTRALISED_VARIABLES")
+        self.assertEqual(
+            published_list,
+            BINDING_NEUTRALISED,
+            "the publishing step must fold out exactly %r: dropping it brings "
+            "AWS #169 back (the gate fails every run), and adding to it "
+            "narrows what the approval covers without saying so"
+            % BINDING_NEUTRALISED,
+        )
+        self.assertEqual(
+            applied_list,
+            published_list,
+            "the publishing job and the applying job hash different material: "
+            "%r versus %r" % (published_list, applied_list),
+        )
+
+    def test_nothing_else_is_folded_out_of_the_digest(self):
+        # The list is a real weakening of the binding, so it stays as short as
+        # the facts allow. Anything that *can* agree between the two jobs must
+        # agree instead -- a time- or runner-derived input is pinned once by
+        # the publishing job and adopted through a job output, never added
+        # here. Read from the workflow, not from BINDING_NEUTRALISED: a
+        # constant compared against a literal in the same file asserts nothing
+        # about the system.
+        publishing = next(
+            s
+            for s in _deploy_workflow()["jobs"][PUBLISHING_JOB]["steps"]
+            if s.get("id") == "workload_plan"
+        )
+        folded = [
+            name.strip()
+            for name in (publishing["env"]["PLAN_NEUTRALISED_VARIABLES"]).split(",")
+            if name.strip()
+        ]
+        self.assertEqual(
+            folded,
+            ["github_token"],
+            "a second folded-out variable narrows what a production approval "
+            "covers. Pin a time- or runner-derived input once in %s and adopt "
+            "it through a job output instead; if folding really is the only "
+            "option, justify it here and in the summary a reviewer reads."
+            % PUBLISHING_JOB,
+        )
+
+    def test_the_two_jobs_are_given_the_same_job_level_environment(self):
+        # The step bodies are byte-identical, but several `-var` values are
+        # read from the job-level `env:` and from the workflow-level `env:`
+        # the two jobs share. Drift there would hand the two plans different
+        # inputs with every other guard green -- exactly AWS #169 again, from
+        # a place the step comparison cannot see.
+        workflow = _deploy_workflow()
+        self.assertEqual(
+            workflow["jobs"][PUBLISHING_JOB].get("env"),
+            workflow["jobs"][APPLYING_JOB].get("env"),
+            "the two jobs carry different job-level environments, so the two "
+            "workload plans are taken with different variables",
+        )
+
+    def test_the_two_jobs_resolve_the_backend_targets_identically(self):
+        # TFSTATE_BUCKET and TFSTATE_LOCK_TABLE reach the workload plan as
+        # `-var` values through $GITHUB_ENV, written by a separate step in
+        # each job. That step is outside the byte-identical plan step, so it
+        # needs its own comparison.
+        workflow = _deploy_workflow()
+        bodies = {}
+        for job in (PUBLISHING_JOB, APPLYING_JOB):
+            matches = [
+                s
+                for s in workflow["jobs"][job]["steps"]
+                if s.get("name") == "Resolve Terraform backend targets"
+            ]
+            self.assertEqual(
+                len(matches), 1, "%s must resolve the backend targets once" % job
+            )
+            bodies[job] = (matches[0].get("run"), matches[0].get("env"))
+        self.assertEqual(
+            bodies[PUBLISHING_JOB],
+            bodies[APPLYING_JOB],
+            "the two jobs resolve the Terraform backend differently, so the "
+            "workload plan is taken against different state or with different "
+            "tfstate_* variables",
+        )
+
     def test_both_jobs_plan_the_workload_with_the_identical_step(self):
         # Two copies of a 90-line plan invocation is a drift hazard, and drift
         # here is not cosmetic: a variable passed in one job and not the other
@@ -4507,7 +4611,9 @@ class ApprovedPlanBindingBehaviourTests(_ShellStepTestCase):
 
     def write_plan(self, plan):
         self.plan_path.write_text(json.dumps(plan), encoding="utf-8", newline="\n")
-        return _plan_fingerprint_module().fingerprint(plan)
+        return _plan_fingerprint_module().fingerprint(
+            plan, BINDING_NEUTRALISED.split(",")
+        )
 
     def check(self, plan, **overrides):
         env = {
@@ -4517,6 +4623,7 @@ class ApprovedPlanBindingBehaviourTests(_ShellStepTestCase):
             "APPROVED_FINGERPRINT": self.write_plan(plan),
             "APPROVED_STATE_LINEAGE": "abc-123",
             "APPROVED_STATE_SERIAL": "7",
+            "PLAN_NEUTRALISED_VARIABLES": BINDING_NEUTRALISED,
         }
         env.update(overrides)
         return self.run_script(self.script, env)
@@ -4529,7 +4636,9 @@ class ApprovedPlanBindingBehaviourTests(_ShellStepTestCase):
 
     def test_a_plan_that_changed_after_approval_is_refused(self):
         approved = _plan_document([_resource("aws_ecs_service.api", ["update"])])
-        fingerprint = _plan_fingerprint_module().fingerprint(approved)
+        fingerprint = _plan_fingerprint_module().fingerprint(
+            approved, BINDING_NEUTRALISED.split(",")
+        )
         # The plan on disk now destroys and recreates instead of updating.
         changed = _plan_document(
             [_resource("aws_ecs_service.api", ["delete", "create"])]
@@ -4544,7 +4653,9 @@ class ApprovedPlanBindingBehaviourTests(_ShellStepTestCase):
         approved = _plan_document(
             [_resource("aws_ecs_service.api", ["update"], after={"desired_count": 2})]
         )
-        fingerprint = _plan_fingerprint_module().fingerprint(approved)
+        fingerprint = _plan_fingerprint_module().fingerprint(
+            approved, BINDING_NEUTRALISED.split(",")
+        )
         changed = _plan_document(
             [_resource("aws_ecs_service.api", ["update"], after={"desired_count": 40})]
         )
@@ -4558,6 +4669,21 @@ class ApprovedPlanBindingBehaviourTests(_ShellStepTestCase):
         result = self.check(plan, APPROVED_FINGERPRINT="")
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("nothing binds this apply", result.stdout)
+
+    def test_a_drifted_neutralised_variable_list_is_refused(self):
+        # The failure the structural guard cannot see at runtime: the applying
+        # step folding out nothing, so its digest covers a variable the
+        # approved one did not. It must refuse, not quietly pass.
+        plan = _plan_document(
+            [_resource("aws_ecs_service.api", ["update"])],
+            variables={
+                "region": {"value": "us-east-2"},
+                "github_token": {"value": "synthetic-token-value-aaaaaaaaaaaa"},
+            },
+        )
+        result = self.check(plan, PLAN_NEUTRALISED_VARIABLES="")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("changed after it was approved", result.stdout)
 
     def test_a_state_that_moved_after_approval_is_refused(self):
         plan = _plan_document([_resource("aws_ecs_service.api", ["update"])])
@@ -4592,8 +4718,8 @@ class ApprovedPlanBindingBehaviourTests(_ShellStepTestCase):
 class PlanFingerprintTests(unittest.TestCase):
     """The digest an approval is bound to (scripts/ci/plan_fingerprint.py)."""
 
-    def fingerprint(self, plan):
-        return _plan_fingerprint_module().fingerprint(plan)
+    def fingerprint(self, plan, names=()):
+        return _plan_fingerprint_module().fingerprint(plan, names)
 
     def test_the_same_plan_fingerprints_the_same_way(self):
         plan = _plan_document([_resource("aws_ecs_service.api", ["update"])])
@@ -4729,6 +4855,188 @@ class PlanFingerprintTests(unittest.TestCase):
         self.assertIn("aws_secretsmanager_secret_version.db", published)
         self.assertIn("update", published)
         self.assertIn(self.fingerprint(plan), published)
+
+
+class NeutralisedPlanVariableTests(unittest.TestCase):
+    """Folding out the inputs the two jobs cannot agree on (AWS #169).
+
+    PR #166 hashed `plan["variables"]` wholesale. `terraform show -json`
+    records a `sensitive = true` root variable's value verbatim there, and
+    `github_token` is minted per job, so `ACTUAL` could never equal
+    `APPROVED_FINGERPRINT` and every production deploy failed the gate closed.
+    These tests prove both halves: the per-job token no longer moves the
+    digest, and a real change still does.
+    """
+
+    #: Obviously synthetic. A GitHub App installation token is `ghs_` plus a
+    #: random tail; nothing here is or resembles a credential.
+    TOKEN_A = "synthetic-token-value-aaaaaaaaaaaaaaaa"
+    TOKEN_B = "synthetic-token-value-bbbbbbbbbbbbbbbb"
+
+    def fingerprint(self, plan, names=()):
+        return _plan_fingerprint_module().fingerprint(plan, names)
+
+    def _token_plan(self, token, desired_count=2):
+        return _plan_document(
+            [
+                _resource(
+                    "aws_ecs_service.api",
+                    ["update"],
+                    after={"desired_count": desired_count},
+                )
+            ],
+            variables={
+                "region": {"value": "us-east-2"},
+                "github_token": {"value": token},
+            },
+        )
+
+    def test_two_jobs_with_different_tokens_fingerprint_the_same_plan_alike(self):
+        names = BINDING_NEUTRALISED.split(",")
+        a = self._token_plan(self.TOKEN_A)
+        b = self._token_plan(self.TOKEN_B)
+        # The defect, reproduced: without folding, the two differ.
+        self.assertNotEqual(
+            self.fingerprint(a),
+            self.fingerprint(b),
+            "this is the AWS #169 defect; if these agree the test proves nothing",
+        )
+        self.assertEqual(self.fingerprint(a, names), self.fingerprint(b, names))
+
+    def test_a_real_change_still_breaks_the_gate(self):
+        # A gate that passes everything is worse than the bug it replaced.
+        names = BINDING_NEUTRALISED.split(",")
+        a = self._token_plan(self.TOKEN_A, desired_count=2)
+        b = self._token_plan(self.TOKEN_B, desired_count=40)
+        self.assertNotEqual(self.fingerprint(a, names), self.fingerprint(b, names))
+
+    def test_a_different_action_still_breaks_the_gate(self):
+        names = BINDING_NEUTRALISED.split(",")
+        a = _plan_document(
+            [_resource("aws_ecs_service.api", ["update"])],
+            variables={"github_token": {"value": self.TOKEN_A}},
+        )
+        b = _plan_document(
+            [_resource("aws_ecs_service.api", ["delete", "create"])],
+            variables={"github_token": {"value": self.TOKEN_B}},
+        )
+        self.assertNotEqual(self.fingerprint(a, names), self.fingerprint(b, names))
+
+    def test_another_variable_still_breaks_the_gate(self):
+        names = BINDING_NEUTRALISED.split(",")
+        a = self._token_plan(self.TOKEN_A)
+        b = self._token_plan(self.TOKEN_B)
+        b["variables"]["region"] = {"value": "eu-west-1"}
+        self.assertNotEqual(self.fingerprint(a, names), self.fingerprint(b, names))
+
+    def test_the_token_is_folded_out_wherever_it_appears(self):
+        # It reaches no resource attribute today, but if a `github_*` resource
+        # is ever added the substring substitution is what keeps the gate
+        # working rather than silently failing every deploy again.
+        names = BINDING_NEUTRALISED.split(",")
+        a = self._token_plan(self.TOKEN_A)
+        b = self._token_plan(self.TOKEN_B)
+        a["resource_changes"][0]["change"]["after"]["note"] = "auth " + self.TOKEN_A
+        b["resource_changes"][0]["change"]["after"]["note"] = "auth " + self.TOKEN_B
+        self.assertEqual(self.fingerprint(a, names), self.fingerprint(b, names))
+
+    def test_an_empty_list_folds_out_nothing(self):
+        # Belt and braces for the structural guard: an emptied
+        # PLAN_NEUTRALISED_VARIABLES must restore the broken behaviour rather
+        # than keep working by accident.
+        a = self._token_plan(self.TOKEN_A)
+        b = self._token_plan(self.TOKEN_B)
+        self.assertNotEqual(self.fingerprint(a, []), self.fingerprint(b, []))
+
+    def test_a_short_value_is_never_substituted_across_the_document(self):
+        # A one-character value replaced everywhere would erase unrelated
+        # material from the digest and quietly destroy the binding.
+        names = ["tiny"]
+        a = _plan_document(
+            [_resource("x.y", ["update"], after={"name": "a-b-c"})],
+            variables={"tiny": {"value": "b"}},
+        )
+        b = _plan_document(
+            [_resource("x.y", ["update"], after={"name": "a-Z-c"})],
+            variables={"tiny": {"value": "b"}},
+        )
+        self.assertNotEqual(self.fingerprint(a, names), self.fingerprint(b, names))
+
+    def test_a_variable_named_for_folding_is_folded_even_when_absent(self):
+        # A plan that gained the variable and one that never had it must not
+        # agree by accident.
+        names = BINDING_NEUTRALISED.split(",")
+        absent = _plan_document(
+            [_resource("x.y", ["update"])], variables={"region": {"value": "us-east-2"}}
+        )
+        present = _plan_document(
+            [_resource("x.y", ["update"])],
+            variables={
+                "region": {"value": "us-east-2"},
+                "github_token": {"value": self.TOKEN_A},
+            },
+        )
+        self.assertEqual(self.fingerprint(absent, names), self.fingerprint(present, names))
+
+    def test_a_plan_carrying_the_sentinel_itself_is_refused(self):
+        # The token is an unescaped string. A planned attribute whose value is
+        # literally the token would fingerprint the same as one carrying the
+        # real token -- two different plans, one digest, a way past the gate.
+        names = BINDING_NEUTRALISED.split(",")
+        module = _plan_fingerprint_module()
+        plan = self._token_plan(self.TOKEN_A)
+        plan["resource_changes"][0]["change"]["after"]["note"] = (
+            "<neutralised:github_token>"
+        )
+        with self.assertRaises(module.SentinelCollision):
+            self.fingerprint(plan, names)
+
+    def test_the_sentinel_refusal_reaches_the_command_line(self):
+        plan = self._token_plan(self.TOKEN_A)
+        plan["resource_changes"][0]["change"]["after"]["note"] = (
+            "<neutralised:github_token>"
+        )
+        result = subprocess.run(
+            [sys.executable, str(ROOT / FINGERPRINT_SCRIPT)],
+            input=json.dumps(plan),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env={**os.environ, "PLAN_NEUTRALISED_VARIABLES": BINDING_NEUTRALISED},
+        )
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(result.stdout.strip(), "")
+        self.assertIn("fingerprint alike", result.stderr)
+
+    def test_the_summary_names_the_variables_it_did_not_cover(self):
+        # A reviewer is entitled to know which inputs the digest leaves out.
+        plan = self._token_plan(self.TOKEN_A)
+        directory = Path(tempfile.mkdtemp(prefix="cna-plan-fp-"))
+        self.addCleanup(shutil.rmtree, directory, True)
+        summary = directory / "summary.md"
+        summary.write_text("", encoding="utf-8", newline="\n")
+        result = subprocess.run(
+            [sys.executable, str(ROOT / FINGERPRINT_SCRIPT)],
+            input=json.dumps(plan),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env={
+                **os.environ,
+                "GITHUB_STEP_SUMMARY": str(summary),
+                "PLAN_LABEL": "prod/workload",
+                "PLAN_NEUTRALISED_VARIABLES": BINDING_NEUTRALISED,
+            },
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        published = summary.read_text(encoding="utf-8")
+        self.assertIn("github_token", published)
+        self.assertNotIn(self.TOKEN_A, published)
+        self.assertEqual(
+            result.stdout.strip(),
+            self.fingerprint(plan, BINDING_NEUTRALISED.split(",")),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
