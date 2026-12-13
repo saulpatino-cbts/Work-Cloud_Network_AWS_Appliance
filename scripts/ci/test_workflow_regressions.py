@@ -4005,7 +4005,7 @@ class TerraformToolchainPinTests(unittest.TestCase):
         for path in workflow_files(WORKFLOWS):
             for job, _index, step, _steps in _composite_call_sites(_load(path)):
                 sites.append((path.name, job, sorted(step)))
-        self.assertEqual(len(sites), 8, "the count of call sites moved: %s" % sites)
+        self.assertEqual(len(sites), 9, "the count of call sites moved: %s" % sites)
         self.assertEqual(
             sorted({tuple(keys) for _name, _job, keys in sites}),
             [("name", "uses"), ("uses",)],
@@ -4195,6 +4195,540 @@ def _one_file(text, name="main.tf"):
     path.write_text(text, encoding="utf-8")
     return path
 
+
+# ---------------------------------------------------------------------------
+# Binding the production approval to the plan that is applied
+# (board AWS #68, AWS R-017).
+#
+# Self-contained section with its own helpers and constants, so a merge with
+# work elsewhere in this file touches nothing above this line.
+#
+# The defect: a GitHub environment gate runs before a job STARTS. 210's single
+# `apply` job therefore collected its production approval, and only then
+# re-planned the platform, applied it, planned the workload and applied that
+# too. The only plan a reviewer had seen was the speculative one from the
+# `plan` job, taken before the platform apply; nothing tied it to what was
+# applied, and `terraform apply -auto-approve tfplan` on the far side of the
+# gate applied whatever the post-platform plan happened to produce.
+#
+# The fix: `apply_platform` applies the platform, produces the FINAL workload
+# plan and publishes its fingerprint as a job output. `apply` is a second job
+# on the same protected environment, so it waits for its own approval -- given
+# with that fingerprint and a value-free table of addresses and actions in
+# front of the reviewer -- then re-plans and refuses to apply anything that
+# does not fingerprint to the published value.
+#
+# The plan file itself never travels: a workload plan holds every TF_VAR_*
+# secret in plaintext and board AWS R-010 forbids uploading one. That is why
+# the binding is a digest and not an artifact.
+# ---------------------------------------------------------------------------
+
+#: The job that applies the platform, produces the final workload plan and
+#: publishes the fingerprint a reviewer approves.
+PUBLISHING_JOB = "apply_platform"
+#: The job whose approval is bound to that fingerprint.
+APPLYING_JOB = "apply"
+#: The step that refuses an unapproved plan.
+BINDING_STEP = "Refuse a workload plan the approval did not cover"
+#: Both jobs plan the workload with a step of this name, and the two must be
+#: identical: a plan taken with different variables could never fingerprint to
+#: the approved value, and a reviewer would be approving a different plan.
+WORKLOAD_PLAN_STEP = "Terraform plan (workload) — post-platform"
+#: The one script that turns a plan into the value an approval is bound to.
+FINGERPRINT_SCRIPT = "scripts/ci/plan_fingerprint.py"
+#: A step that applies a saved plan.
+TERRAFORM_APPLY = re.compile(r"\bterraform\s+apply\b")
+#: The workload root, wherever a step names it.
+WORKLOAD_DIRECTORY = "/workload"
+
+
+def _deploy_workflow():
+    return yaml.safe_load((WORKFLOWS / "210-deploy.yml").read_text(encoding="utf-8"))
+
+
+def _workload_applies(workflow):
+    """(job, index, step) for every step that applies the workload root."""
+    found = []
+    for job_name, job in workflow["jobs"].items():
+        for index, step in enumerate(job.get("steps") or []):
+            run = step.get("run") or ""
+            directory = step.get("working-directory") or ""
+            if TERRAFORM_APPLY.search(run) and WORKLOAD_DIRECTORY in directory:
+                found.append((job_name, index, step))
+    return found
+
+
+def _plan_fingerprint_module():
+    # Imported here rather than at the top of the file: a module-level import
+    # this far down is an E402, and this section is deliberately appended.
+    import plan_fingerprint
+
+    return plan_fingerprint
+
+
+def _plan_document(resources=(), outputs=None, variables=None):
+    """A minimal but structurally real `terraform show -json` plan document."""
+    return {
+        "format_version": "1.2",
+        "terraform_version": "1.9.8",
+        "planned_values": {"root_module": {}},
+        "variables": variables or {"region": {"value": "us-east-2"}},
+        "resource_changes": list(resources),
+        "output_changes": outputs or {},
+    }
+
+
+def _resource(address, actions, after=None, rtype="aws_ecs_service"):
+    return {
+        "address": address,
+        "mode": "managed",
+        "type": rtype,
+        "name": address.rsplit(".", 1)[-1],
+        "provider_name": "registry.terraform.io/hashicorp/aws",
+        "change": {
+            "actions": list(actions),
+            "before": None,
+            "after": after if after is not None else {"name": address},
+            "after_unknown": {},
+            "before_sensitive": False,
+            "after_sensitive": {},
+        },
+    }
+
+
+class ApprovedPlanBindingStructureTests(unittest.TestCase):
+    """The shape that makes the approval mean something (AWS #68)."""
+
+    def test_the_publishing_job_exists_and_waits_on_the_protected_environment(self):
+        job = _deploy_workflow()["jobs"][PUBLISHING_JOB]
+        self.assertEqual(
+            job["environment"],
+            "${{ inputs.environment == 'prod' && 'hub' || inputs.environment }}",
+            "%s applies the platform with the deploy role; it must run under the "
+            "same protected environment as every other job that does"
+            % PUBLISHING_JOB,
+        )
+
+    def test_the_applying_job_waits_on_the_protected_environment_too(self):
+        # This is the gate the fix moves the approval to. Without it the second
+        # job starts unattended and the published fingerprint is approved by
+        # nobody.
+        job = _deploy_workflow()["jobs"][APPLYING_JOB]
+        self.assertEqual(
+            job["environment"],
+            "${{ inputs.environment == 'prod' && 'hub' || inputs.environment }}",
+        )
+
+    def test_the_applying_job_needs_the_job_that_published_the_fingerprint(self):
+        needs = _deploy_workflow()["jobs"][APPLYING_JOB]["needs"]
+        needs = [needs] if isinstance(needs, str) else list(needs)
+        self.assertIn(
+            PUBLISHING_JOB,
+            needs,
+            "without this `needs:` the approved fingerprint expression resolves "
+            "to the empty string, and an apply bound to nothing is exactly what "
+            "AWS #68 is about: %r" % needs,
+        )
+
+    def test_the_publishing_job_publishes_the_fingerprint_it_computed(self):
+        job = _deploy_workflow()["jobs"][PUBLISHING_JOB]
+        outputs = job["outputs"]
+        self.assertEqual(
+            outputs["workload_plan_fingerprint"],
+            "${{ steps.workload_plan.outputs.fingerprint }}",
+        )
+        step = next(s for s in job["steps"] if s.get("id") == "workload_plan")
+        self.assertIn(
+            FINGERPRINT_SCRIPT,
+            step["run"],
+            "the published fingerprint must come from the real script, not from "
+            "anything a step can compute for itself",
+        )
+        self.assertIn("state_lineage=", step["run"])
+        self.assertIn("state_serial=", step["run"])
+
+    def test_no_job_both_publishes_the_fingerprint_and_applies_the_workload(self):
+        # The whole point of the split. A job that did both would be approved
+        # before it planned, which is the defect.
+        workflow = _deploy_workflow()
+        publishing = {
+            name
+            for name, job in workflow["jobs"].items()
+            if any(FINGERPRINT_SCRIPT in (step.get("run") or "") and step.get("id")
+                   for step in (job.get("steps") or []))
+            and "workload_plan_fingerprint" in (job.get("outputs") or {})
+        }
+        applying = {job for job, _index, _step in _workload_applies(workflow)}
+        self.assertEqual(
+            publishing & applying,
+            set(),
+            "a job that publishes the approved plan fingerprint and also applies "
+            "the workload has collapsed the two-stage gate back into one: its "
+            "approval is collected before it plans (AWS #68)",
+        )
+
+    def test_every_workload_apply_is_preceded_by_the_approved_plan_check(self):
+        # The guard that fires if someone reintroduces an unbound apply --
+        # in this job or in a new one.
+        workflow = _deploy_workflow()
+        applies = _workload_applies(workflow)
+        self.assertTrue(applies, "210 no longer applies the workload at all")
+        for job_name, index, step in applies:
+            with self.subTest(job=job_name, step=step.get("name")):
+                earlier = (workflow["jobs"][job_name]["steps"])[:index]
+                bound = [
+                    s
+                    for s in earlier
+                    if FINGERPRINT_SCRIPT in (s.get("run") or "")
+                    and "APPROVED_FINGERPRINT" in (s.get("run") or "")
+                ]
+                self.assertTrue(
+                    bound,
+                    "%s applies the workload with no earlier step that compares "
+                    "its plan against the fingerprint a human approved. An apply "
+                    "that is not bound to the approved plan is AWS #68 "
+                    "reintroduced." % (step.get("name"),),
+                )
+
+    def test_the_check_reads_the_publishing_jobs_outputs_and_nothing_else(self):
+        step = workflow_step("210-deploy.yml", APPLYING_JOB, BINDING_STEP)
+        self.assertEqual(
+            step["env"]["APPROVED_FINGERPRINT"],
+            "${{ needs.%s.outputs.workload_plan_fingerprint }}" % PUBLISHING_JOB,
+        )
+        self.assertEqual(
+            step["env"]["APPROVED_STATE_LINEAGE"],
+            "${{ needs.%s.outputs.workload_state_lineage }}" % PUBLISHING_JOB,
+        )
+        self.assertEqual(
+            step["env"]["APPROVED_STATE_SERIAL"],
+            "${{ needs.%s.outputs.workload_state_serial }}" % PUBLISHING_JOB,
+        )
+
+    def test_both_jobs_plan_the_workload_with_the_identical_step(self):
+        # Two copies of a 90-line plan invocation is a drift hazard, and drift
+        # here is not cosmetic: a variable passed in one job and not the other
+        # makes every production deploy fail the fingerprint check, and a
+        # variable changed in the applying job alone would mean the reviewer
+        # approved a plan of something else. Byte-identical or the build fails.
+        workflow = _deploy_workflow()
+        steps = {}
+        for job in (PUBLISHING_JOB, APPLYING_JOB):
+            matches = [
+                s
+                for s in workflow["jobs"][job]["steps"]
+                if s.get("name") == WORKLOAD_PLAN_STEP
+            ]
+            self.assertEqual(
+                len(matches), 1, "%s must plan the workload exactly once" % job
+            )
+            steps[job] = matches[0]
+        self.assertEqual(
+            steps[PUBLISHING_JOB]["run"],
+            steps[APPLYING_JOB]["run"],
+            "the two workload plan bodies have drifted: the plan a reviewer "
+            "approves and the plan that is applied would no longer be the same "
+            "computation",
+        )
+        self.assertEqual(
+            steps[PUBLISHING_JOB]["env"],
+            steps[APPLYING_JOB]["env"],
+            "the two workload plan steps are given different variables",
+        )
+        self.assertEqual(
+            steps[PUBLISHING_JOB]["working-directory"],
+            steps[APPLYING_JOB]["working-directory"],
+        )
+
+    def test_no_plan_file_leaves_the_runner(self):
+        # Board AWS R-010. The binding is a digest precisely so that this stays
+        # true: a workload plan holds every secret variable in plaintext.
+        workflow = _deploy_workflow()
+        for job_name, job in workflow["jobs"].items():
+            for step in job.get("steps") or []:
+                uses = step.get("uses") or ""
+                if "actions/upload-artifact" not in uses:
+                    continue
+                path = str((step.get("with") or {}).get("path", ""))
+                with self.subTest(job=job_name, path=path):
+                    self.assertNotIn("tfplan", path)
+                    self.assertNotIn(".tfplan", path)
+
+
+class ApprovedPlanBindingBehaviourTests(_ShellStepTestCase):
+    """The binding step's real shell, run against stubbed tools.
+
+    Reading the step for the characters `exit 1` proves nothing about whether
+    it exits. These run it.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.plan_path = self.bin / "plan.json"
+        self.state_path = self.bin / "state.json"
+        self.state_path.write_text(
+            json.dumps({"lineage": "abc-123", "serial": 7}), encoding="utf-8"
+        )
+        # `terraform show -json tfplan` and `terraform state pull`, and nothing
+        # else: an unexpected subcommand is an error, not a silent pass.
+        self.stub(
+            "terraform",
+            'case "$1 $2" in\n'
+            '  "show -json") cat "$TF_PLAN_JSON" ;;\n'
+            '  "state pull") if [ -s "$TF_STATE_JSON" ]; then cat "$TF_STATE_JSON"; fi ;;\n'
+            '  *) echo "unexpected terraform $*" >&2; exit 9 ;;\n'
+            "esac\n",
+        )
+        # The real fingerprint script, under the interpreter running the tests.
+        self.stub("python3", 'exec "%s" "$@"\n' % sys.executable.replace("\\", "/"))
+        # `jq -r '.lineage // "none"'` over stdin, for a host without jq.
+        jq_helper = self.bin / "jq_stub.py"
+        jq_helper.write_text(
+            "import json, re, sys\n"
+            "filter_text = sys.argv[-1]\n"
+            "raw = sys.stdin.read()\n"
+            "if not raw.strip():\n"
+            "    raise SystemExit(0)\n"
+            "key = re.search(r'\\.(\\w+)', filter_text).group(1)\n"
+            "value = json.loads(raw).get(key)\n"
+            "if value is None:\n"
+            "    fallback = re.search(r'//\\s*\"([^\"]*)\"', filter_text)\n"
+            "    value = fallback.group(1) if fallback else ''\n"
+            "print(value)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        self.stub(
+            "jq",
+            'exec "%s" "%s" "$@"\n'
+            % (sys.executable.replace("\\", "/"), str(jq_helper).replace("\\", "/")),
+        )
+        self.script = workflow_step("210-deploy.yml", APPLYING_JOB, BINDING_STEP)["run"]
+
+    def write_plan(self, plan):
+        self.plan_path.write_text(json.dumps(plan), encoding="utf-8", newline="\n")
+        return _plan_fingerprint_module().fingerprint(plan)
+
+    def check(self, plan, **overrides):
+        env = {
+            "TF_PLAN_JSON": str(self.plan_path).replace("\\", "/"),
+            "TF_STATE_JSON": str(self.state_path).replace("\\", "/"),
+            "GITHUB_WORKSPACE": str(ROOT).replace("\\", "/"),
+            "APPROVED_FINGERPRINT": self.write_plan(plan),
+            "APPROVED_STATE_LINEAGE": "abc-123",
+            "APPROVED_STATE_SERIAL": "7",
+        }
+        env.update(overrides)
+        return self.run_script(self.script, env)
+
+    def test_the_approved_plan_is_applied(self):
+        plan = _plan_document([_resource("aws_ecs_service.api", ["update"])])
+        result = self.check(plan)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("matches the approved plan", result.stdout)
+
+    def test_a_plan_that_changed_after_approval_is_refused(self):
+        approved = _plan_document([_resource("aws_ecs_service.api", ["update"])])
+        fingerprint = _plan_fingerprint_module().fingerprint(approved)
+        # The plan on disk now destroys and recreates instead of updating.
+        changed = _plan_document(
+            [_resource("aws_ecs_service.api", ["delete", "create"])]
+        )
+        result = self.check(changed, APPROVED_FINGERPRINT=fingerprint)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("changed after it was approved", result.stdout)
+
+    def test_a_value_only_change_is_refused_too(self):
+        # The published table shows addresses and actions, so a reviewer could
+        # not see this one. The digest covers the values, so the gate does.
+        approved = _plan_document(
+            [_resource("aws_ecs_service.api", ["update"], after={"desired_count": 2})]
+        )
+        fingerprint = _plan_fingerprint_module().fingerprint(approved)
+        changed = _plan_document(
+            [_resource("aws_ecs_service.api", ["update"], after={"desired_count": 40})]
+        )
+        result = self.check(changed, APPROVED_FINGERPRINT=fingerprint)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("changed after it was approved", result.stdout)
+
+    def test_an_empty_approved_fingerprint_is_refused(self):
+        # What a dropped `needs:` or a renamed job output leaves behind.
+        plan = _plan_document([_resource("aws_ecs_service.api", ["update"])])
+        result = self.check(plan, APPROVED_FINGERPRINT="")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("nothing binds this apply", result.stdout)
+
+    def test_a_state_that_moved_after_approval_is_refused(self):
+        plan = _plan_document([_resource("aws_ecs_service.api", ["update"])])
+        result = self.check(plan, APPROVED_STATE_SERIAL="6")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("state moved after the plan was approved", result.stdout)
+
+    def test_a_replaced_state_lineage_is_refused(self):
+        plan = _plan_document([_resource("aws_ecs_service.api", ["update"])])
+        result = self.check(plan, APPROVED_STATE_LINEAGE="something-else")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("state moved after the plan was approved", result.stdout)
+
+    def test_a_greenfield_workload_with_no_state_still_agrees(self):
+        self.state_path.write_text("", encoding="utf-8")
+        plan = _plan_document([_resource("aws_ecs_service.api", ["create"])])
+        result = self.check(plan, APPROVED_STATE_LINEAGE="none", APPROVED_STATE_SERIAL="none")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_terraform_show_that_fails_does_not_pass_the_gate(self):
+        # `set -o pipefail` is the whole of this: without it a failed
+        # `terraform show` feeds an empty document to the fingerprint script
+        # and the comparison runs on nothing.
+        plan = _plan_document([_resource("aws_ecs_service.api", ["update"])])
+        result = self.check(
+            plan, TF_PLAN_JSON=str(self.bin / "no-such-plan.json").replace("\\", "/")
+        )
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("matches the approved plan", result.stdout)
+
+
+class PlanFingerprintTests(unittest.TestCase):
+    """The digest an approval is bound to (scripts/ci/plan_fingerprint.py)."""
+
+    def fingerprint(self, plan):
+        return _plan_fingerprint_module().fingerprint(plan)
+
+    def test_the_same_plan_fingerprints_the_same_way(self):
+        plan = _plan_document([_resource("aws_ecs_service.api", ["update"])])
+        self.assertEqual(self.fingerprint(plan), self.fingerprint(_plan_document(
+            [_resource("aws_ecs_service.api", ["update"])]
+        )))
+
+    def test_the_order_terraform_walked_the_graph_in_does_not_matter(self):
+        a = _resource("aws_ecs_service.api", ["update"])
+        b = _resource("aws_ecs_service.web", ["update"])
+        self.assertEqual(
+            self.fingerprint(_plan_document([a, b])),
+            self.fingerprint(_plan_document([b, a])),
+        )
+
+    def test_a_different_action_changes_the_fingerprint(self):
+        self.assertNotEqual(
+            self.fingerprint(_plan_document([_resource("x.y", ["update"])])),
+            self.fingerprint(_plan_document([_resource("x.y", ["delete", "create"])])),
+        )
+
+    def test_a_different_value_changes_the_fingerprint(self):
+        self.assertNotEqual(
+            self.fingerprint(_plan_document([_resource("x.y", ["update"], after={"n": 1})])),
+            self.fingerprint(_plan_document([_resource("x.y", ["update"], after={"n": 2})])),
+        )
+
+    def test_a_different_variable_changes_the_fingerprint(self):
+        base = _plan_document([_resource("x.y", ["update"])])
+        other = _plan_document(
+            [_resource("x.y", ["update"])], variables={"region": {"value": "eu-west-1"}}
+        )
+        self.assertNotEqual(self.fingerprint(base), self.fingerprint(other))
+
+    def test_an_extra_resource_changes_the_fingerprint(self):
+        self.assertNotEqual(
+            self.fingerprint(_plan_document([_resource("x.y", ["update"])])),
+            self.fingerprint(
+                _plan_document(
+                    [_resource("x.y", ["update"]), _resource("x.z", ["create"])]
+                )
+            ),
+        )
+
+    def test_a_no_op_entry_is_ignored(self):
+        # Hashing no-ops would hash the prior state of every unchanged
+        # resource, so unrelated drift would break a gate it must not break.
+        with_noop = _plan_document(
+            [_resource("x.y", ["update"]), _resource("x.idle", ["no-op"])]
+        )
+        without = _plan_document([_resource("x.y", ["update"])])
+        self.assertEqual(self.fingerprint(with_noop), self.fingerprint(without))
+
+    def test_a_resource_that_stops_being_a_no_op_is_not_ignored(self):
+        before = _plan_document([_resource("x.idle", ["no-op"])])
+        after = _plan_document([_resource("x.idle", ["update"])])
+        self.assertNotEqual(self.fingerprint(before), self.fingerprint(after))
+
+    def test_an_output_change_is_part_of_the_fingerprint(self):
+        base = _plan_document([_resource("x.y", ["update"])])
+        with_output = _plan_document(
+            [_resource("x.y", ["update"])],
+            outputs={"url": {"actions": ["update"], "before": "a", "after": "b"}},
+        )
+        self.assertNotEqual(self.fingerprint(base), self.fingerprint(with_output))
+
+    def run_script(self, text, env=None):
+        return subprocess.run(
+            [sys.executable, str(ROOT / FINGERPRINT_SCRIPT)],
+            input=text,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env={**os.environ, **(env or {})},
+        )
+
+    def test_stdout_carries_the_fingerprint_and_nothing_else(self):
+        plan = _plan_document([_resource("x.y", ["update"])])
+        result = self.run_script(json.dumps(plan))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), self.fingerprint(plan))
+        self.assertEqual(len(result.stdout.strip().splitlines()), 1)
+
+    def test_a_document_that_is_not_a_plan_is_refused(self):
+        # Each of these would otherwise produce a stable fingerprint of
+        # nothing, and two such fingerprints would match each other.
+        state_document = {
+            "format_version": "1.0",
+            "terraform_version": "1.9.8",
+            "values": {"root_module": {}},
+        }
+        for label, text in (
+            ("empty object", "{}"),
+            ("array", "[]"),
+            ("scalar", "null"),
+            ("not json", "terraform: command not found"),
+            ("empty", ""),
+            ("a state document", json.dumps(state_document)),
+        ):
+            with self.subTest(input=label):
+                result = self.run_script(text)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertEqual(result.stdout.strip(), "")
+
+    def test_the_published_summary_carries_no_values(self):
+        # Board AWS R-010 in one assertion: the table a reviewer reads must
+        # name addresses and actions, never what anything changes to.
+        # A canary, not a credential: the point is only that whatever a plan
+        # carries as a value is absent from what the job publishes. Spelled so
+        # it is not itself a detect-secrets finding.
+        canary = "CANARY-THIS-STRING-MUST-NOT-BE-PUBLISHED"
+        plan = _plan_document(
+            [_resource("aws_secretsmanager_secret_version.db", ["update"],
+                       after={"secret_string": canary})],
+            variables={"db_admin_password": {"value": canary}},
+        )
+        directory = Path(tempfile.mkdtemp(prefix="cna-plan-fp-"))
+        self.addCleanup(shutil.rmtree, directory, True)
+        summary = directory / "summary.md"
+        summary.write_text("", encoding="utf-8")
+        result = self.run_script(
+            json.dumps(plan),
+            env={
+                "GITHUB_STEP_SUMMARY": str(summary),
+                "PLAN_LABEL": "prod/workload",
+            },
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        published = summary.read_text(encoding="utf-8")
+        self.assertNotIn(canary, published)
+        self.assertNotIn(canary, result.stdout)
+        self.assertNotIn(canary, result.stderr)
+        self.assertIn("aws_secretsmanager_secret_version.db", published)
+        self.assertIn("update", published)
+        self.assertIn(self.fingerprint(plan), published)
 
 if __name__ == "__main__":
     unittest.main()

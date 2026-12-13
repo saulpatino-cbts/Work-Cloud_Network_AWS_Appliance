@@ -131,9 +131,25 @@ core and is mirrored into both appliances by the core's own `CLAUDE.md` rule:
   archives.
 - **`220-fast-redeploy` bypasses Terraform and the catalog.** It is for
   emergencies; it must be followed by a real `210` release.
-- **Prod is human-gated.** The `apply` job runs under the `hub` environment and
-  waits for its required reviewers. `230` only opens an issue for prod; it never
-  deploys it.
+- **Prod is human-gated, and the gate is bound to the plan it approved.** A
+  GitHub environment gate runs before a job *starts*, so a single `apply` job
+  collects its approval and only then plans — which is how a reviewer came to
+  approve an action count from the speculative `plan` job while
+  `terraform apply -auto-approve tfplan` later applied whatever the
+  post-platform plan produced (AWS #68 / AWS `R-017`). The apply is therefore
+  two `hub` jobs. `apply_platform` applies the platform, produces the **final**
+  workload plan, and publishes `scripts/ci/plan_fingerprint.py`'s SHA-256 digest
+  of it as a job output together with a value-free table of addresses and
+  actions. `apply` waits for its own approval, re-plans the workload with a
+  byte-identical step, and refuses to apply anything whose fingerprint — or
+  whose workload state lineage and serial — differs from what was published.
+  The plan file still never leaves the runner: it holds every `TF_VAR_*` secret
+  in plaintext and AWS `R-010` forbids uploading one, which is why the binding
+  is a digest and not an artifact. Splitting the two jobs, dropping the check,
+  or letting the two workload plan steps drift apart each fail
+  `ApprovedPlanBindingStructureTests` in
+  `scripts/ci/test_workflow_regressions.py`. `230` only opens an issue for
+  prod; it never deploys it.
 - **Secrets travel as GitHub secrets → OIDC / AWS Secrets Manager → `TF_VAR_*` env or
   container secrets.** Never as `-var` on a command line, never in a dispatch
   input, never committed.
@@ -181,7 +197,7 @@ core and is mirrored into both appliances by the core's own `CLAUDE.md` rule:
   The version, the installer's SHA pin and `terraform_wrapper: false`
   therefore live in **one composite action**,
   `.github/actions/setup-terraform/action.yml`, which also logs
-  `terraform version`. All eight call sites across the six workflows that
+  `terraform version`. All nine call sites across the six workflows that
   install Terraform (`000`, `210`, `300`, `330`, `350`, `360`) are
   `uses: ./.github/actions/setup-terraform` with **no `with:` at all**, and
   calling `hashicorp/setup-terraform` from anywhere else — a workflow of

@@ -982,6 +982,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for what a customer actually grants.
 
 ### Security
+
+- **The production approval is now bound to the plan that is applied
+  ([#68](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/68),
+  AWS `R-017`).** A GitHub environment gate runs before a job *starts*. The
+  single `apply` job therefore collected its `hub` approval and only then
+  re-planned the platform, applied it, planned the workload and applied that
+  too. The only plan a reviewer had seen was the speculative one from the
+  `plan` job — taken before the platform existed, published as action counts
+  alone, and in a greenfield or drifted environment not the same plan at all.
+  Nothing tied the approval to what `terraform apply -auto-approve tfplan`
+  applied on the far side of the gate.
+
+  The apply is now two jobs on the same protected environment.
+  `apply_platform` applies the platform, produces the **final** post-platform
+  workload plan, and publishes a SHA-256 fingerprint of it
+  (`scripts/ci/plan_fingerprint.py`) as a job output, alongside the workload
+  state's lineage and serial and a value-free table of planned addresses and
+  actions in the job summary. `apply` is a second `hub` job, so it waits for
+  its own approval — given with that table in front of the reviewer — then
+  re-plans the workload with a byte-identical step and refuses, before the
+  destructive-data guard and before any apply, to proceed unless its own plan
+  fingerprints to the published value and the state has not moved.
+
+  The plan file itself still never leaves the runner. A workload plan holds
+  every `TF_VAR_*` secret in plaintext and AWS `R-010` forbids uploading one,
+  so the binding is a one-way digest: the hashed material includes the planned
+  values and the plan's variables, which makes a value-only change fail the
+  gate, while the published material is addresses and actions only.
+
+  What this does **not** protect against, stated plainly: the platform apply,
+  which must happen before a workload plan can exist and is still covered only
+  by its own job's approval and action counts; drift inside a resource that
+  plans as `no-op` both times (deliberately excluded from the digest, or
+  unrelated drift would break every release); anything applied outside 210, by
+  `220-fast-redeploy`, by hand, or by another identity; the ECS migration and
+  service-roll steps after the workload apply, which are not part of any plan;
+  a reviewer who approves without reading; and a change to `210-deploy.yml`
+  itself on the branch being run, which only branch protection governs.
+
+  Guarded by `ApprovedPlanBindingStructureTests`,
+  `ApprovedPlanBindingBehaviourTests` and `PlanFingerprintTests` in
+  `scripts/ci/test_workflow_regressions.py`: the structural guards fail if the
+  two jobs are collapsed, if the check is removed, if the applying job stops
+  depending on the publishing one, or if the two workload plan steps drift
+  apart; the behavioural guards run the step's real shell and prove it exits
+  non-zero on a changed plan, a value-only change, an empty approved
+  fingerprint, a moved state and a failed `terraform show`. Validated
+  statically and by guard tests only — no environment exists to apply against,
+  and nothing here was proved by a live run.
 - **The origin-verify header name could be made to collide with the core's log
   allow-list
   ([#131](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/131)).**
