@@ -81,7 +81,7 @@ class QuoteAwarenessTests(unittest.TestCase):
 
 
 class NewlineTests(unittest.TestCase):
-    """Mixed endings in a repository with no `.gitattributes`."""
+    """Mixed endings, whatever a checkout was pinned to."""
 
     def test_crlf_becomes_lf(self):
         self.assertEqual(tf_source.normalise_newlines("a\r\nb\r\n"), "a\nb\n")

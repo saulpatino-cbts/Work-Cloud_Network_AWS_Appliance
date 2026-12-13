@@ -544,4 +544,3 @@ resource "aws_vpc_endpoint" "xray" {
 
   tags = { Name = "${local.name_prefix}-vpce-xray" }
 }
-

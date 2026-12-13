@@ -415,8 +415,9 @@ class FailureIsThroughTheNamedAssertionTests(_SandboxTestCase):
 
 class LineEndingTests(_SandboxTestCase):
     """The trap the sibling hit: green on Windows, red on `ubuntu-latest`.
-    Neither repository has a `.gitattributes` and both working trees are
-    mixed, so every guard has to give the same answer under either ending."""
+    Checkouts are pinned to LF by `.gitattributes` since AWS #150, which is a
+    checkout rule and not a property of the text a guard is handed, so every
+    guard still has to give the same answer under either ending."""
 
     def test_an_all_lf_tree_passes_every_guard(self):
         base = self.copy()

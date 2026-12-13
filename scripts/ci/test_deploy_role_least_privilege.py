@@ -255,9 +255,11 @@ WILDCARD_ACTION = re.compile(r"^(?:\*|[a-z0-9-]*:?\*|iam:[A-Za-z]*\*)$")
 def read(path, label):
     if not path.is_file():
         raise AssertionError(f"{label} not found: {path}")
-    # Normalised line endings: this repository has no `.gitattributes` and its
-    # working trees are mixed, so an anchor written against CRLF is green on
-    # Windows and red on `ubuntu-latest` (AWS #140).
+    # Normalised line endings: an anchor written against CRLF is green on
+    # Windows and red on `ubuntu-latest` (AWS #140). `.gitattributes` pins
+    # every checkout to LF since AWS #150; this normalisation stays, because
+    # it also covers text this guard is handed from somewhere other than a
+    # checkout.
     return tf_source.normalise_newlines(path.read_text(encoding="utf-8"))
 
 

@@ -71,9 +71,10 @@ def _copy_tree(destination):
 def _read(path):
     """Through `tf_source`, which normalises line endings.
 
-    This repository has no `.gitattributes` and its working trees are mixed.
     A mutation anchor that assumed one ending would be green on Windows and
     red on `ubuntu-latest`, which is the trap the Azure sibling hit.
+    `.gitattributes` pins checkouts to LF since AWS #150; the normalisation
+    stays, because these fixtures are written here rather than checked out.
     """
     return tf_source.read(path)
 

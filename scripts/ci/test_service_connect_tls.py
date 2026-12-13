@@ -1176,8 +1176,8 @@ class GuardCatchesTheDefectTests(unittest.TestCase):
 
     # ── whitespace and line endings ──────────────────────────────────────────
     #
-    # This repository has no `.gitattributes` and its working trees are mixed,
-    # so every anchor has to mean the same thing under LF and CRLF. Each case
+    # Every anchor has to mean the same thing under LF and CRLF, whatever
+    # `.gitattributes` pins a checkout to (LF, since AWS #150). Each case
     # checks BOTH directions: the good value still parses and passes, and the
     # bad value is still caught. Asserting only "does not fail" would pass just
     # as well on a fixture that stopped parsing altogether.

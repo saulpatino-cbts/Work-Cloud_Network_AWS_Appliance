@@ -37,9 +37,11 @@ The answers here, in the same order:
 4. `never_instantiated` reports a literal ``count = 0``, ``for_each = []`` or
    ``for_each = {}`` on any block; the same integrity guard fails on one.
 
-Line endings are normalised to ``\n`` on every read. This repository has no
-`.gitattributes` and its working trees are mixed: a guard whose anchors assume
-CRLF is green on Windows and red on `ubuntu-latest`, and the other way round.
+Line endings are normalised to ``\n`` on every read: a guard whose anchors
+assume CRLF is green on Windows and red on `ubuntu-latest`, and the other way
+round. `.gitattributes` has pinned every checkout to LF since AWS #150, but
+that governs checkouts, not the text a caller hands this module, so the
+normalisation is kept.
 
 `scripts/ci/test_tf_source.py` is this module's own regression suite and
 `scripts/ci/test_terraform_guard_mutations.py` executes the four evasions above

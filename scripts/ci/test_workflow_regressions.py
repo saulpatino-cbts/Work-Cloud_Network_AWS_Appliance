@@ -2866,8 +2866,9 @@ class PublishEnvironmentIsChosenNotPinnedTests(unittest.TestCase):
 # Every assertion below is written to survive the ways guards in this
 # repository, and in the Azure sibling, have already been walked past:
 #
-#   * Line endings. The index is LF and this machine's working tree is CRLF
-#     (there is no .gitattributes). Every read here goes through
+#   * Line endings. The index is LF, and since AWS #150 `.gitattributes`
+#     pins the working tree to LF too -- before it, a Windows checkout was
+#     CRLF. Every read here goes through
 #     `Path.read_text`, which translates universal newlines, so no anchor in
 #     this section can depend on `\r`. The mutation suite in
 #     `scripts/ci/test_terraform_toolchain_pin_mutations.py` proves it by
