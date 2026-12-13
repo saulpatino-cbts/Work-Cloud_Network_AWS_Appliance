@@ -11,6 +11,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **The shared rollback resolver's docstring described a two-reference
+  condition that has been a three-reference condition since
+  [#136](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/136)
+  ([#160](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/160),
+  paired with [Azure #120](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/120)).**
+  `scripts/ci/resolve_rollback_target.py` said it runs "only when BOTH
+  previous_api_image and previous_web_image were left empty", and `210`'s
+  precedence comment repeated it. `previous_migrator_image` joined that
+  condition when the rollback was made fail-closed, so a `workflow_call`
+  passing the migrator alone is refused rather than silently displaced —
+  which was the point of that change. Nothing behaved wrongly; the prose
+  understated the condition it described, which is how the next reader forms
+  a wrong model of when the resolver runs.
+
+  The resolver is kept **byte-identical** with the Azure appliance, so
+  correcting it moves the shared hash and the two repositories had to change
+  together: `920871d3…` → `b4fac321…` (the fail-closed fix) → **`d42dd9a0…`**
+  (this change), verified equal in both checkouts after the edit. `210`'s
+  comment is not shared; each appliance cites its own issue number. Nothing
+  enforces that byte identity, which is
+  [#159](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/159).
+
 ### Added
 - **The Terraform root list is discovered, not written twice
   ([#149](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/149),
