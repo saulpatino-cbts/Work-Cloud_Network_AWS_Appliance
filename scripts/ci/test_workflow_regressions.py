@@ -2929,7 +2929,6 @@ LOCK_FILE = ".terraform.lock.hcl"
 LOCKED_PLATFORMS = ("linux_amd64", "windows_amd64")
 LOCK_PROVIDER = re.compile(r'provider\s+"([^"]+)"\s*\{(.*?)\n\}', re.DOTALL)
 H1_HASH = re.compile(r'"h1:[^"]+"')
-HCL_BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
 HCL_REQUIRED_VERSION = re.compile(r'\brequired_version\s*=\s*"([^"]+)"')
 HCL_SOURCE = re.compile(r'\bsource\s*=\s*"([^"]+)"')
 MODULE_BLOCK = re.compile(r'\bmodule\s+"[^"]+"\s*\{')
@@ -2939,10 +2938,22 @@ PROVIDER_ENTRY = re.compile(r"([A-Za-z0-9_-]+)\s*=\s*\{")
 #: Reading only `source` lets one line add an unlocked provider.
 DEFAULT_PROVIDER_NAMESPACE = "hashicorp"
 VERSION_CLAUSE = re.compile(r"^(>=|<=|!=|~>|>|<|=)?\s*v?([0-9]+(?:\.[0-9]+)*)$")
-#: 300's validate loop names its roots in a shell `for`. The loop and the
-#: discovered tree must agree, or a new root is silently never validated.
-VALIDATE_LOOP = re.compile(r"for\s+root\s+in\s+([^;\n]+);\s*do")
-VALIDATE_LOOP_DIR = re.compile(r'dir="([^"]*)\$\{root\}"')
+#: 300's Terraform job, and the two steps whose coverage of the roots is
+#: asserted below. The validate step must ASK which roots exist rather than
+#: keep an answer; the fmt step needs no list at all, but only while it stays
+#: recursive over the whole tree (AWS #149).
+VALIDATE_WORKFLOW = "300-validate.yml"
+VALIDATE_TERRAFORM_JOB = "terraform"
+VALIDATE_FMT_STEP = "Terraform fmt check (all roots and modules)"
+VALIDATE_ROOTS_STEP = "Terraform validate (every discovered root)"
+#: The one place a shell in this repository may ask which roots exist.
+ROOT_DISCOVERY_SCRIPT = "scripts/ci/terraform_roots.py"
+#: Any path under the environments tree written out in a shell body. A step
+#: that names one has gone back to keeping its own list.
+LITERAL_ENVIRONMENT_PATH = re.compile(r"infra/terraform/environments/\S")
+#: `-chdir=<dir>`, which is how every `terraform` call in these steps names
+#: the directory it acts on.
+TERRAFORM_CHDIR = re.compile(r"-chdir=(\S+)")
 #: Everything under this directory is run *in*; everything under `modules/`
 #: is called. The tree says so, and nothing may quietly reclassify one as the
 #: other -- a fabricated `module` call pointing at a root would otherwise
@@ -2953,10 +2964,13 @@ ENVIRONMENTS_DIRECTORY = "environments"
 def strip_hcl_comments(text):
     """HCL with every comment removed, so a decoy cannot supply a fact.
 
-    Block comments go first, then `#` and `//` to end of line -- but only
-    outside a double-quoted string, so a `#` inside a tag value survives.
+    The stripper itself lives in `tf_source`, with every other way this
+    repository reads Terraform (AWS #149). The local copy this replaces ran a
+    `/* */` regex before it knew where the strings were, which is the exact
+    direction AWS #140 proved a reader can be walked past; nothing here asks
+    for less than it did.
     """
-    return _strip_line_comments(HCL_BLOCK_COMMENT.sub(" ", text), ("#", "//"))
+    return tf_source.strip_comments(text)
 
 
 def strip_yaml_comments(text):
@@ -3036,14 +3050,12 @@ def hcl_blocks(text, header):
 
 
 def terraform_config_files(directory):
-    if not directory.is_dir():
-        return []
-    return sorted(
-        path
-        for path in directory.iterdir()
-        if path.is_file()
-        and (path.name.endswith(".tf") or path.name.endswith(".tf.json"))
-    )
+    """Terraform source directly in `directory`, through the shared reader.
+
+    `.tf.json` is included there, as Terraform includes it; knowing that in
+    one place is the point (AWS #149).
+    """
+    return tf_source.terraform_source_files_in(directory)
 
 
 def _as_list(value):
@@ -3137,28 +3149,21 @@ def config_facts(path):
     return constraints, sources, providers
 
 
+# Discovery -- which directories hold Terraform source, which of them are
+# called as modules, and which are therefore ROOTS -- lives in
+# `scripts/ci/tf_source.py` with every other way this repository reads
+# Terraform. It was written here first, and `300-validate.yml` then wrote a
+# second, incompatible answer in a shell `for` loop (AWS #149, the mirror of
+# Azure #109): this guard discovered roots while the workflow listed four, so
+# a new one was *required* to carry a lock file and never validated. Two lists
+# of the same thing with nothing reconciling them is what AWS #138 was about,
+# so there is one -- `tf_source.terraform_roots()`, which
+# `scripts/ci/terraform_roots.py` also hands to the workflow.
+
+
 def discover_terraform_directories(terraform_root):
     """Every directory under the tree that holds Terraform configuration."""
-    directories = set()
-    if not terraform_root.is_dir():
-        return directories
-    for path in terraform_root.rglob("*"):
-        if not path.is_file() or ".terraform" in path.parts:
-            continue
-        if path.name.endswith(".tf") or path.name.endswith(".tf.json"):
-            directories.add(path.parent.resolve())
-    return directories
-
-
-def _called_as_module(directories):
-    called = set()
-    for directory in directories:
-        for path in terraform_config_files(directory):
-            _constraints, sources, _providers = config_facts(path)
-            for source in sources:
-                if source.startswith(("./", "../")):
-                    called.add((directory / source).resolve())
-    return called
+    return tf_source.terraform_source_directories(terraform_root)
 
 
 def discover_roots(terraform_root):
@@ -3166,10 +3171,10 @@ def discover_roots(terraform_root):
 
     A root is a configuration directory that nothing calls as a module.
     Discovered, not listed, so a new nested environment directory is found
-    the same way the four existing roots are.
+    the same way the four existing roots are -- and `300-validate.yml` asks
+    this same question rather than keeping an answer of its own.
     """
-    directories = discover_terraform_directories(terraform_root)
-    return sorted(directories - _called_as_module(directories))
+    return tf_source.terraform_roots(terraform_root)
 
 
 def required_version_constraints(directory):
@@ -3336,7 +3341,7 @@ def _find_key(node, key):
     return found
 
 
-# --- the eight checks -----------------------------------------------------
+# --- the nine checks ------------------------------------------------------
 # Each takes the base of a (possibly mutated) copy of the tree and returns a
 # list of problems. Empty means the tree is sound. Keeping them pure is what
 # lets TerraformToolchainMutationTests assert that a given break moves
@@ -3596,33 +3601,213 @@ def check_the_pin_satisfies_every_required_version(base):
     return problems
 
 
-def check_the_validate_loop_covers_every_root(base):
-    """300's fmt+validate job must name every root the tree actually has."""
-    path = base / ".github" / "workflows" / "300-validate.yml"
+# AWS #149. The validate step used to enumerate `dev/platform dev/workload
+# prod/platform prod/workload` in a shell loop while the discovery above found
+# the roots from the tree. Nothing reconciled the two, so the next
+# `environments/<env>/<stack>` would have been required to carry a lock file
+# (discovered) and never `fmt`-checked or `validate`d (not on the list) -- the
+# weaker treatment, silently, with the build green.
+#
+# The check below does not read an intention out of the YAML. It RUNS the
+# step's own shell body with a `terraform` that records its arguments instead
+# of executing, and requires the set of directories the step actually reaches
+# to EQUAL the discovered set. A purely textual check would be satisfied by a
+# second hardcoded list that happened to agree today, which is precisely the
+# state AWS #149 was filed about; the textual half that remains forbids a list
+# from being written at all, and the measured half catches a step that calls
+# discovery and then filters its answer.
+
+
+def _terraform_job_step(base, step_name):
+    """(step, problems) for one named step of 300's Terraform job."""
+    path = base / ".github" / "workflows" / VALIDATE_WORKFLOW
     if not path.is_file():
-        return ["300-validate.yml is missing"]
-    text = strip_yaml_comments(path.read_text(encoding="utf-8"))
-    loops = VALIDATE_LOOP.findall(text)
-    prefixes = VALIDATE_LOOP_DIR.findall(text)
-    if len(loops) != 1 or len(prefixes) != 1:
+        return None, ["%s is missing" % VALIDATE_WORKFLOW]
+    workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+    job = (workflow.get("jobs") or {}).get(VALIDATE_TERRAFORM_JOB)
+    if not job:
+        return None, ["%s has no %r job" % (VALIDATE_WORKFLOW, VALIDATE_TERRAFORM_JOB)]
+    for step in job.get("steps") or []:
+        if step.get("name") == step_name:
+            return step, []
+    return None, [
+        "%s: the %r job has no step named %r"
+        % (VALIDATE_WORKFLOW, VALIDATE_TERRAFORM_JOB, step_name)
+    ]
+
+
+def _recording_terraform(directory, record):
+    """A PATH entry holding a recording `terraform` and a real `python3`.
+
+    `terraform` is not installed on every host that runs these guards, and
+    running the real one would need network and provider downloads. The stub
+    records its arguments and exits 0, which is all the coverage measurement
+    needs. `python3` is a shim onto this interpreter: the step calls `python3`
+    because that is what `ubuntu-latest` provides, and a Windows development
+    machine has only `python`.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    terraform = directory / "terraform"
+    terraform.write_text(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$TERRAFORM_CALL_RECORD\"\nexit 0\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    python3 = directory / "python3"
+    python3.write_text(
+        '#!/bin/sh\nexec "%s" "$@"\n' % sys.executable.replace("\\", "/"),
+        encoding="utf-8",
+        newline="\n",
+    )
+    for path in (terraform, python3):
+        path.chmod(0o755)
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text("", encoding="utf-8")
+    return directory
+
+
+def terraform_calls_of_step(step, cwd):
+    """(completed process, calls, raw record) for the step's real shell body.
+
+    Executes the body, so a root list built by a command, a glob, a variable
+    or a here-string is measured the same way a literal one is. The raw record
+    matters: the stub writes LF, so a carriage return in it came from the
+    step's own data, and `terraform -chdir=<dir>\\r` fails outright. Python
+    `splitlines()` would quietly absorb it and `\\S+` would quietly stop before
+    it, which is how a Windows-only defect hides from a Linux-only CI.
+    """
+    body = str(step.get("run", ""))
+    with tempfile.TemporaryDirectory() as directory:
+        record = Path(directory) / "calls"
+        stubs = _recording_terraform(Path(directory) / "bin", record)
+        completed = subprocess.run(
+            [BASH, "-c", body],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            cwd=str(cwd),
+            env={
+                **os.environ,
+                "PATH": str(stubs) + os.pathsep + os.environ.get("PATH", ""),
+                "TERRAFORM_CALL_RECORD": str(record),
+            },
+        )
+        raw = record.read_text(encoding="utf-8", newline="")
+        calls = [line for line in raw.split("\n") if line]
+    return completed, calls, raw
+
+
+def chdir_targets(calls):
+    """The `-chdir=` directories of `calls`, as posix paths."""
+    targets = set()
+    for call in calls:
+        for match in TERRAFORM_CHDIR.finditer(call):
+            targets.add(PurePosixPath(match.group(1).strip('"\'')).as_posix())
+    return targets
+
+
+def discovered_root_names(base):
+    """The roots of the tree under `base`, as the discovery script prints them."""
+    return {
+        root.resolve().relative_to(base.resolve()).as_posix()
+        for root in discover_roots(base / "infra" / "terraform")
+    }
+
+
+def check_the_validate_step_reaches_every_root(base):
+    """300's validate step must ask for its roots, and reach all of them."""
+    step, problems = _terraform_job_step(base, VALIDATE_ROOTS_STEP)
+    if problems:
+        return problems
+    body = strip_yaml_comments(str(step.get("run", "")))
+    if ROOT_DISCOVERY_SCRIPT not in body:
+        problems.append(
+            "%s: the %r step must get its roots from %s, the same discovery "
+            "this guard uses. A list written in the workflow is a second "
+            "source of truth and will drift from the tree (AWS #149)"
+            % (VALIDATE_WORKFLOW, VALIDATE_ROOTS_STEP, ROOT_DISCOVERY_SCRIPT)
+        )
+    literals = sorted(set(LITERAL_ENVIRONMENT_PATH.findall(body)))
+    if literals:
+        problems.append(
+            "%s: the %r step names a root path itself: %s. Discovery already "
+            "knows which roots exist; naming one here is how the next one is "
+            "missed (AWS #149)"
+            % (VALIDATE_WORKFLOW, VALIDATE_ROOTS_STEP, literals)
+        )
+    return problems + _measured_root_coverage(base, step)
+
+
+def _measured_root_coverage(base, step):
+    """What the step's own shell body really hands `terraform -chdir=`.
+
+    Skipped, not faked, when this host has no bash that can start a process --
+    except under CI, where a silent skip would be the whole guard going quiet.
+    """
+    if BASH is None:
+        if os.environ.get("CI"):
+            return [
+                "CI is set but no bash can execute, so the %r step's coverage "
+                "of the roots was never measured" % VALIDATE_ROOTS_STEP
+            ]
+        return []
+    completed, calls, raw = terraform_calls_of_step(step, base)
+    if completed.returncode != 0:
         return [
-            "300-validate.yml must name its roots in exactly one `for root in` "
-            "loop with one `dir=` prefix; found %d and %d"
-            % (len(loops), len(prefixes))
+            "%s: the %r step's own shell body failed with a stubbed "
+            "terraform:\n%s\n%s"
+            % (VALIDATE_WORKFLOW, VALIDATE_ROOTS_STEP, completed.stdout, completed.stderr)
         ]
-    covered = {(base / (prefixes[0] + name)).resolve() for name in loops[0].split()}
-    discovered = set(discover_roots(base / "infra" / "terraform"))
     problems = []
-    for root in sorted(discovered - covered):
+    if "\r" in raw:
         problems.append(
-            "%s is a Terraform root that 300's validate loop never visits"
-            % root.relative_to(base).as_posix()
+            "a carriage return reached terraform's arguments. `read -r` keeps "
+            "it and `-chdir=<dir>\\r` fails with 'The filename, directory name, "
+            "or volume label syntax is incorrect': %r" % raw
         )
-    for root in sorted(covered - discovered):
+    reached = chdir_targets(calls)
+    discovered = discovered_root_names(base)
+    for root in sorted(discovered - reached):
         problems.append(
-            "300's validate loop names %s, which is not a Terraform root"
-            % _show(root, base)
+            "%s is a Terraform root that 300's validate step never reaches, "
+            "so it is required to carry a lock file and is never validated -- "
+            "the weaker treatment, applied silently (AWS #149)" % root
         )
+    for root in sorted(reached - discovered):
+        problems.append(
+            "300's validate step runs terraform in %s, which discovery does "
+            "not report as a Terraform root" % root
+        )
+    return problems
+
+
+def check_the_fmt_step_covers_the_whole_tree(base):
+    """fmt needs no root list -- but only while it stays recursive.
+
+    Without `-recursive` it reads one directory and passes on everything
+    below it, which is the same silent-weaker-treatment shape as the root
+    list this section removed.
+    """
+    step, problems = _terraform_job_step(base, VALIDATE_FMT_STEP)
+    if problems:
+        return problems
+    body = strip_yaml_comments(str(step.get("run", "")))
+    for flag in ("-check", "-recursive"):
+        if flag not in body:
+            problems.append(
+                "%s: the %r step no longer passes %s, so it format-checks "
+                "less of the tree than it claims"
+                % (VALIDATE_WORKFLOW, VALIDATE_FMT_STEP, flag)
+            )
+    discovered = discovered_root_names(base)
+    if not problems and discovered:
+        target = PurePosixPath("infra/terraform")
+        for root in sorted(discovered):
+            if not PurePosixPath(root).is_relative_to(target):
+                problems.append(
+                    "%s: %s is not under %s, so the fmt step never reaches it"
+                    % (VALIDATE_WORKFLOW, root, target)
+                )
     return problems
 
 
@@ -3666,7 +3851,8 @@ TERRAFORM_TOOLCHAIN_CHECKS = {
     "roots_are_locked": check_every_root_has_a_usable_lock_file,
     "no_module_lock": check_no_module_carries_a_lock_file,
     "pin_meets_constraints": check_the_pin_satisfies_every_required_version,
-    "validate_covers_roots": check_the_validate_loop_covers_every_root,
+    "validate_reaches_every_root": check_the_validate_step_reaches_every_root,
+    "fmt_covers_the_tree": check_the_fmt_step_covers_the_whole_tree,
     "environments_are_roots": check_every_environment_directory_is_a_root,
 }
 
@@ -3763,7 +3949,7 @@ class TerraformToolchainPinningTests(unittest.TestCase):
             "the committed tree fails a Terraform toolchain check",
         )
 
-    def test_the_checks_are_the_eight_this_section_documents(self):
+    def test_the_checks_are_the_nine_this_section_documents(self):
         """Deleting a check and its mutations must not pass unnoticed."""
         self.assertEqual(
             sorted(TERRAFORM_TOOLCHAIN_CHECKS),
@@ -3771,13 +3957,33 @@ class TerraformToolchainPinningTests(unittest.TestCase):
                 "call_sites_pass_nothing",
                 "composite_is_pinned",
                 "environments_are_roots",
+                "fmt_covers_the_tree",
                 "no_direct_upstream_use",
                 "no_module_lock",
                 "pin_meets_constraints",
                 "roots_are_locked",
-                "validate_covers_roots",
+                "validate_reaches_every_root",
             ],
         )
+
+    def test_claude_md_names_the_single_source_of_truth_for_roots(self):
+        """The rule and the mechanism must not part company.
+
+        The cosign pin is the precedent: CLAUDE.md described "pinned
+        identically here and in the core", which reads as two places, while
+        eight files carried the literal. A reader who cannot find where the
+        root list lives writes one at a call site, which is the defect
+        AWS #149 removed.
+        """
+        contract = (ROOT / "CLAUDE.md").read_text(encoding="utf-8")
+        for phrase in (ROOT_DISCOVERY_SCRIPT, "discovered, never listed"):
+            self.assertIn(
+                phrase,
+                contract,
+                "CLAUDE.md no longer names %r; the convention is only as "
+                "durable as the sentence that tells the next reader about it"
+                % phrase,
+            )
 
     def test_the_pin_is_one_exact_version(self):
         pin = pinned_terraform_version(ROOT)
@@ -3791,7 +3997,7 @@ class TerraformToolchainPinningTests(unittest.TestCase):
         and an entry in 300's loop rather than editing the expectation alone.
         """
         self.assertEqual(
-            [root.relative_to(ROOT).as_posix() for root in discover_roots(TERRAFORM)],
+            [root.relative_to(ROOT).as_posix() for root in tf_source.terraform_roots(TERRAFORM)],
             [
                 "infra/terraform/environments/dev/platform",
                 "infra/terraform/environments/dev/workload",

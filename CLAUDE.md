@@ -193,9 +193,18 @@ core and is mirrored into both appliances by the core's own `CLAUDE.md` rule:
   job's `env:` and drift a release behind while every guard stayed green. A
   local composite action is resolved from the checked-out tree, so every call
   site needs an `actions/checkout` before it in the same job. The Azure
-  appliance has the identical shape (Azure #97, AWS #146). Provider versions
+  appliance has the identical shape (Azure #97, AWS #146). **Which directories are roots is discovered, never listed.** A root is a
+  directory under `infra/terraform/` holding Terraform source that no other
+  directory calls as a local module. `scripts/ci/tf_source.py` answers that
+  question (`terraform_roots()`), `scripts/ci/terraform_roots.py` is how a
+  shell reaches the same answer, and `300-validate`'s validate loop reads it
+  rather than naming paths (AWS #149, the mirror of Azure #109). A new
+  `environments/<env>/<stack>` is therefore `fmt`-checked, `validate`d and
+  required to carry a lock file with no workflow edit at all; before this, the
+  guard discovered roots while the workflow listed four, so the next root got
+  the weaker treatment silently, with the build green. Provider versions
   are pinned by a tracked `.terraform.lock.hcl` at
-  each of the four roots, generated for `linux_amd64` (CI) and
+  each of the four roots that exist today, generated for `linux_amd64` (CI) and
   `windows_amd64` (local); regenerate with `terraform providers lock
   -platform=linux_amd64 -platform=windows_amd64` and use exactly those
   platforms — a lock file records one `h1:` hash per platform but never names
@@ -220,7 +229,7 @@ core and is mirrored into both appliances by the core's own `CLAUDE.md` rule:
   --all-files` (the hook rewrites line numbers in `.secrets.baseline` — stage
   it and re-run); `scripts/validate_documentation_model.py`;
   `terraform fmt -check -recursive infra/terraform/` and `terraform validate`
-  on all four roots. Local only (not a CI gate): `actionlint` on every changed
+  on every root `scripts/ci/terraform_roots.py` discovers. Local only (not a CI gate): `actionlint` on every changed
   workflow. The sibling PR is opened and linked, with the merge order when it
   matters. Never merge, never `terraform apply`, never deploy — `210` under
   `hub` is the human gate.

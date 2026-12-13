@@ -8,12 +8,17 @@ on `patterns_to_match = ["/*"]` and on a comment mentioning `/auth/*`, and this
 repository's deploy-role guard stripped only `#`.
 """
 
+import io
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import terraform_roots  # noqa: E402
 import tf_source  # noqa: E402
 
 
@@ -153,6 +158,120 @@ class ForbiddenSourceTests(unittest.TestCase):
         self.assertEqual(1, len(findings))
         self.assertIn("zz.tf.json", findings[0])
         self.assertIn("never open it", findings[0])
+
+
+class RootDiscoveryTests(unittest.TestCase):
+    """AWS #149: one answer to "which directories is Terraform run in?".
+
+    The tree is built here rather than read from `infra/terraform`, so these
+    cases say what the rule IS, not what today's four roots happen to be.
+    """
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def write(self, relative, text=""):
+        path = self.dir / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8", newline="\n")
+        return path
+
+    def roots(self):
+        return [
+            p.resolve().relative_to(self.dir.resolve()).as_posix()
+            for p in tf_source.terraform_roots(self.dir)
+        ]
+
+    def test_a_called_directory_is_a_module_and_the_caller_is_a_root(self):
+        self.write("env/dev/main.tf", 'module "m" {\n  source = "../../modules/m"\n}\n')
+        self.write("modules/m/main.tf", "variable \"x\" {}\n")
+        self.assertEqual(self.roots(), ["env/dev"])
+
+    def test_a_json_only_root_is_discovered(self):
+        """`.tf.json` matches no `*.tf` glob and Terraform loads it anyway.
+
+        The integrity guard refuses the format repo-wide; it can only do so
+        for a directory discovery has seen.
+        """
+        self.write("env/dev/main.tf", "\n")
+        self.write("env/json/main.tf.json", "{}\n")
+        self.assertEqual(self.roots(), ["env/dev", "env/json"])
+
+    def test_a_commented_out_module_call_does_not_demote_a_root(self):
+        """The dangerous direction: a comment excusing a root from validation."""
+        self.write("env/dev/main.tf", "\n")
+        self.write(
+            "modules/m/main.tf",
+            '# module "m" { source = "../../env/dev" }\n'
+            '/* module "n" { source = "../../env/dev" } */\n',
+        )
+        self.assertEqual(self.roots(), ["env/dev", "modules/m"])
+
+    def test_a_registry_source_does_not_make_a_local_directory_a_module(self):
+        self.write("env/dev/main.tf", 'module "v" {\n  source = "a/b/c"\n}\n')
+        self.assertEqual(self.roots(), ["env/dev"])
+
+    def test_a_module_whose_only_caller_is_gone_becomes_a_root(self):
+        """Loud and correct: it is no longer a module, so it needs a lock file."""
+        self.write("modules/m/main.tf", "\n")
+        self.assertEqual(self.roots(), ["modules/m"])
+
+    def test_the_provider_download_cache_is_not_configuration(self):
+        self.write("env/dev/main.tf", "\n")
+        self.write("env/dev/.terraform/modules/x/main.tf", "\n")
+        self.assertEqual(self.roots(), ["env/dev"])
+
+
+class RootDiscoveryCliTests(unittest.TestCase):
+    """`scripts/ci/terraform_roots.py` is how `300-validate.yml` asks."""
+
+    def run_cli(self, *arguments):
+        return subprocess.run(
+            [sys.executable, str(Path(__file__).resolve().parent / "terraform_roots.py"), *arguments],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+
+    def test_it_prints_every_root_the_reader_finds(self):
+        completed = self.run_cli()
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(
+            completed.stdout.split("\n")[:-1],
+            [
+                root.resolve().relative_to(tf_source.ROOT).as_posix()
+                for root in tf_source.terraform_roots()
+            ],
+        )
+
+    def test_the_output_carries_no_carriage_return(self):
+        """`read -r` keeps one, and `terraform -chdir=<dir>\r` then fails with
+        'The filename, directory name, or volume label syntax is incorrect'.
+        CI is Linux and would never show it."""
+        completed = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve().parent / "terraform_roots.py")],
+            capture_output=True,
+            timeout=120,
+        )
+        self.assertNotIn(b"\r", completed.stdout)
+
+    def test_discovering_nothing_exits_1_with_empty_stdout(self):
+        """A caller looping over an empty list would validate nothing and
+        report success. Proven by calling `main` against a tree with no
+        Terraform in it, through the `--with-tests` filter, which no root in
+        this appliance satisfies today."""
+        stream = io.StringIO()
+        status = terraform_roots.main(["terraform_roots.py", "--with-tests"], stream)
+        self.assertEqual(status, 1)
+        self.assertEqual(stream.getvalue(), "")
+
+    def test_an_unknown_argument_is_refused(self):
+        stream = io.StringIO()
+        self.assertEqual(
+            terraform_roots.main(["terraform_roots.py", "--all"], stream), 2
+        )
+        self.assertEqual(stream.getvalue(), "")
 
 
 if __name__ == "__main__":

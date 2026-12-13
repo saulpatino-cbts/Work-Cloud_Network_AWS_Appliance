@@ -12,6 +12,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **The Terraform root list is discovered, not written twice
+  ([#149](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/149),
+  mirroring [Azure #109](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/109)).**
+  `300-validate.yml` enumerated `dev/platform dev/workload prod/platform
+  prod/workload` in a shell `for` loop while the AWS #138 lock-file guard
+  discovered the roots from the tree. Two authoritative lists of the same
+  thing with nothing reconciling them: a new `environments/<env>/<stack>`
+  would have been *required* to carry a `.terraform.lock.hcl`, because the
+  guard discovers it, and never `fmt`-checked or `validate`d, because the loop
+  did not know it existed — the weaker treatment, applied silently, with the
+  build green. No defect today; the same shape as the `COSIGN_VERSION` pin
+  that sat a release behind inside a job's `env:` while every guard passed.
+
+  Discovery now lives in `scripts/ci/tf_source.py`
+  (`terraform_source_directories`, `local_module_directories`,
+  `terraform_roots`), beside the file discovery and comment classifier already
+  there, and `scripts/ci/terraform_roots.py` is how a shell reaches it.
+  `.tf.json` counts: Terraform loads it exactly like `.tf` and it matches no
+  `*.tf` glob, and the integrity guard can only refuse a directory discovery
+  has seen. The CLI prints repository-relative posix paths, LF-separated
+  whatever the platform, and **exits 1 with empty stdout when nothing is
+  discovered**, so a caller looping over an empty list cannot validate nothing
+  and report success. `--with-tests` narrows the list to roots carrying a
+  `*.tftest.hcl` suite; none does here yet, so no step reads it.
+
+  `300-validate.yml`'s validate step reads that output; the `fmt` step stays
+  `-recursive` and needs no list. The duplicate discovery and the local
+  `strip_hcl_comments` in `test_workflow_regressions.py` now delegate to
+  `tf_source`; no assertion was weakened or removed.
+
+  The guard that used to parse the `for root in` loop out of the YAML was
+  replaced by one that **measures**: it runs the step's own shell body against
+  a `terraform` stub that records its arguments, and requires the set of
+  `-chdir=` directories the step actually reaches to EQUAL the discovered set.
+  A second hardcoded list that agreed today would pass a textual check; it
+  does not pass this one. A ninth check keeps `fmt` recursive. Six new cases
+  in `scripts/ci/test_terraform_toolchain_pin_mutations.py` prove it, including
+  the pair that is the acceptance criterion: a new root carrying its lock file
+  with the old hardcoded loop restored must go red, and the same new root with
+  the workflow untouched must stay green.
 - **Encryption in transit on the web → api hop, written and gated off; the ALB
   hop recorded as cross-repo
   ([#75](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/75)).**

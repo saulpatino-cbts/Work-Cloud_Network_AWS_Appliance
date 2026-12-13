@@ -1,9 +1,12 @@
 """The Terraform toolchain guards of AWS #146, broken one way at a time.
 
-`scripts/ci/test_workflow_regressions.py` holds eight pure checks over the
-Terraform toolchain: three on the composite action that is now the only way
-to install the CLI (AWS #146), and five on the provider lock files and the
-roots they belong to (AWS #138). This suite copies the tree, breaks one thing
+`scripts/ci/test_workflow_regressions.py` holds nine checks over the Terraform
+toolchain: three on the composite action that is now the only way to install
+the CLI (AWS #146), four on the provider lock files and the roots they belong
+to (AWS #138), and two on 300's coverage of those roots (AWS #149). Eight are
+pure; `validate_reaches_every_root` also RUNS the workflow step's own shell
+body against a recording `terraform` stub, because a textual check would be
+satisfied by a second hardcoded list that happened to agree today. This suite copies the tree, breaks one thing
 in the copy, and asserts set EQUALITY between the checks that then report a
 problem and the checks the case names.
 
@@ -59,11 +62,18 @@ SANDBOX_WORKFLOW = "300-extra.yaml"
 
 def _copy_tree(destination):
     """The parts of the repository the toolchain checks read."""
-    for relative in ((".github",), ("infra", "terraform")):
+    # `scripts` joined the list for AWS #149: the validate step now asks
+    # `scripts/ci/terraform_roots.py` which roots exist, and the measured
+    # half of `validate_reaches_every_root` runs that step inside the copy.
+    for relative in ((".github",), ("infra", "terraform"), ("scripts",)):
         shutil.copytree(
             ROOT.joinpath(*relative),
             destination.joinpath(*relative),
-            ignore=shutil.ignore_patterns(".terraform", "worktrees"),
+            # `__pycache__` joined the list with `scripts` (AWS #149): a
+            # step earlier in this same CI job has already imported these
+            # guards, so the bytecode exists by the time this runs, it is not
+            # UTF-8, and `_rewrite_all` would fail on it before any case ran.
+            ignore=shutil.ignore_patterns(".terraform", "worktrees", "__pycache__"),
         )
     return destination
 
@@ -299,34 +309,113 @@ def _mutation_a_module_declares_a_newer_terraform(base):
 
 
 def _mutation_a_nested_root_appears(base):
-    """A new environment directory that no hardcoded path list enumerates."""
-    destination = base / "infra/terraform/environments/stage/platform"
-    shutil.copytree(base / "infra/terraform/environments/dev/platform", destination)
-    (destination / LOCK_FILE).unlink(missing_ok=True)
+    """A new environment directory, with no lock file.
+
+    Since AWS #149 the validate step discovers it and reaches it with no edit,
+    so only the lock-file check has anything to say -- which is the whole
+    point of the change: the new root gets the SAME treatment, not a weaker
+    one, and the one thing still missing is reported.
+    """
+    _add_environment_root(base, "platform", under="stage", with_lock=False)
 
 
-def _mutation_the_validate_loop_names_a_root_that_is_gone(base):
+#: The shape 300's validate step must keep (AWS #149): ask the shared
+#: discovery, read its answers. Spelled out so a mutation can put the old
+#: hardcoded list back exactly as it stood.
+DISCOVERED_LOOP = (
+    '          roots="$(python3 scripts/ci/terraform_roots.py)"\n'
+    "          while IFS= read -r dir; do\n"
+    '            [ -n "${dir}" ] || continue'
+)
+HARDCODED_LOOP = (
+    "          for root in dev/platform dev/workload prod/platform prod/workload; do\n"
+    '            dir="infra/terraform/environments/${root}"'
+)
+HERE_STRING = '          done <<< "${roots}"'
+
+
+def _mutation_the_validate_step_hardcodes_its_root_list(base):
+    """Back to a list in the workflow: a second source of truth (AWS #149)."""
+    path = base / ".github/workflows/300-validate.yml"
+    _sub(path, DISCOVERED_LOOP, HARDCODED_LOOP)
+    _sub(path, HERE_STRING, "          done")
+
+
+def _mutation_the_validate_step_filters_discoverys_answer(base):
+    """Discovery is still called; one of its answers is dropped on the way.
+
+    The textual half of the check cannot see this -- the step still invokes
+    the shared discovery and still names no path of its own. Only running the
+    step does, which is why the check runs it.
+    """
     _sub(
         base / ".github/workflows/300-validate.yml",
-        "for root in dev/platform",
-        "for root in dev/legacy dev/platform",
+        'roots="$(python3 scripts/ci/terraform_roots.py)"',
+        'roots="$(python3 scripts/ci/terraform_roots.py | head -n 1)"',
     )
 
 
-def _mutation_the_validate_loop_shrinks_behind_a_comment_decoy(base):
+def _mutation_the_discovery_call_hides_behind_a_comment_decoy(base):
+    """The call is commented out and the old list runs; the comment remains.
+
+    A reader that did not strip shell comments would find the discovery call
+    in the body and report nothing -- the evasion an adversarial review used
+    against the previous, textual form of this check.
+    """
     path = base / ".github/workflows/300-validate.yml"
     _sub(
         path,
-        "for root in dev/platform dev/workload prod/platform prod/workload; do",
-        "for root in dev/platform; do",
+        DISCOVERED_LOOP,
+        "          # roots=\"$(python3 scripts/ci/terraform_roots.py)\"\n"
+        + HARDCODED_LOOP,
     )
+    _sub(path, HERE_STRING, "          done")
+
+
+def _mutation_the_fmt_step_stops_being_recursive(base):
+    """Without `-recursive`, fmt reads one directory and passes on the rest."""
     _sub(
-        path,
-        "jobs:\n",
-        "# history: for root in dev/platform dev/workload prod/platform prod/workload; do\n"
-        '#   dir="infra/terraform/environments/${root}"\n'
-        "jobs:\n",
+        base / ".github/workflows/300-validate.yml",
+        "terraform fmt -check -recursive infra/terraform/",
+        "terraform fmt -check infra/terraform/environments/dev/platform",
     )
+
+
+def _add_environment_root(base, name, under="dev", with_lock=True):
+    """A new `environments/<under>/<name>` root, complete and correct.
+
+    Copied from `dev/platform` so its `required_providers` and its lock file
+    agree with every other root: every AWS #138 assertion must stay green, or
+    a case built on this would be caught by the wrong one.
+    """
+    destination = base / "infra/terraform/environments" / under / name
+    shutil.copytree(base / "infra/terraform/environments/dev/platform", destination)
+    if not with_lock:
+        (destination / LOCK_FILE).unlink(missing_ok=True)
+    return destination
+
+
+def _mutation_new_root_is_locked_but_never_validated(base):
+    """The defect AWS #149 was filed about, reproduced end to end.
+
+    A new `environments/<env>/<stack>` arrives carrying its lock file, so
+    every AWS #138 assertion is satisfied, and the workflow's hardcoded loop
+    has never heard of it. Before the fix the build was green and the root was
+    never `fmt`-checked or `validate`d.
+    """
+    _add_environment_root(base, "extra")
+    _mutation_the_validate_step_hardcodes_its_root_list(base)
+
+
+def _mutation_a_new_root_needs_no_edit_to_300(base):
+    """The acceptance criterion of AWS #149, as a case that must stay green.
+
+    A root appears in the tree with its lock file and nothing else changes.
+    Discovery finds it, the workflow step reaches it, and no check fires.
+    Paired with the case above, which is the same tree with the workflow
+    reverted to its list: red there, green here.
+    """
+    _add_environment_root(base, "covered")
 
 
 def _mutation_a_fabricated_module_call_demotes_a_root(base):
@@ -352,7 +441,9 @@ def _comment_out_the_observability_module(base, wrap):
     else, so commenting out both calls leaves a configuration directory that
     nothing calls -- which is precisely how `discover_roots` recognises a
     root. The module becomes a root with no lock file that 300's validate
-    loop never visits. A reader that did not strip comments would still see
+    step still reaches, because it discovers its roots -- so the lock-file
+    check is the only one with anything to say. A reader that did not strip
+    comments would still see
     the module as called and report nothing."""
     for environment in ("dev", "prod"):
         _sub(
@@ -388,7 +479,8 @@ _COMPOSITE = {"composite_is_pinned"}
 _CALL_SITES = {"call_sites_pass_nothing"}
 _LOCKED = {"roots_are_locked"}
 _CONSTRAINTS = {"pin_meets_constraints"}
-_LOOP = {"validate_covers_roots"}
+_LOOP = {"validate_reaches_every_root"}
+_FMT = {"fmt_covers_the_tree"}
 
 MUTATIONS = (
     # --- the composite action is the only installer (AWS #146) -------------
@@ -433,21 +525,30 @@ MUTATIONS = (
     ("a module requires a newer Terraform",
      _mutation_a_module_declares_a_newer_terraform, _CONSTRAINTS),
     ("a nested root appears with no lock file", _mutation_a_nested_root_appears,
-     _LOCKED | _LOOP),
-    ("the validate loop names a root that is gone",
-     _mutation_the_validate_loop_names_a_root_that_is_gone, _LOOP),
-    ("the validate loop shrinks behind a comment decoy",
-     _mutation_the_validate_loop_shrinks_behind_a_comment_decoy, _LOOP),
+     _LOCKED),
+    # --- 300 must ask for its roots, not keep a list (AWS #149) -----------
+    ("the validate step hardcodes its root list again",
+     _mutation_the_validate_step_hardcodes_its_root_list, _LOOP),
+    ("the validate step calls discovery and filters the answer",
+     _mutation_the_validate_step_filters_discoverys_answer, _LOOP),
+    ("the discovery call hides in a comment while a list runs",
+     _mutation_the_discovery_call_hides_behind_a_comment_decoy, _LOOP),
+    ("the fmt step stops being recursive",
+     _mutation_the_fmt_step_stops_being_recursive, _FMT),
+    ("a new root is locked but never validated (the AWS #149 defect)",
+     _mutation_new_root_is_locked_but_never_validated, _LOOP),
+    ("a new root needs no edit to 300 (the AWS #149 acceptance criterion)",
+     _mutation_a_new_root_needs_no_edit_to_300, set()),
     # The demoted root's providers become dev/platform's problem too, which
     # is why roots_are_locked is in this set: the fabrication does not just
     # hide a root, it changes what the calling root has to lock.
     ("a fabricated module call demotes a root",
      _mutation_a_fabricated_module_call_demotes_a_root,
-     {"environments_are_roots", "no_module_lock"} | _LOOP | _LOCKED),
+     {"environments_are_roots", "no_module_lock"} | _LOCKED),
     ("a `#` comment hides a module call, promoting the module to a root",
-     _mutation_a_hash_comment_hides_a_module_call, _LOCKED | _LOOP),
+     _mutation_a_hash_comment_hides_a_module_call, _LOCKED),
     ("a `/* */` comment hides a module call, promoting the module to a root",
-     _mutation_a_block_comment_hides_a_module_call, _LOCKED | _LOOP),
+     _mutation_a_block_comment_hides_a_module_call, _LOCKED),
     ("a commented-out module call names a real root",
      _mutation_a_commented_out_module_call_names_a_real_root, set()),
     ("a root calls a registry module", _mutation_a_root_calls_a_registry_module, set()),
