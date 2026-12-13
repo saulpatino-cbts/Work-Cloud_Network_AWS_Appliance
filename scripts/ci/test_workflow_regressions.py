@@ -2774,5 +2774,1286 @@ class PublishEnvironmentIsChosenNotPinnedTests(unittest.TestCase):
 
 
 
+# ---------------------------------------------------------------------------
+# Terraform toolchain pinning (AWS #138)
+#
+# Two things were unpinned: the Terraform CLI that CI installs, and the
+# providers `terraform init` resolves. Both are drift that returns quietly, so
+# every assertion below is written to survive the ways guards in this
+# repository, and in the Azure sibling, have already been walked past:
+#
+#   * Line endings. The index is LF and this machine's working tree is CRLF
+#     (there is no .gitattributes). Every read here goes through
+#     `Path.read_text`, which translates universal newlines, so no anchor in
+#     this section can depend on `\r`. `LineEndingAgnosticTests` proves it by
+#     rewriting a copy of the tree to one ending and then the other.
+#   * Regex over HCL. Roots are *discovered* from the tree rather than listed:
+#     a nested environment directory, or one declared only in `.tf.json`, is
+#     found the same way `dev/platform` is. Blocks are read with a brace
+#     scanner and comments are stripped first -- in the YAML as well as the
+#     HCL -- so a commented-out decoy cannot supply a fact, in either language.
+#   * The use that is not where you looked. A `setup-terraform` step can live
+#     in a composite action, its owner can be spelled `HashiCorp`, and a
+#     previous step can rewrite the pin through `$GITHUB_ENV`. All three were
+#     found by an adversarial review of the first version of this guard, which
+#     each of them walked straight past.
+# ---------------------------------------------------------------------------
+
+#: The single key every `setup-terraform` use must read its version from.
+TERRAFORM_PIN_KEY = "TERRAFORM_VERSION"
+#: The exact text a use must carry. Anything else -- including the correct
+#: version written out -- is a call-site literal, which CLAUDE.md forbids and
+#: which is how the core's COSIGN_VERSION pin drifted a release behind while
+#: every guard stayed green.
+TERRAFORM_PIN_REFERENCE = "${{ env.%s }}" % TERRAFORM_PIN_KEY
+#: Case-insensitive throughout: GitHub resolves `HashiCorp/Setup-Terraform@sha`
+#: to the same action, and a case-sensitive guard sees nothing at all.
+SETUP_TERRAFORM = "hashicorp/setup-terraform@"
+SETUP_TERRAFORM_TEXT = re.compile(
+    r"""uses:\s*['"]?hashicorp/setup-terraform@""", re.IGNORECASE
+)
+#: `TERRAFORM_VERSION=...` written into the file GitHub re-reads between
+#: steps. The reference at the call site stays honest-looking while the value
+#: it resolves to has already been replaced.
+GITHUB_ENV_REWRITE = re.compile(r"\b%s\s*=" % TERRAFORM_PIN_KEY)
+GITHUB_ENV_SINK = re.compile(r"\$\{?GITHUB_ENV\}?")
+EXACT_VERSION = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
+
+LOCK_FILE = ".terraform.lock.hcl"
+#: `terraform providers lock` records one `h1:` hash per platform it was asked
+#: for, and `zh:` hashes that come from the registry's signed index and cover
+#: every platform at once. The file never names a platform, so the only thing
+#: a reader can assert is the *count* of `h1:` entries -- two, for the
+#: linux_amd64 CI runs and the windows_amd64 local ones. Which two platforms
+#: those hashes belong to is NOT readable here and is not claimed: a lock
+#: generated for darwin_arm64 and windows_amd64 would satisfy this check and
+#: still fail `terraform init` on ubuntu-latest. Regenerate with
+#: `terraform providers lock -platform=linux_amd64 -platform=windows_amd64`.
+LOCKED_PLATFORMS = ("linux_amd64", "windows_amd64")
+LOCK_PROVIDER = re.compile(r'provider\s+"([^"]+)"\s*\{(.*?)\n\}', re.DOTALL)
+H1_HASH = re.compile(r'"h1:[^"]+"')
+HCL_BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
+HCL_REQUIRED_VERSION = re.compile(r'\brequired_version\s*=\s*"([^"]+)"')
+HCL_SOURCE = re.compile(r'\bsource\s*=\s*"([^"]+)"')
+MODULE_BLOCK = re.compile(r'\bmodule\s+"[^"]+"\s*\{')
+REQUIRED_PROVIDERS_BLOCK = re.compile(r"\brequired_providers\s*\{")
+PROVIDER_ENTRY = re.compile(r"([A-Za-z0-9_-]+)\s*=\s*\{")
+#: A provider entry with no `source` still resolves -- to `hashicorp/<name>`.
+#: Reading only `source` lets one line add an unlocked provider.
+DEFAULT_PROVIDER_NAMESPACE = "hashicorp"
+VERSION_CLAUSE = re.compile(r"^(>=|<=|!=|~>|>|<|=)?\s*v?([0-9]+(?:\.[0-9]+)*)$")
+#: 300's validate loop names its roots in a shell `for`. The loop and the
+#: discovered tree must agree, or a new root is silently never validated.
+VALIDATE_LOOP = re.compile(r"for\s+root\s+in\s+([^;\n]+);\s*do")
+VALIDATE_LOOP_DIR = re.compile(r'dir="([^"]*)\$\{root\}"')
+#: Everything under this directory is run *in*; everything under `modules/`
+#: is called. The tree says so, and nothing may quietly reclassify one as the
+#: other -- a fabricated `module` call pointing at a root would otherwise
+#: excuse that root from needing a lock file at all.
+ENVIRONMENTS_DIRECTORY = "environments"
+
+
+def strip_hcl_comments(text):
+    """HCL with every comment removed, so a decoy cannot supply a fact.
+
+    Block comments go first, then `#` and `//` to end of line -- but only
+    outside a double-quoted string, so a `#` inside a tag value survives.
+    """
+    return _strip_line_comments(HCL_BLOCK_COMMENT.sub(" ", text), ("#", "//"))
+
+
+def strip_yaml_comments(text):
+    """YAML with `#` comments removed.
+
+    The first version of this section stripped HCL comments and not YAML
+    ones, and an adversarial review walked past the 300 validate-loop check
+    by writing the old loop into a comment above `jobs:`. Shell `#` comments
+    inside a `run:` body are removed by the same pass, which is what that
+    evasion actually needed.
+    """
+    return _strip_line_comments(text, ("#",))
+
+
+def _strip_line_comments(text, markers):
+    out = []
+    for line in text.split("\n"):
+        quoted = None
+        cut = len(line)
+        index = 0
+        while index < len(line):
+            char = line[index]
+            if quoted:
+                if char == "\\":
+                    index += 2
+                    continue
+                if char == quoted:
+                    quoted = None
+            elif char in "\"'":
+                quoted = char
+            elif char == "#" and "#" in markers:
+                cut = index
+                break
+            elif (
+                char == "/"
+                and "//" in markers
+                and line[index + 1 : index + 2] == "/"
+            ):
+                cut = index
+                break
+            index += 1
+        out.append(line[:cut])
+    return "\n".join(out)
+
+
+def hcl_blocks(text, header):
+    """(match, body) for each block whose header matches, braces balanced.
+
+    A brace scanner rather than a regex: `required_providers` and `module`
+    bodies nest, and a non-greedy `\\{.*?\\}` stops at the first inner brace.
+    """
+    for match in header.finditer(text):
+        start = text.rfind("{", match.start(), match.end())
+        if start < 0:
+            continue
+        depth = 0
+        quoted = False
+        index = start
+        while index < len(text):
+            char = text[index]
+            if quoted:
+                if char == "\\":
+                    index += 2
+                    continue
+                if char == '"':
+                    quoted = False
+            elif char == '"':
+                quoted = True
+            elif char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth == 0:
+                    yield match, text[start + 1 : index]
+                    break
+            index += 1
+
+
+def terraform_config_files(directory):
+    if not directory.is_dir():
+        return []
+    return sorted(
+        path
+        for path in directory.iterdir()
+        if path.is_file()
+        and (path.name.endswith(".tf") or path.name.endswith(".tf.json"))
+    )
+
+
+def _as_list(value):
+    if isinstance(value, list):
+        return value
+    if value is None:
+        return []
+    return [value]
+
+
+def _json_facts(document):
+    """(required_version constraints, module sources, provider sources)."""
+    constraints = []
+    providers = set()
+    for block in _as_list(document.get("terraform")):
+        if not isinstance(block, dict):
+            continue
+        if "required_version" in block:
+            constraints.append(str(block["required_version"]))
+        for required in _as_list(block.get("required_providers")):
+            if isinstance(required, dict):
+                providers |= _providers_from_mapping(required)
+    sources = []
+    for block in _as_list(document.get("module")):
+        if not isinstance(block, dict):
+            continue
+        for call in block.values():
+            for entry in _as_list(call):
+                if isinstance(entry, dict) and "source" in entry:
+                    sources.append(str(entry["source"]))
+    return constraints, sources, providers
+
+
+def _providers_from_mapping(mapping):
+    found = set()
+    for name, spec in mapping.items():
+        if isinstance(spec, dict) and spec.get("source"):
+            found.add(str(spec["source"]))
+        else:
+            found.add("%s/%s" % (DEFAULT_PROVIDER_NAMESPACE, name))
+    return found
+
+
+def config_facts(path):
+    """(required_version constraints, module sources, provider sources).
+
+    One reader for both languages. `.tf.json` is parsed as JSON rather than
+    regexed: JSON writes `"source": "..."`, which no HCL pattern can match,
+    and a reader that missed it classified a called module as a root.
+    """
+    text = path.read_text(encoding="utf-8")
+    if path.name.endswith(".tf.json"):
+        try:
+            document = json.loads(text)
+        except ValueError:
+            return [], [], set()
+        if not isinstance(document, dict):
+            return [], [], set()
+        return _json_facts(document)
+    stripped = strip_hcl_comments(text)
+    constraints = HCL_REQUIRED_VERSION.findall(stripped)
+    sources = []
+    for _match, body in hcl_blocks(stripped, MODULE_BLOCK):
+        found = HCL_SOURCE.search(body)
+        if found:
+            sources.append(found.group(1))
+    providers = set()
+    for _match, body in hcl_blocks(stripped, REQUIRED_PROVIDERS_BLOCK):
+        named = set()
+        for entry, entry_body in hcl_blocks(body, PROVIDER_ENTRY):
+            name = entry.group(1)
+            named.add(name)
+            source = HCL_SOURCE.search(entry_body)
+            providers.add(
+                source.group(1)
+                if source
+                else "%s/%s" % (DEFAULT_PROVIDER_NAMESPACE, name)
+            )
+        # The legacy `aws = "~> 5.0"` form, which also resolves to hashicorp/.
+        # Depth-tracked, because a `version = "~> 3.0"` *inside* an entry is
+        # the same shape and would otherwise invent a `hashicorp/version`.
+        depth = 0
+        for line in body.split("\n"):
+            if depth == 0:
+                legacy = re.match(r'\s*([A-Za-z0-9_-]+)\s*=\s*"', line)
+                if legacy and legacy.group(1) not in named:
+                    providers.add(
+                        "%s/%s" % (DEFAULT_PROVIDER_NAMESPACE, legacy.group(1))
+                    )
+            depth += line.count("{") - line.count("}")
+    return constraints, sources, providers
+
+
+def discover_terraform_directories(terraform_root):
+    """Every directory under the tree that holds Terraform configuration."""
+    directories = set()
+    if not terraform_root.is_dir():
+        return directories
+    for path in terraform_root.rglob("*"):
+        if not path.is_file() or ".terraform" in path.parts:
+            continue
+        if path.name.endswith(".tf") or path.name.endswith(".tf.json"):
+            directories.add(path.parent.resolve())
+    return directories
+
+
+def _called_as_module(directories):
+    called = set()
+    for directory in directories:
+        for path in terraform_config_files(directory):
+            _constraints, sources, _providers = config_facts(path)
+            for source in sources:
+                if source.startswith(("./", "../")):
+                    called.add((directory / source).resolve())
+    return called
+
+
+def discover_roots(terraform_root):
+    """Configuration directories that Terraform is run *in*.
+
+    A root is a configuration directory that nothing calls as a module.
+    Discovered, not listed, so a new nested environment directory is found
+    the same way the four existing roots are.
+    """
+    directories = discover_terraform_directories(terraform_root)
+    return sorted(directories - _called_as_module(directories))
+
+
+def required_version_constraints(directory):
+    constraints = []
+    for path in terraform_config_files(directory):
+        found, _sources, _providers = config_facts(path)
+        constraints.extend(found)
+    return constraints
+
+
+def _local_module_closure(directory):
+    """`directory` plus every local module it reaches, transitively."""
+    seen = set()
+    pending = [directory.resolve()]
+    while pending:
+        current = pending.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        for path in terraform_config_files(current):
+            _constraints, sources, _providers = config_facts(path)
+            for source in sources:
+                if source.startswith(("./", "../")):
+                    pending.append((current / source).resolve())
+    return seen
+
+
+def required_provider_sources(directory):
+    """Every provider the root needs, its local modules included.
+
+    A provider required only by `modules/*` still has to be in the root's
+    lock file -- the root is where `terraform init` runs.
+    """
+    sources = set()
+    for current in _local_module_closure(directory):
+        for path in terraform_config_files(current):
+            _constraints, _module_sources, providers = config_facts(path)
+            sources |= providers
+    return sources
+
+
+def _tuple(raw):
+    return tuple(int(part) for part in raw.split("."))
+
+
+def _pad(value, length):
+    return value + (0,) * (length - len(value))
+
+
+def version_satisfies(version, constraint):
+    """True when `version` meets every comma-separated clause of `constraint`.
+
+    Supports the operators these roots and modules actually use: `>=`, `<`,
+    `<=`, `>`, `=`, `!=` and `~>`. An unparsable clause returns False rather
+    than silently passing -- a guard that cannot read a constraint must not
+    claim the constraint is met.
+    """
+    if not EXACT_VERSION.match(str(version)):
+        return False
+    got = _tuple(version)
+    for clause in constraint.split(","):
+        clause = clause.strip()
+        if not clause:
+            continue
+        match = VERSION_CLAUSE.match(clause)
+        if not match:
+            return False
+        operator = match.group(1) or "="
+        want_raw = _tuple(match.group(2))
+        length = max(len(got), len(want_raw), 3)
+        want = _pad(want_raw, length)
+        here = _pad(got, length)
+        if operator == "~>":
+            if len(want_raw) < 2:
+                upper = _pad((want_raw[0] + 1,), length)
+            else:
+                head = list(want_raw[: len(want_raw) - 1])
+                head[-1] += 1
+                upper = _pad(tuple(head), length)
+            if not (want <= here < upper):
+                return False
+        elif operator == ">=" and not here >= want:
+            return False
+        elif operator == ">" and not here > want:
+            return False
+        elif operator == "<=" and not here <= want:
+            return False
+        elif operator == "<" and not here < want:
+            return False
+        elif operator == "=" and here != want:
+            return False
+        elif operator == "!=" and here == want:
+            return False
+    return True
+
+
+def workflow_files(workflows):
+    if not workflows.is_dir():
+        return []
+    return sorted(
+        path
+        for path in workflows.iterdir()
+        if path.is_file() and path.suffix in (".yml", ".yaml")
+    )
+
+
+def action_files(base):
+    """Composite and other local actions under `.github/`, outside workflows.
+
+    A `setup-terraform` step inside one of these is invisible to a reader
+    that only opens `.github/workflows/`, and the workflow-level pin does not
+    reach it.
+    """
+    github = base / ".github"
+    if not github.is_dir():
+        return []
+    workflows = (github / "workflows").resolve()
+    return sorted(
+        path
+        for path in github.rglob("*")
+        if path.is_file()
+        and path.name in ("action.yml", "action.yaml")
+        and workflows not in path.resolve().parents
+    )
+
+
+def _jobs(document):
+    jobs = document.get("jobs") if isinstance(document, dict) else None
+    if not isinstance(jobs, dict):
+        return {}
+    return {name: job for name, job in jobs.items() if isinstance(job, dict)}
+
+
+def _steps(container):
+    steps = container.get("steps") if isinstance(container, dict) else None
+    if not isinstance(steps, list):
+        return []
+    return [step for step in steps if isinstance(step, dict)]
+
+
+def _setup_terraform_steps(document):
+    for job in _jobs(document).values():
+        for step in _steps(job):
+            if SETUP_TERRAFORM in str(step.get("uses", "")).lower():
+                yield job, step
+
+
+def _load(path):
+    try:
+        document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except yaml.YAMLError:
+        return {}
+    return document if isinstance(document, dict) else {}
+
+
+def _find_key(node, key):
+    """Every (path, value) for `key` anywhere in a parsed workflow."""
+    found = []
+
+    def walk(node, path):
+        if isinstance(node, dict):
+            for name, value in node.items():
+                if name == key:
+                    found.append(("/".join(path + [str(name)]), value))
+                walk(value, path + [str(name)])
+        elif isinstance(node, list):
+            for index, value in enumerate(node):
+                walk(value, path + [str(index)])
+
+    walk(node, [])
+    return found
+
+
+# --- the seven checks -----------------------------------------------------
+# Each takes the base of a (possibly mutated) copy of the tree and returns a
+# list of problems. Empty means the tree is sound. Keeping them pure is what
+# lets TerraformToolchainMutationTests assert that a given break moves
+# *exactly* the checks it should and no others.
+
+
+def check_setup_terraform_uses_are_pinned(base):
+    problems = []
+    parsed_uses = 0
+    text_uses = 0
+    for path in workflow_files(base / ".github" / "workflows"):
+        text_uses += len(
+            SETUP_TERRAFORM_TEXT.findall(strip_yaml_comments(path.read_text(encoding="utf-8")))
+        )
+        for _job, step in _setup_terraform_steps(_load(path)):
+            parsed_uses += 1
+            name = "%s: %s" % (path.name, step.get("name") or step.get("uses"))
+            with_block = step.get("with")
+            given = with_block.get("terraform_version") if isinstance(with_block, dict) else None
+            if given is None:
+                problems.append(
+                    "%s installs whatever `latest` is: no terraform_version" % name
+                )
+            elif str(given) != TERRAFORM_PIN_REFERENCE:
+                problems.append(
+                    "%s writes the version at the call site (%r); it must read %s"
+                    % (name, given, TERRAFORM_PIN_REFERENCE)
+                )
+    for path in action_files(base):
+        text = strip_yaml_comments(path.read_text(encoding="utf-8"))
+        if SETUP_TERRAFORM_TEXT.search(text):
+            problems.append(
+                "%s uses setup-terraform outside .github/workflows, where no "
+                "workflow-level %s reaches it"
+                % (path.relative_to(base).as_posix(), TERRAFORM_PIN_KEY)
+            )
+    if parsed_uses != text_uses:
+        problems.append(
+            "%d setup-terraform uses in the text but %d were parsed: a use is "
+            "in a shape this check does not walk" % (text_uses, parsed_uses)
+        )
+    if not parsed_uses:
+        problems.append("no setup-terraform use was found at all")
+    return problems
+
+
+def check_the_pin_is_declared_once_per_workflow(base):
+    problems = []
+    declared = {}
+    for path in workflow_files(base / ".github" / "workflows"):
+        document = _load(path)
+        uses = list(_setup_terraform_steps(document))
+        env = document.get("env")
+        top_level = env.get(TERRAFORM_PIN_KEY) if isinstance(env, dict) else None
+        for where, _value in _find_key(document, TERRAFORM_PIN_KEY):
+            if where != "env/" + TERRAFORM_PIN_KEY:
+                problems.append(
+                    "%s declares %s at %s. It belongs in the workflow-level "
+                    "env and nowhere else: a job-level copy is exactly how the "
+                    "core's cosign pin drifted unseen"
+                    % (path.name, TERRAFORM_PIN_KEY, where)
+                )
+        for job in _jobs(document).values():
+            for step in _steps(job):
+                body = str(step.get("run", ""))
+                if GITHUB_ENV_SINK.search(body) and GITHUB_ENV_REWRITE.search(body):
+                    problems.append(
+                        "%s rewrites %s through $GITHUB_ENV in step %r. The "
+                        "call site would still read the pin and install "
+                        "something else"
+                        % (path.name, TERRAFORM_PIN_KEY, step.get("name") or "?")
+                    )
+        if uses and top_level is None:
+            problems.append(
+                "%s uses setup-terraform but declares no workflow-level %s"
+                % (path.name, TERRAFORM_PIN_KEY)
+            )
+        if top_level is not None:
+            if not EXACT_VERSION.match(str(top_level)):
+                problems.append(
+                    "%s pins %s to %r, which is not an exact x.y.z version"
+                    % (path.name, TERRAFORM_PIN_KEY, top_level)
+                )
+            declared[path.name] = str(top_level)
+    if len(set(declared.values())) > 1:
+        problems.append(
+            "the %s declarations disagree: %s" % (TERRAFORM_PIN_KEY, declared)
+        )
+    if not declared:
+        problems.append("no workflow declares %s at all" % TERRAFORM_PIN_KEY)
+    return problems
+
+
+def pinned_terraform_version(base):
+    """The agreed pin, or None when the workflows do not agree on one.
+
+    An unusable value (`latest`, an expression) is None too, so the checks
+    that read it report nothing rather than raising -- the declaration check
+    is where that news belongs.
+    """
+    values = set()
+    for path in workflow_files(base / ".github" / "workflows"):
+        env = _load(path).get("env")
+        value = env.get(TERRAFORM_PIN_KEY) if isinstance(env, dict) else None
+        if value is not None:
+            values.add(str(value))
+    if len(values) != 1:
+        return None
+    (only,) = values
+    return only if EXACT_VERSION.match(only) else None
+
+
+def check_every_root_has_a_usable_lock_file(base):
+    problems = []
+    for root in discover_roots(base / "infra" / "terraform"):
+        shown = root.relative_to(base).as_posix()
+        lock = root / LOCK_FILE
+        if not lock.is_file():
+            problems.append(
+                "%s is a Terraform root with no %s: `terraform init` resolves "
+                "providers fresh from the registry on every run" % (shown, LOCK_FILE)
+            )
+            continue
+        locked = dict(LOCK_PROVIDER.findall(lock.read_text(encoding="utf-8")))
+        if not locked:
+            problems.append("%s/%s locks no provider at all" % (shown, LOCK_FILE))
+        for name, body in sorted(locked.items()):
+            hashes = H1_HASH.findall(body)
+            if len(hashes) < len(LOCKED_PLATFORMS):
+                problems.append(
+                    "%s/%s locks %s with %d h1 hash(es); %d are expected, one "
+                    "per platform in %s, and a platform missing from the lock "
+                    "fails that platform's run"
+                    % (
+                        shown,
+                        LOCK_FILE,
+                        name,
+                        len(hashes),
+                        len(LOCKED_PLATFORMS),
+                        ", ".join(LOCKED_PLATFORMS),
+                    )
+                )
+        short = {name.split("/", 1)[-1] for name in locked}
+        for source in sorted(required_provider_sources(root)):
+            if source not in short and source not in locked:
+                problems.append(
+                    "%s needs provider %s but %s does not lock it"
+                    % (shown, source, LOCK_FILE)
+                )
+    return problems
+
+
+def check_no_module_carries_a_lock_file(base):
+    """Terraform honours a lock file only at the root it runs in.
+
+    One inside a module directory is inert, and the Azure appliance has
+    exactly that -- a file that reads like protection and pins nothing
+    (AWS #138, Azure #97). Do not let one appear here.
+    """
+    terraform_root = base / "infra" / "terraform"
+    if not terraform_root.is_dir():
+        return []
+    roots = set(discover_roots(terraform_root))
+    problems = []
+    for lock in sorted(terraform_root.rglob(LOCK_FILE)):
+        if ".terraform" in lock.parts:
+            continue
+        if lock.parent.resolve() not in roots:
+            problems.append(
+                "%s is not a Terraform root, so Terraform ignores its %s; "
+                "remove it rather than leave inert protection"
+                % (lock.parent.relative_to(base).as_posix(), LOCK_FILE)
+            )
+    return problems
+
+
+def check_the_pin_satisfies_every_required_version(base):
+    pin = pinned_terraform_version(base)
+    if pin is None:
+        return []  # the declarations are the other check's news
+    problems = []
+    for directory in sorted(
+        discover_terraform_directories(base / "infra" / "terraform")
+    ):
+        for constraint in required_version_constraints(directory):
+            if not version_satisfies(pin, constraint):
+                problems.append(
+                    "%s requires Terraform %s, which the pinned %s does not meet"
+                    % (directory.relative_to(base).as_posix(), constraint, pin)
+                )
+    return problems
+
+
+def check_the_validate_loop_covers_every_root(base):
+    """300's fmt+validate job must name every root the tree actually has."""
+    path = base / ".github" / "workflows" / "300-validate.yml"
+    if not path.is_file():
+        return ["300-validate.yml is missing"]
+    text = strip_yaml_comments(path.read_text(encoding="utf-8"))
+    loops = VALIDATE_LOOP.findall(text)
+    prefixes = VALIDATE_LOOP_DIR.findall(text)
+    if len(loops) != 1 or len(prefixes) != 1:
+        return [
+            "300-validate.yml must name its roots in exactly one `for root in` "
+            "loop with one `dir=` prefix; found %d and %d"
+            % (len(loops), len(prefixes))
+        ]
+    covered = {(base / (prefixes[0] + name)).resolve() for name in loops[0].split()}
+    discovered = set(discover_roots(base / "infra" / "terraform"))
+    problems = []
+    for root in sorted(discovered - covered):
+        problems.append(
+            "%s is a Terraform root that 300's validate loop never visits"
+            % root.relative_to(base).as_posix()
+        )
+    for root in sorted(covered - discovered):
+        problems.append(
+            "300's validate loop names %s, which is not a Terraform root"
+            % _show(root, base)
+        )
+    return problems
+
+
+def _show(path, base):
+    try:
+        return path.relative_to(base).as_posix()
+    except ValueError:
+        return path.as_posix()
+
+
+def check_every_environment_directory_is_a_root(base):
+    """Nothing may demote a root by inventing a module call to it.
+
+    `discover_roots` infers a root negatively -- a config directory nothing
+    calls. That inference is walked past by appending a fabricated
+    `module "x" { source = "../../prod/workload" }` to another root: the real
+    root stops being one, and stops needing a lock file, while the deploy and
+    drift workflows still `-chdir` into it. The tree's own shape settles it:
+    everything under `environments/` is run in, everything under `modules/`
+    is called.
+    """
+    terraform_root = base / "infra" / "terraform"
+    roots = set(discover_roots(terraform_root))
+    problems = []
+    for directory in sorted(discover_terraform_directories(terraform_root)):
+        if ENVIRONMENTS_DIRECTORY not in directory.parts:
+            continue
+        if directory not in roots:
+            problems.append(
+                "%s is under %s/ but something calls it as a module, so it is "
+                "no longer treated as a root"
+                % (directory.relative_to(base).as_posix(), ENVIRONMENTS_DIRECTORY)
+            )
+    return problems
+
+
+TERRAFORM_TOOLCHAIN_CHECKS = {
+    "uses_are_pinned": check_setup_terraform_uses_are_pinned,
+    "pin_declared_once": check_the_pin_is_declared_once_per_workflow,
+    "roots_are_locked": check_every_root_has_a_usable_lock_file,
+    "no_module_lock": check_no_module_carries_a_lock_file,
+    "pin_meets_constraints": check_the_pin_satisfies_every_required_version,
+    "validate_covers_roots": check_the_validate_loop_covers_every_root,
+    "environments_are_roots": check_every_environment_directory_is_a_root,
+}
+
+
+def failing_checks(base):
+    return {
+        name: problems
+        for name, check in TERRAFORM_TOOLCHAIN_CHECKS.items()
+        for problems in [check(base)]
+        if problems
+    }
+
+
+# --- tests ----------------------------------------------------------------
+
+
+def _copy_tree(destination):
+    """The parts of the repository the toolchain checks read."""
+    for relative in ((".github",), ("infra", "terraform")):
+        shutil.copytree(
+            ROOT.joinpath(*relative),
+            destination.joinpath(*relative),
+            ignore=shutil.ignore_patterns(".terraform", "worktrees"),
+        )
+    return destination
+
+
+def _read(path):
+    return path.read_text(encoding="utf-8")
+
+
+def _write(path, text, newline="\n"):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8", newline=newline)
+
+
+def _sub(path, old, new, count=1):
+    text = _read(path)
+    assert text.count(old) >= count, "mutation anchor missing in %s: %r" % (path, old)
+    _write(path, text.replace(old, new, count))
+
+
+def _rewrite_all(base, newline):
+    for path in base.rglob("*"):
+        if path.is_file():
+            _write(path, _read(path), newline)
+
+
+class _TerraformToolchainTreeTestCase(unittest.TestCase):
+    """Each test gets a private, writable copy of the tree to mutate."""
+
+    def copy(self):
+        directory = Path(tempfile.mkdtemp(prefix="cna-tf-toolchain-"))
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        return _copy_tree(directory).resolve()
+
+
+class TerraformToolchainPinningTests(unittest.TestCase):
+    """The real tree, as committed."""
+
+    def test_every_check_passes_on_the_real_tree(self):
+        self.assertEqual(
+            failing_checks(ROOT),
+            {},
+            "the committed tree fails a Terraform toolchain check",
+        )
+
+    def test_the_checks_are_the_seven_this_section_documents(self):
+        """Deleting a check and its mutations must not pass unnoticed."""
+        self.assertEqual(
+            sorted(TERRAFORM_TOOLCHAIN_CHECKS),
+            [
+                "environments_are_roots",
+                "no_module_lock",
+                "pin_declared_once",
+                "pin_meets_constraints",
+                "roots_are_locked",
+                "uses_are_pinned",
+                "validate_covers_roots",
+            ],
+        )
+
+    def test_every_setup_terraform_use_reads_the_pin(self):
+        uses = []
+        for path in workflow_files(WORKFLOWS):
+            for _job, step in _setup_terraform_steps(_load(path)):
+                uses.append(
+                    (path.name, (step.get("with") or {}).get("terraform_version"))
+                )
+        self.assertEqual(len(uses), 8, "the count of uses moved: %s" % uses)
+        self.assertEqual(
+            {given for _name, given in uses},
+            {TERRAFORM_PIN_REFERENCE},
+            "a setup-terraform use does not read the pin: %s" % uses,
+        )
+
+    def test_the_pin_is_one_exact_version(self):
+        pin = pinned_terraform_version(ROOT)
+        self.assertIsNotNone(pin, "the workflows do not agree on one usable pin")
+        self.assertRegex(pin, EXACT_VERSION)
+
+    def test_the_roots_are_the_four_environment_directories(self):
+        """Discovered, not listed -- but the answer must still be the four.
+
+        If this fails because a real new root was added, give it a lock file
+        and an entry in 300's loop rather than editing the expectation alone.
+        """
+        self.assertEqual(
+            [root.relative_to(ROOT).as_posix() for root in discover_roots(TERRAFORM)],
+            [
+                "infra/terraform/environments/dev/platform",
+                "infra/terraform/environments/dev/workload",
+                "infra/terraform/environments/prod/platform",
+                "infra/terraform/environments/prod/workload",
+            ],
+        )
+
+    def test_each_root_locks_every_provider_its_modules_need(self):
+        for root in discover_roots(TERRAFORM):
+            needed = required_provider_sources(root)
+            self.assertTrue(needed, "%s declares no provider at all" % root)
+            locked = {
+                name.split("/", 1)[-1]
+                for name, _body in LOCK_PROVIDER.findall(
+                    (root / LOCK_FILE).read_text(encoding="utf-8")
+                )
+            }
+            self.assertTrue(
+                needed <= locked, "%s: %s not locked" % (root, sorted(needed - locked))
+            )
+
+    def test_the_pin_meets_the_constraint_the_roots_declare(self):
+        pin = pinned_terraform_version(ROOT)
+        for root in discover_roots(TERRAFORM):
+            for constraint in required_version_constraints(root):
+                self.assertTrue(
+                    version_satisfies(pin, constraint),
+                    "%s: %s does not meet %s" % (root, pin, constraint),
+                )
+
+    def test_the_version_constraint_reader_is_not_permissive(self):
+        """A satisfies() that always returned True would make the check inert."""
+        self.assertTrue(version_satisfies("1.17.3", ">= 1.9.0, < 2.0.0"))
+        self.assertTrue(version_satisfies("1.17.3", "~> 1.9"))
+        self.assertTrue(version_satisfies("1.17.3", ">=1.9.0,<2.0.0"))
+        self.assertFalse(version_satisfies("1.17.3", "~> 1.9.0"))
+        self.assertFalse(version_satisfies("2.0.0", ">= 1.9.0, < 2.0.0"))
+        self.assertFalse(version_satisfies("1.8.5", ">= 1.9.0, < 2.0.0"))
+        self.assertFalse(version_satisfies("1.17.3", ">= 1.20.0"))
+        self.assertFalse(version_satisfies("1.17.3", "whatever hashicorp says"))
+        self.assertFalse(version_satisfies("latest", ">= 1.9.0, < 2.0.0"))
+
+
+class HclAndYamlReadingTests(unittest.TestCase):
+    def test_a_block_comment_cannot_supply_a_fact(self):
+        self.assertNotIn(
+            "ghost", strip_hcl_comments('/* source = "../../modules/ghost" */\nx = 1')
+        )
+
+    def test_a_trailing_hcl_comment_cannot_supply_a_fact(self):
+        self.assertNotIn(
+            "ghost", strip_hcl_comments('x = 1 # source = "../../modules/ghost"')
+        )
+
+    def test_a_hash_inside_a_string_survives(self):
+        self.assertIn('"#1 tag"', strip_hcl_comments('name = "#1 tag" // trailing'))
+
+    def test_a_yaml_comment_cannot_supply_a_fact(self):
+        self.assertNotIn(
+            "root", strip_yaml_comments("jobs:\n  # for root in a b; do\n")
+        )
+
+    def test_a_provider_without_a_source_resolves_to_hashicorp(self):
+        _constraints, _sources, providers = config_facts(
+            _one_file('terraform {\n  required_providers {\n    random = {\n      version = "~> 3.0"\n    }\n  }\n}\n')
+        )
+        self.assertEqual(providers, {"hashicorp/random"})
+
+    def test_a_registry_module_is_not_mistaken_for_a_provider(self):
+        _constraints, sources, providers = config_facts(
+            _one_file('module "vpc" {\n  source = "terraform-aws-modules/vpc/aws"\n}\n')
+        )
+        self.assertEqual(providers, set())
+        self.assertEqual(sources, ["terraform-aws-modules/vpc/aws"])
+
+    def test_a_module_called_from_tf_json_is_read(self):
+        _constraints, sources, _providers = config_facts(
+            _one_file(
+                json.dumps({"module": {"m": {"source": "../../modules/ai"}}}),
+                name="main.tf.json",
+            )
+        )
+        self.assertEqual(sources, ["../../modules/ai"])
+
+
+def _one_file(text, name="main.tf"):
+    directory = Path(tempfile.mkdtemp(prefix="cna-tf-fact-"))
+    path = directory / name
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+# --- the mutation harness -------------------------------------------------
+# Each entry mutates a copy of the tree and names the checks that must then
+# report a problem -- *exactly* those and no others. Equality is what keeps
+# the harness honest in both directions: a check that stopped firing turns
+# its own cases red, and one that fired on everything would turn every other
+# case red at once. The cases expecting `set()` are the false positives an
+# earlier version of this guard produced.
+
+
+def _mutation_drop_the_version_from_one_use(base):
+    _sub(
+        base / ".github/workflows/300-validate.yml",
+        "          terraform_version: ${{ env.TERRAFORM_VERSION }}\n",
+        "",
+    )
+
+
+def _mutation_write_the_version_at_the_call_site(base):
+    _sub(
+        base / ".github/workflows/300-validate.yml",
+        "terraform_version: ${{ env.TERRAFORM_VERSION }}",
+        "terraform_version: 1.17.3",
+    )
+
+
+def _mutation_the_owner_is_spelled_differently(base):
+    """GitHub resolves the action whatever the case; a guard must too."""
+    path = base / ".github/workflows/300-validate.yml"
+    _sub(path, "          terraform_version: ${{ env.TERRAFORM_VERSION }}\n", "")
+    _sub(path, "uses: hashicorp/setup-terraform@", "uses: HashiCorp/Setup-Terraform@")
+
+
+def _mutation_the_use_hides_in_a_composite_action(base):
+    _write(
+        base / ".github/actions/tf-setup/action.yml",
+        "name: tf\nruns:\n  using: composite\n  steps:\n"
+        "    - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e\n"
+        "      with:\n        terraform_wrapper: false\n",
+    )
+
+
+def _mutation_a_comment_mentions_the_action(base):
+    path = base / ".github/workflows/300-validate.yml"
+    _sub(
+        path,
+        "jobs:\n",
+        "# history: this once read `uses: hashicorp/setup-terraform@v1`\njobs:\n",
+    )
+
+
+def _mutation_one_workflow_pins_a_different_version(base):
+    _sub(
+        base / ".github/workflows/350-drift-dev.yml",
+        "TERRAFORM_VERSION: 1.17.3",
+        "TERRAFORM_VERSION: 1.16.0",
+    )
+
+
+def _mutation_the_pin_moves_into_a_job(base):
+    path = base / ".github/workflows/360-drift-prod.yml"
+    _sub(path, "  TERRAFORM_VERSION: 1.17.3\n", "")
+    _sub(
+        path,
+        "    env:\n      ENVIRONMENT: prod\n",
+        "    env:\n      TERRAFORM_VERSION: 1.17.3\n      ENVIRONMENT: prod\n",
+    )
+
+
+def _mutation_a_job_shadows_the_pin(base):
+    """The workflow-level declaration stays, so only the placement rule can
+    catch this -- the case the first harness never actually exercised."""
+    _sub(
+        base / ".github/workflows/360-drift-prod.yml",
+        "    env:\n      ENVIRONMENT: prod\n",
+        "    env:\n      TERRAFORM_VERSION: 1.19.0\n      ENVIRONMENT: prod\n",
+    )
+
+
+def _mutation_a_step_rewrites_the_pin_at_runtime(base):
+    _sub(
+        base / ".github/workflows/300-validate.yml",
+        "      - name: Set up Terraform\n",
+        '      - name: Bump\n        run: echo "TERRAFORM_VERSION=1.19.0" >> "$GITHUB_ENV"\n'
+        "      - name: Set up Terraform\n",
+    )
+
+
+def _mutation_the_pin_is_not_a_version(base):
+    for path in workflow_files(base / ".github" / "workflows"):
+        text = _read(path)
+        if "TERRAFORM_VERSION: 1.17.3" in text:
+            _write(path, text.replace("TERRAFORM_VERSION: 1.17.3", "TERRAFORM_VERSION: latest"))
+
+
+def _mutation_a_root_loses_its_lock_file(base):
+    (base / "infra/terraform/environments/prod/workload" / LOCK_FILE).unlink(
+        missing_ok=True
+    )
+
+
+def _mutation_a_lock_file_covers_one_platform(base):
+    path = base / "infra/terraform/environments/dev/platform" / LOCK_FILE
+    kept = []
+    seen = 0
+    for line in _read(path).split("\n"):
+        if '"h1:' in line:
+            seen += 1
+            if seen > 1:
+                continue
+        kept.append(line)
+    _write(path, "\n".join(kept))
+
+
+def _mutation_a_lock_file_drops_a_provider(base):
+    path = base / "infra/terraform/environments/dev/workload" / LOCK_FILE
+    text = _read(path)
+    start = text.index('provider "registry.terraform.io/hashicorp/time"')
+    end = text.index("\n}\n", start) + len("\n}\n")
+    _write(path, text[:start] + text[end:])
+
+
+def _mutation_a_root_adds_a_provider_with_no_source(base):
+    _sub(
+        base / "infra/terraform/environments/dev/platform/providers.tf",
+        "  required_providers {\n",
+        '  required_providers {\n    random = {\n      version = "~> 3.0"\n    }\n',
+    )
+
+
+def _mutation_a_module_gains_a_lock_file(base):
+    shutil.copyfile(
+        base / "infra/terraform/environments/dev/platform" / LOCK_FILE,
+        base / "infra/terraform/modules/ai" / LOCK_FILE,
+    )
+
+
+def _mutation_the_pin_is_older_than_the_roots_require(base):
+    for path in workflow_files(base / ".github" / "workflows"):
+        text = _read(path)
+        if "TERRAFORM_VERSION: 1.17.3" in text:
+            _write(path, text.replace("TERRAFORM_VERSION: 1.17.3", "TERRAFORM_VERSION: 1.8.0"))
+
+
+def _mutation_a_root_declares_a_newer_terraform(base):
+    """The real constraint moves and a stale one is left in a comment.
+
+    The decoy is the point: a reader that did not strip comments would find
+    the old, satisfied constraint and report nothing.
+    """
+    _sub(
+        base / "infra/terraform/environments/dev/workload/providers.tf",
+        '  required_version = ">= 1.9.0, < 2.0.0"',
+        '  /* required_version = ">= 1.9.0, < 2.0.0" */\n'
+        '    required_version = ">= 1.20.0, < 2.0.0"',
+    )
+
+
+def _mutation_a_module_declares_a_newer_terraform(base):
+    _sub(
+        base / "infra/terraform/modules/compute/providers.tf",
+        '  required_version = "~> 1.9"',
+        '  required_version = "~> 1.20"',
+    )
+
+
+def _mutation_a_nested_root_appears(base):
+    """A new environment directory that no hardcoded path list enumerates."""
+    destination = base / "infra/terraform/environments/stage/platform"
+    shutil.copytree(base / "infra/terraform/environments/dev/platform", destination)
+    (destination / LOCK_FILE).unlink(missing_ok=True)
+
+
+def _mutation_a_root_is_declared_only_in_tf_json(base):
+    """Terraform reads `.tf.json`; a `*.tf` glob does not."""
+    _write(
+        base / "infra/terraform/environments/stage/platform/main.tf.json",
+        json.dumps(
+            {
+                "terraform": {
+                    "required_version": ">= 1.9.0, < 2.0.0",
+                    "required_providers": {"aws": {"source": "hashicorp/aws"}},
+                }
+            },
+            indent=2,
+        ),
+    )
+
+
+def _mutation_the_validate_loop_names_a_root_that_is_gone(base):
+    _sub(
+        base / ".github/workflows/300-validate.yml",
+        "for root in dev/platform",
+        "for root in dev/legacy dev/platform",
+    )
+
+
+def _mutation_the_validate_loop_shrinks_behind_a_comment_decoy(base):
+    path = base / ".github/workflows/300-validate.yml"
+    _sub(
+        path,
+        "for root in dev/platform dev/workload prod/platform prod/workload; do",
+        "for root in dev/platform; do",
+    )
+    _sub(
+        path,
+        "jobs:\n",
+        "# history: for root in dev/platform dev/workload prod/platform prod/workload; do\n"
+        '#   dir="infra/terraform/environments/${root}"\n'
+        "jobs:\n",
+    )
+
+
+def _mutation_a_fabricated_module_call_demotes_a_root(base):
+    path = base / "infra/terraform/environments/dev/platform/main.tf"
+    _write(
+        path,
+        _read(path) + '\nmodule "pw" {\n  source = "../../prod/workload"\n}\n',
+    )
+
+
+def _mutation_a_commented_out_module_call_names_a_real_root(base):
+    path = base / "infra/terraform/environments/dev/workload/main.tf"
+    _write(
+        path,
+        '# module "x" { source = "../../prod/workload" }\n'
+        '/* module "y" { source = "../../prod/platform" } */\n' + _read(path),
+    )
+
+
+def _mutation_a_module_is_called_only_from_tf_json(base):
+    _write(
+        base / "infra/terraform/modules/jsonmod/main.tf",
+        'variable "unused" {\n  type    = string\n  default = ""\n}\n',
+    )
+    _write(
+        base / "infra/terraform/environments/dev/platform/extra.tf.json",
+        json.dumps({"module": {"jsonmod": {"source": "../../../modules/jsonmod"}}}),
+    )
+
+
+def _mutation_a_root_calls_a_registry_module(base):
+    path = base / "infra/terraform/environments/dev/platform/main.tf"
+    _write(
+        path,
+        _read(path) + '\nmodule "vpc" {\n  source = "terraform-aws-modules/vpc/aws"\n}\n',
+    )
+
+
+MUTATIONS = (
+    ("a use installs latest again", _mutation_drop_the_version_from_one_use, {"uses_are_pinned"}),
+    ("the version is written at a call site", _mutation_write_the_version_at_the_call_site, {"uses_are_pinned"}),
+    ("the action owner is spelled HashiCorp", _mutation_the_owner_is_spelled_differently, {"uses_are_pinned"}),
+    ("the use hides in a composite action", _mutation_the_use_hides_in_a_composite_action, {"uses_are_pinned"}),
+    ("a comment mentions the action", _mutation_a_comment_mentions_the_action, set()),
+    ("one workflow's pin drifts", _mutation_one_workflow_pins_a_different_version, {"pin_declared_once"}),
+    ("the pin moves into a job's env", _mutation_the_pin_moves_into_a_job, {"pin_declared_once"}),
+    ("a job shadows the pin", _mutation_a_job_shadows_the_pin, {"pin_declared_once"}),
+    ("a step rewrites the pin through $GITHUB_ENV", _mutation_a_step_rewrites_the_pin_at_runtime, {"pin_declared_once"}),
+    ("the pin is not a version at all", _mutation_the_pin_is_not_a_version, {"pin_declared_once"}),
+    ("a root loses its lock file", _mutation_a_root_loses_its_lock_file, {"roots_are_locked"}),
+    ("a lock file covers only one platform", _mutation_a_lock_file_covers_one_platform, {"roots_are_locked"}),
+    ("a lock file drops a provider", _mutation_a_lock_file_drops_a_provider, {"roots_are_locked"}),
+    ("a root adds a provider with no source", _mutation_a_root_adds_a_provider_with_no_source, {"roots_are_locked"}),
+    ("a module gains an inert lock file", _mutation_a_module_gains_a_lock_file, {"no_module_lock"}),
+    ("the pin is older than the roots allow", _mutation_the_pin_is_older_than_the_roots_require, {"pin_meets_constraints"}),
+    ("a root requires a newer Terraform, old constraint left in a comment", _mutation_a_root_declares_a_newer_terraform, {"pin_meets_constraints"}),
+    ("a module requires a newer Terraform", _mutation_a_module_declares_a_newer_terraform, {"pin_meets_constraints"}),
+    ("a nested root appears with no lock file", _mutation_a_nested_root_appears, {"roots_are_locked", "validate_covers_roots"}),
+    ("a root is declared only in .tf.json", _mutation_a_root_is_declared_only_in_tf_json, {"roots_are_locked", "validate_covers_roots"}),
+    ("the validate loop names a root that is gone", _mutation_the_validate_loop_names_a_root_that_is_gone, {"validate_covers_roots"}),
+    ("the validate loop shrinks behind a comment decoy", _mutation_the_validate_loop_shrinks_behind_a_comment_decoy, {"validate_covers_roots"}),
+    # The demoted root's providers become dev/platform's problem too, which
+    # is why roots_are_locked is in this set: the fabrication does not just
+    # hide a root, it changes what the calling root has to lock.
+    ("a fabricated module call demotes a root", _mutation_a_fabricated_module_call_demotes_a_root, {"environments_are_roots", "no_module_lock", "validate_covers_roots", "roots_are_locked"}),
+    ("a commented-out module call names a real root", _mutation_a_commented_out_module_call_names_a_real_root, set()),
+    ("a module is called only from .tf.json", _mutation_a_module_is_called_only_from_tf_json, set()),
+    ("a root calls a registry module", _mutation_a_root_calls_a_registry_module, set()),
+)
+
+
+class TerraformToolchainMutationTests(_TerraformToolchainTreeTestCase):
+    def test_an_unmutated_copy_passes_every_check(self):
+        self.assertEqual(failing_checks(self.copy()), {})
+
+    def test_each_mutation_moves_exactly_the_checks_it_should(self):
+        for label, mutate, expected in MUTATIONS:
+            with self.subTest(mutation=label):
+                base = self.copy()
+                mutate(base)
+                observed = failing_checks(base)
+                self.assertEqual(
+                    set(observed),
+                    expected,
+                    "%s: expected %s to fail, got %s"
+                    % (label, sorted(expected) or "nothing", observed),
+                )
+
+    def test_every_check_is_exercised_by_at_least_one_mutation(self):
+        """A check nothing can break is a check nothing is testing."""
+        covered = set()
+        for _label, _mutate, expected in MUTATIONS:
+            covered |= expected
+        self.assertEqual(covered, set(TERRAFORM_TOOLCHAIN_CHECKS))
+
+    def test_a_check_that_stops_firing_is_caught(self):
+        """The harness must notice a neutered rule, not just a deleted one."""
+        base = self.copy()
+        _mutation_a_job_shadows_the_pin(base)
+        self.assertEqual(set(failing_checks(base)), {"pin_declared_once"})
+        original = TERRAFORM_TOOLCHAIN_CHECKS["pin_declared_once"]
+        TERRAFORM_TOOLCHAIN_CHECKS["pin_declared_once"] = lambda _base: []
+        self.addCleanup(
+            TERRAFORM_TOOLCHAIN_CHECKS.__setitem__, "pin_declared_once", original
+        )
+        self.assertEqual(set(failing_checks(base)), set())
+
+
+class LineEndingAgnosticTests(_TerraformToolchainTreeTestCase):
+    """The trap the Azure sibling hit: a guard that passes on CRLF and fails
+    on `ubuntu-latest`. The index is LF; this machine's working tree is CRLF.
+    """
+
+    def test_an_all_lf_tree_passes(self):
+        base = self.copy()
+        _rewrite_all(base, "\n")
+        self.assertEqual(failing_checks(base), {})
+
+    def test_an_all_crlf_tree_passes(self):
+        base = self.copy()
+        _rewrite_all(base, "\r\n")
+        self.assertEqual(failing_checks(base), {})
+
+    def test_every_mutation_behaves_the_same_under_either_ending(self):
+        for newline in ("\n", "\r\n"):
+            for label, mutate, expected in MUTATIONS:
+                with self.subTest(newline=repr(newline), mutation=label):
+                    base = self.copy()
+                    _rewrite_all(base, newline)
+                    mutate(base)
+                    self.assertEqual(set(failing_checks(base)), expected)
+
+
 if __name__ == "__main__":
     unittest.main()

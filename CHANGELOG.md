@@ -12,6 +12,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- **Every `terraform` command CI ran used whatever HashiCorp had released that
+  morning, with providers resolved fresh from the registry
+  ([#138](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/138)).**
+  `hashicorp/setup-terraform` installs `latest` when `terraform_version` is
+  omitted, and it was omitted at all eight uses. The action itself was always
+  SHA-pinned, so what floated was not the installer but what it installed.
+  Separately, this repository tracked no `.terraform.lock.hcl` at any root, so
+  `terraform init` picked provider versions afresh on every run. Two runs of
+  the same commit could therefore resolve a different Terraform minor and a
+  different provider build: a plan reviewed on Monday was not evidence about
+  an apply on Friday, and a provider's new major could change resource
+  behaviour with no diff here at all. (Not the failure mode: 210 re-plans
+  after approval rather than carrying a saved plan across jobs, so a plan
+  built by one Terraform version is never applied by another.)
+  1. **The Terraform CLI is pinned to 1.17.3**, declared once per workflow as
+     a workflow-level `env: TERRAFORM_VERSION` and read at every
+     `setup-terraform` use as `${{ env.TERRAFORM_VERSION }}`. No call site
+     carries the literal — the shape `COSIGN_VERSION` already uses, for the
+     reason CLAUDE.md gives.
+  2. **All four roots now track a `.terraform.lock.hcl`**, generated with
+     `terraform providers lock -platform=linux_amd64 -platform=windows_amd64`
+     so CI's platform and local work are both covered. Each locks every
+     provider its modules reach — `hashicorp/aws` for the platform roots, and
+     `aws`, `time`, `random` and `integrations/github` for the workload roots.
+     Modules deliberately have none: Terraform honours a lock file only at the
+     root it runs in, and one inside a module reads like protection while
+     pinning nothing. Note what a lock file cannot tell a reader: it records
+     one `h1:` hash per locked platform but never names the platform, so the
+     guard asserts the count, and the platform identity rests on the command
+     above having been the one that was run.
+  3. **`required_version` stays `>= 1.9.0, < 2.0.0`.** The constraint is the
+     floor and the major guard for anyone running these roots outside this
+     pipeline; the exact pin is what makes CI reproducible. Writing the exact
+     version there as well would be a second home for the same value. The new
+     guard asserts the pin satisfies every constraint the tree declares, so
+     the two cannot drift apart.
+  4. **`scripts/ci/test_workflow_regressions.py` guards all of it** with
+     seven checks: every use reads the pin; the pin is declared once per
+     workflow and never at a call site, in a job's `env`, or through
+     `$GITHUB_ENV`; every discovered root has a lock file with a hash per
+     platform and every provider its modules need; no module carries an inert
+     one; the pin meets every declared `required_version`; 300's validate loop
+     visits every root the tree actually has; and nothing under
+     `environments/` can be demoted out of being a root. Roots are discovered
+     from the tree rather than listed, comments are stripped before any
+     pattern runs — in the YAML as well as the HCL — `.tf.json` is parsed as
+     JSON rather than regexed, the action name is matched case-insensitively,
+     and a `setup-terraform` hidden in a composite action is reported. The
+     first draft of the guard was walked past on five of those points by an
+     adversarial review; each became a test. Twenty-six mutations assert that
+     every break moves exactly its own checks and that three near-misses move
+     none, and the whole set is replayed against an all-LF and an all-CRLF
+     copy of the tree.
 - **`330-teardown` destroyed the deploy identity it promised to keep, and ran
   with no destructive-plan guard at all
   ([#134](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/134)).**

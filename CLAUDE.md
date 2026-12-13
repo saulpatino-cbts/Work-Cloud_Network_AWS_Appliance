@@ -139,6 +139,25 @@ core and is mirrored into both appliances by the core's own `CLAUDE.md` rule:
   build on any finding not in `.secrets.baseline`; the baseline holds only
   hand-audited false positives (this repository does not enable the inline
   pragma filter — a pragma comment does nothing).
+- **The Terraform toolchain is pinned too, and the action pin does not cover
+  it.** `hashicorp/setup-terraform` is SHA-pinned, but that pins the installer,
+  not what it installs: omit `terraform_version` and it installs `latest`.
+  `TERRAFORM_VERSION` is therefore declared once as a workflow-level `env` in
+  each of the six workflows that install Terraform (`000`, `210`, `300`, `330`,
+  `350`, `360`) and read at all eight `setup-terraform` uses as
+  `${{ env.TERRAFORM_VERSION }}`. Never write the version at a call site, and
+  never in a job `env` — that is where the `320` cosign pin hid while it
+  drifted. Provider versions are pinned by a tracked `.terraform.lock.hcl` at
+  each of the four roots, generated for `linux_amd64` (CI) and
+  `windows_amd64` (local); regenerate with `terraform providers lock
+  -platform=linux_amd64 -platform=windows_amd64` and use exactly those
+  platforms — a lock file records one `h1:` hash per platform but never names
+  it, so the guard can only count the hashes, and a lock built for the wrong
+  two would pass here and fail `terraform init` on `ubuntu-latest`. Modules get none: Terraform honours a lock file
+  only at the root it runs in, so one in a module is inert.
+  `scripts/ci/test_workflow_regressions.py` guards every part of that,
+  including that the pin satisfies each `required_version` the tree declares —
+  which is why the roots keep the looser `>= 1.9.0, < 2.0.0`.
 - Start with the CNA Total Workboard when picking up work; an item whose
   **Waiting on** is `Human decision` needs a human before work starts.
 - **Working a backlog item** (a board issue, or the appliance half of a core
