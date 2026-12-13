@@ -72,6 +72,10 @@ NON_TERRAFORM_GUARDS = (
     "test_origin_protection_contract.py",
     "test_resolve_rollback_target.py",
     "test_terraform_guard_mutations.py",
+    # Reads the tree only through the toolchain checks it exercises, and
+    # copies and mutates it in its own sandbox; running it inside this one
+    # would nest two sandboxes for no new evidence.
+    "test_terraform_toolchain_pin_mutations.py",
     "test_tf_source.py",
     "test_validate_documentation_model.py",
     # Reads the tree, but its own mutation harness copies and mutates it too;

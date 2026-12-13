@@ -2780,48 +2780,76 @@ class PublishEnvironmentIsChosenNotPinnedTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# Terraform toolchain pinning (AWS #138)
+# Terraform toolchain pinning (AWS #138; converged on a composite action by
+# AWS #146)
 #
 # Two things were unpinned: the Terraform CLI that CI installs, and the
-# providers `terraform init` resolves. Both are drift that returns quietly, so
-# every assertion below is written to survive the ways guards in this
+# providers `terraform init` resolves. Both are drift that returns quietly.
+#
+# AWS #138 pinned the CLI with a workflow-level `env: TERRAFORM_VERSION`,
+# declared in six workflows and read at all eight `setup-terraform` uses.
+# That is correct for exactly as long as every call site remembers to read
+# it, and nothing made a new one remember: a job added next year that omitted
+# the reference would install `latest`, and a guard that can only inspect the
+# uses actually present would have nothing to say. AWS #146 moved the version,
+# the installer's SHA pin and `terraform_wrapper: false` into one composite
+# action and forbade calling `hashicorp/setup-terraform` from anywhere else.
+# The difference is a floor rather than an agreement: the only way to install
+# Terraform here is now the way that is pinned. This repository had already
+# paid for the agreement form once -- `COSIGN_VERSION` is pinned across eight
+# files and 320's copy sat in a job's `env:` and drifted a release behind
+# while every guard stayed green.
+#
+# Every assertion below is written to survive the ways guards in this
 # repository, and in the Azure sibling, have already been walked past:
 #
 #   * Line endings. The index is LF and this machine's working tree is CRLF
 #     (there is no .gitattributes). Every read here goes through
 #     `Path.read_text`, which translates universal newlines, so no anchor in
-#     this section can depend on `\r`. `LineEndingAgnosticTests` proves it by
+#     this section can depend on `\r`. The mutation suite in
+#     `scripts/ci/test_terraform_toolchain_pin_mutations.py` proves it by
 #     rewriting a copy of the tree to one ending and then the other.
 #   * Regex over HCL. Roots are *discovered* from the tree rather than listed:
 #     a nested environment directory, or one declared only in `.tf.json`, is
 #     found the same way `dev/platform` is. Blocks are read with a brace
 #     scanner and comments are stripped first -- in the YAML as well as the
-#     HCL -- so a commented-out decoy cannot supply a fact, in either language.
+#     HCL -- so a commented-out decoy cannot supply a fact, in either
+#     language, and commenting a real `module` call OUT cannot quietly
+#     promote the called directory to an unlocked root.
 #   * The use that is not where you looked. A `setup-terraform` step can live
-#     in a composite action, its owner can be spelled `HashiCorp`, and a
-#     previous step can rewrite the pin through `$GITHUB_ENV`. All three were
-#     found by an adversarial review of the first version of this guard, which
-#     each of them walked straight past.
+#     in a composite action, in a `*.yaml` rather than a `*.yml` workflow, and
+#     its owner can be spelled `HashiCorp`. All three were found by
+#     adversarial review, and all three are now simply forbidden: the
+#     prohibition is a text sweep over every workflow and every local action
+#     except the one composite, so a shape the YAML walker does not model is
+#     still caught.
 # ---------------------------------------------------------------------------
 
-#: The single key every `setup-terraform` use must read its version from.
-TERRAFORM_PIN_KEY = "TERRAFORM_VERSION"
-#: The exact text a use must carry. Anything else -- including the correct
-#: version written out -- is a call-site literal, which CLAUDE.md forbids and
-#: which is how the core's COSIGN_VERSION pin drifted a release behind while
-#: every guard stayed green.
-TERRAFORM_PIN_REFERENCE = "${{ env.%s }}" % TERRAFORM_PIN_KEY
-#: Case-insensitive throughout: GitHub resolves `HashiCorp/Setup-Terraform@sha`
-#: to the same action, and a case-sensitive guard sees nothing at all.
-SETUP_TERRAFORM = "hashicorp/setup-terraform@"
-SETUP_TERRAFORM_TEXT = re.compile(
-    r"""uses:\s*['"]?hashicorp/setup-terraform@""", re.IGNORECASE
+#: The one file allowed to call `hashicorp/setup-terraform`, and the reference
+#: every job uses instead of calling it.
+COMPOSITE_PARTS = (".github", "actions", "setup-terraform", "action.yml")
+COMPOSITE_SHOWN = "/".join(COMPOSITE_PARTS)
+COMPOSITE_USES = "./.github/actions/setup-terraform"
+COMPOSITE_USES_TEXT = re.compile(
+    r"""uses:\s*['"]?\./\.github/actions/setup-terraform""", re.IGNORECASE
 )
-#: `TERRAFORM_VERSION=...` written into the file GitHub re-reads between
-#: steps. The reference at the call site stays honest-looking while the value
-#: it resolves to has already been replaced.
-GITHUB_ENV_REWRITE = re.compile(r"\b%s\s*=" % TERRAFORM_PIN_KEY)
-GITHUB_ENV_SINK = re.compile(r"\$\{?GITHUB_ENV\}?")
+#: Case-insensitive throughout: GitHub resolves `HashiCorp/Setup-Terraform@sha`
+#: to the same action, and a case-sensitive guard sees nothing at all. The
+#: `@ref` is optional in the pattern because `uses: hashicorp/setup-terraform`
+#: with no ref is a direct call too, and the least pinned one of all.
+SETUP_TERRAFORM = "hashicorp/setup-terraform"
+SETUP_TERRAFORM_TEXT = re.compile(
+    r"""uses:\s*['"]?hashicorp/setup-terraform(?![A-Za-z0-9_-])""", re.IGNORECASE
+)
+#: The installer is SHA-pinned like every other action in this repository.
+#: That pins the installer and not what it installs, which is the whole point
+#: of `terraform_version` below -- but an unpinned installer is its own
+#: problem, so both are asserted.
+UPSTREAM_SHA = re.compile(r"hashicorp/setup-terraform@[0-9a-f]{40}\b", re.IGNORECASE)
+#: What the composite must write into the log of every job that installs
+#: Terraform, so a run's evidence says which CLI produced it rather than
+#: which one was asked for.
+RECORDS_THE_VERSION = re.compile(r"\bterraform\s+version\b")
 EXACT_VERSION = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
 
 LOCK_FILE = ".terraform.lock.hcl"
@@ -3218,13 +3246,6 @@ def _steps(container):
     return [step for step in steps if isinstance(step, dict)]
 
 
-def _setup_terraform_steps(document):
-    for job in _jobs(document).values():
-        for step in _steps(job):
-            if SETUP_TERRAFORM in str(step.get("uses", "")).lower():
-                yield job, step
-
-
 def _load(path):
     try:
         document = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -3251,117 +3272,183 @@ def _find_key(node, key):
     return found
 
 
-# --- the seven checks -----------------------------------------------------
+# --- the eight checks -----------------------------------------------------
 # Each takes the base of a (possibly mutated) copy of the tree and returns a
 # list of problems. Empty means the tree is sound. Keeping them pure is what
 # lets TerraformToolchainMutationTests assert that a given break moves
 # *exactly* the checks it should and no others.
 
 
-def check_setup_terraform_uses_are_pinned(base):
+def composite_action_path(base):
+    return base.joinpath(*COMPOSITE_PARTS)
+
+
+def check_nothing_calls_the_upstream_action_directly(base):
+    """`hashicorp/setup-terraform` appears in the composite and nowhere else.
+
+    A text sweep rather than a YAML walk, deliberately: this is a
+    prohibition, so a use written in a shape the walker does not model must
+    still be caught. Comments are stripped first, so a historical mention
+    does not count, and both workflow suffixes and every local action file
+    are swept -- the three places an earlier review hid a use.
+    """
+    composite = composite_action_path(base).resolve()
     problems = []
-    parsed_uses = 0
-    text_uses = 0
-    for path in workflow_files(base / ".github" / "workflows"):
-        text_uses += len(
-            SETUP_TERRAFORM_TEXT.findall(strip_yaml_comments(path.read_text(encoding="utf-8")))
-        )
-        for _job, step in _setup_terraform_steps(_load(path)):
-            parsed_uses += 1
-            name = "%s: %s" % (path.name, step.get("name") or step.get("uses"))
-            with_block = step.get("with")
-            given = with_block.get("terraform_version") if isinstance(with_block, dict) else None
-            if given is None:
-                problems.append(
-                    "%s installs whatever `latest` is: no terraform_version" % name
-                )
-            elif str(given) != TERRAFORM_PIN_REFERENCE:
-                problems.append(
-                    "%s writes the version at the call site (%r); it must read %s"
-                    % (name, given, TERRAFORM_PIN_REFERENCE)
-                )
-    for path in action_files(base):
-        text = strip_yaml_comments(path.read_text(encoding="utf-8"))
-        if SETUP_TERRAFORM_TEXT.search(text):
-            problems.append(
-                "%s uses setup-terraform outside .github/workflows, where no "
-                "workflow-level %s reaches it"
-                % (path.relative_to(base).as_posix(), TERRAFORM_PIN_KEY)
-            )
-    if parsed_uses != text_uses:
+    candidates = list(workflow_files(base / ".github" / "workflows"))
+    candidates += action_files(base)
+    for path in candidates:
+        if path.resolve() == composite:
+            continue
+        if not SETUP_TERRAFORM_TEXT.search(
+            strip_yaml_comments(path.read_text(encoding="utf-8"))
+        ):
+            continue
         problems.append(
-            "%d setup-terraform uses in the text but %d were parsed: a use is "
-            "in a shape this check does not walk" % (text_uses, parsed_uses)
+            "%s calls %s directly. Every call site must be `uses: %s`, so "
+            "that the version, the installer's SHA pin and "
+            "`terraform_wrapper: false` cannot be forgotten at a new one"
+            % (_show(path, base), SETUP_TERRAFORM, COMPOSITE_USES)
         )
-    if not parsed_uses:
-        problems.append("no setup-terraform use was found at all")
     return problems
 
 
-def check_the_pin_is_declared_once_per_workflow(base):
+def check_the_composite_pins_an_exact_version(base):
+    """The one declaration: a SHA-pinned installer and an exact x.y.z."""
+    path = composite_action_path(base)
+    if not path.is_file():
+        return [
+            "%s is missing: there is nowhere the Terraform version is "
+            "declared, so every call site installs nothing or `latest`"
+            % COMPOSITE_SHOWN
+        ]
+    document = _load(path)
+    runs = document.get("runs") if isinstance(document, dict) else None
+    if not isinstance(runs, dict) or str(runs.get("using")) != "composite":
+        return ["%s is not a composite action" % COMPOSITE_SHOWN]
+    steps = _steps(runs)
+    upstream = [
+        step
+        for step in steps
+        if SETUP_TERRAFORM in str(step.get("uses", "")).lower()
+    ]
+    if len(upstream) != 1:
+        return [
+            "%s holds %d uses of %s; exactly one is expected"
+            % (COMPOSITE_SHOWN, len(upstream), SETUP_TERRAFORM)
+        ]
+    step = upstream[0]
     problems = []
-    declared = {}
-    for path in workflow_files(base / ".github" / "workflows"):
-        document = _load(path)
-        uses = list(_setup_terraform_steps(document))
-        env = document.get("env")
-        top_level = env.get(TERRAFORM_PIN_KEY) if isinstance(env, dict) else None
-        for where, _value in _find_key(document, TERRAFORM_PIN_KEY):
-            if where != "env/" + TERRAFORM_PIN_KEY:
-                problems.append(
-                    "%s declares %s at %s. It belongs in the workflow-level "
-                    "env and nowhere else: a job-level copy is exactly how the "
-                    "core's cosign pin drifted unseen"
-                    % (path.name, TERRAFORM_PIN_KEY, where)
-                )
-        for job in _jobs(document).values():
-            for step in _steps(job):
-                body = str(step.get("run", ""))
-                if GITHUB_ENV_SINK.search(body) and GITHUB_ENV_REWRITE.search(body):
-                    problems.append(
-                        "%s rewrites %s through $GITHUB_ENV in step %r. The "
-                        "call site would still read the pin and install "
-                        "something else"
-                        % (path.name, TERRAFORM_PIN_KEY, step.get("name") or "?")
-                    )
-        if uses and top_level is None:
-            problems.append(
-                "%s uses setup-terraform but declares no workflow-level %s"
-                % (path.name, TERRAFORM_PIN_KEY)
-            )
-        if top_level is not None:
-            if not EXACT_VERSION.match(str(top_level)):
-                problems.append(
-                    "%s pins %s to %r, which is not an exact x.y.z version"
-                    % (path.name, TERRAFORM_PIN_KEY, top_level)
-                )
-            declared[path.name] = str(top_level)
-    if len(set(declared.values())) > 1:
+    if not UPSTREAM_SHA.search(str(step.get("uses", ""))):
         problems.append(
-            "the %s declarations disagree: %s" % (TERRAFORM_PIN_KEY, declared)
+            "%s does not pin %s to a 40-character commit SHA"
+            % (COMPOSITE_SHOWN, SETUP_TERRAFORM)
         )
-    if not declared:
-        problems.append("no workflow declares %s at all" % TERRAFORM_PIN_KEY)
+    with_block = step.get("with")
+    with_block = with_block if isinstance(with_block, dict) else {}
+    version = with_block.get("terraform_version")
+    if version is None:
+        problems.append(
+            "%s omits terraform_version, so every job installs whatever "
+            "`latest` is on the day" % COMPOSITE_SHOWN
+        )
+    elif not EXACT_VERSION.match(str(version)):
+        problems.append(
+            "%s pins terraform_version to %r, which is not an exact x.y.z. A "
+            "range is a floating pin wearing a pinned pin's clothes"
+            % (COMPOSITE_SHOWN, version)
+        )
+    if with_block.get("terraform_wrapper") is not False:
+        problems.append(
+            "%s does not set terraform_wrapper: false. The wrapper rewrites "
+            "stdout and swallows the exit status every plan-parsing step here "
+            "depends on" % COMPOSITE_SHOWN
+        )
+    if not any(RECORDS_THE_VERSION.search(str(other.get("run", ""))) for other in steps):
+        problems.append(
+            "%s never runs `terraform version`, so a run's log does not say "
+            "which CLI produced its evidence" % COMPOSITE_SHOWN
+        )
+    return problems
+
+
+def _composite_call_sites(document):
+    """(job name, index, step, steps) for every use of the composite."""
+    for name, job in _jobs(document).items():
+        steps = _steps(job)
+        for index, step in enumerate(steps):
+            if str(step.get("uses", "")).strip() == COMPOSITE_USES:
+                yield name, index, step, steps
+
+
+def check_every_call_site_passes_nothing(base):
+    """A call site is one line, and a checkout comes before it.
+
+    No `with:` at all: a call site that can pass a version is a call site
+    that can pass the wrong one, which is the shape AWS #146 removed. And a
+    local composite action is resolved from the checked-out tree, so a job
+    that reaches one before `actions/checkout` fails at run time with a
+    message about a missing action rather than a missing checkout.
+    """
+    problems = []
+    parsed = 0
+    in_text = 0
+    for path in workflow_files(base / ".github" / "workflows"):
+        in_text += len(
+            COMPOSITE_USES_TEXT.findall(
+                strip_yaml_comments(path.read_text(encoding="utf-8"))
+            )
+        )
+        for job, index, step, steps in _composite_call_sites(_load(path)):
+            parsed += 1
+            where = "%s: job %s: %s" % (
+                path.name,
+                job,
+                step.get("name") or step.get("uses"),
+            )
+            if "with" in step:
+                problems.append(
+                    "%s passes `with:` to the composite. The composite takes "
+                    "no input: everything a call site could pass is exactly "
+                    "what AWS #146 moved out of the call sites" % where
+                )
+            if not any(
+                "actions/checkout" in str(earlier.get("uses", "")).lower()
+                for earlier in steps[:index]
+            ):
+                problems.append(
+                    "%s has no actions/checkout before it. A local composite "
+                    "action is resolved from the checked-out tree, so this "
+                    "job cannot find it" % where
+                )
+    if parsed != in_text:
+        problems.append(
+            "%d uses of the composite in the text but %d were parsed: a call "
+            "site is in a shape this check does not walk" % (in_text, parsed)
+        )
+    if not parsed:
+        problems.append("nothing calls %s at all" % COMPOSITE_USES)
     return problems
 
 
 def pinned_terraform_version(base):
-    """The agreed pin, or None when the workflows do not agree on one.
+    """The version the composite installs, or None when it is not usable.
 
-    An unusable value (`latest`, an expression) is None too, so the checks
-    that read it report nothing rather than raising -- the declaration check
-    is where that news belongs.
+    An unusable value (`latest`, a range, a missing composite) is None, so
+    the checks that read it report nothing rather than raising -- the
+    composite check is where that news belongs.
     """
-    values = set()
-    for path in workflow_files(base / ".github" / "workflows"):
-        env = _load(path).get("env")
-        value = env.get(TERRAFORM_PIN_KEY) if isinstance(env, dict) else None
-        if value is not None:
-            values.add(str(value))
-    if len(values) != 1:
+    path = composite_action_path(base)
+    if not path.is_file():
         return None
-    (only,) = values
-    return only if EXACT_VERSION.match(only) else None
+    for step in _steps(_load(path).get("runs") or {}):
+        if SETUP_TERRAFORM not in str(step.get("uses", "")).lower():
+            continue
+        with_block = step.get("with")
+        value = with_block.get("terraform_version") if isinstance(with_block, dict) else None
+        if value is None:
+            return None
+        return str(value) if EXACT_VERSION.match(str(value)) else None
+    return None
 
 
 def check_every_root_has_a_usable_lock_file(base):
@@ -3509,8 +3596,9 @@ def check_every_environment_directory_is_a_root(base):
 
 
 TERRAFORM_TOOLCHAIN_CHECKS = {
-    "uses_are_pinned": check_setup_terraform_uses_are_pinned,
-    "pin_declared_once": check_the_pin_is_declared_once_per_workflow,
+    "no_direct_upstream_use": check_nothing_calls_the_upstream_action_directly,
+    "composite_is_pinned": check_the_composite_pins_an_exact_version,
+    "call_sites_pass_nothing": check_every_call_site_passes_nothing,
     "roots_are_locked": check_every_root_has_a_usable_lock_file,
     "no_module_lock": check_no_module_carries_a_lock_file,
     "pin_meets_constraints": check_the_pin_satisfies_every_required_version,
@@ -3531,45 +3619,74 @@ def failing_checks(base):
 # --- tests ----------------------------------------------------------------
 
 
-def _copy_tree(destination):
-    """The parts of the repository the toolchain checks read."""
-    for relative in ((".github",), ("infra", "terraform")):
-        shutil.copytree(
-            ROOT.joinpath(*relative),
-            destination.joinpath(*relative),
-            ignore=shutil.ignore_patterns(".terraform", "worktrees"),
+class TerraformToolchainPinTests(unittest.TestCase):
+    """The composite action is the only way to install Terraform (AWS #146).
+
+    These are the properties the mutation suite breaks one at a time in
+    `scripts/ci/test_terraform_toolchain_pin_mutations.py`; here they are
+    asserted against the tree as committed.
+    """
+
+    def test_no_workflow_references_the_upstream_action_at_all(self):
+        """The verification bar of AWS #146, read straight off the files."""
+        offenders = [
+            path.name
+            for path in workflow_files(WORKFLOWS)
+            if SETUP_TERRAFORM in path.read_text(encoding="utf-8").lower()
+        ]
+        self.assertEqual(
+            offenders,
+            [],
+            "a workflow still names %s; it belongs only in %s"
+            % (SETUP_TERRAFORM, COMPOSITE_SHOWN),
         )
-    return destination
 
+    def test_the_composite_action_exists_and_pins_an_exact_version(self):
+        self.assertEqual(check_the_composite_pins_an_exact_version(ROOT), [])
+        self.assertRegex(pinned_terraform_version(ROOT) or "", EXACT_VERSION)
 
-def _read(path):
-    return path.read_text(encoding="utf-8")
+    def test_every_call_site_is_the_composite_and_passes_nothing(self):
+        sites = []
+        for path in workflow_files(WORKFLOWS):
+            for job, _index, step, _steps in _composite_call_sites(_load(path)):
+                sites.append((path.name, job, sorted(step)))
+        self.assertEqual(len(sites), 8, "the count of call sites moved: %s" % sites)
+        self.assertEqual(
+            sorted({tuple(keys) for _name, _job, keys in sites}),
+            [("name", "uses"), ("uses",)],
+            "a call site carries a key other than name/uses: %s" % sites,
+        )
 
+    def test_a_checkout_precedes_every_call_site(self):
+        """A local composite action is resolved from the checked-out tree."""
+        missing = []
+        for path in workflow_files(WORKFLOWS):
+            for job, index, _step, steps in _composite_call_sites(_load(path)):
+                if not any(
+                    "actions/checkout" in str(earlier.get("uses", "")).lower()
+                    for earlier in steps[:index]
+                ):
+                    missing.append("%s: %s" % (path.name, job))
+        self.assertEqual(missing, [])
 
-def _write(path, text, newline="\n"):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8", newline=newline)
-
-
-def _sub(path, old, new, count=1):
-    text = _read(path)
-    assert text.count(old) >= count, "mutation anchor missing in %s: %r" % (path, old)
-    _write(path, text.replace(old, new, count))
-
-
-def _rewrite_all(base, newline):
-    for path in base.rglob("*"):
-        if path.is_file():
-            _write(path, _read(path), newline)
-
-
-class _TerraformToolchainTreeTestCase(unittest.TestCase):
-    """Each test gets a private, writable copy of the tree to mutate."""
-
-    def copy(self):
-        directory = Path(tempfile.mkdtemp(prefix="cna-tf-toolchain-"))
-        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
-        return _copy_tree(directory).resolve()
+    def test_the_prohibition_probe_matches_the_shapes_it_must(self):
+        """A sweep whose regex matched nothing would pass on every tree."""
+        for spelling in (
+            "      - uses: hashicorp/setup-terraform@abc\n",
+            "      - uses: HashiCorp/Setup-Terraform@abc\n",
+            "        uses: 'hashicorp/setup-terraform'\n",
+            "      - uses: hashicorp/setup-terraform\n",
+        ):
+            self.assertTrue(SETUP_TERRAFORM_TEXT.search(spelling), spelling)
+        self.assertFalse(
+            SETUP_TERRAFORM_TEXT.search("      - uses: ./.github/actions/setup-terraform\n")
+        )
+        self.assertFalse(
+            SETUP_TERRAFORM_TEXT.search("      - uses: hashicorp/setup-terraform-extra@abc\n")
+        )
+        self.assertTrue(
+            COMPOSITE_USES_TEXT.search("      - uses: ./.github/actions/setup-terraform\n")
+        )
 
 
 class TerraformToolchainPinningTests(unittest.TestCase):
@@ -3582,38 +3699,25 @@ class TerraformToolchainPinningTests(unittest.TestCase):
             "the committed tree fails a Terraform toolchain check",
         )
 
-    def test_the_checks_are_the_seven_this_section_documents(self):
+    def test_the_checks_are_the_eight_this_section_documents(self):
         """Deleting a check and its mutations must not pass unnoticed."""
         self.assertEqual(
             sorted(TERRAFORM_TOOLCHAIN_CHECKS),
             [
+                "call_sites_pass_nothing",
+                "composite_is_pinned",
                 "environments_are_roots",
+                "no_direct_upstream_use",
                 "no_module_lock",
-                "pin_declared_once",
                 "pin_meets_constraints",
                 "roots_are_locked",
-                "uses_are_pinned",
                 "validate_covers_roots",
             ],
         )
 
-    def test_every_setup_terraform_use_reads_the_pin(self):
-        uses = []
-        for path in workflow_files(WORKFLOWS):
-            for _job, step in _setup_terraform_steps(_load(path)):
-                uses.append(
-                    (path.name, (step.get("with") or {}).get("terraform_version"))
-                )
-        self.assertEqual(len(uses), 8, "the count of uses moved: %s" % uses)
-        self.assertEqual(
-            {given for _name, given in uses},
-            {TERRAFORM_PIN_REFERENCE},
-            "a setup-terraform use does not read the pin: %s" % uses,
-        )
-
     def test_the_pin_is_one_exact_version(self):
         pin = pinned_terraform_version(ROOT)
-        self.assertIsNotNone(pin, "the workflows do not agree on one usable pin")
+        self.assertIsNotNone(pin, "the composite does not declare a usable pin")
         self.assertRegex(pin, EXACT_VERSION)
 
     def test_the_roots_are_the_four_environment_directories(self):
@@ -3715,349 +3819,6 @@ def _one_file(text, name="main.tf"):
     path = directory / name
     path.write_text(text, encoding="utf-8")
     return path
-
-
-# --- the mutation harness -------------------------------------------------
-# Each entry mutates a copy of the tree and names the checks that must then
-# report a problem -- *exactly* those and no others. Equality is what keeps
-# the harness honest in both directions: a check that stopped firing turns
-# its own cases red, and one that fired on everything would turn every other
-# case red at once. The cases expecting `set()` are the false positives an
-# earlier version of this guard produced.
-
-
-def _mutation_drop_the_version_from_one_use(base):
-    _sub(
-        base / ".github/workflows/300-validate.yml",
-        "          terraform_version: ${{ env.TERRAFORM_VERSION }}\n",
-        "",
-    )
-
-
-def _mutation_write_the_version_at_the_call_site(base):
-    _sub(
-        base / ".github/workflows/300-validate.yml",
-        "terraform_version: ${{ env.TERRAFORM_VERSION }}",
-        "terraform_version: 1.17.3",
-    )
-
-
-def _mutation_the_owner_is_spelled_differently(base):
-    """GitHub resolves the action whatever the case; a guard must too."""
-    path = base / ".github/workflows/300-validate.yml"
-    _sub(path, "          terraform_version: ${{ env.TERRAFORM_VERSION }}\n", "")
-    _sub(path, "uses: hashicorp/setup-terraform@", "uses: HashiCorp/Setup-Terraform@")
-
-
-def _mutation_the_use_hides_in_a_composite_action(base):
-    _write(
-        base / ".github/actions/tf-setup/action.yml",
-        "name: tf\nruns:\n  using: composite\n  steps:\n"
-        "    - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e\n"
-        "      with:\n        terraform_wrapper: false\n",
-    )
-
-
-def _mutation_a_comment_mentions_the_action(base):
-    path = base / ".github/workflows/300-validate.yml"
-    _sub(
-        path,
-        "jobs:\n",
-        "# history: this once read `uses: hashicorp/setup-terraform@v1`\njobs:\n",
-    )
-
-
-def _mutation_one_workflow_pins_a_different_version(base):
-    _sub(
-        base / ".github/workflows/350-drift-dev.yml",
-        "TERRAFORM_VERSION: 1.17.3",
-        "TERRAFORM_VERSION: 1.16.0",
-    )
-
-
-def _mutation_the_pin_moves_into_a_job(base):
-    path = base / ".github/workflows/360-drift-prod.yml"
-    _sub(path, "  TERRAFORM_VERSION: 1.17.3\n", "")
-    _sub(
-        path,
-        "    env:\n      ENVIRONMENT: prod\n",
-        "    env:\n      TERRAFORM_VERSION: 1.17.3\n      ENVIRONMENT: prod\n",
-    )
-
-
-def _mutation_a_job_shadows_the_pin(base):
-    """The workflow-level declaration stays, so only the placement rule can
-    catch this -- the case the first harness never actually exercised."""
-    _sub(
-        base / ".github/workflows/360-drift-prod.yml",
-        "    env:\n      ENVIRONMENT: prod\n",
-        "    env:\n      TERRAFORM_VERSION: 1.19.0\n      ENVIRONMENT: prod\n",
-    )
-
-
-def _mutation_a_step_rewrites_the_pin_at_runtime(base):
-    _sub(
-        base / ".github/workflows/300-validate.yml",
-        "      - name: Set up Terraform\n",
-        '      - name: Bump\n        run: echo "TERRAFORM_VERSION=1.19.0" >> "$GITHUB_ENV"\n'
-        "      - name: Set up Terraform\n",
-    )
-
-
-def _mutation_the_pin_is_not_a_version(base):
-    for path in workflow_files(base / ".github" / "workflows"):
-        text = _read(path)
-        if "TERRAFORM_VERSION: 1.17.3" in text:
-            _write(path, text.replace("TERRAFORM_VERSION: 1.17.3", "TERRAFORM_VERSION: latest"))
-
-
-def _mutation_a_root_loses_its_lock_file(base):
-    (base / "infra/terraform/environments/prod/workload" / LOCK_FILE).unlink(
-        missing_ok=True
-    )
-
-
-def _mutation_a_lock_file_covers_one_platform(base):
-    path = base / "infra/terraform/environments/dev/platform" / LOCK_FILE
-    kept = []
-    seen = 0
-    for line in _read(path).split("\n"):
-        if '"h1:' in line:
-            seen += 1
-            if seen > 1:
-                continue
-        kept.append(line)
-    _write(path, "\n".join(kept))
-
-
-def _mutation_a_lock_file_drops_a_provider(base):
-    path = base / "infra/terraform/environments/dev/workload" / LOCK_FILE
-    text = _read(path)
-    start = text.index('provider "registry.terraform.io/hashicorp/time"')
-    end = text.index("\n}\n", start) + len("\n}\n")
-    _write(path, text[:start] + text[end:])
-
-
-def _mutation_a_root_adds_a_provider_with_no_source(base):
-    _sub(
-        base / "infra/terraform/environments/dev/platform/providers.tf",
-        "  required_providers {\n",
-        '  required_providers {\n    random = {\n      version = "~> 3.0"\n    }\n',
-    )
-
-
-def _mutation_a_module_gains_a_lock_file(base):
-    shutil.copyfile(
-        base / "infra/terraform/environments/dev/platform" / LOCK_FILE,
-        base / "infra/terraform/modules/ai" / LOCK_FILE,
-    )
-
-
-def _mutation_the_pin_is_older_than_the_roots_require(base):
-    for path in workflow_files(base / ".github" / "workflows"):
-        text = _read(path)
-        if "TERRAFORM_VERSION: 1.17.3" in text:
-            _write(path, text.replace("TERRAFORM_VERSION: 1.17.3", "TERRAFORM_VERSION: 1.8.0"))
-
-
-def _mutation_a_root_declares_a_newer_terraform(base):
-    """The real constraint moves and a stale one is left in a comment.
-
-    The decoy is the point: a reader that did not strip comments would find
-    the old, satisfied constraint and report nothing.
-    """
-    _sub(
-        base / "infra/terraform/environments/dev/workload/providers.tf",
-        '  required_version = ">= 1.9.0, < 2.0.0"',
-        '  /* required_version = ">= 1.9.0, < 2.0.0" */\n'
-        '    required_version = ">= 1.20.0, < 2.0.0"',
-    )
-
-
-def _mutation_a_module_declares_a_newer_terraform(base):
-    _sub(
-        base / "infra/terraform/modules/compute/providers.tf",
-        '  required_version = "~> 1.9"',
-        '  required_version = "~> 1.20"',
-    )
-
-
-def _mutation_a_nested_root_appears(base):
-    """A new environment directory that no hardcoded path list enumerates."""
-    destination = base / "infra/terraform/environments/stage/platform"
-    shutil.copytree(base / "infra/terraform/environments/dev/platform", destination)
-    (destination / LOCK_FILE).unlink(missing_ok=True)
-
-
-def _mutation_a_root_is_declared_only_in_tf_json(base):
-    """Terraform reads `.tf.json`; a `*.tf` glob does not."""
-    _write(
-        base / "infra/terraform/environments/stage/platform/main.tf.json",
-        json.dumps(
-            {
-                "terraform": {
-                    "required_version": ">= 1.9.0, < 2.0.0",
-                    "required_providers": {"aws": {"source": "hashicorp/aws"}},
-                }
-            },
-            indent=2,
-        ),
-    )
-
-
-def _mutation_the_validate_loop_names_a_root_that_is_gone(base):
-    _sub(
-        base / ".github/workflows/300-validate.yml",
-        "for root in dev/platform",
-        "for root in dev/legacy dev/platform",
-    )
-
-
-def _mutation_the_validate_loop_shrinks_behind_a_comment_decoy(base):
-    path = base / ".github/workflows/300-validate.yml"
-    _sub(
-        path,
-        "for root in dev/platform dev/workload prod/platform prod/workload; do",
-        "for root in dev/platform; do",
-    )
-    _sub(
-        path,
-        "jobs:\n",
-        "# history: for root in dev/platform dev/workload prod/platform prod/workload; do\n"
-        '#   dir="infra/terraform/environments/${root}"\n'
-        "jobs:\n",
-    )
-
-
-def _mutation_a_fabricated_module_call_demotes_a_root(base):
-    path = base / "infra/terraform/environments/dev/platform/main.tf"
-    _write(
-        path,
-        _read(path) + '\nmodule "pw" {\n  source = "../../prod/workload"\n}\n',
-    )
-
-
-def _mutation_a_commented_out_module_call_names_a_real_root(base):
-    path = base / "infra/terraform/environments/dev/workload/main.tf"
-    _write(
-        path,
-        '# module "x" { source = "../../prod/workload" }\n'
-        '/* module "y" { source = "../../prod/platform" } */\n' + _read(path),
-    )
-
-
-def _mutation_a_module_is_called_only_from_tf_json(base):
-    _write(
-        base / "infra/terraform/modules/jsonmod/main.tf",
-        'variable "unused" {\n  type    = string\n  default = ""\n}\n',
-    )
-    _write(
-        base / "infra/terraform/environments/dev/platform/extra.tf.json",
-        json.dumps({"module": {"jsonmod": {"source": "../../../modules/jsonmod"}}}),
-    )
-
-
-def _mutation_a_root_calls_a_registry_module(base):
-    path = base / "infra/terraform/environments/dev/platform/main.tf"
-    _write(
-        path,
-        _read(path) + '\nmodule "vpc" {\n  source = "terraform-aws-modules/vpc/aws"\n}\n',
-    )
-
-
-MUTATIONS = (
-    ("a use installs latest again", _mutation_drop_the_version_from_one_use, {"uses_are_pinned"}),
-    ("the version is written at a call site", _mutation_write_the_version_at_the_call_site, {"uses_are_pinned"}),
-    ("the action owner is spelled HashiCorp", _mutation_the_owner_is_spelled_differently, {"uses_are_pinned"}),
-    ("the use hides in a composite action", _mutation_the_use_hides_in_a_composite_action, {"uses_are_pinned"}),
-    ("a comment mentions the action", _mutation_a_comment_mentions_the_action, set()),
-    ("one workflow's pin drifts", _mutation_one_workflow_pins_a_different_version, {"pin_declared_once"}),
-    ("the pin moves into a job's env", _mutation_the_pin_moves_into_a_job, {"pin_declared_once"}),
-    ("a job shadows the pin", _mutation_a_job_shadows_the_pin, {"pin_declared_once"}),
-    ("a step rewrites the pin through $GITHUB_ENV", _mutation_a_step_rewrites_the_pin_at_runtime, {"pin_declared_once"}),
-    ("the pin is not a version at all", _mutation_the_pin_is_not_a_version, {"pin_declared_once"}),
-    ("a root loses its lock file", _mutation_a_root_loses_its_lock_file, {"roots_are_locked"}),
-    ("a lock file covers only one platform", _mutation_a_lock_file_covers_one_platform, {"roots_are_locked"}),
-    ("a lock file drops a provider", _mutation_a_lock_file_drops_a_provider, {"roots_are_locked"}),
-    ("a root adds a provider with no source", _mutation_a_root_adds_a_provider_with_no_source, {"roots_are_locked"}),
-    ("a module gains an inert lock file", _mutation_a_module_gains_a_lock_file, {"no_module_lock"}),
-    ("the pin is older than the roots allow", _mutation_the_pin_is_older_than_the_roots_require, {"pin_meets_constraints"}),
-    ("a root requires a newer Terraform, old constraint left in a comment", _mutation_a_root_declares_a_newer_terraform, {"pin_meets_constraints"}),
-    ("a module requires a newer Terraform", _mutation_a_module_declares_a_newer_terraform, {"pin_meets_constraints"}),
-    ("a nested root appears with no lock file", _mutation_a_nested_root_appears, {"roots_are_locked", "validate_covers_roots"}),
-    ("a root is declared only in .tf.json", _mutation_a_root_is_declared_only_in_tf_json, {"roots_are_locked", "validate_covers_roots"}),
-    ("the validate loop names a root that is gone", _mutation_the_validate_loop_names_a_root_that_is_gone, {"validate_covers_roots"}),
-    ("the validate loop shrinks behind a comment decoy", _mutation_the_validate_loop_shrinks_behind_a_comment_decoy, {"validate_covers_roots"}),
-    # The demoted root's providers become dev/platform's problem too, which
-    # is why roots_are_locked is in this set: the fabrication does not just
-    # hide a root, it changes what the calling root has to lock.
-    ("a fabricated module call demotes a root", _mutation_a_fabricated_module_call_demotes_a_root, {"environments_are_roots", "no_module_lock", "validate_covers_roots", "roots_are_locked"}),
-    ("a commented-out module call names a real root", _mutation_a_commented_out_module_call_names_a_real_root, set()),
-    ("a module is called only from .tf.json", _mutation_a_module_is_called_only_from_tf_json, set()),
-    ("a root calls a registry module", _mutation_a_root_calls_a_registry_module, set()),
-)
-
-
-class TerraformToolchainMutationTests(_TerraformToolchainTreeTestCase):
-    def test_an_unmutated_copy_passes_every_check(self):
-        self.assertEqual(failing_checks(self.copy()), {})
-
-    def test_each_mutation_moves_exactly_the_checks_it_should(self):
-        for label, mutate, expected in MUTATIONS:
-            with self.subTest(mutation=label):
-                base = self.copy()
-                mutate(base)
-                observed = failing_checks(base)
-                self.assertEqual(
-                    set(observed),
-                    expected,
-                    "%s: expected %s to fail, got %s"
-                    % (label, sorted(expected) or "nothing", observed),
-                )
-
-    def test_every_check_is_exercised_by_at_least_one_mutation(self):
-        """A check nothing can break is a check nothing is testing."""
-        covered = set()
-        for _label, _mutate, expected in MUTATIONS:
-            covered |= expected
-        self.assertEqual(covered, set(TERRAFORM_TOOLCHAIN_CHECKS))
-
-    def test_a_check_that_stops_firing_is_caught(self):
-        """The harness must notice a neutered rule, not just a deleted one."""
-        base = self.copy()
-        _mutation_a_job_shadows_the_pin(base)
-        self.assertEqual(set(failing_checks(base)), {"pin_declared_once"})
-        original = TERRAFORM_TOOLCHAIN_CHECKS["pin_declared_once"]
-        TERRAFORM_TOOLCHAIN_CHECKS["pin_declared_once"] = lambda _base: []
-        self.addCleanup(
-            TERRAFORM_TOOLCHAIN_CHECKS.__setitem__, "pin_declared_once", original
-        )
-        self.assertEqual(set(failing_checks(base)), set())
-
-
-class LineEndingAgnosticTests(_TerraformToolchainTreeTestCase):
-    """The trap the Azure sibling hit: a guard that passes on CRLF and fails
-    on `ubuntu-latest`. The index is LF; this machine's working tree is CRLF.
-    """
-
-    def test_an_all_lf_tree_passes(self):
-        base = self.copy()
-        _rewrite_all(base, "\n")
-        self.assertEqual(failing_checks(base), {})
-
-    def test_an_all_crlf_tree_passes(self):
-        base = self.copy()
-        _rewrite_all(base, "\r\n")
-        self.assertEqual(failing_checks(base), {})
-
-    def test_every_mutation_behaves_the_same_under_either_ending(self):
-        for newline in ("\n", "\r\n"):
-            for label, mutate, expected in MUTATIONS:
-                with self.subTest(newline=repr(newline), mutation=label):
-                    base = self.copy()
-                    _rewrite_all(base, newline)
-                    mutate(base)
-                    self.assertEqual(set(failing_checks(base)), expected)
 
 
 if __name__ == "__main__":

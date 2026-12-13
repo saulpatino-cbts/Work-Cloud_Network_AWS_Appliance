@@ -11,6 +11,67 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **The Terraform CLI pin moves from six workflow `env:` blocks into one
+  composite action, and calling `hashicorp/setup-terraform` directly becomes
+  a build failure
+  ([#146](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/146)).**
+  [#138](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/138)
+  pinned the CLI here with a workflow-level `env: TERRAFORM_VERSION` declared
+  in six workflows and read at all eight `setup-terraform` uses; the Azure
+  appliance fixed the same bug hours later
+  ([Azure #97](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/97))
+  with a composite action. `CLAUDE.md` says the two appliances are
+  structurally identical, so one of the shapes had to go, and the composite
+  is strictly the better of the two — not for tidiness:
+  1. **It is a floor, not an agreement.** Under the `env:` form, a job added
+     next year that simply omitted `${{ env.TERRAFORM_VERSION }}` installed
+     whatever `latest` was that morning, and no guard could complain: a check
+     can only inspect the uses that are there. The guard now forbids
+     `hashicorp/setup-terraform` outside the one composite, so the only way to
+     install Terraform is the way that is pinned.
+  2. **One literal, not six**, and the installer's SHA pin and
+     `terraform_wrapper: false` stop being repeated at eight call sites. This
+     repository has already paid for the repeated-pin mode: `COSIGN_VERSION`
+     is pinned across eight files and `320`'s copy sat in a job's `env:` and
+     drifted a release behind while every guard stayed green.
+
+  `.github/actions/setup-terraform/action.yml` holds the SHA-pinned
+  `hashicorp/setup-terraform`, `terraform_version: 1.17.3`,
+  `terraform_wrapper: false` and a "Record which Terraform ran" step, so every
+  job's log says which CLI produced its evidence rather than which one was
+  asked for. All eight call sites become `uses: ./.github/actions/setup-terraform`
+  with no `with:` block; each was checked to have an `actions/checkout` before
+  it in the same job, because a local composite action is resolved from the
+  checked-out tree. The six now-unused `env: TERRAFORM_VERSION` entries are
+  gone, and with them the whole `env:` mapping in `000` and `300`, where the
+  pin was its only key.
+
+  The guard section in `scripts/ci/test_workflow_regressions.py` keeps its
+  five lock-file and root checks unchanged and replaces the two pin checks
+  with three: nothing but the composite calls the upstream action (a
+  comment-stripped text sweep over every workflow of either suffix and every
+  local action, so a shape the YAML walker does not model is still caught);
+  the composite pins the installer to a SHA and the CLI to an exact `x.y.z`,
+  disables the wrapper and records the version; and every call site passes no
+  `with:` and has a checkout before it. The twenty-six mutations move to
+  `scripts/ci/test_terraform_toolchain_pin_mutations.py` as twenty-nine,
+  gaining the direct call from a workflow, from a `*.yaml` workflow and from
+  a second composite action, the composite dropping its version, pinning a
+  range, leaving the wrapper on, stopping recording and being deleted
+  outright, a call site that passes a version or loses its checkout, two roots
+  disagreeing on which provider `aws` is, and a module call commented out in
+  both spellings — which promotes the called module to an unlocked root that
+  300's validate loop never visits. The UNMUTATED control stays first: a guard
+  that fires on a correct tree is itself a failure, and the control is what
+  makes each mutation's red attributable rather than incidental. The whole set
+  is still replayed against an all-LF and an all-CRLF copy of the tree.
+
+  `required_version` and the four root `.terraform.lock.hcl` files are
+  untouched. `300-validate` gains one step for the new suite. Nothing in the
+  core ↔ appliance contract items 1–5 is affected, so the core needs no
+  notification; this is appliance CI only.
+
 ### Fixed
 - **Four ways past this repository's Terraform guards, each confirmed by
   running it rather than by reading the code

@@ -142,12 +142,23 @@ core and is mirrored into both appliances by the core's own `CLAUDE.md` rule:
 - **The Terraform toolchain is pinned too, and the action pin does not cover
   it.** `hashicorp/setup-terraform` is SHA-pinned, but that pins the installer,
   not what it installs: omit `terraform_version` and it installs `latest`.
-  `TERRAFORM_VERSION` is therefore declared once as a workflow-level `env` in
-  each of the six workflows that install Terraform (`000`, `210`, `300`, `330`,
-  `350`, `360`) and read at all eight `setup-terraform` uses as
-  `${{ env.TERRAFORM_VERSION }}`. Never write the version at a call site, and
-  never in a job `env` — that is where the `320` cosign pin hid while it
-  drifted. Provider versions are pinned by a tracked `.terraform.lock.hcl` at
+  The version, the installer's SHA pin and `terraform_wrapper: false`
+  therefore live in **one composite action**,
+  `.github/actions/setup-terraform/action.yml`, which also logs
+  `terraform version`. All eight call sites across the six workflows that
+  install Terraform (`000`, `210`, `300`, `330`, `350`, `360`) are
+  `uses: ./.github/actions/setup-terraform` with **no `with:` at all**, and
+  calling `hashicorp/setup-terraform` from anywhere else — a workflow of
+  either suffix, or another local action — is forbidden by guard. That
+  prohibition is the point: under the previous form (a workflow-level
+  `env: TERRAFORM_VERSION` read at every call site, AWS #138) a new job that
+  simply forgot the reference installed `latest` and nothing complained, which
+  is the same repeated-pin mode that let `320`'s `COSIGN_VERSION` sit in a
+  job's `env:` and drift a release behind while every guard stayed green. A
+  local composite action is resolved from the checked-out tree, so every call
+  site needs an `actions/checkout` before it in the same job. The Azure
+  appliance has the identical shape (Azure #97, AWS #146). Provider versions
+  are pinned by a tracked `.terraform.lock.hcl` at
   each of the four roots, generated for `linux_amd64` (CI) and
   `windows_amd64` (local); regenerate with `terraform providers lock
   -platform=linux_amd64 -platform=windows_amd64` and use exactly those
@@ -157,7 +168,10 @@ core and is mirrored into both appliances by the core's own `CLAUDE.md` rule:
   only at the root it runs in, so one in a module is inert.
   `scripts/ci/test_workflow_regressions.py` guards every part of that,
   including that the pin satisfies each `required_version` the tree declares —
-  which is why the roots keep the looser `>= 1.9.0, < 2.0.0`.
+  which is why the roots keep the looser `>= 1.9.0, < 2.0.0` —
+  and `scripts/ci/test_terraform_toolchain_pin_mutations.py` proves each of
+  those eight checks fires, by breaking one thing at a time in a copy of the
+  tree against an unmutated control.
 - Start with the CNA Total Workboard when picking up work; an item whose
   **Waiting on** is `Human decision` needs a human before work starts.
 - **Working a backlog item** (a board issue, or the appliance half of a core
