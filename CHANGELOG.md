@@ -262,6 +262,115 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   notification; this is appliance CI only.
 
 ### Fixed
+- **A rollback could target the release it was launched to get away from: a
+  corrupt `latest.json` made the resolver fail open, and a pointer left by an
+  earlier rollback made its exclusion a no-op
+  ([#136](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/136),
+  mirrored in
+  [Azure #96](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/96)
+  by
+  [Azure PR #117](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/pull/117), already merged).**
+  `scripts/ci/resolve_rollback_target.py` excludes the currently deployed
+  release by reading `.deployment-catalog/<env>/latest.json`. Two ways that
+  failed, both ending in the same place — the rollback redeploys the release
+  the operator is escaping from, finishes green having changed nothing, during
+  the incident it was called for, on prod after a human has spent a `hub`
+  approval, with the run summary reporting a clean catalog resolution.
+  - **Fail open on a corrupt pointer (the reported defect).** `load()` returns
+    `None` both for "the file is absent" and for "the file is present but
+    unreadable", and the warning was guarded by `current is not None`, so it
+    fired for exactly one of the ways the pointer can fail. A truncated, empty,
+    half-written or syntactically broken pointer — and one that parses to `{}`,
+    to `null`, or to something that is not an object — left **every** record
+    eligible and printed nothing. The newest qualifying record then won, which
+    after a successful `210` is normally the release already running.
+  - **An exclusion that excluded nothing.** `210`'s "Persist release catalog
+    entry" step has no `deploy_mode` condition and the manifest carries
+    `deploy_mode: $DEPLOY_MODE`, so a successful **rollback** also overwrites
+    `latest.json` — with a record whose run id is newer than every release in
+    the catalog. Excluding "at or above the pointer's run id" then excluded
+    nothing at all, and the second rollback of an incident resolved the
+    release the first one escaped from while reporting that it had excluded
+    the deployment running now. The running release is now identified by the
+    **images** the pointer carries: a `release` pointer is its own answer, and
+    anything else is matched to the release record carrying the same api and
+    web references (the newest, when a release was deployed twice). A record
+    that deploys those same images is never eligible either, whatever its run
+    id.
+  - **Every unknown state now refuses instead of guessing.** Absent,
+    unreadable, not an object, no usable `workflow_run_id`, or images no
+    release record carries: the resolver exits 1, names which state it hit,
+    and says why resolving anyway would be worse than stopping.
+  - **The refusal keeps rollback available, and cheap.** The resolver only runs
+    when the `previous_*` references were left empty; naming
+    `previous_api_image` and `previous_web_image` explicitly never selects a
+    target from `latest.json` and never reaches the script, so that route is
+    open at every moment. The refusal prints the newest promotion-ready
+    candidates with their commits and three pinned references, in the step log
+    and in the run summary, and says plainly that the release running now could
+    not be identified and may be among them. A mistyped reference is refused
+    loudly by `validate_image_ref`; a wrongly inferred one is not refused at
+    all.
+  - **No override flag and no dev/prod split**, deliberately. An exception is
+    how a control comes back off by accident, and a control that behaves one
+    way in dev is one the operator first meets in prod.
+  - **The exclusion is now visible where the decision is taken.** The resolver
+    writes `EFFECTIVE_ROLLBACK_EXCLUDED_RUN_ID` beside the three references,
+    and `210`'s rollback summary — written in `policy-gates`, in time for the
+    apply gate — says "excluding the release deployed now (run N)". If that id
+    is missing while the references came from the catalog, `210` refuses: a
+    catalog resolution whose exclusion cannot be shown is the state the defect
+    produced.
+  - **A `workflow_call` rollback passing only `previous_migrator_image` is now
+    refused, not silently displaced** (finding 2 of the same issue). The
+    resolver's `if:` in both `policy-gates` and `plan` tested api and web only,
+    so that call ran the resolver and `MIGRATOR_IMAGE` took the catalog's
+    migrator over the caller's, while the summary said no references were
+    supplied. All three `previous_*` references must now be empty before the
+    catalog chooses, and the half-filled call hits the existing hard error.
+    `previous_migrator_image` is declared on `workflow_call` only and is falsy
+    on `workflow_dispatch`, so the dialog's own rollback is unaffected. The
+    issue recorded this as latent: `230-image-update.yml`, the only in-repo
+    caller of `210`, calls it in `release` mode.
+  - Robustness, each with its own guard: a catalog record that parses to
+    something other than an object, or whose `validation_checks` is not an
+    object, is skipped rather than taking the whole resolution down; a record
+    with no api or web reference is not a target rather than a `KeyError` at
+    the write; a reference carrying a line break is refused rather than
+    written to `$GITHUB_ENV`, where it would define variables for every later
+    step of a job holding the deployment session; a reference that is not a
+    string is coerced and refused downstream by name rather than raising; the
+    catalog glob is sorted, so two records sharing a run id resolve the same
+    way every time.
+  - Guards: `scripts/ci/test_resolve_rollback_target.py` 20 → 49 tests,
+    `scripts/ci/test_workflow_regressions.py` 125 → 128. The two tests that
+    pinned the fail-open
+    (`test_an_unreadable_latest_pointer_leaves_every_record_eligible` and
+    `test_a_latest_pointer_with_an_unreadable_run_id_excludes_nothing`) were
+    **inverted, not deleted**: the scenarios they describe are still reachable
+    and still need a guard, only the right answer changed.
+  - `resolve_rollback_target.py` is shared with the Azure appliance and stays
+    byte-identical; `210-deploy.yml`'s resolver condition is shared too. The
+    shared file moves from
+    `920871d3e007b94b0f38b4bd2982b1a288e842c12578a2f252967685037f0a29` to
+    `b4fac321adde4d1513264362d6174017d18db834fefeb15bafbee345fce2bef7`
+    (sha256 of the LF form), the hash
+    [Azure PR #117](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/pull/117) published.
+  - Cross-repo: the Azure half is already merged
+    ([Azure PR #117](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/pull/117)), so the
+    sibling obligation is met and no new appliance issue is owed. Nothing in
+    the core <-> appliance contract items 1-5 changes — no image tag scheme,
+    manifest key, dispatch event, runtime variable or signing identity — so
+    the core needs no notification. Two gaps stay open for the board, both
+    pre-existing rather than introduced here: this repository has no guard
+    that the shared resolver keeps its byte-identity marker (Azure has one),
+    and the "runs only when BOTH references were left empty" wording in the
+    resolver's docstring and in `210`'s precedence comment now understates a
+    three-reference condition in both appliances — correcting the docstring
+    moves the shared hash, so it needs a paired change.
+  - **Not verified:** no `210` run was dispatched and no rollback was performed
+    against AWS. The evidence is the two test suites and a mutation probe that
+    reverted `210-deploy.yml` and watched the new guards redden.
 - **`pre-commit run --all-files` rewrote 120+ untouched files, so nobody ran
   it ([#150](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/150)).**
   Two independent causes, both measured before anything was changed.
