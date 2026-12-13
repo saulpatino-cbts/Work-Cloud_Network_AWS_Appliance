@@ -1,0 +1,72 @@
+# Ruff configuration for this repository (AWS #150).
+#
+# Why this file exists
+# --------------------
+# Until it did, there was no ruff configuration anywhere here, so the `ruff`
+# pre-commit hook silently fell back to ruff's built-in defaults. Nothing
+# stated what this repository's Python is held to, and `300-validate` ran no
+# ruff at all -- a hook that gated nothing and rewrote the tree for anyone who
+# ran it. The settings below are the ones that were already true of the code;
+# `300-validate` now enforces them, so the hook and CI agree.
+#
+# Why `ruff.toml` and not `pyproject.toml`
+# ----------------------------------------
+# This repository is not a Python distribution: it has no package, no
+# `[project]` table, no build backend and nothing to install. The 31 Python
+# files under `scripts/` are CI guards run as `python3 <path>`. A bare
+# `pyproject.toml` would invite pip, uv and build backends to treat the root
+# as a distribution it is not. The core repository
+# (`Work-Cloud_Network_Core`) does ship a package, so its equivalent settings
+# live in its `pyproject.toml` `[tool.ruff]` table; the values here are kept
+# in step with it where they mean the same thing.
+#
+# Formatting is deliberately NOT enforced
+# ---------------------------------------
+# `ruff-format` was removed from `.pre-commit-config.yaml` in the same change.
+# No configuration can make a formatter a no-op on code that was never
+# formatted: `ruff format` rewrites 29 of the 31 files at every line length
+# from 88 to 200, because the differences are structural (it joins
+# hand-wrapped comprehensions and splits long calls), not a line-length
+# setting. The options were to reformat all 29 in a tooling pull request, or
+# to stop running a formatter this repository never adopted. The second is
+# what the hook set now does, and it is honest: nothing claims the tree is
+# formatted. Adopting it later is one command plus a `300-validate` step --
+# `ruff format .` -- and `line-length` below is already the value it would
+# use.
+
+# Matches `[tool.ruff] line-length` in the core's pyproject.toml. It is
+# documentary here (E501 is off, see below) and is the width a future
+# `ruff format` would use.
+line-length = 100
+
+# The guards run on the interpreter `300-validate` installs
+# (`actions/setup-python` with `python-version: "3.14"`). Unlike the core,
+# nothing here is installed by a consumer on an older floor, so the target is
+# the version that actually runs.
+target-version = "py314"
+
+# `.claude`, `.agents` and `.codex` are vendored agent configuration, not this
+# repository's source; `.deployment-catalog` is workflow-owned build
+# manifests. The same four directories the detect-secrets hook excludes in
+# `.pre-commit-config.yaml`. Markdown is excluded because ruff formats and
+# lints Python fenced blocks inside it, and the snippets in `README.md` and
+# `CHANGELOG.md` are prose.
+extend-exclude = [".claude", ".agents", ".codex", ".deployment-catalog", "*.md"]
+
+[lint]
+# Wider than ruff's default (`E4`, `E7`, `E9`, `F`) and green on the tree as
+# it stands: `W` adds trailing-whitespace and invalid-escape-sequence checks
+# that complement the `trailing-whitespace` hook. Anything wider was measured
+# and is not green -- `UP` reports 112 printf-string-formatting findings, `S`
+# reports 33, `N` reports 8, `B`/`C4` report one each. Widening the set is a
+# code change, not a tooling change, so it is left to a follow-up rather than
+# smuggled into this one. Do not add a rule here without making the tree pass
+# it; a `# noqa` sprayed to keep a rule green is worse than not selecting it.
+select = ["E", "W", "F"]
+ignore = [
+    # Line length. Off for the same reason the core turns it off: a formatter
+    # is the thing that enforces width, and this repository does not run one.
+    # 81 of the ~3,900 Python lines here exceed 100 characters and the longest
+    # is 151; flagging them would be churn with no formatter to resolve it.
+    "E501",
+]
