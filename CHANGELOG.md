@@ -283,6 +283,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nobody" **was not present here**: `deploy-write` is created by
   `scripts/Initialize-CnaAwsGitHubSecrets.ps1` and by
   `infra/terraform/modules/identity/main.tf` on both sides.
+- **Two statements about the Reachability Analyzer collector became false when
+  the core removed it
+  ([#141](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/141)).**
+  Core #234 (CORE ARCH-02, closing core #192) deleted the `ReachabilityAnalyzer`
+  collector from `cna/modules/network/discovery/aws_network_depth.py`. It was
+  the only code in the product that wrote to the account being assessed — it
+  created a `network-insights-path` and an analysis, tagged them and deleted
+  them again — and it had no production caller. The five actions it used
+  (`ec2:CreateNetworkInsightsPath`, `ec2:StartNetworkInsightsAnalysis`,
+  `ec2:DescribeNetworkInsightsAnalyses`, `ec2:DeleteNetworkInsightsAnalysis`,
+  `ec2:DeleteNetworkInsightsPath`) went with it, and the core added
+  `tests/unit/test_discovery_is_read_only.py`, which fails its build if any
+  module under `cna/modules/` gains a mutating AWS or Azure call again.
+  1. **`README.md` explained to customers *why* the assessment role withholds
+     the `ec2:*NetworkInsights*` family.** There is no longer a collector to
+     withhold it from, so the explanation named code that does not exist. It
+     now states the stronger and current fact: the core's discovery path
+     performs no write of any kind against the assessed account, the former
+     collector was removed in core #234, and the core enforces the property
+     with a test rather than by convention.
+  2. **`scripts/ci/test_assessment_role_least_privilege.py` reasoned from the
+     removed collector in its failure message** for
+     `test_no_mutating_or_unexpected_action_is_granted`. The assertion itself
+     is unchanged — it still fails on any mutating verb or wildcard outside
+     the expected inventory, so the guard is as able to catch a real
+     regression as before; only the sentence a maintainer reads when it fires
+     was reworded to the current reason.
+
+  No grant changed, because none was ever made: the five actions appear
+  nowhere in `scripts/New-CnaAwsAssessmentRole.ps1`, in its StackSet template
+  or in any Terraform in this repository (verified by grep over the whole
+  tree). No Terraform, no workflow and no deployed behaviour is affected.
+  Two items from the notification are recorded and **not** acted on here.
+  `ce:GetCostAndUsage` stays gated behind `-IncludeCostCollection`: the core
+  found `AWSCostCollector` has no production caller either, but the collector
+  still exists, and the switch goes only when it does. And the core's rebuilt
+  `module.yaml` `required_permissions` is a derived union of every action the
+  code can reach, including the opt-in depth collectors — it is not a
+  least-privilege grant and must not be copied into a role as one; the
+  base/optional split in `New-CnaAwsAssessmentRole.ps1` remains the authority
+  for what a customer actually grants.
 
 ### Security
 - **The origin-verify header name could be made to collide with the core's log

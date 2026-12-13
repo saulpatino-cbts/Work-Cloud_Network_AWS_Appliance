@@ -609,11 +609,15 @@ granted unless you pass the switch:
 >   --query "FlowLogs[?LogDestinationType=='cloud-watch-logs'].LogGroupName"
 > ```
 
-Not granted, by design: the Reachability Analyzer collector in the core's
-`aws_network_depth.py` uses the `ec2:*NetworkInsights*` family, which creates
-billable resources rather than reading configuration. This role does not grant
-it — and neither did `ReadOnlyAccess` — so that collector does not work with
-this role, deliberately.
+Nothing CNA runs writes to the assessed account. The core's discovery path
+reads configuration and nothing else. The one collector that ever wrote — the
+Reachability Analyzer collector in the core's `aws_network_depth.py`, which
+created a `network-insights-path` and an analysis, tagged them and deleted them
+again — was removed from the core in core #234, and the five
+`ec2:*NetworkInsights*` actions it used went with it. This role never granted
+them. The property is now enforced rather than left to convention: the core's
+`tests/unit/test_discovery_is_read_only.py` fails its build if any discovery
+module gains a mutating AWS call again.
 
 > Earlier versions of this script attached the AWS managed policies
 > `ReadOnlyAccess`, `SecurityAudit` and `AWSBillingReadOnlyAccess`. That was more
