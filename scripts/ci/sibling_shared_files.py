@@ -23,7 +23,7 @@ changes a shared file AND updates the digest here, but opens no sibling pull
 request, still diverges and this guard still passes. What the manifest buys
 against that case is reviewability, not proof: divergence now requires an
 explicit one-line diff recording the new digest, the same line must appear in
-the sibling's identical copy of this file, and comparing two pull requests is
+the sibling's mirrored copy of this file, and comparing two pull requests is
 comparing two hex strings instead of two files.
 
 Closing the remaining gap needs something that reads the sibling. Two ways,
@@ -49,17 +49,34 @@ this repository is worked:
     python3 scripts/ci/sibling_shared_files.py \
         --sibling ../Work-Cloud_Network_Azure_Appliance
 
-It exits non-zero if the sibling path does not exist, if a shared file is
-missing there, or if any pair differs. It has no success path that can be
-reached without reading the sibling's bytes.
+It reads the sibling's `origin/main`, not its working tree (`--sibling-ref`
+overrides), and prints which revision each side came from: parity is a
+property of the two `main` branches, and a dirty or mid-rebase clone otherwise
+gives false reds -- or, in the direction that matters, an unpushed local
+revert there gives a false green.
+
+It exits non-zero if the sibling path does not exist, if it is not a git
+repository, if it carries no remote naming the sibling appliance, if it IS
+this repository, if the revision does not resolve, if a shared file is missing
+there, if fewer rows were compared than the manifest holds, or if any pair
+differs. It has no success path that can be reached without reading every
+shared file's bytes from both repositories.
+
+The self-comparison refusal is not hypothetical. Before it existed,
+`--sibling .` printed "11 shared files match the sibling checkout byte for
+byte" and exited 0, both sides being one side.
 
 DIGESTS
 -------
 SHA-256 over the file's bytes with CRLF normalised to LF, which is what
 `.gitattributes` makes every checkout hold anyway; normalising means a Windows
-clone that predates that file still computes the committed value. The
-`resolve_rollback_target.py` digest below is the number AWS #159 quotes, so it
-is directly comparable with the hand check recorded there.
+clone that predates that file still computes the committed value. It is the
+same number `sha256sum` prints and the same one AWS #159 quotes by hand, so a
+value here can always be checked without this script.
+
+(The `resolve_rollback_target.py` row is no longer the `b4fac321...` of the
+issue text: AWS #160 and AZURE #120 edited its docstring in both repositories
+and moved it, and this guard is what reported the move.)
 
 They are written in groups of four, `b4fa-c321-...`, and the groups carry no
 meaning: strip the dashes and it is the ordinary 64-character hex digest. An
@@ -76,15 +93,24 @@ the recorded and the computed value are always printed the same way.
 CHANGING A SHARED FILE
 ----------------------
 1. Edit it here and in the sibling, identically.
-2. Recompute: `python3 scripts/ci/sibling_shared_files.py --write` prints the
-   manifest rows for the tree as it stands; paste the changed row.
-3. The sibling's copy of this file takes the identical row. If the two rows
+2. Confirm the two sides agree BEFORE recording anything:
+   `--sibling <sibling checkout>`. Recording first and checking later records
+   whatever this tree happens to hold, which is how a divergence becomes the
+   new agreed value.
+3. Recompute: `--write` prints the manifest rows for the tree as it stands;
+   paste the changed row.
+4. The sibling's copy of this file takes the identical row. If the two rows
    differ, the two repositories differ.
-4. Open both pull requests and link them, as `CLAUDE.md` requires.
+5. Open both pull requests and link them, as `CLAUDE.md` requires.
 
-This file is itself shared with the sibling. It cannot record its own digest
--- a file cannot contain its own hash -- so it is the one copy the mechanism
-cannot check, which is stated here and asserted by
+This file is itself shared with the sibling, and it is the one copy the
+mechanism cannot check, for two separate reasons. It cannot record its own
+digest -- a file cannot contain its own hash. And it is MIRRORED rather than
+byte-identical: `SIBLING_REPOSITORY` and `SIBLING_REPOSITORY_NAME` below name
+the *other* repository, so the sibling's copy necessarily differs on those two
+lines and must never become a row above. Everything else in it is meant to be
+the same text on both sides, compared by eye at mirror time like any other
+shared file. That is stated here and asserted by
 `test_sibling_shared_files.py` so the statement cannot be quietly dropped.
 """
 

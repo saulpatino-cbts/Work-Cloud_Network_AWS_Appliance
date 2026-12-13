@@ -49,7 +49,7 @@ GROUPED_SHA256 = re.compile(r"\A[0-9a-f]{4}(?:-[0-9a-f]{4}){15}\Z")
 #: -- a guard checking a file against itself. Asserted against the module
 #: DOCSTRING, not its source, so a constant carrying the words cannot satisfy
 #: it either.
-SELF_SHARED_SENTENCE = "This file is itself shared with the sibling."
+SELF_SHARED_SENTENCE = "This file is itself shared with the sibling"
 
 ROOT = Path(__file__).resolve().parents[2]
 
