@@ -1102,6 +1102,69 @@ class BedrockRuntimeContractTests(unittest.TestCase):
                 )
 
 
+class FoundryRecommendationAgentVariableTests(unittest.TestCase):
+    """The Foundry recommendation agent is addressed by name, never by id.
+
+    The core's enrichment path is Azure-only and this appliance injects no
+    `FOUNDRY_*` variable today (AWS #145). The guard exists so that it can never
+    *start* with the wrong spelling: `azure-ai-projects` 2.x resolves a Foundry
+    agent through the OpenAI Responses surface, which takes the agent's **name**
+    and has no lookup that accepts an `asst_...` id. The core keeps reading
+    `FOUNDRY_RECOMMENDATION_AGENT_ID` only as a deprecated alias so an existing
+    deploy survives; nothing new may be written with it, here least of all,
+    because a new injection would hand an operator a key whose name says "id".
+
+    Scope is the executable surface -- Terraform, workflows and scripts. Prose
+    in `CLAUDE.md` and `CHANGELOG.md` has to be able to name the legacy key to
+    explain it, so markdown is deliberately not scanned.
+    """
+
+    #: Anything but the `_NAME` suffix. Catches `_ID`, and also a future
+    #: `_AGENT_IDENTIFIER` or a bare `FOUNDRY_RECOMMENDATION_AGENT`.
+    WRONG_SPELLING = re.compile(r"FOUNDRY_RECOMMENDATION_AGENT(?!_NAME\b)")
+    SCANNED_SUFFIXES = frozenset({".tf", ".tfvars", ".hcl", ".yml", ".yaml", ".sh", ".py", ".json", ".ps1"})
+    SCANNED_ROOTS = ("infra", ".github", "scripts")
+    #: This file quotes the legacy spelling to describe and to test it.
+    SELF = Path(__file__).resolve()
+
+    def scanned_files(self):
+        for root in self.SCANNED_ROOTS:
+            base = ROOT / root
+            if not base.is_dir():
+                continue
+            for path in sorted(base.rglob("*")):
+                if not path.is_file() or path.suffix not in self.SCANNED_SUFFIXES:
+                    continue
+                if path.resolve() == self.SELF:
+                    continue
+                # Local build and cache directories are not repository content.
+                if any(part.startswith(".") and part not in (".github",) for part in path.relative_to(ROOT).parts[:-1]):
+                    continue
+                yield path
+
+    def test_the_guard_scans_something(self):
+        """A guard that silently reads nothing passes for the wrong reason."""
+        self.assertGreater(len(list(self.scanned_files())), 50)
+
+    def test_no_executable_file_spells_the_agent_variable_as_an_id(self):
+        offenders = []
+        for path in self.scanned_files():
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if self.WRONG_SPELLING.search(text):
+                offenders.append(str(path.relative_to(ROOT).as_posix()))
+        self.assertEqual(
+            offenders,
+            [],
+            "the Foundry recommendation agent variable is FOUNDRY_RECOMMENDATION_AGENT_NAME "
+            "and its value is an agent name, not an asst_... id",
+        )
+
+    def test_the_guard_would_catch_the_legacy_spelling(self):
+        """The negative case, so the assertion above cannot rot into a no-op."""
+        self.assertRegex("FOUNDRY_RECOMMENDATION_AGENT_ID", self.WRONG_SPELLING)
+        self.assertIsNone(self.WRONG_SPELLING.search("FOUNDRY_RECOMMENDATION_AGENT_NAME"))
+
+
 class RetiredWorkerTests(unittest.TestCase):
     """The cna-worker image is retired (core REVIEW.md R-016); nothing may deploy one again."""
 

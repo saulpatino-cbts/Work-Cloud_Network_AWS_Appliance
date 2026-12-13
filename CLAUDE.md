@@ -78,6 +78,21 @@ core and is mirrored into both appliances by the core's own `CLAUDE.md` rule:
   `CNA_AI_MODE` (`saas` | `byo-api`), `CNA_APPLIANCE_CLOUD` (`aws`),
   `CNA_AI_ENGINE_DEFAULT`, the SaaS engine variables (`CNA_BEDROCK_MODEL_ID`, `CNA_BEDROCK_INFERENCE_PROFILE_ARN`), and
   `CREDENTIAL_ENCRYPTION_KEY`.
+  The core also reads a Microsoft Foundry pair (`FOUNDRY_PROJECT_ENDPOINT` and
+  the recommendation agent) for its Azure-only enrichment path. **This appliance
+  injects neither, and must not start injecting them by the old spelling.**
+  Since the core moved to `azure-ai-projects` 2.x (core CORE #228 / AWS #145)
+  the 2.x Responses surface addresses a Foundry agent by its **name**, so the
+  variable is `FOUNDRY_RECOMMENDATION_AGENT_NAME` and its value is an agent
+  name, never an `asst_...` GUID. `FOUNDRY_RECOMMENDATION_AGENT_ID` survives in
+  the core only as a deprecated alias that is still read, so an existing deploy
+  does not break; it is not a spelling anything new may use. If this appliance
+  ever gains the Foundry path, it starts at `..._NAME`.
+  `scripts/ci/test_workflow_regressions.py`
+  (`FoundryRecommendationAgentVariableTests`) fails the build if any Terraform,
+  workflow or script file here spells the variable anything but `..._NAME` —
+  prose in `CLAUDE.md` and `CHANGELOG.md` is out of its scope, which is why this
+  paragraph may name the legacy key.
 - Image signatures and provenance: the core's `200-build-images` signs every
   published digest with cosign, keyless, under its workflow identity
   (`https://github.com/<owner>/<core>/.github/workflows/200-build-images.yml@refs/heads/main`,

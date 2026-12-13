@@ -12,6 +12,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **The Foundry recommendation agent is addressed by name, not by id, and a
+  guard keeps the old spelling out of this appliance
+  ([#145](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/145)).**
+  The core migrated `cna/ai_engine/foundry_agent_client.py` from the
+  `azure-ai-projects` 1.x "Agents (classic)" surface to the 2.x OpenAI
+  Responses protocol (core CORE #228). 2.x resolves a Foundry agent through
+  its **name**; there is no lookup that takes an `asst_...` id. The variable is
+  therefore `FOUNDRY_RECOMMENDATION_AGENT_NAME`, and its value is an agent
+  name. The core still reads `FOUNDRY_RECOMMENDATION_AGENT_ID` as a deprecated
+  alias so a deploy that already sets the old key keeps working; it is not a
+  spelling anything new may use.
+
+  **Nothing was renamed here, because nothing here injects it.**
+  `git grep -i FOUNDRY` on `main` returns eight hits and not one of them is a
+  variable: two README rows and one `modules/ai/main.tf` comment describing
+  Azure's AI Foundry as the counterpart to Bedrock, three VPC/private-endpoint
+  comments in `environments/{dev,prod}/platform/main.tf` saying which Azure
+  resource the AWS endpoint mirrors, one line of
+  `scripts/ci/update_apply_evidence.py` help text, and one historical CHANGELOG
+  entry. The runtime environment this appliance's Terraform injects
+  (`environments/{dev,prod}/workload/locals.tf`) is `CNA_AI_MODE`,
+  `CNA_APPLIANCE_CLOUD`, `CNA_AI_ENGINE_DEFAULT`, `CNA_BYO_AI_PROVIDERS`,
+  `CNA_BEDROCK_MODEL_ID`, `CNA_BEDROCK_INFERENCE_PROFILE_ARN` and the image
+  and credential keys — no `FOUNDRY_*` at all. Foundry is an Azure service and
+  the enrichment path is Azure-only; the sibling rename is
+  [Azure #106](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/106).
+
+  So the change is the part that outlives the finding. A rename that cannot be
+  performed today is a rename that gets performed wrongly tomorrow, by whoever
+  adds the Foundry path here and copies the spelling out of an old core commit
+  or an LLM's memory of the 1.x API. `CLAUDE.md`'s runtime-contract section now
+  records the name-not-id rule, and
+  `scripts/ci/test_workflow_regressions.py::FoundryRecommendationAgentVariableTests`
+  fails the build if any `.tf`, `.tfvars`, `.hcl`, `.yml`, `.yaml`, `.sh`,
+  `.py`, `.json` or `.ps1` file under `infra/`, `.github/` or `scripts/`
+  spells the variable anything other than `..._NAME` — `_ID` included. The
+  guard asserts it read more than fifty files before concluding they were
+  clean, so it fails rather than passes if its own scan ever goes empty, and a
+  second case pins the regex against both spellings so the assertion cannot rot
+  into a no-op. Markdown is deliberately out of scope: `CLAUDE.md` and this
+  entry have to be able to name the legacy key in order to explain it.
 - **The Terraform CLI pin moves from six workflow `env:` blocks into one
   composite action, and calling `hashicorp/setup-terraform` directly becomes
   a build failure
