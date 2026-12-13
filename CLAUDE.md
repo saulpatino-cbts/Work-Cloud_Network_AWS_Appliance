@@ -154,6 +154,27 @@ core and is mirrored into both appliances by the core's own `CLAUDE.md` rule:
   build on any finding not in `.secrets.baseline`; the baseline holds only
   hand-audited false positives (this repository does not enable the inline
   pragma filter — a pragma comment does nothing).
+- **`pre-commit run --all-files` must rewrite nothing, and it is runnable.**
+  It was not, until AWS #150: with no ruff configuration the `ruff` and
+  `ruff-format` hooks ran on ruff's defaults and reformatted 29 of the 31
+  Python files, and with no `.gitattributes` a Windows checkout was CRLF, so
+  `mixed-line-ending` and `end-of-file-fixer` rewrote 130 more. `--no-verify`
+  was the workaround and it is not one: **never commit with `--no-verify`**.
+  If a hook rewrites a file you did not touch, that is a defect in the hook
+  set, to be fixed here rather than skipped. Three things hold the line.
+  `.gitattributes` pins every checkout to `* text=auto eol=lf`, so Windows and
+  `ubuntu-latest` hold the same bytes — do not override it per clone with
+  `core.autocrlf`. `ruff.toml` at the root holds the ruff settings (it is not
+  a `pyproject.toml`: nothing here is a Python distribution); widening
+  `select` there is a code change, not a tooling change, because the tree must
+  pass what it selects and a sprayed `# noqa` is worse than an unselected
+  rule. `300-validate`'s `ruff` job runs `pre-commit run ruff --all-files`,
+  not its own `pip install ruff==…`, so the hook's `rev:` stays the one pin.
+  There is deliberately **no formatter**: no configuration makes `ruff format`
+  a no-op on code that was never formatted, so it was removed from the hooks
+  rather than being allowed to rewrite the tree. Adopting it is a decision,
+  one command (`ruff format .`) and a new gate — not something to add back
+  quietly.
 - **The Terraform toolchain is pinned too, and the action pin does not cover
   it.** `hashicorp/setup-terraform` is SHA-pinned, but that pins the installer,
   not what it installs: omit `terraform_version` and it installs `latest`.

@@ -262,6 +262,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   notification; this is appliance CI only.
 
 ### Fixed
+- **`pre-commit run --all-files` rewrote 120+ untouched files, so nobody ran
+  it ([#150](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/150)).**
+  Two independent causes, both measured before anything was changed.
+
+  **No ruff configuration existed anywhere** — no `pyproject.toml`, no
+  `ruff.toml`, no `.ruff.toml` — so the `ruff` and `ruff-format` hooks ran on
+  ruff's built-in defaults, which nothing here had agreed to, and
+  `300-validate` ran no ruff at all (`grep -c ruff
+  .github/workflows/300-validate.yml` → 0). A hook that gates nothing and
+  rewrites the tree is the worst of both.
+
+  **`core.autocrlf` decided the working tree, because there was no
+  `.gitattributes`.** The repository's blobs were LF — all 132 of them except
+  `.gitignore`, which was 64 CRLF lines out of 66 — but a Windows clone with
+  `core.autocrlf=true` smudged every file to CRLF on checkout. `mixed-line-ending`
+  and `end-of-file-fixer` then rewrote 130 files back to LF on every run and
+  failed the commit, while `git status` stayed clean because the clean filter
+  put the LF back before git compared anything. Nothing was ever wrong in git;
+  the tree you saw and the tree git saw simply disagreed. The recorded answer
+  to that was `git commit --no-verify`.
+
+  Fixed as three things, not one. `.gitattributes` pins every checkout to
+  `* text=auto eol=lf`, so the hooks have nothing to convert and a Windows
+  checkout and `ubuntu-latest` hold the same bytes; `.gitignore` is renormalised
+  in the same commit and is the only content this changes. `ruff.toml` states
+  the settings that were already true of the code (`line-length = 100` to match
+  the core, `target-version = "py314"`, `select = ["E", "W", "F"]`,
+  `ignore = ["E501"]`) — wider than ruff's default set and green on the tree
+  as it stands. `300-validate` gains a gating `ruff` job, which runs
+  `pre-commit run ruff --all-files` rather than its own `pip install ruff==…`
+  so that the hook's `rev:` stays the single pin and the two cannot report
+  different results.
+
+  **`ruff-format` was removed rather than configured.** No configuration makes
+  a formatter a no-op on code that was never formatted: `ruff format` rewrites
+  29 of the 31 Python files at every line length measured from 88 to 200,
+  because the differences are structural — it joins hand-wrapped
+  comprehensions and splits long calls — not a width setting. The choice was
+  to reformat all 29 inside a tooling change, or to stop running a formatter
+  this repository never adopted. The hook set no longer claims the tree is
+  formatted. Adopting formatting later is `ruff format .` plus a
+  `300-validate` step, and `line-length` is already the value it would use.
+
+  Verified by running it: `pre-commit run --all-files` is green on a clean
+  clone of the branch with every hook Passed and nothing modified. The seven
+  `.gitattributes`-is-absent comments in `scripts/ci/` were corrected; no
+  guard assertion changed, and the line-ending normalisation in
+  `tf_source.py` and the CRLF mutation suites stay exactly as they were —
+  `.gitattributes` governs a checkout, not the text a guard is handed.
+
 - **Four ways past this repository's Terraform guards, each confirmed by
   running it rather than by reading the code
   ([#140](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/140)).**
@@ -914,6 +964,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   same uid, which can read the environment too.
 
 ### Notified
+- **[Azure #111](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/111)**
+  — the sibling has the identical defect: byte-identical hook entries in
+  `.pre-commit-config.yaml`, no ruff configuration, and no ruff in its
+  `300-validate`. `.gitattributes` and `ruff.toml` copy across byte for byte;
+  the `ruff` job copies across with its issue reference changed. On the CNA
+  Total Workboard, linked to [#150](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/150).
+  The core is not affected — it has a `pyproject.toml` and `300-test-codebase`
+  already gates `ruff check .` and `ruff format --check .`.
 - **[Azure #90](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/90)**
   — the safe-value exemption fix above must travel back to the Azure appliance's
   copy of the guard, where `az containerapp update --secrets "db-url=$DB_URL"`
