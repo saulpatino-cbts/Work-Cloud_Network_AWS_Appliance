@@ -14,8 +14,9 @@ What it refuses to let through:
      know the file is shared gets a red build naming the sibling.
   2. A shared file that has been deleted while still listed.
   3. A file that declares its own byte-identity marker but is absent from the
-     manifest -- the manifest cannot shrink past the two files that announce
-     themselves.
+     manifest -- the manifest cannot shrink past the one file that announces
+     itself. One, not eleven: see BYTE_IDENTITY_MARKER in the manifest for why
+     the phrase is not loosened to catch more.
   4. An empty manifest, or a manifest whose rows carry no reason. A guard that
      reads nothing must fail, not pass.
   5. The loss of the paragraph in `sibling_shared_files.py` that says that
@@ -83,16 +84,18 @@ class SharedFileManifestTests(unittest.TestCase):
         )
 
     def test_a_file_that_declares_the_marker_cannot_leave_the_manifest(self):
-        # The two files that announce their own sharing are discovered rather
-        # than listed, so dropping one from the manifest fails here. The other
-        # nine have no such signal: a marker added to this copy alone would
-        # break the byte-identity it announces.
+        # The one file that announces its own sharing in the exact phrase is
+        # discovered rather than listed, so dropping it from the manifest
+        # fails here. The other ten have no such signal, and the phrase is
+        # deliberately not loosened to catch more -- BYTE_IDENTITY_MARKER in
+        # the manifest explains which workflow comments a looser phrase would
+        # sweep in, and why those files must NOT be byte-identical.
         marked = shared.discover_marked_files()
         self.assertTrue(
             marked,
-            "no file carries the byte-identity marker any more; the marker in "
-            "resolve_rollback_target.py and verify_image_signature.sh is the "
-            "only in-file statement that those files are shared (AWS #159)",
+            "no file carries the byte-identity marker any more; the line in "
+            "resolve_rollback_target.py is the only in-file statement that a "
+            "shared file here is shared (AWS #159)",
         )
         missing = sorted(marked - set(shared.SHARED_WITH_SIBLING))
         self.assertEqual(

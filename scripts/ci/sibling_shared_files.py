@@ -155,11 +155,25 @@ SHARED_WITH_SIBLING = {
     ),
 }
 
-#: Files that announce their own sharing in their text. The guard discovers
-#: these and refuses a manifest that has dropped one, so the two files that do
-#: carry a marker cannot leave the manifest silently. The other nine have no
-#: such signal and cannot grow one: adding a marker line to this copy alone
-#: would itself break the byte-identity the marker would be announcing.
+#: The sentence a file uses to announce that it is shared whole. The guard
+#: discovers files carrying it and refuses a manifest that has dropped one, so
+#: the one file that does carry it cannot leave the manifest silently.
+#:
+#: Exactly one file matches today, `resolve_rollback_target.py`, and the
+#: phrase is this specific because a looser one is wrong. The signature
+#: verifier says "Shared across both appliances -- keep byte-identical." and
+#: is shared whole, but so do three comments inside `210-deploy.yml`,
+#: `220-fast-redeploy.yml` and `320-publish-portal.yml`, which describe a
+#: SHELL STEP that is shared inside a workflow file that is not. Matching
+#: "keep byte-identical" would demand all three be byte-identical with the
+#: sibling, which they must not be: they carry this cloud's login, backend and
+#: redeploy command.
+#:
+#: The other ten shared files have no self-declaration and cannot grow one.
+#: Adding a marker line to this copy alone would break the very byte-identity
+#: the marker announces; adding it to both at once is a paired edit that moves
+#: both digests, which is a change for its own pull request, not this one.
+#: Their protection is the digest rows above, not discovery.
 BYTE_IDENTITY_MARKER = "keep byte-identical across both"
 
 
