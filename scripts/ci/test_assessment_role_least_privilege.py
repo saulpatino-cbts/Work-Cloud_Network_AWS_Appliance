@@ -526,8 +526,9 @@ class AssessmentRoleLeastPrivilegeTests(unittest.TestCase):
             bad,
             [],
             f"the assessment role grants a mutating or wildcard action: {bad}. The "
-            "role is read-only; the Reachability Analyzer collector, which creates "
-            "billable resources, is deliberately not covered by it.",
+            "role is read-only because the core's discovery path is read-only: no "
+            "collector writes to the assessed account, and the core's "
+            "tests/unit/test_discovery_is_read_only.py fails if one ever does.",
         )
 
     def test_no_statement_sits_outside_the_two_sentinel_blocks(self):
