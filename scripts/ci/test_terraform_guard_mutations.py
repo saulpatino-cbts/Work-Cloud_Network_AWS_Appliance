@@ -72,6 +72,10 @@ NON_TERRAFORM_GUARDS = (
     "test_no_secrets_on_command_lines.py",
     "test_origin_protection_contract.py",
     "test_resolve_rollback_target.py",
+    # Reads only the digests of the files shared with the Azure appliance
+    # (AWS #159); none of them is Terraform, and a mutated copy of the tree
+    # would simply report the mutation as a changed shared file.
+    "test_sibling_shared_files.py",
     "test_terraform_guard_mutations.py",
     # Reads the tree only through the toolchain checks it exercises, and
     # copies and mutates it in its own sandbox; running it inside this one

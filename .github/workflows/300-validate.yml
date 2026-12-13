@@ -96,6 +96,15 @@ jobs:
           python3 scripts/ci/test_refuse_destructive_plan.py
       - name: Rollback target resolver regression tests
         run: python3 scripts/ci/test_resolve_rollback_target.py
+      # AWS #159. Eleven files here are copies of the Azure appliance's, and
+      # before this step one of them said so and nothing checked it. The guard
+      # is offline on purpose: it reads only this checkout, so there is no
+      # "could not reach the sibling" branch to get wrong. It proves the copies
+      # here are unchanged, never that the sibling still matches --
+      # scripts/ci/sibling_shared_files.py states that limit and carries the
+      # --sibling command that does the real comparison from both checkouts.
+      - name: Files shared byte-identically with the Azure appliance (#159)
+        run: python3 scripts/ci/test_sibling_shared_files.py
       - name: Assessment role least-privilege guard
         run: |
           pip install "pyyaml==6.0.3"

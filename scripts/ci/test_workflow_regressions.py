@@ -2426,6 +2426,29 @@ class RollbackDecisionPathTests(_ShellStepTestCase):
                 apply_env[f"EFFECTIVE_{role.upper()}_IMAGE"],
                 f"${{{{ needs.plan.outputs.{role}_image }}}}",
             )
+
+    def test_the_shared_resolver_still_carries_its_byte_identity_marker(self):
+        # The Azure appliance has guarded this since AZURE #96 and this
+        # repository did not, so the marker could be deleted from this copy
+        # with every check green (AWS #159). Kept deliberately close to the
+        # sibling's wording so the two are comparable at a glance.
+        #
+        # NOT a parity check, and it must not be read as one: nothing in this
+        # repository can see the Azure appliance's copy, so this would pass
+        # against a resolver whose logic had fully diverged. All it asserts is
+        # that the marker telling the next editor the file is shared survives,
+        # plus the property AWS #136 added: the running release is excluded.
+        #
+        # The digest half of the problem -- the marker surviving while the
+        # bytes change -- is `scripts/ci/test_sibling_shared_files.py`, which
+        # records what this file and ten others must hash to.
+        source = (ROOT / "scripts" / "ci" / "resolve_rollback_target.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("keep byte-identical across both", source)
+        self.assertIn("latest.json", source)
+
+
 # ---------------------------------------------------------------------------
 # 320-publish-portal hardening (board AWS ARCH-19 and ARCH-25).
 #

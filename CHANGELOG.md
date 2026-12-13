@@ -12,6 +12,77 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **The files shared byte-identically with the Azure appliance are named, and
+  guarded
+  ([#159](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/159)).**
+  Eleven files here are copies, not originals: the same bytes at the same path
+  in the sibling appliance. Exactly one of them said so anywhere
+  (`scripts/ci/resolve_rollback_target.py`, in a closing docstring line), the
+  Azure appliance guarded that marker and this repository did not — so the
+  marker could be deleted from this copy with every check green, and the next
+  person would have had nothing telling them the file was shared at all. The
+  other ten had no statement and no guard to begin with.
+
+  Two things land. First the missing half of the sibling's guard:
+  `test_workflow_regressions.py` gains
+  `test_the_shared_resolver_still_carries_its_byte_identity_marker`, worded
+  close to Azure's so the two are comparable at a glance. Second, and the
+  reason a marker guard is not enough — it proves the sentence is still there,
+  never that the bytes still match — `scripts/ci/sibling_shared_files.py`
+  records all eleven paths with the SHA-256 each must hash to (CRLF
+  normalised to LF, so a Windows clone computes the committed value) and the
+  evidence that each is shared. The digests are written in groups of four,
+  which carry no meaning: an unbroken 64-character hex string is a
+  `HexHighEntropyString` finding for the gating detect-secrets job, and the
+  alternatives were a `.secrets.baseline` row or a wider `exclude:` in the
+  hook. Neither is right for this — the baseline holds hand-audited false
+  positives and is worth less for every row that is not one, the exclude list
+  is the scanner's path scope, and the digest of a file anyone can read is not
+  a secret. Grouping loses no bits and keeps the value readable. `scripts/ci/test_sibling_shared_files.py`
+  gates it in `300-validate`. The resolver's recorded digest is
+  `b4fac321…2bef7`, the number #159 quotes, so it is directly comparable with
+  the hand check recorded there.
+
+  **What this catches:** an edit to a shared file by someone who did not know
+  it was shared. That build now goes red here, offline, with a message naming
+  the sibling repository. **What it cannot catch, and is not reported as
+  catching:** divergence itself. Nothing running inside this repository can
+  see the Azure appliance's bytes, so an editor who changes a shared file
+  *and* updates the digest, but opens no sibling pull request, still diverges
+  and this guard still passes. What the manifest buys there is reviewability:
+  divergence now requires an explicit one-line diff carrying the new digest,
+  the identical line must appear in the sibling's copy of the same file, and
+  comparing two pull requests becomes comparing two hex strings instead of two
+  files.
+
+  **The remaining gap was left open deliberately.** Closing it needs something
+  that reads the sibling, and both ways of doing that were weighed and
+  declined here rather than built. A scheduled workflow that fetches the
+  sibling's blob is the shape of the core's `370-registry-cleanup`: thirteen
+  runs, zero successes, seven reporting green while skipped, noticed by
+  nobody — a scheduled check with no working notification path is worse than
+  no check, because it reads as coverage. A gating cross-repository read in
+  `300-validate` would work, and is the only thing that would make parity
+  provable in CI, at the price of making every pull request here depend on a
+  token's scope over a second repository and on that repository being
+  reachable; fail-closed then means an expired token or a GitHub incident
+  blocks merges here over a property that changes a few times a year. That
+  trade is a human decision and is on the board, not taken in this change.
+
+  Until then the real comparison is one offline command for whoever holds both
+  checkouts, which `CLAUDE.md` already describes as the normal way this
+  repository is worked: `python3 scripts/ci/sibling_shared_files.py --sibling
+  ../Work-Cloud_Network_Azure_Appliance`. It fails closed in the way the
+  scheduled check would not: a missing sibling path, a missing file there, or
+  a partial comparison is a non-zero exit, and the function has no success
+  path that does not read every shared file's bytes on both sides. Run against
+  the sibling checkout while this change was written, it reported the AWS #160
+  / Azure #120 docstring edit as a live divergence — the first thing it was
+  pointed at, it found.
+
+  No core ↔ appliance contract item changed. This is shared surface, so
+  sibling and core notification issues are open; the manifest and its guard
+  are to be mirrored into the Azure appliance.
 - **The Terraform root list is discovered, not written twice
   ([#149](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/149),
   mirroring [Azure #109](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/109)).**

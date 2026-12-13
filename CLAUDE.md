@@ -224,7 +224,14 @@ core and is mirrored into both appliances by the core's own `CLAUDE.md` rule:
   implements → a *different* agent verifies → findings folded → checks → docs →
   draft PR;
   humans merge. Shared files are edited once and copied byte-identically; the
-  delivery step diffs the sibling's hunks. Definition of done here, on the
+  delivery step diffs the sibling's hunks.
+  `scripts/ci/sibling_shared_files.py` names the eleven such files and the
+  digest each must hash to, and `300-validate` gates it (AWS #159) — so
+  editing one without knowing it was shared is a red check rather than
+  nothing. That guard is offline and proves only that **this** copy is
+  unchanged; the parity check is
+  `python3 scripts/ci/sibling_shared_files.py --sibling <azure checkout>`,
+  run from a session holding both, and it is still a human step. Definition of done here, on the
   final tree — the gates `300-validate` runs: `pre-commit run detect-secrets
   --all-files` (the hook rewrites line numbers in `.secrets.baseline` — stage
   it and re-run); `scripts/validate_documentation_model.py`;
