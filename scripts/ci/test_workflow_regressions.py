@@ -253,13 +253,24 @@ EXTERNAL_WORKFLOW_NUMBERS = frozenset({"200"})
 #:   it signs in one and re-verifies the published digests in the other. This
 #:   appliance's own CLAUDE.md names both in the cosign pin inventory of
 #:   contract item 5.
+#: - 370-registry-cleanup: the core's, and named here only as a cautionary
+#:   precedent -- thirteen runs, zero successes, seven reporting green while
+#:   skipped. AWS #159 cites it in `sibling_shared_files.py` and its guard as
+#:   the reason no scheduled cross-repository check was added. Allowing the
+#:   slug rather than the number 370 keeps a real dangling `370-something`
+#:   here detectable.
 #: - 999-build-images: the reserved "this must never resolve" number that the
 #:   negative fixtures feed to the signing-identity guards, expecting rejection.
 #:   Allowing the slug rather than the number 999 keeps the hole exactly the
 #:   size of the fixture. test_no_workflow_uses_a_reserved_fixture_number keeps
 #:   the number unreal.
 EXTERNAL_WORKFLOW_SLUGS = frozenset(
-    {"200-build-images", "390-scan-images", "999-build-images"}
+    {
+        "200-build-images",
+        "370-registry-cleanup",
+        "390-scan-images",
+        "999-build-images",
+    }
 )
 
 #: Reserved for negative fixtures; no workflow here may ever take one.
