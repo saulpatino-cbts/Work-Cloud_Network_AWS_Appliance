@@ -45,14 +45,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   agrees — `tls` exists only under a Service Connect `service` block, and the
   web service is client-only and has none.
 
-  **Flipping the flag is not sufficient on its own, and the README says so.**
-  The deploy role and its permissions boundary carry no `acm-pca` grant and no
-  `iam:PassRole` to `ecs.amazonaws.com`, so an apply with the flag set fails
-  with `AccessDenied` until both are widened in
+  **Flipping the flag was not sufficient on its own, and the README said so.**
+  The deploy role and its permissions boundary carried no `acm-pca` grant and
+  no `iam:PassRole` to `ecs.amazonaws.com`, so an apply with the flag set
+  failed with `AccessDenied` until both were widened in
   `scripts/Initialize-CnaAwsGitHubSecrets.ps1` and
   `infra/terraform/modules/identity/main.tf` together. That widening enlarges
-  the deploy role's blast radius and is deliberately left as a separate
-  decision rather than granted quietly by a flag that is off.
+  the deploy role's blast radius and was deliberately left as a separate
+  decision rather than granted quietly by a flag that was off. *Superseded
+  later in this same unreleased set — see "Service Connect TLS turned on in
+  both workload roots" under Changed, which makes both grants and turns the
+  flag on.*
 
   **ALB → web — not fixable here.** For the ALB to speak HTTPS to the web
   tasks the core `cna:web-*` image would have to terminate TLS. That is a core
@@ -63,7 +66,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   same silently-ineffective-hardening trap `test_cloudfront_viewer_tls.py`
   records for the viewer TLS floor.
 
-  `scripts/ci/test_service_connect_tls.py` (54 cases) pins all of it: the
+  `scripts/ci/test_service_connect_tls.py` (54 cases at the time; 57 after the
+  Changed entry below) pins all of it: the
   gate's default and its price in the description, the CA's `usage_mode` and
   its required `AmazonECSManaged` tag, that no resource slips the gate and no
   `aws_acmpca_*` resource lives outside the one gated file, the `tls` block's
@@ -73,6 +77,89 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the flag has never been true in an account.
 
 ### Changed
+- **Service Connect TLS turned on in both workload roots, and the deploy-role
+  blocker that stood in its way removed
+  ([#75](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/75)).**
+  The entry above shipped the web → api encryption gated off, because turning
+  it on bills money and because widening the deploy role is a security
+  decision that belonged with the cost decision. The owner took both on
+  2026-12-13 and chose **on by default**.
+
+  **What it costs, and who pays.** `$50 per private CA per month`, **per
+  deployed appliance**, plus `$0.058` per certificate, charged to whoever
+  operates that appliance — for a customer deployment that is the customer,
+  not CBTS (<https://aws.amazon.com/private-ca/pricing/>, read 2026-12-13).
+  The first private CA in a Region is free for 30 days. A deployment that does
+  not want the charge sets `enable_service_connect_tls = false` in its own
+  tfvars, which leaves the `CNA_API_TOKEN` bearer token crossing the hop in
+  clear inside the private subnets. The README says all of this where an
+  operator will read it, and `test_service_connect_tls.py` fails the build if
+  it stops saying it.
+
+  **Why on by default rather than opt-in.** The token on this hop is a bearer
+  credential: whoever reads it holds full API access until it is rotated. And
+  the Azure appliance encrypts the equivalent hop at no extra cost, so an
+  opt-in here would let the two clouds drift apart on security posture by
+  accident. Both workload roots now default to `true`; the compute module's
+  own default stays `false`, because a shared module that provisions a
+  billable resource when a caller omits an argument is a trap.
+  `test_service_connect_tls.py` asserts that asymmetry in both directions — a
+  module drifting to `true` is a surprise bill, a root drifting back to
+  `false` silently undoes this decision — and grew from 54 cases to 57. No
+  case was removed.
+
+  **The deploy-role grant, least-privileged.** `acm-pca` is **thirteen named
+  actions, not `acm-pca:*`**: `CreateCertificateAuthority`,
+  `DescribeCertificateAuthority`, `UpdateCertificateAuthority`,
+  `DeleteCertificateAuthority`, `GetCertificateAuthorityCsr`,
+  `GetCertificateAuthorityCertificate`,
+  `ImportCertificateAuthorityCertificate`, `IssueCertificate`,
+  `GetCertificate`, `RevokeCertificate`, `ListTags`,
+  `TagCertificateAuthority` and `UntagCertificateAuthority`. Each is required
+  by a specific resource in `service_connect_tls.tf`; the per-resource
+  derivation is in the `InfraManagement` statement's comment, from the AWS
+  Service Authorization Reference for `acm-pca` and from hashicorp/aws's own
+  provider source, both read 2026-12-13. The deliberate omissions are the
+  "Permissions management" actions `CreatePermission`, `PutPolicy`,
+  `DeletePolicy` and `DeletePermission`, which can share a private CA with
+  another AWS account. `iam:PassRole` gains `ecs.amazonaws.com` — the ECS
+  *service* principal that the infrastructure role trusts — inside the
+  existing `iam:PassedToService` condition and still scoped to
+  `role/<name_prefix>-*`, which is the exact statement shape AWS publishes in
+  "Amazon ECS infrastructure IAM role". The same thirteen actions go into the
+  permissions boundary, which caps both the deploy role and the infrastructure
+  role it creates; `acm-pca:*` was rejected there too, for the cross-account
+  sharing power it would hand every bounded role.
+
+  Both copies of the grant moved together, as
+  `scripts/ci/test_deploy_role_least_privilege.py` requires, and that guard
+  was **not** relaxed to accommodate them: the one allow-list it keeps for
+  deliberate widenings gained `ecs.amazonaws.com` with the resource that
+  justifies it, and its `terraform console` size calibration was re-measured
+  (`deploy_write` 3183 → 3632, `deploy_iam` 3690 → 3710, both well under
+  AWS's 6144-character managed-policy limit). No assertion was weakened or
+  removed.
+
+  **An appliance bootstrapped before 2026-12-13 must re-run
+  `scripts/Initialize-CnaAwsGitHubSecrets.ps1`** for that environment before
+  the first apply with TLS on. The permissions boundary is created by that
+  script and never by Terraform — a principal that can rewrite its own ceiling
+  has no ceiling — so an older boundary caps the new grant away and the apply
+  fails on `acm-pca:CreateCertificateAuthority`.
+
+  **Both plaintext hops are untouched.** `api_internal_url` stays `http://`
+  (the Service Connect proxy terminates TLS; the application talks to its own
+  sidecar) and the ALB target group and health check stay `HTTP` (blocked on a
+  core web-image change, core #251). Both remain pinned by the guard.
+
+  **Still unproven against a live account.** No apply here has watched a
+  certificate issued or a handshake succeed, and the `http://`-stays-`http://`
+  claim is assembled from three separate AWS statements plus the provider
+  schema, never stated by AWS in one sentence. The README now carries the
+  concrete dev check — CA `ACTIVE` and an `ecs-sc!` secret per service,
+  CloudTrail `AssumeRole` with `roleSessionName` `ECSServiceConnectForTLS`
+  followed by `IssueCertificate`, and the web → api call still working end to
+  end. **Apply and verify dev before any customer deploys prod.**
 - **The Foundry recommendation agent is addressed by name, not by id, and a
   guard keeps the old spelling out of this appliance
   ([#145](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/145)).**

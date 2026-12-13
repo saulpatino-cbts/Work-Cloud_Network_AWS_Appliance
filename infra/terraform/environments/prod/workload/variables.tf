@@ -400,10 +400,31 @@ variable "enable_dashboard" {
 }
 
 # ─── Encryption in transit inside the VPC (AWS ARCH-06, board #75) ────────────
+# ON in prod, by the owner's explicit decision of 2026-12-13, taken knowing
+# that prod is a CUSTOMER deployment and that the $50 per month is therefore a
+# PER-APPLIANCE recurring charge on that customer's bill, not a one-off CBTS
+# cost. Two reasons it is a default rather than an opt-in:
+#
+#   * the hop carries CNA_API_TOKEN, a bearer credential that is full API
+#     access until it is rotated. An appliance that ships with it in clear on
+#     the wire is not a configuration choice a customer should have to find;
+#   * the Azure appliance encrypts the equivalent hop at no extra cost. Making
+#     this one opt-in would let the two clouds diverge on security posture by
+#     accident, which is exactly the drift the core/appliance contract exists
+#     to prevent.
+#
+# To turn it off for a deployment that does not want the charge, set
+# `enable_service_connect_tls = false` in that deployment's tfvars. The hop
+# then carries the token in clear inside the private subnets; see README.md.
+#
+# NOTE for whoever applies this first: as of this change nothing in CBTS has
+# watched this handshake succeed. Apply and verify dev (which is on for the
+# same reason and whose first CA in a Region is free for 30 days) before any
+# customer applies prod. README.md gives the exact check.
 variable "enable_service_connect_tls" {
-  description = "Encrypt the web -> api ECS Service Connect hop, which carries the CNA_API_TOKEN bearer token. COSTS MONEY: provisions an AWS Private CA in short-lived mode, $50 per private CA per month (https://aws.amazon.com/private-ca/pricing/, read 2026-12-12). Enabling it also needs the deploy role and its permissions boundary widened; see \"Encryption in transit inside the VPC\" in README.md."
+  description = "Encrypt the web -> api ECS Service Connect hop, which carries the CNA_API_TOKEN bearer token. ON by default, by owner decision 2026-12-13: the token is full API access until rotated, and the Azure appliance encrypts the same hop for free, so an opt-in would let the two clouds diverge. COSTS MONEY PER DEPLOYED APPLIANCE, charged to whoever operates that appliance: it provisions an AWS Private CA in short-lived mode at $50 per private CA per month (https://aws.amazon.com/private-ca/pricing/, read 2026-12-13), plus $0.058 per certificate, with the first CA in a Region free for 30 days. Set it to false in tfvars to decline the charge and leave the hop in clear. See \"Encryption in transit inside the VPC\" in README.md."
   type        = bool
-  default     = false
+  default     = true
   nullable    = false
 }
 

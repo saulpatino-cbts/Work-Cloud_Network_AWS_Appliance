@@ -69,15 +69,36 @@ locals {
   # aws_iam_policy.deploy_iam for what that is allowed to mean.
   deploy_role_arn = "arn:${data.aws_partition.current.partition}:iam::${data.aws_caller_identity.current.account_id}:role/${local.deploy_role_name}"
 
-  # The only services this stack hands a role to. Derived from the three
+  # The only services this stack hands a role to. Derived from the four
   # service-assumed roles the Terraform declares:
   #   ecs-tasks.amazonaws.com      modules/identity  ecs_task_execution, ecs_task
   #   monitoring.rds.amazonaws.com modules/database  monitoring
   #   vpc-flow-logs.amazonaws.com  environments/*/platform  flow
+  #   ecs.amazonaws.com            modules/compute   service_connect_tls
   # Adding a service here is a deliberate widening; see README.
+  #
+  # ecs.amazonaws.com is the ECS *service* principal, not the task principal:
+  # it is the one the Service Connect TLS infrastructure role trusts, and ECS
+  # assumes it to issue certificates from the private CA. AWS states the
+  # requirement and the exact condition shape in "Amazon ECS infrastructure IAM
+  # role", under "Permission to pass the infrastructure role to Amazon ECS"
+  # (read 2026-12-13):
+  # https://docs.aws.amazon.com/AmazonECS/latest/developerguide/infrastructure_IAM_role.html
+  #   {"Action": "iam:PassRole", "Effect": "Allow",
+  #    "Resource": ["arn:aws:iam::*:role/{{ecsInfrastructureRole}}"],
+  #    "Condition": {"StringEquals": {"iam:PassedToService": "ecs.amazonaws.com"}}}
+  # The condition is what keeps this from being a bare PassRole grant; the
+  # Resource stays local.iam_role_family_arn, so the only roles that can be
+  # passed to ECS are this deployment's own ${name_prefix}-* roles.
+  #
+  # Unconditional, even for a deployment that declines the charge with
+  # `enable_service_connect_tls = false`: the deploy role is created by this
+  # one module for every environment, and a permission that exists only where
+  # it has been exercised is one nobody has tested where it has not.
   deploy_pass_role_services = [
     "ecs-tasks.amazonaws.com",
     "monitoring.rds.amazonaws.com",
     "vpc-flow-logs.amazonaws.com",
+    "ecs.amazonaws.com",
   ]
 }

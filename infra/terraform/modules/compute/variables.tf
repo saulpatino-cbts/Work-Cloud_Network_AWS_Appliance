@@ -346,11 +346,19 @@ variable "enable_service_connect_tls" {
     needed: the Service Connect proxy terminates TLS, so CNA_API_INTERNAL_URL
     stays http://api:<port>.
 
-    Turning this on is NOT only this flag. See "Encryption in transit inside the
-    VPC" in README.md: the GitHub deploy role and its permissions boundary carry
-    no acm-pca or iam:PassRole-to-ecs.amazonaws.com grant today, so an apply with
-    this set will fail with AccessDenied until both are widened. That widening is
-    a separate decision and is deliberately not bundled into this flag.
+    The deploy-role prerequisite is SATISFIED as of 2026-12-13: the GitHub
+    deploy role and its permissions boundary now carry a least-privileged
+    acm-pca action list and an iam:PassRole to ecs.amazonaws.com conditioned on
+    iam:PassedToService, in scripts/Initialize-CnaAwsGitHubSecrets.ps1 and
+    infra/terraform/modules/identity/main.tf together. An existing deployment
+    whose boundary predates that change must re-run the bootstrap script before
+    an apply with this flag set, or the apply fails with AccessDenied. See
+    "Encryption in transit inside the VPC" in README.md.
+
+    This MODULE default stays false while BOTH workload roots default to true.
+    That is deliberate, not an oversight: a shared module that defaults to
+    provisioning a billable resource is a trap for any future caller that omits
+    the argument. The roots say true explicitly, where the bill is owned.
   EOT
   type        = bool
   default     = false

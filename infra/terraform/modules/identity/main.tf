@@ -456,6 +456,72 @@ resource "aws_iam_policy" "deploy_write" {
           "servicediscovery:TagResource",
           "servicediscovery:UntagResource",
           "servicediscovery:ListTagsForResource",
+          # ─── AWS Private CA, for Service Connect TLS (AWS ARCH-06, #75) ───
+          # The gate `enable_service_connect_tls` is ON in both workload
+          # roots, and this grant is unconditional regardless: a deployment
+          # that declines the charge with `enable_service_connect_tls = false`
+          # still gets the grant, because a permission that exists only where
+          # it has been exercised is one nobody has tested where it has not.
+          # Granting it does not create a CA and does not start a bill; only
+          # the gate does.
+          #
+          # An ACTION allow-list on Resource "*", like the servicediscovery and
+          # ec2 grants beside it — NOT `acm-pca:*`. The actions omitted are the
+          # ones that matter: CreatePermission, PutPolicy, DeletePolicy and
+          # DeletePermission are "Permissions management" actions that can
+          # share a CA cross-account, and nothing here needs them. Audit
+          # reports, replicas, associations and RestoreCertificateAuthority are
+          # omitted for the same reason: no resource in
+          # modules/compute/service_connect_tls.tf calls them.
+          #
+          # Each action below is required by a specific resource in that file.
+          # Action names read verbatim from the AWS Service Authorization
+          # Reference, "Actions, resources, and condition keys for AWS Private
+          # Certificate Authority" (service prefix `acm-pca`), 2026-12-13:
+          # https://docs.aws.amazon.com/service-authorization/latest/reference/list_awsprivatecertificateauthority.html
+          # The provider calls behind each were read from hashicorp/aws's own
+          # source on the same date (internal/service/acmpca/certificate.go,
+          # certificate_authority.go, certificate_authority_certificate.go and
+          # tags_gen.go).
+          #
+          #   aws_acmpca_certificate_authority
+          #     create  CreateCertificateAuthority (tags travel in the request,
+          #             which the reference authorizes with
+          #             TagCertificateAuthority), then DescribeCertificateAuthority
+          #             while it waits for PENDING_CERTIFICATE
+          #     read    DescribeCertificateAuthority,
+          #             GetCertificateAuthorityCertificate,
+          #             GetCertificateAuthorityCsr, ListTags
+          #     update  UpdateCertificateAuthority; TagCertificateAuthority and
+          #             UntagCertificateAuthority for a tag change
+          #     delete  UpdateCertificateAuthority (the provider sets DISABLED
+          #             first, because AWS refuses to delete an ACTIVE CA) then
+          #             DeleteCertificateAuthority
+          #   aws_acmpca_certificate
+          #     create  IssueCertificate — which the reference says also
+          #             requires GetCertificate on the same API call — then
+          #             GetCertificate while it polls for ISSUED
+          #     delete  RevokeCertificate. The provider tolerates AWS's
+          #             "Self-signed certificate can not be revoked" for a root
+          #             CA, but it does NOT tolerate AccessDenied, so the grant
+          #             is needed even though the call always no-ops here.
+          #   aws_acmpca_certificate_authority_certificate
+          #     create  ImportCertificateAuthorityCertificate
+          #     read    GetCertificateAuthorityCertificate
+          #     delete  no API call; the provider forgets it.
+          "acm-pca:CreateCertificateAuthority",
+          "acm-pca:DescribeCertificateAuthority",
+          "acm-pca:UpdateCertificateAuthority",
+          "acm-pca:DeleteCertificateAuthority",
+          "acm-pca:GetCertificateAuthorityCsr",
+          "acm-pca:GetCertificateAuthorityCertificate",
+          "acm-pca:ImportCertificateAuthorityCertificate",
+          "acm-pca:IssueCertificate",
+          "acm-pca:GetCertificate",
+          "acm-pca:RevokeCertificate",
+          "acm-pca:ListTags",
+          "acm-pca:TagCertificateAuthority",
+          "acm-pca:UntagCertificateAuthority",
           "bedrock:*",
           "sns:*",
           "xray:*",

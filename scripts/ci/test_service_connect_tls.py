@@ -7,10 +7,12 @@ different direction and each regression is silent.
 
   web -> api, over ECS Service Connect, carrying the CNA_API_TOKEN bearer
   token. Fixable here, and fixed here, behind `var.enable_service_connect_tls`
-  — off by default because turning it on provisions an AWS Private CA that
-  bills monthly. The regression to stop is the gate rotting: a resource that
-  slips the `count`, a CA quietly switched to general-purpose mode at eight
-  times the price, or the `tls` block deleted while the CA stays and bills.
+  — ON in both workload roots since 2026-12-13, off in the module itself.
+  Turning it on provisions an AWS Private CA that bills monthly, per deployed
+  appliance. The regression to stop is the gate rotting: a resource that slips
+  the `count`, a CA quietly switched to general-purpose mode at eight times the
+  price, the `tls` block deleted while the CA stays and bills, or a root
+  default flipped back to `false` so the token goes back on the wire in clear.
 
   ALB -> web. NOT fixable in this repository. The ALB would have to speak
   HTTPS to the web target, which means the core `cna:web-*` image terminating
@@ -26,11 +28,22 @@ places, and asserts that README.md still explains why each one is what it is.
 
 WHAT THIS GUARD ASSERTS, exactly:
 
- 1. THE GATE EXISTS AND IS OFF. `enable_service_connect_tls` is declared in the
-    compute module and in both workload roots, is `bool`, defaults to `false`,
-    and its description names the price and the AWS pricing URL. Defaults are
-    pinned, not deployed values: an operator who accepts the bill sets it in
-    their own tfvars.
+ 1. THE GATE EXISTS, AND EACH DOCUMENT DECLARES THE DEFAULT IT IS SUPPOSED TO.
+    `enable_service_connect_tls` is declared in the compute module and in both
+    workload roots, is `bool`, and its description names the price and the AWS
+    pricing URL. The module defaults to `false`; BOTH WORKLOAD ROOTS default to
+    `true` (owner decision, 2026-12-13). That asymmetry is asserted as a fact,
+    in both directions: a module that drifts to `true` bills a future caller
+    that omits the argument, and a root that drifts to `false` silently puts
+    the CNA_API_TOKEN bearer credential back on the wire in clear. An operator
+    who does not want the charge declines it in their own tfvars, which leaves
+    these defaults alone.
+
+    This section said "THE GATE EXISTS AND IS OFF" until 2026-12-13, when the
+    owner decided both roots should ship on. The reasons recorded with that
+    decision: the hop carries a bearer credential that is full API access until
+    rotated, and the Azure appliance encrypts the equivalent hop at no cost, so
+    an opt-in here would let the two clouds diverge on posture by accident.
  2. NOTHING IS HALF-GATED. Every resource in the compute module's
     `service_connect_tls.tf` carries `count = local.service_connect_tls_enabled`,
     and that local is exactly `var.enable_service_connect_tls ? 1 : 0`. A CA
@@ -141,10 +154,23 @@ README_REQUIRED = (
     REQUIRED_USAGE_MODE,
     REQUIRED_CA_TAG,
     "CNA_API_TOKEN",
-    # The prerequisites an apply needs and this flag deliberately does not grant.
+    # The grants an apply needs. These used to be absent and the README said
+    # so; they exist now, and the README must say THAT, because a reader who
+    # still believes the old sentence will not run the bootstrap script.
     "acm-pca",
     "iam:PassRole",
     "ecs.amazonaws.com",
+    # Who pays, and that it is on by default. A customer must be able to learn
+    # the recurring charge from this file without reading Terraform.
+    "per deployed appliance",
+    # How to decline it.
+    "enable_service_connect_tls = false",
+    # The dev verification. The `http://`-client claim is an inference, not an
+    # AWS sentence, and nothing has applied this yet; the README has to carry
+    # the observable that settles it. ECSServiceConnectForTLS is the CloudTrail
+    # roleSessionName AWS documents for this role, which is what shows the
+    # handshake machinery actually ran.
+    "ECSServiceConnectForTLS",
     # Why the ALB hop is still plain, and where its fix lives.
     "the core web image",
     "scripts/ci/test_service_connect_tls.py",
@@ -270,8 +296,28 @@ def declares_type_prefix(text, prefix):
 # ─── 1. The gate variable ────────────────────────────────────────────────────
 
 
-def gate_variable_findings(text, where, require_price=True):
-    """Findings about `variable "enable_service_connect_tls"` in one document."""
+def gate_variable_findings(text, where, require_price=True, expected_default="false"):
+    """Findings about `variable "enable_service_connect_tls"` in one document.
+
+    `expected_default` is the default this document is SUPPOSED to declare, not
+    a relaxation. The module and the two workload roots want opposite values
+    and both wants are load-bearing, so one is pinned per document:
+
+      modules/compute                   false — a shared module that defaults
+                                              to provisioning a billable CA is
+                                              a trap for any future caller that
+                                              omits the argument.
+      environments/{dev,prod}/workload  true  — owner decision, 2026-12-13. The
+                                              hop carries CNA_API_TOKEN, and
+                                              the Azure appliance encrypts the
+                                              same hop for free, so an opt-in
+                                              would let the clouds diverge.
+
+    A document whose default is not the one named here is a finding either way.
+    Flipping a root back to `false` silently is as much a regression as the
+    module acquiring a `true`: the first is a security regression against a
+    recorded decision, the second is a surprise bill.
+    """
     findings = []
     parsed = 0
     for match, body in blocks(text, VARIABLE_HEADER):
@@ -289,12 +335,26 @@ def gate_variable_findings(text, where, require_price=True):
             findings.append(
                 f"{where}: `{GATE_VARIABLE}` is type `{kind}`, expected `bool`"
             )
-        if collapse(default or "") != "false":
+        if collapse(default or "") != expected_default:
+            if expected_default == "false":
+                why = (
+                    "An AWS Private CA bills monthly from the moment it exists, "
+                    "so no caller of this module gets one by omitting the "
+                    "argument. The workload roots, which own the bill, say "
+                    "`true` explicitly."
+                )
+            else:
+                why = (
+                    "This root is on by the owner's decision of 2026-12-13: the "
+                    "web -> api hop carries CNA_API_TOKEN, a bearer credential "
+                    "that is full API access until rotated, and the Azure "
+                    "appliance encrypts the same hop for free. Turning it off "
+                    "for one deployment is a tfvars entry, not a change to this "
+                    "default."
+                )
             findings.append(
                 f"{where}: `{GATE_VARIABLE}` defaults to `{default}`, expected "
-                "`false`. The default is the whole point: an AWS Private CA bills "
-                "monthly from the moment it exists, so nobody gets one by "
-                "upgrading."
+                f"`{expected_default}`. {why}"
             )
         if require_price:
             text_of_description = description or ""
@@ -648,12 +708,64 @@ class RepositoryTests(unittest.TestCase):
         )
         self.assertEqual(findings, [], "\n".join(findings))
 
-    def test_the_gate_is_declared_and_off_in_both_workload_roots(self):
+    def test_the_gate_is_declared_and_on_in_both_workload_roots(self):
+        """Both roots, not one. The two clouds and the two environments all
+        agree on purpose; a root that drifts back to `false` is a silent
+        downgrade of a decision the owner recorded on 2026-12-13."""
+        self.assertEqual(
+            len(WORKLOAD_VARIABLE_FILES),
+            2,
+            "this guard expects exactly the dev and prod workload roots; a "
+            "third root would need its own intended default recorded here.",
+        )
         for path in WORKLOAD_VARIABLE_FILES:
             where = path.relative_to(ROOT).as_posix()
             with self.subTest(root=where):
-                findings = gate_variable_findings(tf_source.read(path), where)
+                findings = gate_variable_findings(
+                    tf_source.read(path), where, expected_default="true"
+                )
                 self.assertEqual(findings, [], "\n".join(findings))
+
+    def test_the_module_default_stays_off_while_the_roots_are_on(self):
+        """The asymmetry itself, asserted as one fact rather than two.
+
+        It is the shape that is easy to "tidy" into agreement in either
+        direction, and both tidyings are defects: a module default of `true`
+        bills a future caller that omits the argument, and a root default of
+        `false` quietly undoes the owner's decision.
+        """
+        module = attribute_expression(
+            next(
+                body
+                for match, body in blocks(
+                    tf_source.read(COMPUTE_VARIABLES_TF), VARIABLE_HEADER
+                )
+                if match.group("name") == GATE_VARIABLE
+            ),
+            "default",
+        )
+        self.assertEqual(
+            collapse(module or ""),
+            "false",
+            "modules/compute must keep defaulting the gate to false even "
+            "though both roots set it true.",
+        )
+        for path in WORKLOAD_VARIABLE_FILES:
+            where = path.relative_to(ROOT).as_posix()
+            root = attribute_expression(
+                next(
+                    body
+                    for match, body in blocks(tf_source.read(path), VARIABLE_HEADER)
+                    if match.group("name") == GATE_VARIABLE
+                ),
+                "default",
+            )
+            self.assertEqual(
+                collapse(root or ""),
+                "true",
+                f"{where} must set the gate true explicitly; it cannot inherit "
+                "the module's deliberately-off default.",
+            )
 
     def test_the_gate_local_is_the_ternary_on_the_gate(self):
         findings = gate_local_findings(self.sc_tls, "service_connect_tls.tf")
@@ -790,6 +902,27 @@ class GuardCatchesTheDefectTests(unittest.TestCase):
         )
         self.assertEqual(len(findings), 1, findings)
         self.assertIn("bills monthly", findings[0])
+
+    def test_a_root_gate_defaulting_to_false_is_a_finding(self):
+        """The opposite regression, now that the roots are on.
+
+        `false` in a workload root is the easy, innocent-looking edit that
+        undoes the owner's 2026-12-13 decision and puts CNA_API_TOKEN back on
+        the wire in clear. It has to fail as hard as a surprise bill does.
+        """
+        findings = gate_variable_findings(
+            GATE_VAR, "fixture", expected_default="true"
+        )
+        self.assertEqual(len(findings), 1, findings)
+        self.assertIn("CNA_API_TOKEN", findings[0])
+
+    def test_a_root_gate_defaulting_to_true_is_accepted(self):
+        findings = gate_variable_findings(
+            GATE_VAR.replace("default     = false", "default     = true"),
+            "fixture",
+            expected_default="true",
+        )
+        self.assertEqual(findings, [])
 
     def test_a_gate_that_is_not_a_bool_is_a_finding(self):
         findings = gate_variable_findings(

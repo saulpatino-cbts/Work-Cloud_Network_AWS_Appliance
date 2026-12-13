@@ -148,37 +148,87 @@ or files.
   **opposite** answers (AWS ARCH-06,
   [#75](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/75)).
 
-  **web → api, over ECS Service Connect — fixable here, off by default.** This hop carries the
+  **web → api, over ECS Service Connect — fixable here, and ON BY DEFAULT.** This hop carries the
   `CNA_API_TOKEN` bearer token, which is why it matters more than the other one. Private subnets
   and the app security group decide *who can reach* the api port; they do not encrypt what crosses
-  it. Set `enable_service_connect_tls = true` on the workload root and the compute module
-  provisions an AWS Private CA and an ECS infrastructure role and turns on Service Connect TLS,
-  which encrypts the hop between the two tasks' Service Connect proxies with certificates that
-  rotate every five days.
+  it. With `enable_service_connect_tls = true` the compute module provisions an AWS Private CA and
+  an ECS infrastructure role and turns on Service Connect TLS, which encrypts the hop between the
+  two tasks' Service Connect proxies with certificates that rotate every five days.
 
-  It is off by default because **a private CA bills from the moment it exists**:
-  `$50 per private CA per month` in short-lived certificate mode, plus `$0.058` per certificate,
-  pro-rated for partial months, with the first CA in a Region free for 30 days
-  (<https://aws.amazon.com/private-ca/pricing/>, read 2026-12-12 — re-check before enabling). The
-  module always asks for `SHORT_LIVED_CERTIFICATE`, the mode AWS recommends for Service Connect;
-  general-purpose mode is `$400` per CA per month for no benefit here. No customer-managed KMS key
-  is created: ECS uses an AWS owned key, which costs nothing extra.
+  > **Read this before you deploy: it costs money, every month, on your bill.**
+  >
+  > **`$50 per private CA per month`, per deployed appliance** — one private CA per appliance, so
+  > the charge is per deployment and lands on whoever operates that deployment, not on CBTS. Add
+  > `$0.058` per certificate, pro-rated for partial months. The first private CA in a Region is
+  > **free for 30 days**, so a trial costs nothing
+  > (<https://aws.amazon.com/private-ca/pricing/>, read 2026-12-13 — AWS changes prices; re-check).
+  >
+  > **To decline the charge**, set `enable_service_connect_tls = false` in that deployment's
+  > tfvars. Nothing else changes and no CA is created. The `CNA_API_TOKEN` bearer token then
+  > crosses the web → api hop in clear inside the private subnets, readable by anything that can
+  > already see packets there — a VPC traffic mirror, a compromised sidecar in either task, or a
+  > future third service placed in the same security group.
+
+  **Why it is on by default** (owner decision, 2026-12-13). The token on this hop is a bearer
+  credential: whoever reads it has full API access until it is rotated. And the Azure appliance
+  encrypts the equivalent hop at no extra cost, so making this one opt-in would let the two clouds
+  drift apart on security posture by accident — the exact divergence the core ↔ appliance contract
+  exists to prevent. The module's own default stays `false`, deliberately: a shared module that
+  provisions a billable resource when a caller omits an argument is a trap. Both workload roots
+  say `true` explicitly, where the bill is owned.
+
+  The module always asks for `SHORT_LIVED_CERTIFICATE`, the mode AWS recommends for Service
+  Connect; general-purpose mode is `$400` per CA per month for no benefit here. No customer-managed
+  KMS key is created: ECS uses an AWS owned key, which costs nothing extra.
+
+  **Not yet proven against a live account — verify dev before any customer deploys prod.** No
+  apply in this repository has watched a certificate issued or a handshake succeed, and the claim
+  in the next paragraph (that the application keeps speaking `http://`) is assembled from three
+  separate AWS statements plus the provider schema, never stated by AWS in one sentence. If it is
+  wrong, the web → api call breaks. Apply the **dev** workload root first and check all three:
+
+  1. **The CA issued something.** `aws acm-pca describe-certificate-authority` on the
+     `<prefix>-sc-ca` CA reports `Status: ACTIVE`, and
+     `aws secretsmanager list-secrets --filters Key=name,Values=ecs-sc!` lists a secret per
+     enrolled service. No secret means no certificate was ever issued.
+  2. **ECS actually assumed the role.** CloudTrail shows `AssumeRole` events for
+     `<prefix>-sc-tls` with `roleSessionName` = `ECSServiceConnectForTLS`, followed by
+     `IssueCertificate` calls. AWS documents that session name for this role, so its absence means
+     the infrastructure role was never used and nothing is encrypted whatever the Terraform says.
+  3. **The application still works.** The web tier's own health and any page that calls the api
+     must still succeed end to end, and the api task log must show requests arriving. This is the
+     one that falsifies the inference: if `CNA_API_INTERNAL_URL` needed to become `https://`, the
+     web → api calls fail here, with connection or protocol errors in the web task log, while
+     steps 1 and 2 both pass.
+
+  Only when all three hold should a customer deployment of prod go ahead.
 
   **No application change is needed and none should be made.** The Service Connect proxy sidecar
   terminates TLS, not the container, so `CNA_API_INTERNAL_URL` stays `http://api:<port>` — that
   scheme names the hop from the api container to its *own* proxy, inside one task, which is never
   on the wire. Rewriting it to `https://` would harden nothing and break the call.
 
-  **Flipping the flag is not sufficient on its own.** The GitHub deploy role and its permissions
-  boundary are scoped to the resources this appliance deploys today, and they carry no `acm-pca`
-  grant and no `iam:PassRole` to `ecs.amazonaws.com`. An apply with the flag set fails with
-  `AccessDenied` until both are widened, in `scripts/Initialize-CnaAwsGitHubSecrets.ps1` and
+  **The deploy-role prerequisite is satisfied — but an existing deployment must re-run the
+  bootstrap.** This used to say the deploy role carried no `acm-pca` grant and no `iam:PassRole`
+  to `ecs.amazonaws.com`, so an apply with the flag set failed with `AccessDenied`. Both grants
+  were added on 2026-12-13, in `scripts/Initialize-CnaAwsGitHubSecrets.ps1` and
   `infra/terraform/modules/identity/main.tf` together (`test_deploy_role_least_privilege.py`
-  fails the build if the two drift). That widening enlarges the deploy role's blast radius, so it
-  is deliberately a separate decision taken at the same moment as the bill, not something this
-  flag grants quietly. The CA must also keep its `AmazonECSManaged = "true"` tag: every `acm-pca`
-  action in the ECS managed policy is conditioned on it, so an untagged CA deploys and then
-  issues no certificate.
+  fails the build if the two drift). The grant is thirteen named `acm-pca` actions, not
+  `acm-pca:*` — the omitted `CreatePermission`, `PutPolicy`, `DeletePolicy` and `DeletePermission`
+  are the ones that can share a private CA with another AWS account — and the `iam:PassRole` is
+  conditioned on `iam:PassedToService` equalling `ecs.amazonaws.com` and scoped to this
+  deployment's own `<prefix>-*` roles. The same thirteen actions are in the permissions boundary,
+  which caps both the deploy role and the ECS infrastructure role it creates.
+
+  **An appliance bootstrapped before 2026-12-13 has the older, narrower boundary**, and the
+  boundary is created by the bootstrap script, never by Terraform — a principal that can rewrite
+  its own ceiling has no ceiling. Re-run `scripts/Initialize-CnaAwsGitHubSecrets.ps1` for that
+  environment before the first apply with TLS on, or the apply fails with `AccessDenied` on
+  `acm-pca:CreateCertificateAuthority`. The script re-versions the existing boundary in place; it
+  does not need the role deleted.
+
+  The CA must also keep its `AmazonECSManaged = "true"` tag: every `acm-pca` action in the ECS
+  managed policy is conditioned on it, so an untagged CA deploys and then issues no certificate.
 
   **ALB → web — not fixable in this repository.** For the ALB to speak HTTPS to the web tasks,
   the core web image would have to terminate TLS. That is a change to the core `cna:web-*` image,

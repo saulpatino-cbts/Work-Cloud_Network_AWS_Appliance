@@ -387,7 +387,18 @@ $deployRoleArn = "arn:${partition}:iam::${accountId}:role/${deployRoleName}"
 #   ecs-tasks.amazonaws.com       modules/identity  ecs_task_execution, ecs_task
 #   monitoring.rds.amazonaws.com  modules/database  monitoring
 #   vpc-flow-logs.amazonaws.com   environments/*/platform  flow
-$passRoleServices = @("ecs-tasks.amazonaws.com", "monitoring.rds.amazonaws.com", "vpc-flow-logs.amazonaws.com")
+#   ecs.amazonaws.com             modules/compute   service_connect_tls
+#
+# ecs.amazonaws.com is the ECS SERVICE principal, not the task principal: it is
+# what the Service Connect TLS infrastructure role trusts, and ECS assumes it to
+# issue certificates from the private CA. AWS states the requirement and this
+# exact condition shape in "Amazon ECS infrastructure IAM role", under
+# "Permission to pass the infrastructure role to Amazon ECS" (read 2026-12-13):
+# https://docs.aws.amazon.com/AmazonECS/latest/developerguide/infrastructure_IAM_role.html
+# The Resource stays $iamRoleFamilyArn, so only this deployment's own
+# ${namePrefix}-* roles can be passed to ECS. Unconditional in both
+# environments: this script creates the same role in each.
+$passRoleServices = @("ecs-tasks.amazonaws.com", "monitoring.rds.amazonaws.com", "vpc-flow-logs.amazonaws.com", "ecs.amazonaws.com")
 
 $iamScopedStatements = @(
     [ordered]@{
@@ -557,7 +568,39 @@ $boundaryPolicyDocument = [ordered]@{
                 "ec2:*", "ecs:*", "ecr:*", "elasticloadbalancing:*", "rds:*",
                 "secretsmanager:*", "cloudfront:*", "wafv2:*", "logs:*", "kms:*",
                 "cloudwatch:*", "application-autoscaling:*", "servicediscovery:*",
-                "bedrock:*", "sns:*", "xray:*", "tag:*", "s3:*", "dynamodb:*"
+                "bedrock:*", "sns:*", "xray:*", "tag:*", "s3:*", "dynamodb:*",
+                # acm-pca is the one prefix here that is NOT a wildcard, and
+                # that is deliberate. This ceiling caps two principals that
+                # need acm-pca: the deploy role, which creates and manages the
+                # CA, and the Service Connect TLS infrastructure role, whose
+                # AWS managed policy
+                # (AmazonECSInfrastructureRolePolicyForServiceConnectTransportLayerSecurity,
+                # read 2026-12-13, v4,
+                # https://docs.aws.amazon.com/aws-managed-policy/latest/reference/AmazonECSInfrastructureRolePolicyForServiceConnectTransportLayerSecurity.html)
+                # needs GetCertificate, GetCertificateAuthorityCertificate,
+                # DescribeCertificateAuthority and IssueCertificate. A role
+                # capped by this boundary gets its policy INTERSECTED with
+                # this document, so a prefix missing here is AccessDenied at
+                # certificate-issue time, not at apply time. The list below is
+                # the union of what those two need and nothing more.
+                #
+                # `acm-pca:*` would also hand every bounded role
+                # CreatePermission and PutPolicy, which share a private CA
+                # with another AWS account. A ceiling should not carry a
+                # cross-account sharing power that no principal under it uses.
+                "acm-pca:CreateCertificateAuthority",
+                "acm-pca:DescribeCertificateAuthority",
+                "acm-pca:UpdateCertificateAuthority",
+                "acm-pca:DeleteCertificateAuthority",
+                "acm-pca:GetCertificateAuthorityCsr",
+                "acm-pca:GetCertificateAuthorityCertificate",
+                "acm-pca:ImportCertificateAuthorityCertificate",
+                "acm-pca:IssueCertificate",
+                "acm-pca:GetCertificate",
+                "acm-pca:RevokeCertificate",
+                "acm-pca:ListTags",
+                "acm-pca:TagCertificateAuthority",
+                "acm-pca:UntagCertificateAuthority"
             )
             Resource = @("*")
         }
@@ -785,6 +828,30 @@ $bootstrapPolicy = [ordered]@{
                 "servicediscovery:DeleteService", "servicediscovery:ListServices",
                 "servicediscovery:TagResource", "servicediscovery:UntagResource",
                 "servicediscovery:ListTagsForResource",
+                # AWS Private CA, for Service Connect TLS (AWS ARCH-06, #75).
+                # An ACTION allow-list, deliberately not `acm-pca:*`: the
+                # omitted CreatePermission / PutPolicy / DeletePolicy /
+                # DeletePermission are "Permissions management" actions that
+                # can share a CA cross-account, and nothing here needs them.
+                # Each action below is required by a resource in
+                # infra/terraform/modules/compute/service_connect_tls.tf; the
+                # per-resource derivation and the AWS Service Authorization
+                # Reference URL are in the InfraManagement statement of
+                # infra/terraform/modules/identity/main.tf, which this list
+                # must stay byte-for-byte equivalent to.
+                "acm-pca:CreateCertificateAuthority",
+                "acm-pca:DescribeCertificateAuthority",
+                "acm-pca:UpdateCertificateAuthority",
+                "acm-pca:DeleteCertificateAuthority",
+                "acm-pca:GetCertificateAuthorityCsr",
+                "acm-pca:GetCertificateAuthorityCertificate",
+                "acm-pca:ImportCertificateAuthorityCertificate",
+                "acm-pca:IssueCertificate",
+                "acm-pca:GetCertificate",
+                "acm-pca:RevokeCertificate",
+                "acm-pca:ListTags",
+                "acm-pca:TagCertificateAuthority",
+                "acm-pca:UntagCertificateAuthority",
                 "bedrock:*", "sns:*", "xray:*", "tag:GetResources"
             )
             Resource = @("*")

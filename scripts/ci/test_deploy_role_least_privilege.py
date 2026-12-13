@@ -222,6 +222,17 @@ EXPECTED_PASS_ROLE_SERVICES = {
     "ecs-tasks.amazonaws.com": "modules/identity aws_iam_role.ecs_task_execution, .ecs_task",
     "monitoring.rds.amazonaws.com": "modules/database aws_iam_role.monitoring",
     "vpc-flow-logs.amazonaws.com": "environments/*/platform aws_iam_role.flow",
+    # The ECS SERVICE principal, not the task principal. It is what
+    # modules/compute aws_iam_role.service_connect_tls trusts, and ECS assumes
+    # it to issue Service Connect TLS certificates from the private CA. The
+    # ECS service's `tls.role_arn` passes that role, so the deploy role needs
+    # PassRole for it; AWS gives this exact statement shape in "Amazon ECS
+    # infrastructure IAM role", read 2026-12-13:
+    # https://docs.aws.amazon.com/AmazonECS/latest/developerguide/infrastructure_IAM_role.html
+    # This is a deliberate widening, recorded here as this file's own rules
+    # require. It stays conditioned on iam:PassedToService and scoped to
+    # role/<name_prefix>-*, so it cannot pass an arbitrary account role.
+    "ecs.amazonaws.com": "modules/compute aws_iam_role.service_connect_tls",
 }
 
 # Deny statements the AWS delegation example pairs with a permissions boundary.
@@ -1335,8 +1346,14 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
                 total += len(re.sub(r"\s+", "", st.condition_raw)) + len('"Condition":,')
         return total
 
-    #: `terraform console` on the rendered documents, 2026-12-12, prod values.
-    KNOWN_RENDERED = {"deploy_write": 3183, "deploy_iam": 3690}
+    #: `terraform console` on the rendered documents, prod values.
+    #: 2026-12-12: deploy_write 3183, deploy_iam 3690.
+    #: 2026-12-13, re-measured after the acm-pca grant and the ecs.amazonaws.com
+    #: PassRole service were added: 3632 and 3710. The deltas are exactly the
+    #: thirteen action strings (+449) and the one service string (+20) as
+    #: compact JSON array entries, which is also what confirms the re-measured
+    #: run used the same literal lengths as the original one.
+    KNOWN_RENDERED = {"deploy_write": 3632, "deploy_iam": 3710}
 
     def test_the_estimator_does_not_understate_a_known_document(self):
         """The estimator must err high, or the limit checks below are useless."""

@@ -400,10 +400,20 @@ variable "enable_dashboard" {
 }
 
 # ─── Encryption in transit inside the VPC (AWS ARCH-06, board #75) ────────────
+# ON in dev, as in prod (owner decision 2026-12-13; the reasoning is written
+# out in the prod root's copy of this variable). dev is CBTS's own internal
+# environment, so the $50 per month lands on CBTS, and the first private CA in
+# a Region is free for 30 days.
+#
+# Dev is also where the handshake gets PROVEN. Nothing in this repository has
+# ever watched a Service Connect TLS certificate be issued, and the claim that
+# the client keeps using `http://` is assembled from three separate AWS
+# statements rather than stated by AWS in one sentence. Apply dev and run the
+# check in README.md before any customer applies prod.
 variable "enable_service_connect_tls" {
-  description = "Encrypt the web -> api ECS Service Connect hop, which carries the CNA_API_TOKEN bearer token. COSTS MONEY: provisions an AWS Private CA in short-lived mode, $50 per private CA per month (https://aws.amazon.com/private-ca/pricing/, read 2026-12-12). Enabling it also needs the deploy role and its permissions boundary widened; see \"Encryption in transit inside the VPC\" in README.md."
+  description = "Encrypt the web -> api ECS Service Connect hop, which carries the CNA_API_TOKEN bearer token. ON by default, as in prod. dev is CBTS's own internal environment and is where the TLS handshake is proven before any customer deploys prod. COSTS MONEY PER DEPLOYED APPLIANCE, charged to whoever operates that appliance: it provisions an AWS Private CA in short-lived mode at $50 per private CA per month (https://aws.amazon.com/private-ca/pricing/, read 2026-12-13), plus $0.058 per certificate, with the first CA in a Region free for 30 days. Set it to false in tfvars to decline the charge and leave the hop in clear. See \"Encryption in transit inside the VPC\" in README.md."
   type        = bool
-  default     = false
+  default     = true
   nullable    = false
 }
 

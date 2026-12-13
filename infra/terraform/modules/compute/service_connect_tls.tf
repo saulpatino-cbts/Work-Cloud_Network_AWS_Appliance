@@ -11,12 +11,20 @@
 # either task, a future third service placed in the same security group -- reads
 # the token in clear.
 #
-# Everything in this file is OFF by default. `var.enable_service_connect_tls`
-# defaults to false and nothing here is created until it is set, because turning
-# it on provisions an AWS Private CA, which bills every month whether or not a
-# certificate is issued. The price and the full enablement checklist are in
-# README.md under "Encryption in transit inside the VPC"; the gate itself is
-# pinned by scripts/ci/test_service_connect_tls.py.
+# Everything in this file is gated on `var.enable_service_connect_tls`, which
+# defaults to FALSE IN THIS MODULE and is set TRUE BY BOTH WORKLOAD ROOTS
+# (owner decision, 2026-12-13). Turning it on provisions an AWS Private CA,
+# which bills every month whether or not a certificate is issued -- $50 per CA
+# per month, per deployed appliance, charged to whoever operates it. The module
+# default stays false so that a future caller which omits the argument does not
+# acquire a bill by accident; the roots, which own the bill, say true. The price
+# and the operator-facing explanation are in README.md under "Encryption in
+# transit inside the VPC"; the gate and both roots' defaults are pinned by
+# scripts/ci/test_service_connect_tls.py.
+#
+# NOT YET PROVEN AGAINST A LIVE ACCOUNT. No apply in this repository has watched
+# a certificate issued or a handshake succeed. Apply dev and run the check in
+# README.md before any customer applies prod.
 #
 # WHAT ENABLING THIS DOES AND DOES NOT CHANGE
 #
