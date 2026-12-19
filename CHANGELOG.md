@@ -103,6 +103,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   enforces that byte identity, which is
   [#159](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/159).
 
+- **The sentinel-collision command-line test passed vacuously under an
+  uncaught exception
+  ([#171](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/171)).**
+  `test_the_sentinel_refusal_reaches_the_command_line` asserted exit code 1,
+  empty stdout and the words `fingerprint alike` in stderr. An uncaught
+  `SentinelCollision` also exits 1 with empty stdout and a traceback that
+  names those words, so deleting the `except SentinelCollision` handler in
+  `main()` would have left the guard green while the `::error::` annotation a
+  reviewer reads was replaced by a raw traceback. The test now also requires
+  stderr to start with `::error::` and to contain no `Traceback`, matching the
+  Azure appliance's assertions, and a new mutation test
+  (`test_the_sentinel_guard_fails_when_the_handler_is_removed`) copies the
+  tree, deletes the handler, and asserts that the guard goes red. The
+  cross-repo drift half of #171 is left open for shaping, as the issue asks.
+
 ### Added
 - **The files shared byte-identically with the Azure appliance are named, and
   guarded

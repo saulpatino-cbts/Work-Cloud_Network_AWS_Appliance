@@ -5006,7 +5006,98 @@ class NeutralisedPlanVariableTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertEqual(result.stdout.strip(), "")
+        self.assertTrue(
+            result.stderr.startswith("::error::"),
+            "the refusal must reach the runner as an ::error:: annotation, "
+            "not only as a traceback: %s" % result.stderr,
+        )
+        self.assertNotIn("Traceback", result.stderr)
         self.assertIn("fingerprint alike", result.stderr)
+
+    def test_the_sentinel_guard_fails_when_the_handler_is_removed(self):
+        """The guard must go red when `main()` stops handling SentinelCollision.
+
+        An uncaught `SentinelCollision` also exits 1 with empty stdout, and
+        its traceback contains the same words `fingerprint alike`, so the
+        command-line test passed vacuously until it asserted the `::error::`
+        annotation prefix and the absence of a traceback. Each copy below
+        breaks one thing in the tree and runs that single guard test against
+        it: the unmutated control proves the sandbox is sound, and the copy
+        without the `except SentinelCollision` handler proves the guard sees
+        the difference.
+        """
+        test = (
+            "NeutralisedPlanVariableTests."
+            "test_the_sentinel_refusal_reaches_the_command_line"
+        )
+        ignore = shutil.ignore_patterns(
+            ".terraform", "worktrees", "__pycache__", ".git"
+        )
+
+        def copy_tree(destination):
+            for relative in (".github", "infra", "scripts"):
+                shutil.copytree(
+                    ROOT / relative, destination / relative, ignore=ignore
+                )
+            for path in ROOT.iterdir():
+                if path.is_file():
+                    shutil.copy2(path, destination / path.name)
+            return destination
+
+        def run_guard(base):
+            return subprocess.run(
+                [
+                    sys.executable,
+                    str(Path("scripts/ci/test_workflow_regressions.py")),
+                    test,
+                ],
+                cwd=base,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+
+        control = copy_tree(
+            Path(tempfile.mkdtemp(prefix="cna-sentinel-control-"))
+        )
+        self.addCleanup(shutil.rmtree, control, True)
+        result = run_guard(control)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        mutated = copy_tree(
+            Path(tempfile.mkdtemp(prefix="cna-sentinel-mutated-"))
+        )
+        self.addCleanup(shutil.rmtree, mutated, True)
+        script = mutated / FINGERPRINT_SCRIPT
+        source = script.read_text(encoding="utf-8")
+        handler = (
+            "    try:\n"
+            "        digest = fingerprint(plan, names)\n"
+            "    except SentinelCollision as error:\n"
+            "        print(\n"
+            '            f"::error::{label}: {error}. Refusing rather than publishing a "\n'
+            '            "digest that two different plans could share.",\n'
+            "            file=sys.stderr,\n"
+            "        )\n"
+            "        return 1\n"
+        )
+        self.assertEqual(
+            source.count(handler),
+            1,
+            "mutation anchor missing in %s" % FINGERPRINT_SCRIPT,
+        )
+        script.write_text(
+            source.replace(handler, "    digest = fingerprint(plan, names)\n"),
+            encoding="utf-8",
+        )
+        result = run_guard(mutated)
+        self.assertNotEqual(
+            result.returncode,
+            0,
+            "the sentinel refusal guard passed with the handler removed: "
+            + result.stdout
+            + result.stderr,
+        )
 
     def test_the_summary_names_the_variables_it_did_not_cover(self):
         # A reviewer is entitled to know which inputs the digest leaves out.
