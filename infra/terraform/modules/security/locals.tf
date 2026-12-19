@@ -1,7 +1,8 @@
 locals {
   alb_origin_id = "alb"
 
-  aliases = var.custom_domain_name != "" ? [var.custom_domain_name] : []
+  # Preflight accepts mixed case; only the CloudFront alias requires lowercase.
+  aliases = var.custom_domain_name != "" ? [lower(var.custom_domain_name)] : []
 
   # AWS-managed CloudFront policy IDs (stable, region-agnostic). These are
   # fixed, AWS-published values — do not hand-type them. Both were once wrong

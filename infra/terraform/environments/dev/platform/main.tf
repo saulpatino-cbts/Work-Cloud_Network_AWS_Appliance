@@ -250,21 +250,38 @@ resource "aws_vpc_security_group_ingress_rule" "alb_http" {
   ip_protocol       = "tcp"
 }
 
-resource "aws_vpc_security_group_egress_rule" "alb_all" {
-  security_group_id = aws_security_group.alb.id
-  description       = "All outbound"
-  cidr_ipv4         = "0.0.0.0/0"
-  ip_protocol       = "-1"
+moved {
+  from = aws_vpc_security_group_egress_rule.alb_all
+  to   = aws_vpc_security_group_egress_rule.alb_to_app
 }
 
-# App ingress: all traffic from the ALB security group. The task-to-task rule
+resource "aws_vpc_security_group_egress_rule" "alb_to_app" {
+  security_group_id            = aws_security_group.alb.id
+  description                  = "Web traffic and health checks to the app tier"
+  referenced_security_group_id = aws_security_group.app.id
+  from_port                    = local.web_target_port
+  to_port                      = local.web_target_port
+  ip_protocol                  = "tcp"
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+# App ingress: only the web target port from the ALB. The task-to-task rule
 # on the api port (web -> api over Service Connect) is owned by the workload's
 # compute module, next to the service that needs it.
 resource "aws_vpc_security_group_ingress_rule" "app_from_alb" {
   security_group_id            = aws_security_group.app.id
-  description                  = "All from the ALB"
+  description                  = "Web traffic and health checks from the ALB"
   referenced_security_group_id = aws_security_group.alb.id
-  ip_protocol                  = "-1"
+  from_port                    = local.web_target_port
+  to_port                      = local.web_target_port
+  ip_protocol                  = "tcp"
+
+  lifecycle {
+    create_before_destroy = true
+  }
 }
 
 resource "aws_vpc_security_group_egress_rule" "app_all" {
@@ -409,13 +426,8 @@ resource "aws_vpc_security_group_ingress_rule" "vpce_https_from_app" {
 # instance a client — so the rule admitted a caller that cannot exist, and the
 # database group now has no egress with which to be one.
 
-resource "aws_vpc_security_group_egress_rule" "vpce_all" {
-  count             = var.enable_vpc_endpoints ? 1 : 0
-  security_group_id = aws_security_group.vpc_endpoints[0].id
-  description       = "All outbound"
-  cidr_ipv4         = "0.0.0.0/0"
-  ip_protocol       = "-1"
-}
+# No outbound rule for the interface endpoint group. Security groups are
+# stateful: the response to an allowed app connection does not need one.
 
 # ─── Gateway Endpoint: S3 ─────────────────────────────────────────────────────
 # Free, no hourly charge. Routes S3 traffic through the VPC rather than NAT.

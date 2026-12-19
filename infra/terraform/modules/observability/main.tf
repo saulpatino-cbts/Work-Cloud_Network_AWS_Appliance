@@ -144,7 +144,7 @@ resource "aws_cloudwatch_metric_alarm" "api_error_rate" {
 
 # ─── ALB latency alarm (p99) ──────────────────────────────────────────────────
 resource "aws_cloudwatch_metric_alarm" "alb_latency_p99" {
-  count = var.enable_alarms && var.alb_arn_suffix != null ? 1 : 0
+  count = var.enable_alarms ? 1 : 0
 
   alarm_name          = "${var.name_prefix}-alb-latency-p99-high"
   namespace           = "AWS/ApplicationELB"
@@ -315,13 +315,11 @@ resource "aws_cloudwatch_metric_alarm" "rds_free_storage" {
 }
 
 # ─── ALB alarm ────────────────────────────────────────────────────────────────
-# Gated on alb_arn_suffix because the ALB lives in the compute module. The
-# workload roots now pass module.compute.alb_arn_suffix, so this alarm and the
-# p99-latency one above are created. Terraform orders this after aws_lb; the
-# reverse edge (compute reading the log-group names) is to different resources,
-# so the two directions do not form a cycle.
+# The ALB suffix is computed by AWS. Use it as a metric dimension only, not
+# to decide whether either alarm exists: on a fresh stack that value is
+# unknown until apply. Both AWS workload roots have a mandatory ALB.
 resource "aws_cloudwatch_metric_alarm" "alb_5xx" {
-  count = var.enable_alarms && var.alb_arn_suffix != null ? 1 : 0
+  count = var.enable_alarms ? 1 : 0
 
   alarm_name          = "${var.name_prefix}-alb-5xx-high"
   namespace           = "AWS/ApplicationELB"

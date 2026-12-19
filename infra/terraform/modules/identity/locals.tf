@@ -3,11 +3,21 @@ locals {
   task_role_name      = "${var.name_prefix}-ecs-task"
   deploy_role_name    = "${var.name_prefix}-github-deploy"
 
-  # Secrets and artifact buckets are named ${name_prefix}/* and
-  # ${name_prefix}-artifacts-* respectively. Granting by name-prefix wildcard
-  # (rather than importing the concrete ARNs from the runtime/storage modules)
-  # keeps identity free of a dependency cycle — see spec §12.1.
-  secret_arn_wildcard   = "arn:${data.aws_partition.current.partition}:secretsmanager:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:secret:${var.name_prefix}/*"
+  # Match only the secret names declared for the containers in modules/runtime.
+  # Secrets Manager appends six characters to the ARN. Matching just that
+  # suffix avoids a dependency on secret resources or granting access to
+  # operator-only values such as the two ALB origin verification slots.
+  runtime_arn_prefix = "arn:${data.aws_partition.current.partition}:secretsmanager:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:secret:${var.name_prefix}/"
+  app_secret_names = [
+    "api-token",
+    "credential-encryption-key",
+    "database-url",
+    "entra-client-secret",
+    "nextauth-secret",
+  ]
+  app_secret_arns           = [for name in local.app_secret_names : "${local.runtime_arn_prefix}${name}-??????"]
+  dockerhub_pull_secret_arn = "${local.runtime_arn_prefix}dockerhub-credentials-??????"
+
   artifacts_bucket_arn  = "arn:${data.aws_partition.current.partition}:s3:::${var.name_prefix}-artifacts-*"
   artifacts_objects_arn = "arn:${data.aws_partition.current.partition}:s3:::${var.name_prefix}-artifacts-*/*"
   # No <prefix>-static-* wildcard: the static-site bucket was removed with the
@@ -34,10 +44,15 @@ locals {
     "${local._repo}:environment:dev",
   ]
 
-  state_bucket_arn      = "arn:${data.aws_partition.current.partition}:s3:::${var.tfstate_bucket_name}"
-  state_objects_arn     = "${local.state_bucket_arn}/${var.environment}/*"
-  state_lock_arn        = "arn:${data.aws_partition.current.partition}:dynamodb:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:table/${var.tfstate_lock_table_name}"
-  state_lock_key_prefix = "${var.tfstate_bucket_name}/${var.environment}/"
+  state_bucket_arn  = "arn:${data.aws_partition.current.partition}:s3:::${var.tfstate_bucket_name}"
+  state_objects_arn = "${local.state_bucket_arn}/${var.environment}/*"
+  state_lock_arn    = "arn:${data.aws_partition.current.partition}:dynamodb:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:table/${var.tfstate_lock_table_name}"
+  state_lock_keys = [
+    "${var.tfstate_bucket_name}/${var.environment}/platform.tfstate",
+    "${var.tfstate_bucket_name}/${var.environment}/platform.tfstate-md5",
+    "${var.tfstate_bucket_name}/${var.environment}/workload.tfstate",
+    "${var.tfstate_bucket_name}/${var.environment}/workload.tfstate-md5",
+  ]
 
   # ─── Deploy-role IAM scoping (board AWS ARCH-10) ────────────────────────────
   # The deploy role used to carry `iam:*` on `Resource: "*"` with no condition,

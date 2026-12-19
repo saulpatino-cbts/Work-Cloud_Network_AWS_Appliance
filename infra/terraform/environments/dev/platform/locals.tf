@@ -18,6 +18,10 @@ locals {
   # otherwise one per AZ so each private subnet egresses via its zonal NAT.
   nat_gateway_count = var.single_nat_gateway ? 1 : local.az_count
 
+  # CNA web target port; kept aligned with the workload's compute module by
+  # scripts/ci/test_database_tier_network.py. ALB health checks use this port too.
+  web_target_port = 3000
+
   # ─── Deploy-role permissions boundary (board AWS ARCH-10) ──────────────────
   # Every IAM role this stack creates must carry this boundary: the deploy
   # role's iam:CreateRole grant is conditioned on iam:PermissionsBoundary

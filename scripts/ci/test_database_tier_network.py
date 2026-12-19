@@ -188,6 +188,38 @@ def egress_rules(text):
     return rules
 
 
+def audit_edge_egress(text):
+    """Check the dedicated ALB/endpoint groups without constraining ECS NAT."""
+    rules = egress_rules(text)
+    endpoint_rules = [
+        rule.name for rule in rules
+        if rule.sg_reference.startswith("aws_security_group.vpc_endpoints")
+    ]
+    alb_rules = [
+        rule for rule in rules
+        if rule.sg_reference.startswith("aws_security_group.alb")
+    ]
+    findings = []
+    if endpoint_rules:
+        findings.append(f"Interface endpoint egress is unnecessary: {endpoint_rules}")
+    if len(alb_rules) != 1:
+        return findings + [f"Expected one ALB egress rule, found {len(alb_rules)}"]
+    rule = alb_rules[0]
+    expected = {
+        "referenced_security_group_id": "aws_security_group.app.id",
+        "from_port": "local.web_target_port",
+        "to_port": "local.web_target_port",
+        "ip_protocol": '"tcp"',
+    }
+    for key, value in expected.items():
+        if _attribute(rule.body, key) != value:
+            findings.append(f"ALB egress {key} must be {value}")
+    for key in (*CIDR_ATTRS, "prefix_list_id"):
+        if _attribute(rule.body, key) is not None:
+            findings.append(f"ALB egress must not use {key}")
+    return findings
+
+
 def audit_database_egress(text, defaults=None):
     """Findings for one .tf document. Empty list means the document is clean."""
     defaults = defaults or {}
@@ -429,6 +461,28 @@ def terraform_files():
 
 # ── Tests over the real tree ──────────────────────────────────────────────────
 class RepositoryTests(unittest.TestCase):
+    def test_edge_egress_only_reaches_the_web_target(self):
+        compute_vars = TERRAFORM_DIR / "modules" / "compute" / "variables.tf"
+        port = collect_variable_defaults([compute_vars])["web_target_port"]
+        self.assertEqual(port, "3000")  # CNA web image listens on this port.
+        for root in PLATFORM_ROOTS:
+            with self.subTest(root=root.parent.name):
+                source = (root / "main.tf").read_text(encoding="utf-8")
+                locals_source = (root / "locals.tf").read_text(encoding="utf-8")
+                self.assertEqual(audit_edge_egress(source), [])
+                self.assertRegex(locals_source, rf"(?m)^\s*web_target_port\s*=\s*{port}\s*$")
+                _, ingress = next(
+                    _blocks(source, r'resource\s+"aws_vpc_security_group_ingress_rule"\s+"app_from_alb"\s*\{')
+                )
+                ingress = normalise(ingress)
+                self.assertEqual(_attribute(ingress, "security_group_id"), "aws_security_group.app.id")
+                self.assertEqual(_attribute(ingress, "referenced_security_group_id"), "aws_security_group.alb.id")
+                self.assertEqual(_attribute(ingress, "ip_protocol"), '"tcp"')
+                for key in ("from_port", "to_port"):
+                    self.assertEqual(_attribute(ingress, key), "local.web_target_port")
+                workload = (root.parent / "workload" / "main.tf").read_text(encoding="utf-8")
+                self.assertNotRegex(workload, r"(?m)^\s*web_target_port\s*=")
+
     def test_no_open_database_egress_anywhere(self):
         files = terraform_files()
         self.assertTrue(files, f"no .tf files found under {TERRAFORM_DIR}")
@@ -487,6 +541,17 @@ def _egress(body, name="database_all"):
 
 
 class GuardCatchesEvasionTests(unittest.TestCase):
+    def test_edge_egress_catches_original_all_outbound_rules(self):
+        broad_rule = '  cidr_ipv4 = "0.0.0.0/0"\n  ip_protocol = "-1"\n'
+        source = _egress("  security_group_id = aws_security_group.alb.id\n" + broad_rule, "alb_all")
+        source += _egress(
+            "  security_group_id = aws_security_group.vpc_endpoints[0].id\n" + broad_rule,
+            "vpce_all",
+        )
+        findings = audit_edge_egress(source)
+        self.assertIn("ALB egress must not use cidr_ipv4", findings)
+        self.assertTrue(any("Interface endpoint egress" in finding for finding in findings))
+
     def test_catches_the_original_egress_defect(self):
         defect = _egress(
             "  security_group_id = aws_security_group.database.id\n"

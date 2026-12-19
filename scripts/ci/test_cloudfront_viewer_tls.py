@@ -415,6 +415,98 @@ def readme_findings(readme_text):
 
 
 class RepositoryTests(unittest.TestCase):
+    def test_viewer_preflights_match_terraform_input_contract(self):
+        security = TERRAFORM_DIR / "modules" / "security"
+        variables = (security / "variables.tf").read_text(encoding="utf-8")
+        pairing = (
+            '!var.enable_cloudfront || (var.custom_domain_name == "") '
+            "== (var.acm_certificate_arn == null)"
+        )
+        self.assertRegex(variables, r"(?m)^\s*condition\s*=\s*" + re.escape(pairing) + r"\s*$")
+
+        def terraform_pattern(name, empty):
+            prefix = f"!var.enable_cloudfront || var.{name} == {empty} || can(regex("
+            expression = re.search(
+                r"(?m)^\s*condition\s*=\s*" + re.escape(prefix) + rf'"([^"]+)", var\.{name}\)\)\s*$',
+                variables,
+            )
+            self.assertIsNotNone(expression, f"missing Terraform format validation for {name}")
+            return expression.group(1).replace("\\\\", "\\")
+
+        tf_domain = terraform_pattern("custom_domain_name", '""')
+        tf_arn = terraform_pattern("acm_certificate_arn", "null")
+
+        target_account = "111111111111"
+        arn_base = f"arn:aws:acm:us-east-1:{target_account}:certificate/"
+        canonical = arn_base + "01234567-89ab-cdef-0123-456789abcdef"
+        domain = "cna.example.com"
+        # Terraform checks format only; the workflow also checks target-account
+        # membership. The workflow's empty ARN is omitted when passed to HCL.
+        samples = (
+            ("default", "", "", True, True),
+            ("valid pair", domain, canonical, True, True),
+            ("mixed-case hostname", "CNA.Example.COM", canonical, True, True),
+            ("shape-compatible non-UUID ID", domain, arn_base + "a" * 36, True, True),
+            ("malformed ID", domain, arn_base + "g" * 36, False, False),
+            ("short ID", domain, arn_base + "a" * 35, False, False),
+            ("wrong Region", domain, canonical.replace("us-east-1", "us-west-2"), False, False),
+            ("wrong target account", domain, canonical.replace(target_account, "222222222222"), True, False),
+            ("missing domain", "", canonical, False, False),
+            ("missing certificate", domain, "", False, False),
+            ("URL", "https://cna.example.com", canonical, False, False),
+            ("wildcard", "*.example.com", canonical, False, False),
+            ("port", "cna.example.com:443", canonical, False, False),
+            ("trailing dot", "cna.example.com.", canonical, False, False),
+        )
+        preflights = (
+            ("100-validate-prereqs.yml", "CNA_", "AWS_TARGET_ACCOUNT_ID"),
+            ("210-deploy.yml", "", "ACCOUNT_ID"),
+            ("350-drift-dev.yml", "", "ACCOUNT_ID"),
+            ("360-drift-prod.yml", "", "ACCOUNT_ID"),
+        )
+
+        def accepts(patterns, hostname, certificate):
+            if not hostname and not certificate:
+                return True
+            return all(
+                value and re.fullmatch(pattern, value)
+                for pattern, value in zip(patterns, (hostname, certificate), strict=True)
+            )
+
+        for filename, prefix, account_var in preflights:
+            with self.subTest(workflow=filename):
+                text = (ROOT / ".github" / "workflows" / filename).read_text(encoding="utf-8")
+                host_ref = f'"${prefix}CUSTOM_DOMAIN_NAME"'
+                arn_ref = f'"${prefix}CLOUDFRONT_CERTIFICATE_ARN"'
+                outer = f"if [[ -n {host_ref} || -n {arn_ref} ]]; then"
+                inner = f"if [[ -z {host_ref} || -z {arn_ref} || ! {host_ref} =~ "
+                guard = re.search(
+                    re.escape(outer) + r"\s+" + re.escape(inner) + r"(?P<domain>\S+)"
+                    + re.escape(f" || ! {arn_ref} =~ ") + r"(?P<arn>\S+) \]\]; then",
+                    text,
+                )
+                self.assertIsNotNone(guard, "missing preflight pair/empty/format guard")
+                workflow_domain, workflow_arn = guard.group("domain", "arn")
+                account_binding = "${" + account_var + "}"
+                self.assertIn(account_binding, workflow_arn)
+                self.assertEqual(workflow_domain, tf_domain)
+                self.assertEqual(workflow_arn.replace(account_binding, "[0-9]{12}"), tf_arn)
+                bound_arn = workflow_arn.replace(account_binding, target_account)
+                for sample, hostname, certificate, tf_ok, workflow_ok in samples:
+                    with self.subTest(sample=sample):
+                        self.assertEqual(accepts((tf_domain, tf_arn), hostname, certificate), tf_ok)
+                        self.assertEqual(accepts((workflow_domain, bound_arn), hostname, certificate), workflow_ok)
+
+    def test_only_the_distribution_alias_is_lowercased(self):
+        security = TERRAFORM_DIR / "modules" / "security"
+        local_source = (security / "locals.tf").read_text(encoding="utf-8")
+        main = (security / "main.tf").read_text(encoding="utf-8")
+        self.assertRegex(
+            local_source,
+            r'(?m)^\s*aliases\s*=\s*var\.custom_domain_name != "" \? \[lower\(var\.custom_domain_name\)\] : \[\]\s*$',
+        )
+        self.assertRegex(main, r"(?m)^\s*aliases\s*=\s*local\.aliases\s*$")
+
     def test_every_distribution_states_an_honest_viewer_floor(self):
         files = terraform_files()
         self.assertTrue(files, f"no .tf files found under {TERRAFORM_DIR}")

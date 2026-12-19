@@ -174,7 +174,7 @@ data "aws_iam_policy_document" "ecs_task_execution_secrets" {
     sid       = "ReadNamespacedSecrets"
     effect    = "Allow"
     actions   = ["secretsmanager:GetSecretValue"]
-    resources = [local.secret_arn_wildcard]
+    resources = concat(local.app_secret_arns, [local.dockerhub_pull_secret_arn])
   }
 
   statement {
@@ -208,7 +208,7 @@ data "aws_iam_policy_document" "ecs_task_app" {
       "secretsmanager:GetSecretValue",
       "secretsmanager:DescribeSecret",
     ]
-    resources = [local.secret_arn_wildcard]
+    resources = local.app_secret_arns
   }
 
   statement {
@@ -573,8 +573,12 @@ resource "aws_iam_policy" "deploy_write" {
         Action   = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:DeleteItem"]
         Resource = [local.state_lock_arn]
         Condition = {
-          "ForAllValues:StringLike" = {
-            "dynamodb:LeadingKeys" = ["${local.state_lock_key_prefix}*"]
+          "ForAllValues:StringEquals" = {
+            "dynamodb:LeadingKeys" = local.state_lock_keys
+          }
+          # ForAllValues alone also matches when the context key is absent.
+          Null = {
+            "dynamodb:LeadingKeys" = "false"
           }
         }
       },
