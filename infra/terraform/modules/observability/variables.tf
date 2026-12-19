@@ -60,9 +60,9 @@ variable "enable_dashboard" {
 }
 
 variable "alb_arn_suffix" {
-  description = "ARN suffix of the ALB (e.g. app/cna-dev-use1-alb/abc123) used as the dimension of the ALB 5XX and p99-latency alarms. Null skips both. The workload roots pass module.compute.alb_arn_suffix; it is still a nullable variable so a deployment without an ALB can omit it, but a root that never passes it silently loses the two alarms — which is what board AWS ARCH-08 (#77) found."
+  description = "Required ARN suffix of the workload ALB (e.g. app/cna-dev-use1-alb/abc123), used as a metric dimension for the ALB 5XX and p99 latency alarms. Alarm creation is controlled by enable_alarms, not by this computed value."
   type        = string
-  default     = null
+  nullable    = false
 }
 
 variable "alarm_thresholds" {

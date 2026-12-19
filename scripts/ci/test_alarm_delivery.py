@@ -629,6 +629,19 @@ def subscription_findings(module_text):
 
 
 class RepositoryTests(unittest.TestCase):
+    def test_alb_alarm_count_is_known_before_the_alb_is_created(self):
+        module_text = documents(OBSERVABILITY)
+        alarms = {
+            name: body
+            for _, name, body in resources(module_text, {"aws_cloudwatch_metric_alarm"})
+        }
+        for name in ("alb_latency_p99", "alb_5xx"):
+            with self.subTest(alarm=name):
+                self.assertRegex(alarms[name], r"(?m)^\s*count\s*=\s*var\.enable_alarms \? 1 : 0\s*$")
+                self.assertRegex(alarms[name], r"(?m)^\s*LoadBalancer\s*=\s*var\.alb_arn_suffix\s*$")
+        has_default, _ = variable_defaults(module_text)["alb_arn_suffix"]
+        self.assertFalse(has_default, "both workload roots must name the ALB")
+
     def test_no_alarm_anywhere_can_notify_nobody(self):
         files = terraform_files()
         self.assertTrue(files, f"no .tf files found under {TERRAFORM_DIR}")

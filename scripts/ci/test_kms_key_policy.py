@@ -615,6 +615,61 @@ def cmk_iam_grant_problems(text):
     return problems
 
 
+class RuntimeSecretScopeTests(unittest.TestCase):
+    def test_both_ecs_roles_allow_only_their_runtime_secret_names(self):
+        runtime = (MODULES / "runtime" / "main.tf").read_text(encoding="utf-8")
+        runtime_names = {
+            name: expression(body, "name")
+            for (kind, name), body in blocks(runtime, RESOURCE)
+            if kind == SM_RESOURCE_TYPE
+        }
+        # Operator-only origin proof and agent-only registry credentials must
+        # not enter the application's list of names.
+        app_secret_ids = (
+            "api_token", "credential_encryption_key", "database_url",
+            "entra_client_secret", "nextauth_secret",
+        )
+        for name in (*app_secret_ids, "dockerhub"):
+            leaf = "dockerhub-credentials" if name == "dockerhub" else name.replace("_", "-")
+            self.assertEqual(runtime_names[name], f'"${{var.name_prefix}}/{leaf}"')
+
+        identity = MODULES / "identity"
+        locals_source = (identity / "locals.tf").read_text(encoding="utf-8")
+        names = re.search(r"(?s)\bapp_secret_names\s*=\s*\[(.*?)\]", locals_source)
+        self.assertIsNotNone(names, "expected an explicit application secret allowlist")
+        self.assertCountEqual(
+            re.findall(r'"([^"]+)"', names.group(1)),
+            [name.replace("_", "-") for name in app_secret_ids],
+        )
+        self.assertEqual(
+            expression(locals_source, "runtime_arn_prefix"),
+            '"arn:${data.aws_partition.current.partition}:secretsmanager:${data.aws_region.current.name}:'
+            '${data.aws_caller_identity.current.account_id}:secret:${var.name_prefix}/"',
+        )
+        self.assertEqual(
+            expression(locals_source, "app_secret_arns"),
+            '[for name in local.app_secret_names : "${local.runtime_arn_prefix}${name}-??????"]',
+        )
+        self.assertEqual(
+            expression(locals_source, "dockerhub_pull_secret_arn"),
+            '"${local.runtime_arn_prefix}dockerhub-credentials-??????"',
+        )
+        main = (identity / "main.tf").read_text(encoding="utf-8")
+        policies = {name: body for (name,), body in blocks(main, POLICY_DOCUMENT)}
+        expected = (
+            ("ecs_task_app", "local.app_secret_arns"),
+            ("ecs_task_execution_secrets", "concat(local.app_secret_arns, [local.dockerhub_pull_secret_arn])"),
+        )
+        for policy, scope in expected:
+            with self.subTest(policy=policy):
+                secrets_access = [
+                    expression(s, "resources")
+                    for _, s in blocks(policies[policy], STATEMENT)
+                    if any(a.startswith(("secretsmanager:", "*")) for a in literal_string_list(s, "actions"))
+                ]
+                self.assertEqual(secrets_access, [scope])
+
+
 def deploy_policy_kms_problems(text):
     """The deploy role must keep KMS write access.
 

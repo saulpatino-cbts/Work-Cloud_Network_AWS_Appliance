@@ -42,12 +42,30 @@ variable "custom_domain_name" {
   description = "Custom domain (CNAME alias) for the distribution. Empty string uses the default CloudFront domain."
   type        = string
   default     = ""
+  nullable    = false
+
+  validation {
+    condition     = !var.enable_cloudfront || (var.custom_domain_name == "") == (var.acm_certificate_arn == null)
+    error_message = "Supply both custom_domain_name and acm_certificate_arn or neither when CloudFront is enabled."
+  }
+
+  validation {
+    # Match the workflow preflights; lowercasing happens only at the alias.
+    condition     = !var.enable_cloudfront || var.custom_domain_name == "" || can(regex("^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\\.)+[A-Za-z]{2,63}$", var.custom_domain_name))
+    error_message = "custom_domain_name must be a DNS hostname without a scheme, wildcard, port, path, or trailing dot."
+  }
 }
 
 variable "acm_certificate_arn" {
   description = "ACM certificate ARN in us-east-1 for the custom domain. Null uses the default CloudFront certificate. The certificate is created and validated externally (spec §12.2)."
   type        = string
   default     = null
+
+  validation {
+    # Keep preflight's shape; the workflows separately bind the target account.
+    condition     = !var.enable_cloudfront || var.acm_certificate_arn == null || can(regex("^arn:[a-z0-9-]+:acm:us-east-1:[0-9]{12}:certificate/[0-9a-f-]{36}$", var.acm_certificate_arn))
+    error_message = "For a custom CloudFront domain, acm_certificate_arn must be an ACM certificate ARN in us-east-1."
+  }
 }
 
 variable "enable_edge_logging" {

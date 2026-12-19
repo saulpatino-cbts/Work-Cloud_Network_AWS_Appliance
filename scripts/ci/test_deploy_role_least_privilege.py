@@ -1612,6 +1612,26 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
                     "real difference, not a spelling."
                 )
 
+    def test_state_lock_operations_require_one_of_the_four_exact_keys(self):
+        expected = {
+            f"<statebucket>/<env>/{stack}.tfstate{suffix}"
+            for stack in ("platform", "workload")
+            for suffix in ("", "-md5")
+        }
+        locks = [st for st in self.all_statements if st.sid == "EnvironmentStateLockItems"]
+        self.assertEqual({st.source for st in locks}, {"powershell", "terraform"})
+        for lock in locks:
+            with self.subTest(source=lock.source):
+                self.assertEqual(set(lock.actions), {
+                    "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:DeleteItem"
+                })
+                self.assertEqual(lock.condition_operators(), {"ForAllValues:StringEquals", "Null"})
+                self.assertEqual(set(self._condition_values(lock, "dynamodb:LeadingKeys")), expected)
+                self.assertRegex(
+                    lock.condition_raw,
+                    r'Null\s*=\s*@?\{\s*"dynamodb:LeadingKeys"\s*=\s*"false"\s*\}',
+                )
+
     def test_both_copies_carry_every_statement_the_other_does(self):
         """A count check, so a parser that sees nothing cannot pass silently."""
         ps = self._document("powershell")

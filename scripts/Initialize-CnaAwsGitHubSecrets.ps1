@@ -767,6 +767,12 @@ try {
     Remove-Item -Path $trustFile -Force -ErrorAction SilentlyContinue
 }
 $environmentTagValues = if ($Environment -eq "prod") { @("Prod", "prod") } else { @("Dev", "dev") }
+$stateLockKeys = @(
+    "${TfstateBucket}/${Environment}/platform.tfstate",
+    "${TfstateBucket}/${Environment}/platform.tfstate-md5",
+    "${TfstateBucket}/${Environment}/workload.tfstate",
+    "${TfstateBucket}/${Environment}/workload.tfstate-md5"
+)
 
 # Inline bootstrap copy of the module's deploy-write policy. Same three
 # statements, plus the services the stack also creates that the module's
@@ -901,7 +907,11 @@ $bootstrapPolicy = [ordered]@{
             Effect   = "Allow"
             Action   = @("dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:DeleteItem")
             Resource = @("arn:${partition}:dynamodb:${Region}:${accountId}:table/${TfstateLockTable}")
-            Condition = @{ "ForAllValues:StringLike" = @{ "dynamodb:LeadingKeys" = @("${TfstateBucket}/${Environment}/*") } }
+            Condition = @{
+                "ForAllValues:StringEquals" = @{ "dynamodb:LeadingKeys" = $stateLockKeys }
+                # ForAllValues alone also matches when the context key is absent.
+                Null = @{ "dynamodb:LeadingKeys" = "false" }
+            }
         },
         [ordered]@{
             Sid      = "DeleteEnvironmentStateBackend"

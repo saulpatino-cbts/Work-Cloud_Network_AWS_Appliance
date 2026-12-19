@@ -123,9 +123,14 @@ or files.
   access and cross-Region implications with the account owner before deployment; `210`'s
   in-environment probe is the live acceptance check.
 - An ACM certificate in the deployment account and Region for the ALB. The optional custom domain
-  requires a matching CloudFront certificate in `us-east-1`. Without the ALB certificate the
-  HTTPS-only CloudFront-to-ALB origin cannot serve requests (502); obtain and validate certificates
-  before a deploy. Domain and DNS ownership remain the customer's.
+  requires a hostname and a matching issued CloudFront certificate in `us-east-1`. Mixed-case
+  hostnames pass preflight; Terraform lowercases only the CloudFront alias.
+  Terraform checks the viewer hostname/certificate pair and its format, not issuance or SAN
+  coverage. For the HTTPS-only CloudFront-to-ALB hop, the ALB certificate must cover the hostname
+  CloudFront actually uses to contact the origin. The current origin is the AWS-generated ALB
+  hostname and the viewer Host is not forwarded. Merely supplying a valid ACM ARN for a customer
+  domain does not resolve that mismatch; do not expect a healthy edge until a certificate-matched
+  origin hostname is wired and verified. Domain and DNS ownership remain the customer's.
 - Viewer TLS floor on the CloudFront distribution, and when it is TLSv1. Without a custom domain
   and certificate the distribution serves its `*.cloudfront.net` name on the default CloudFront
   certificate, and **AWS fixes the viewer security policy at `TLSv1`** — so the appliance accepts
@@ -532,8 +537,17 @@ configure the required controls, and verify the effective settings (see board is
    intends to irreversibly remove that environment's versioned backend after preserving any
    required state history. Before backend deletion, the workflow rejects a lock table shared with
    the other environment or one that does not match the repository registration; it also stops if
-   bucket deletion fails. Teardown cleanup and backend deletion are AWS mutations and are not run
-   by this guide.
+   bucket deletion fails. **Ordinary teardown also attempts to purge all versions of the two state
+   keys**, even when `destroy_tfstate_backend=false` keeps the bucket and table. Before either
+   path, stop writers and have the backend owner preserve required versions outside that cleanup
+   scope, encrypted and access-restricted. Identify the correct account, bucket, stack key and
+   version, and record the state lineage/serial without exposing contents. Recover both the
+   platform and workload against the corresponding infrastructure; restoring an S3 object alone
+   does not undo an AWS change or reconcile the DynamoDB digest. Backend recovery is a separate
+   owner-approved operation. The deploy role's lock-item access is limited to the two default
+   state keys and their `-md5` items; alternate CLI workspaces or keys are not supported by that
+   role. For an existing install, update both the managed policy and any bootstrap inline policy
+   still attached; the wider inline grant otherwise remains effective.
 
 ### Credential rotation and BYO-AI
 
@@ -543,6 +557,14 @@ retrieve or print existing secret values. Coordinate a Terraform apply/task rest
 runtime secret must reach ECS, and verify the resulting application health. Historical uploaded
 Terraform plan artifacts may contain secret values: deletion and rotation are still explicit
 owner actions in board issue AWS R-010 ([#63](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/63)); this repository change does not claim either was completed.
+For Secrets Manager versions that Terraform seeds and then ignores, changing the GitHub secret
+alone does not rotate the deployed value. The ECS execution role can read the Docker Hub secret;
+the application task role has no direct Secrets Manager grant for it. That does not remove the
+credential from the web container: when Docker Hub is configured, ECS still injects its password
+as `CNA_IMAGE_REGISTRY_TOKEN`. Before rotating, make sure you can test both paths. Update the
+runtime secret as well as the GitHub secret, then verify a fresh ECS task can pull the image
+and exercise the web registry feature from the new task before revoking the old credential.
+Neither ECS role has a grant for the CloudFront-to-ALB origin verification secrets.
 `CNA_CREDENTIAL_ENCRYPTION_KEY` is not an ordinary independent rotation: changing it can make
 previously encrypted database credentials and BYO-AI keys unreadable. Obtain and follow the Core
 owner's supported re-encryption/rotation procedure before changing it; do not rotate it as a
@@ -557,6 +579,11 @@ the app until this variable is configured and the deployment applies it to both 
 This application allowlist does **not** constrain SDK network egress: AWS NAT does not enforce
 provider-specific FQDN destinations, so do not claim firewall protection. Enter API keys only on
 the application's AI Engine page, never GitHub or Terraform.
+The ALB can open outbound connections only to the app security group on TCP 3000, including its
+health checks. Interface endpoint security groups allow replies to app traffic but initiate no
+connections. The ECS task group's NAT egress is unchanged: Docker Hub, public ECR, external
+identity and configured integrations still require outbound access. Changing the web target port
+requires a coordinated platform/workload change; verify target health after updating the rules.
 
 ### First deploy of an environment
 
