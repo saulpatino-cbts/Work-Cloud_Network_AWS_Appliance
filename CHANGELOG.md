@@ -98,14 +98,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - The README now covers the ECR Public layer host to confirm before `block`, the
       `*.amazonaws.com` S3 exfiltration risk (an S3 gateway-endpoint policy is the follow-up),
       and the query log's ingestion cost and service-key encryption.
-    - The deploy role's resolver and ACM grants are account-wide, so a new Deny
-      (`DenyUnownedDnsFirewallAndCertificateChanges`) refuses the deletes, disassociations,
-      domain-list and rule updates, and tag changes on any Route 53 Resolver or ACM resource not
-      tagged `Project = <project_name>`; both stacks set that tag through `default_tags`, and the
-      provider sends it with every create call. The Service Authorization Reference lists
-      `aws:ResourceTag` for each of the 14 actions. The Deny sits in `deploy_iam` and in the
-      bootstrap script's inline policy, not in the permissions boundary, which is at its size
-      limit. On an existing environment, re-run the bootstrap script to pick it up.
+    - The deploy role's resolver and ACM grants are account-wide, so two Deny statements keep
+      them to this project's resources. `DenyUnownedDnsFirewallAndCertificateChanges` refuses 15
+      calls on existing resources (deletes, disassociations, domain-list, rule and association
+      changes, `CreateFirewallRule`, `AssociateResolverQueryLogConfig`, `UntagResource`,
+      `acm:DeleteCertificate`, `acm:RemoveTagsFromCertificate`) unless the resource is tagged
+      `Project = <project_name>`; an absent tag is refused too. `DenyRetaggingOtherProjectsResources`
+      refuses `route53resolver:TagResource` and `acm:AddTagsToCertificate` only on a resource that
+      already carries a different `Project` tag: the create calls also authorize those two actions
+      against a resource with no tags yet, so an absent-tag match would have broken the first apply.
+      Residual risk: the role can tag an untagged foreign resource and then act on it. The Service
+      Authorization Reference lists `aws:ResourceTag` for all 17 actions. Both statements sit in
+      `deploy_iam` and in the bootstrap script's inline policy, not in the permissions boundary,
+      which is at its size limit. On an existing environment, re-run the bootstrap script to pick
+      them up. `project_name` cannot change while the stack exists, and the guard now checks that
+      the script's `-ProjectName` default, every root's `project_name` default and the
+      `Project=cna` filter in `330` agree.
+    - The README warns against public-suffix wildcards such as `*.co.uk` in
+      `dns_firewall_additional_domains`.
 
   The API-key path is unchanged: keys are entered only on the AI Engine page. Not run: an apply,
   and a review of the alert-mode log.

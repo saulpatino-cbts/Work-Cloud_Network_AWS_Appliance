@@ -733,7 +733,9 @@ image-layer downloads to (the X-Ray daemon image is pulled from `public.ecr.aws`
 document the layer host), and check that a new Docker blob host has not appeared: either one
 missing from the list fails the next task start in block mode. Add each legitimate host (customer
 MCP servers, an alternative registry CDN) to
-`dns_firewall_additional_domains` in **both** platform roots, then change `dns_firewall_mode` to
+`dns_firewall_additional_domains` in **both** platform roots (exact hosts or a wildcard under a
+domain you control, never a public-suffix wildcard such as `*.co.uk`, which the validation does not
+catch and which allows every domain registered under it), then change `dns_firewall_mode` to
 `block` in both by a reviewed change; the workflows do not take either as an input, so dev, prod
 and the drift checks always agree with the code. Residual risk: a task can still connect to a raw
 IP address, use another resolver, or tunnel DNS over HTTPS; the security groups, not this rule
@@ -746,11 +748,18 @@ allows every bucket. A policy limited to this account's buckets (for example wit
 follow-up with its own live test, not part of this change
 ([gateway endpoint policies](https://docs.aws.amazon.com/vpc/latest/privatelink/vpc-endpoints-s3.html#vpc-endpoints-policies-s3)).
 
-The deploy role may create and change DNS Firewall, Resolver query-log and ACM resources anywhere in
-the account, but it may only delete, disassociate, re-tag or change the rules and domains of those
-tagged `Project` with this deployment's `project_name`. Resources created outside this
-deployment are left alone. The bootstrap script carries the same Deny, so re-run it on an existing
-environment.
+The deploy role may create DNS Firewall, Resolver query-log and ACM resources anywhere in the
+account, but two Deny statements keep it to its own. It may only delete, disassociate, untag, or
+change the rules, domains and associations of resources tagged `Project` with this deployment's
+`project_name`; an untagged resource is refused too. It may not tag a resource that already carries a
+different `Project` value. Tagging a resource with no `Project` tag stays allowed, because every
+create call also authorizes the tagging action on the new, still untagged resource. That is the
+residual risk: the role can tag an untagged resource it did not create and then act on it. The
+bootstrap script carries both statements in its inline policy, so re-run it on an existing
+environment. Because the Deny keys on the tag value, `project_name` cannot change while the stack
+exists: the next plan would re-tag, and then fail to delete, every resolver and ACM resource. The
+script's `-ProjectName` default, every root's `project_name` default and the `Project=cna` filter
+in `330` agree, and `test_dns_firewall_egress.py` checks it.
 
 ### First deploy of an environment
 

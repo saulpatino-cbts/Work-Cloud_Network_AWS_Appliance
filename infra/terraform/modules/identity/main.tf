@@ -903,24 +903,24 @@ resource "aws_iam_policy" "deploy_iam" {
         Resource = ["*"]
       },
       {
-        # The route53resolver and ACM grants in deploy_write are account-wide (the
-        # provider needs Resource "*" for create and list calls). This Deny
-        # keeps the destructive and rule-changing calls, and the tagging calls
-        # that could otherwise relabel a foreign resource first, to resources
-        # carrying this project's tag (review F-04). Every action listed
-        # supports aws:ResourceTag in the Service Authorization Reference
+        # The route53resolver and ACM grants in deploy_write are account-wide
+        # (the provider needs Resource "*" for create and list calls), so two
+        # Deny statements keep them to this project's resources (review F-04,
+        # F-11). Every action listed supports aws:ResourceTag in the Service
+        # Authorization Reference
         # (https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazonroute53resolver.html,
         # https://docs.aws.amazon.com/service-authorization/latest/reference/list_awscertificatemanager.html).
-        # StringNotEquals also matches an absent tag, so untagged resources
-        # are refused too. The platform and workload roots tag every resource
-        # Project = var.project_name through provider default_tags, and the
-        # provider sends those tags on the create call, so nothing it manages
-        # is ever untagged. UpdateFirewallConfig is not listed: the firewall
-        # config resource carries no tags. It sits here rather than in
-        # deploy_write, with the other Deny statements, because a Deny in
-        # either attached policy applies to the whole role and deploy_write is
-        # close to the 6144-character managed-policy limit. The bootstrap
-        # script carries it in its inline policy only, not the boundary.
+        # The first covers calls on resources that already exist: deletes,
+        # disassociations, rule, domain and association changes, and tag
+        # removal. StringNotEquals also matches an absent tag, so untagged
+        # resources are refused too; every resource the roots manage carries
+        # Project = var.project_name through provider default_tags, sent on
+        # the create call. UpdateFirewallConfig is not listed: the firewall
+        # config resource carries no tags. These sit here rather than in
+        # deploy_write because a Deny in either attached policy applies to the
+        # whole role and deploy_write is close to the 6144-character limit.
+        # The bootstrap script carries both in its inline policy only, not
+        # the boundary.
         Sid    = "DenyUnownedDnsFirewallAndCertificateChanges"
         Effect = "Deny"
         Action = [
@@ -933,14 +933,36 @@ resource "aws_iam_policy" "deploy_iam" {
           "route53resolver:UpdateFirewallDomains",
           "route53resolver:ImportFirewallDomains",
           "route53resolver:UpdateFirewallRule",
-          "route53resolver:TagResource",
+          "route53resolver:CreateFirewallRule",
+          "route53resolver:UpdateFirewallRuleGroupAssociation",
+          "route53resolver:AssociateResolverQueryLogConfig",
           "route53resolver:UntagResource",
           "acm:DeleteCertificate",
-          "acm:AddTagsToCertificate",
           "acm:RemoveTagsFromCertificate",
         ]
         Resource = ["*"]
         Condition = {
+          StringNotEquals = { "aws:ResourceTag/Project" = var.project_name }
+        }
+      },
+      {
+        # The tagging calls are separate: CreateFirewallDomainList,
+        # CreateFirewallRuleGroup, AssociateFirewallRuleGroup,
+        # CreateResolverQueryLogConfig and RequestCertificate also authorize
+        # route53resolver:TagResource or acm:AddTagsToCertificate, against a
+        # resource with no tags yet. This Deny matches only a resource that
+        # already carries a different Project tag, so tagging at create time
+        # is never refused. Residual risk: the role can tag an untagged
+        # resource it does not own, then act on it.
+        Sid    = "DenyRetaggingOtherProjectsResources"
+        Effect = "Deny"
+        Action = [
+          "route53resolver:TagResource",
+          "acm:AddTagsToCertificate",
+        ]
+        Resource = ["*"]
+        Condition = {
+          Null            = { "aws:ResourceTag/Project" = "false" }
           StringNotEquals = { "aws:ResourceTag/Project" = var.project_name }
         }
       },

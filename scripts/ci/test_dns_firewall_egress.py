@@ -27,11 +27,18 @@ This guard pins the decision:
    provider needs and never a *Policy action (RAM sharing).
 6. `dns_firewall_additional_domains` rejects "*" and a TLD wildcard such as
    "*.com".
-7. Those grants are account-wide, so a Deny (deploy_iam in Terraform, the
-   inline bootstrap policy in the script) refuses the destructive,
-   rule-changing and tagging resolver/ACM calls on any resource not tagged
-   Project = <project>. The tagging calls are in it so a foreign resource
-   cannot be relabelled first and then deleted.
+7. Those grants are account-wide, so two Deny statements (deploy_iam in
+   Terraform, the inline bootstrap policy in the script, never the boundary)
+   keep them to this project's resources. The first refuses the destructive,
+   rule-changing and untagging calls on any resource not tagged
+   Project = <project>, an absent tag included. The second refuses
+   TagResource/AddTagsToCertificate only on a resource that already carries
+   a different Project tag: the creates authorize those two actions against
+   a resource with no tags yet, so an absent-tag match would break the first
+   apply (review F-11).
+8. The Deny is only as good as the tag value, so the script's default
+   -ProjectName, every root's project_name default and the Project=cna
+   filter in 330 must agree (review F-12).
 
 Static only: whether alert mode logs what the README says it does is the live
 step after the first apply.
@@ -150,9 +157,11 @@ EXPECTED_RESOLVER_GRANT = frozenset(
 )
 
 #: The validation regex must turn these away (F-06) and keep these.
-DENY_SID = "DenyUnownedDnsFirewallAndCertificateChanges"
+OWNED_SID = "DenyUnownedDnsFirewallAndCertificateChanges"
+RETAG_SID = "DenyRetaggingOtherProjectsResources"
 #: Every action supports aws:ResourceTag in the Service Authorization Reference
-#: (route53resolver and ACM pages, read 2026-12-21).
+#: (route53resolver and ACM pages, read 2026-12-21). Each acts on a resource
+#: that already exists, so a missing Project tag is a reason to refuse.
 DENIED_UNLESS_OWNED = frozenset(
     {
         "route53resolver:DeleteFirewallDomainList",
@@ -164,13 +173,20 @@ DENIED_UNLESS_OWNED = frozenset(
         "route53resolver:UpdateFirewallDomains",
         "route53resolver:ImportFirewallDomains",
         "route53resolver:UpdateFirewallRule",
-        "route53resolver:TagResource",
+        "route53resolver:CreateFirewallRule",
+        "route53resolver:UpdateFirewallRuleGroupAssociation",
+        "route53resolver:AssociateResolverQueryLogConfig",
         "route53resolver:UntagResource",
         "acm:DeleteCertificate",
-        "acm:AddTagsToCertificate",
         "acm:RemoveTagsFromCertificate",
     }
 )
+#: Authorized by the create calls too (CreateFirewallDomainList,
+#: CreateFirewallRuleGroup, AssociateFirewallRuleGroup,
+#: CreateResolverQueryLogConfig, RequestCertificate), so never in the first.
+DENIED_IF_FOREIGN_TAG = frozenset({"route53resolver:TagResource", "acm:AddTagsToCertificate"})
+PROJECT_NAME_ROOTS = PLATFORM_ROOTS + ("environments/dev/workload", "environments/prod/workload")
+TEARDOWN = ROOT / ".github" / "workflows" / "330-teardown.yml"
 
 ADDITIONAL_DOMAIN_REJECTED = ("*", "*.com", "*.io", "*.", "https://x.example.com", "a..b", "*.*.com")
 ADDITIONAL_DOMAIN_ACCEPTED = ("mcp.example.com", "*.example.com", "*.a.b.example.com")
@@ -348,29 +364,68 @@ class DnsFirewallEgressTests(unittest.TestCase):
                 self.assertIsNotNone(pattern.match(value), "%s rejects %r" % (root, value))
 
 
-    def test_destructive_resolver_and_acm_calls_need_the_project_tag(self):
-        identity = SOURCES[IDENTITY_MAIN]
-        deploy_iam = only(identity, RESOURCE_HEADER, "aws_iam_policy", "deploy_iam")
+    def deny_bodies(self):
+        deploy_iam = only(SOURCES[IDENTITY_MAIN], RESOURCE_HEADER, "aws_iam_policy", "deploy_iam")
         script = tf_source.normalise_newlines(SCRIPT.read_text(encoding="utf-8"))
         bootstrap = script[script.index("$bootstrapPolicy = [ordered]@{") :]
         bootstrap = bootstrap[: bootstrap.index("+ $iamScopedStatements")]
-        for label, text, condition in (
-            ("deploy_iam", deploy_iam, r'StringNotEquals = \{ "aws:ResourceTag/Project" = var\.project_name \}'),
-            ("bootstrap", bootstrap, r'StringNotEquals = @\{ "aws:ResourceTag/Project" = \$ProjectName \}'),
-        ):
+        return {"deploy_iam": deploy_iam, "bootstrap": bootstrap}
+
+    @staticmethod
+    def statement(text, sid):
+        """The statement text from its Sid to the next Sid (or the end)."""
+        at = text.index('"%s"' % sid)
+        nxt = text.find("Sid", at + len(sid) + 2)
+        return text[at : nxt if nxt > 0 else len(text)]
+
+    def test_existing_resource_calls_need_the_project_tag(self):
+        value = {"deploy_iam": r"var\.project_name", "bootstrap": r"\$ProjectName"}
+        for label, text in self.deny_bodies().items():
             with self.subTest(policy=label):
-                self.assertEqual(text.count('"%s"' % DENY_SID), 1)
-                body = text[text.index('"%s"' % DENY_SID) :]
-                body = body[: re.search(condition, body).end()]
+                self.assertEqual(text.count('"%s"' % OWNED_SID), 1)
+                body = self.statement(text, OWNED_SID)
                 self.assertRegex(body, r'Effect\s*=\s*"Deny"')
                 self.assertRegex(body, r'Resource\s*=\s*@?[\[(]"\*"[\])]')
+                self.assertRegex(body, r'StringNotEquals = @?\{ "aws:ResourceTag/Project" = %s \}' % value[label])
+                self.assertNotIn("Null", body, "an absent tag must be refused for existing resources")
                 self.assertEqual(set(re.findall(r'"((?:route53resolver|acm):[A-Za-z]+)"', body)), DENIED_UNLESS_OWNED)
-        self.assertEqual(SOURCES[IDENTITY_MAIN].count('"%s"' % DENY_SID), 1, "the Deny belongs in deploy_iam only")
-        # Every route53resolver action in the Deny is one the grant covers.
+
+    def test_retagging_is_refused_only_for_another_projects_resource(self):
+        value = {"deploy_iam": r"var\.project_name", "bootstrap": r"\$ProjectName"}
+        for label, text in self.deny_bodies().items():
+            with self.subTest(policy=label):
+                self.assertEqual(text.count('"%s"' % RETAG_SID), 1)
+                body = self.statement(text, RETAG_SID)
+                self.assertRegex(body, r'Effect\s*=\s*"Deny"')
+                self.assertRegex(body, r'Resource\s*=\s*@?[\[(]"\*"[\])]')
+                self.assertRegex(body, r'Null\s*=\s*@?\{ "aws:ResourceTag/Project" = "false" \}')
+                self.assertRegex(body, r'StringNotEquals\s*=\s*@?\{ "aws:ResourceTag/Project" = %s \}' % value[label])
+                self.assertEqual(set(re.findall(r'"((?:route53resolver|acm):[A-Za-z]+)"', body)), DENIED_IF_FOREIGN_TAG)
+
+    def test_the_denies_live_in_deploy_iam_and_the_bootstrap_only(self):
+        script = tf_source.normalise_newlines(SCRIPT.read_text(encoding="utf-8"))
+        for sid in (OWNED_SID, RETAG_SID):
+            self.assertEqual(SOURCES[IDENTITY_MAIN].count('"%s"' % sid), 1, sid)
+            self.assertEqual(script.count('"%s"' % sid), 1, "%s must not be spliced into the boundary" % sid)
+        self.assertFalse(DENIED_UNLESS_OWNED & DENIED_IF_FOREIGN_TAG)
+        # Every route53resolver action in either Deny is one the grant covers.
         self.assertLessEqual(
-            {a.split(":", 1)[1] for a in DENIED_UNLESS_OWNED if a.startswith("route53resolver:")},
+            {a.split(":", 1)[1] for a in DENIED_UNLESS_OWNED | DENIED_IF_FOREIGN_TAG if a.startswith("route53resolver:")},
             EXPECTED_RESOLVER_GRANT,
         )
+
+    def test_the_project_tag_value_agrees_everywhere(self):
+        script = tf_source.normalise_newlines(SCRIPT.read_text(encoding="utf-8"))
+        match = re.search(r'\[string\]\$ProjectName = "([^"]+)"', script)
+        self.assertIsNotNone(match, "the bootstrap script's -ProjectName default moved")
+        expected = match.group(1)
+        for root in PROJECT_NAME_ROOTS:
+            body = only(SOURCES["%s/variables.tf" % root], VARIABLE_HEADER, "project_name")
+            self.assertEqual(attribute(body, "default"), '"%s"' % expected, root)
+        teardown = tf_source.normalise_newlines(TEARDOWN.read_text(encoding="utf-8"))
+        filters = re.findall(r"Key=Project,Values=([^\s]+)", teardown)
+        self.assertTrue(filters, "330 no longer filters on the Project tag")
+        self.assertEqual(set(filters), {expected}, "330's Project filter disagrees with project_name")
 
 
 if __name__ == "__main__":

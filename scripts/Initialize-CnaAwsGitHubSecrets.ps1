@@ -1025,11 +1025,12 @@ $bootstrapPolicy = [ordered]@{
             Condition = @{ StringEquals = @{ "aws:PrincipalTag/Environment" = $environmentTagValues } }
         },
         [ordered]@{
-            # Same Deny as the module's deploy_iam (review F-04): destructive,
-            # rule-changing and tagging route53resolver/ACM calls only on resources
-            # tagged with this project. Kept out of $iamScopedStatements so
-            # the boundary stays under its size limit: a Deny in any of the role's
-            # policies applies to the role, the boundary need not repeat it.
+            # The same two Deny statements as the module's deploy_iam (review
+            # F-04, F-11). Kept out of $iamScopedStatements so the boundary
+            # stays under its size limit: a Deny in any of the role's policies
+            # applies to the role, the boundary need not repeat it. The first
+            # refuses calls on existing resources not tagged with this project
+            # (an absent tag is refused too).
             Sid       = "DenyUnownedDnsFirewallAndCertificateChanges"
             Effect    = "Deny"
             Action    = @(
@@ -1042,14 +1043,31 @@ $bootstrapPolicy = [ordered]@{
                 "route53resolver:UpdateFirewallDomains",
                 "route53resolver:ImportFirewallDomains",
                 "route53resolver:UpdateFirewallRule",
-                "route53resolver:TagResource",
+                "route53resolver:CreateFirewallRule",
+                "route53resolver:UpdateFirewallRuleGroupAssociation",
+                "route53resolver:AssociateResolverQueryLogConfig",
                 "route53resolver:UntagResource",
                 "acm:DeleteCertificate",
-                "acm:AddTagsToCertificate",
                 "acm:RemoveTagsFromCertificate"
             )
             Resource  = @("*")
             Condition = @{ StringNotEquals = @{ "aws:ResourceTag/Project" = $ProjectName } }
+        },
+        [ordered]@{
+            # The creates authorize TagResource/AddTagsToCertificate against an
+            # untagged resource, so this one refuses only a resource that
+            # already carries a different Project tag.
+            Sid       = "DenyRetaggingOtherProjectsResources"
+            Effect    = "Deny"
+            Action    = @(
+                "route53resolver:TagResource",
+                "acm:AddTagsToCertificate"
+            )
+            Resource  = @("*")
+            Condition = @{
+                Null            = @{ "aws:ResourceTag/Project" = "false" }
+                StringNotEquals = @{ "aws:ResourceTag/Project" = $ProjectName }
+            }
         }
     ) + $iamScopedStatements + $certificateValidationStatements
 }
