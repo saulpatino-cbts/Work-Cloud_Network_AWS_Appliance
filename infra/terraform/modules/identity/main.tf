@@ -902,6 +902,48 @@ resource "aws_iam_policy" "deploy_iam" {
         ]
         Resource = ["*"]
       },
+      {
+        # The route53resolver and ACM grants in deploy_write are account-wide (the
+        # provider needs Resource "*" for create and list calls). This Deny
+        # keeps the destructive and rule-changing calls, and the tagging calls
+        # that could otherwise relabel a foreign resource first, to resources
+        # carrying this project's tag (review F-04). Every action listed
+        # supports aws:ResourceTag in the Service Authorization Reference
+        # (https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazonroute53resolver.html,
+        # https://docs.aws.amazon.com/service-authorization/latest/reference/list_awscertificatemanager.html).
+        # StringNotEquals also matches an absent tag, so untagged resources
+        # are refused too. The platform and workload roots tag every resource
+        # Project = var.project_name through provider default_tags, and the
+        # provider sends those tags on the create call, so nothing it manages
+        # is ever untagged. UpdateFirewallConfig is not listed: the firewall
+        # config resource carries no tags. It sits here rather than in
+        # deploy_write, with the other Deny statements, because a Deny in
+        # either attached policy applies to the whole role and deploy_write is
+        # close to the 6144-character managed-policy limit. The bootstrap
+        # script carries it in its inline policy only, not the boundary.
+        Sid    = "DenyUnownedDnsFirewallAndCertificateChanges"
+        Effect = "Deny"
+        Action = [
+          "route53resolver:DeleteFirewallDomainList",
+          "route53resolver:DeleteFirewallRule",
+          "route53resolver:DeleteFirewallRuleGroup",
+          "route53resolver:DisassociateFirewallRuleGroup",
+          "route53resolver:DeleteResolverQueryLogConfig",
+          "route53resolver:DisassociateResolverQueryLogConfig",
+          "route53resolver:UpdateFirewallDomains",
+          "route53resolver:ImportFirewallDomains",
+          "route53resolver:UpdateFirewallRule",
+          "route53resolver:TagResource",
+          "route53resolver:UntagResource",
+          "acm:DeleteCertificate",
+          "acm:AddTagsToCertificate",
+          "acm:RemoveTagsFromCertificate",
+        ]
+        Resource = ["*"]
+        Condition = {
+          StringNotEquals = { "aws:ResourceTag/Project" = var.project_name }
+        }
+      },
     ]
   })
 }

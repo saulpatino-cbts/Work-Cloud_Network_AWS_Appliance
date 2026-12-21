@@ -59,7 +59,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     ceiling. On an existing environment, re-run the script before naming a zone.
   - The ACM resources move above the CloudFront policy lookups in `modules/security/main.tf`.
   - The README notes the 75-minute validation wait when the zone is not authoritative.
-
   - New optional environment variable `CNA_ROUTE53_ZONE_ID`. The preflights in `100`, `210`,
     `350` and `360` accept `CNA_CUSTOM_DOMAIN_NAME` with exactly one of it or
     `CNA_CLOUDFRONT_CERTIFICATE_ARN`. Every workload plan step exports `TF_VAR_route53_zone_id`
@@ -99,6 +98,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - The README now covers the ECR Public layer host to confirm before `block`, the
       `*.amazonaws.com` S3 exfiltration risk (an S3 gateway-endpoint policy is the follow-up),
       and the query log's ingestion cost and service-key encryption.
+    - The deploy role's resolver and ACM grants are account-wide, so a new Deny
+      (`DenyUnownedDnsFirewallAndCertificateChanges`) refuses the deletes, disassociations,
+      domain-list and rule updates, and tag changes on any Route 53 Resolver or ACM resource not
+      tagged `Project = <project_name>`; both stacks set that tag through `default_tags`, and the
+      provider sends it with every create call. The Service Authorization Reference lists
+      `aws:ResourceTag` for each of the 14 actions. The Deny sits in `deploy_iam` and in the
+      bootstrap script's inline policy, not in the permissions boundary, which is at its size
+      limit. On an existing environment, re-run the bootstrap script to pick it up.
 
   The API-key path is unchanged: keys are entered only on the AI Engine page. Not run: an apply,
   and a review of the alert-mode log.

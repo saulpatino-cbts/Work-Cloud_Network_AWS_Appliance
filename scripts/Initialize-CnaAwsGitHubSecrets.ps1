@@ -1023,6 +1023,33 @@ $bootstrapPolicy = [ordered]@{
                 "arn:${partition}:dynamodb:${Region}:${accountId}:table/${TfstateLockTable}"
             )
             Condition = @{ StringEquals = @{ "aws:PrincipalTag/Environment" = $environmentTagValues } }
+        },
+        [ordered]@{
+            # Same Deny as the module's deploy_iam (review F-04): destructive,
+            # rule-changing and tagging route53resolver/ACM calls only on resources
+            # tagged with this project. Kept out of $iamScopedStatements so
+            # the boundary stays under its size limit: a Deny in any of the role's
+            # policies applies to the role, the boundary need not repeat it.
+            Sid       = "DenyUnownedDnsFirewallAndCertificateChanges"
+            Effect    = "Deny"
+            Action    = @(
+                "route53resolver:DeleteFirewallDomainList",
+                "route53resolver:DeleteFirewallRule",
+                "route53resolver:DeleteFirewallRuleGroup",
+                "route53resolver:DisassociateFirewallRuleGroup",
+                "route53resolver:DeleteResolverQueryLogConfig",
+                "route53resolver:DisassociateResolverQueryLogConfig",
+                "route53resolver:UpdateFirewallDomains",
+                "route53resolver:ImportFirewallDomains",
+                "route53resolver:UpdateFirewallRule",
+                "route53resolver:TagResource",
+                "route53resolver:UntagResource",
+                "acm:DeleteCertificate",
+                "acm:AddTagsToCertificate",
+                "acm:RemoveTagsFromCertificate"
+            )
+            Resource  = @("*")
+            Condition = @{ StringNotEquals = @{ "aws:ResourceTag/Project" = $ProjectName } }
         }
     ) + $iamScopedStatements + $certificateValidationStatements
 }

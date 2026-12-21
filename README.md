@@ -746,6 +746,12 @@ allows every bucket. A policy limited to this account's buckets (for example wit
 follow-up with its own live test, not part of this change
 ([gateway endpoint policies](https://docs.aws.amazon.com/vpc/latest/privatelink/vpc-endpoints-s3.html#vpc-endpoints-policies-s3)).
 
+The deploy role may create and change DNS Firewall, Resolver query-log and ACM resources anywhere in
+the account, but it may only delete, disassociate, re-tag or change the rules and domains of those
+tagged `Project` with this deployment's `project_name`. Resources created outside this
+deployment are left alone. The bootstrap script carries the same Deny, so re-run it on an existing
+environment.
+
 ### First deploy of an environment
 
 This is the whole path from a fresh clone to a verified first `dev` deploy, in order. Every step

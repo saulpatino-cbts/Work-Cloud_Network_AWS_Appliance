@@ -27,6 +27,11 @@ This guard pins the decision:
    provider needs and never a *Policy action (RAM sharing).
 6. `dns_firewall_additional_domains` rejects "*" and a TLD wildcard such as
    "*.com".
+7. Those grants are account-wide, so a Deny (deploy_iam in Terraform, the
+   inline bootstrap policy in the script) refuses the destructive,
+   rule-changing and tagging resolver/ACM calls on any resource not tagged
+   Project = <project>. The tagging calls are in it so a foreign resource
+   cannot be relabelled first and then deleted.
 
 Static only: whether alert mode logs what the README says it does is the live
 step after the first apply.
@@ -145,6 +150,28 @@ EXPECTED_RESOLVER_GRANT = frozenset(
 )
 
 #: The validation regex must turn these away (F-06) and keep these.
+DENY_SID = "DenyUnownedDnsFirewallAndCertificateChanges"
+#: Every action supports aws:ResourceTag in the Service Authorization Reference
+#: (route53resolver and ACM pages, read 2026-12-21).
+DENIED_UNLESS_OWNED = frozenset(
+    {
+        "route53resolver:DeleteFirewallDomainList",
+        "route53resolver:DeleteFirewallRule",
+        "route53resolver:DeleteFirewallRuleGroup",
+        "route53resolver:DisassociateFirewallRuleGroup",
+        "route53resolver:DeleteResolverQueryLogConfig",
+        "route53resolver:DisassociateResolverQueryLogConfig",
+        "route53resolver:UpdateFirewallDomains",
+        "route53resolver:ImportFirewallDomains",
+        "route53resolver:UpdateFirewallRule",
+        "route53resolver:TagResource",
+        "route53resolver:UntagResource",
+        "acm:DeleteCertificate",
+        "acm:AddTagsToCertificate",
+        "acm:RemoveTagsFromCertificate",
+    }
+)
+
 ADDITIONAL_DOMAIN_REJECTED = ("*", "*.com", "*.io", "*.", "https://x.example.com", "a..b", "*.*.com")
 ADDITIONAL_DOMAIN_ACCEPTED = ("mcp.example.com", "*.example.com", "*.a.b.example.com")
 
@@ -319,6 +346,31 @@ class DnsFirewallEgressTests(unittest.TestCase):
                 self.assertIsNone(pattern.match(value), "%s accepts %r" % (root, value))
             for value in ADDITIONAL_DOMAIN_ACCEPTED:
                 self.assertIsNotNone(pattern.match(value), "%s rejects %r" % (root, value))
+
+
+    def test_destructive_resolver_and_acm_calls_need_the_project_tag(self):
+        identity = SOURCES[IDENTITY_MAIN]
+        deploy_iam = only(identity, RESOURCE_HEADER, "aws_iam_policy", "deploy_iam")
+        script = tf_source.normalise_newlines(SCRIPT.read_text(encoding="utf-8"))
+        bootstrap = script[script.index("$bootstrapPolicy = [ordered]@{") :]
+        bootstrap = bootstrap[: bootstrap.index("+ $iamScopedStatements")]
+        for label, text, condition in (
+            ("deploy_iam", deploy_iam, r'StringNotEquals = \{ "aws:ResourceTag/Project" = var\.project_name \}'),
+            ("bootstrap", bootstrap, r'StringNotEquals = @\{ "aws:ResourceTag/Project" = \$ProjectName \}'),
+        ):
+            with self.subTest(policy=label):
+                self.assertEqual(text.count('"%s"' % DENY_SID), 1)
+                body = text[text.index('"%s"' % DENY_SID) :]
+                body = body[: re.search(condition, body).end()]
+                self.assertRegex(body, r'Effect\s*=\s*"Deny"')
+                self.assertRegex(body, r'Resource\s*=\s*@?[\[(]"\*"[\])]')
+                self.assertEqual(set(re.findall(r'"((?:route53resolver|acm):[A-Za-z]+)"', body)), DENIED_UNLESS_OWNED)
+        self.assertEqual(SOURCES[IDENTITY_MAIN].count('"%s"' % DENY_SID), 1, "the Deny belongs in deploy_iam only")
+        # Every route53resolver action in the Deny is one the grant covers.
+        self.assertLessEqual(
+            {a.split(":", 1)[1] for a in DENIED_UNLESS_OWNED if a.startswith("route53resolver:")},
+            EXPECTED_RESOLVER_GRANT,
+        )
 
 
 if __name__ == "__main__":
