@@ -155,7 +155,7 @@ class SelfTests(unittest.TestCase):
     def test_a_rule_in_any_scanned_tree_is_found(self):
         for tree, name in (
             ("infra/terraform/modules/network", "egress.tf"),
-            (".github/workflows", "999-example.yml"),
+            (".github/workflows", "ci-example.yml"),
             ("scripts", "allow.ps1"),
         ):
             with self.subTest(tree=tree), tempfile.TemporaryDirectory() as directory:
