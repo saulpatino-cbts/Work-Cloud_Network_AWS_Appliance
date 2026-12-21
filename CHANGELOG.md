@@ -80,6 +80,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   v3.1.6). Both shell files are shared with the Azure appliance, so their
   `sibling_shared_files.py` digests move here and must move identically there.
   Not verified: no real cosign has checked `-a role=` against the registry yet.
+- **Rollbacks and fast redeploys refuse an image built before an irreversible core migration
+  ([#168](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/168),
+  after [CORE #166](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/166) /
+  [core PR #258](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/pull/258);
+  mirrored by [Azure #127](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/127)).**
+  Core `cf4d389` added migration `20261213000017_audit_event_and_drop_oauth_tokens`,
+  which drops `refresh_token`, `access_token` and `id_token` from `Account`. Any
+  image built before it fails every sign-in against the migrated schema while
+  existing sessions keep working, and the rollback path did not know. The new
+  `scripts/ci/check_rollback_schema_floor.py` holds a data-driven list of
+  irreversible migration floors (first row: `cf4d389`, CORE #166). It reads each
+  image's core commit from its `<role>-sha-<7>` tag and asks the core repository
+  for the GitHub comparison `{floor}...{commit}`. Ancestry decides, not
+  timestamps, because the release catalog records only the appliance commit.
+  Only `ahead` or `identical` passes. `behind`, `diverged`, a 404, any API or
+  network error, or a tag it cannot parse exits 1 with an `::error::` naming the
+  migration, the floor commit and the consequence — "all sign-in stops; existing
+  sessions survive; roll forward to restore". `210` runs it in rollback mode
+  (catalog-resolved or pasted references) in the policy-gates job, after the
+  references are resolved and before Terraform or any AWS credential. `220`
+  runs it for every image it is given, before any AWS credential. Each run first
+  passes the core source through `validate_core_source.sh` and mints a GitHub
+  App token limited to `contents: read` on the core repository. There is no
+  override. The script and its test, `test_check_rollback_schema_floor.py`, are
+  cloud-neutral and meant to be the same bytes as the Azure appliance's copies.
+  They join `sibling_shared_files.py` once both pull requests settle, so the
+  shared count stays eleven. `MigrationFloorWiringTests` and
+  `MigrationFloorFastRedeployShellTests` pin the call sites.
+  `resolve_rollback_target.py` is unchanged: the check judges whatever reference
+  the resolver or the operator produced. The release catalog in this repository
+  holds no deployed record yet, so no catalog entry predates the floor today.
+  Known limits: a `release` that names an older image is not checked (it is
+  rollback-only by agreement with the Azure appliance), and the image tag is
+  registry metadata that the signature does not cover, so a deliberately
+  mislabelled tag would pass.
 - **The approval-gate fingerprint is pinned by golden vectors shared with the
   Azure appliance
   ([#171](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/171),

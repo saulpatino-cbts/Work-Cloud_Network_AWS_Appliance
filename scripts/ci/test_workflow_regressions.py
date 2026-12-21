@@ -694,10 +694,14 @@ class WorkflowRegressionTests(unittest.TestCase):
             sorted(checked),
             [
                 "100-validate-prereqs.yml:validate",
+                # The rollback schema floor check (AWS #168) reads the core's
+                # history, so these two jobs validate the variables first.
+                "210-deploy.yml:policy-gates",
+                "220-fast-redeploy.yml:refresh",
                 "230-image-update.yml:detect",
                 "320-publish-portal.yml:publish",
             ],
-            "exactly these three jobs trust the core variables; a new one must run the guard too",
+            "exactly these five jobs trust the core variables; a new one must run the guard too",
         )
 
     def test_the_shared_guard_rejects_every_illegal_core_repo(self):
@@ -2585,6 +2589,156 @@ class RollbackDecisionPathTests(_ShellStepTestCase):
         )
         self.assertIn("keep byte-identical across both", source)
         self.assertIn("latest.json", source)
+
+
+# ---------------------------------------------------------------------------
+# Irreversible-migration floor (AWS #168, after CORE #166 / core PR #258).
+#
+# Core cf4d389 dropped three Account columns; an image built before it fails
+# every sign-in against the migrated schema.
+# scripts/ci/check_rollback_schema_floor.py (tested in
+# test_check_rollback_schema_floor.py) decides; these tests prove that every
+# path able to deploy an older digest calls it before any cloud credential is
+# requested, and that a refusal stops the step. 210 runs it in rollback
+# mode (the shape agreed with the sibling appliance for AZURE #127); 220
+# runs it for every image it is given.
+# ---------------------------------------------------------------------------
+
+FLOOR_SCRIPT = "scripts/ci/check_rollback_schema_floor.py"
+FLOOR_STEP = "Refuse images older than an irreversible migration floor"
+FLOOR_TOKEN_STEP = "Generate GitHub App token (core repository, read)"
+FLOOR_SOURCE_STEP = "Validate upstream source for the migration floor check"
+ROLLBACK_ONLY = "inputs.deploy_mode == 'rollback'"
+
+
+def job_step_names(file_name, job):
+    workflow = yaml.safe_load((WORKFLOWS / file_name).read_text(encoding="utf-8"))
+    return [step.get("name") for step in workflow["jobs"][job]["steps"]]
+
+
+class MigrationFloorWiringTests(unittest.TestCase):
+    def assert_floor_gate(self, file_name, job, before, condition=None):
+        names = job_step_names(file_name, job)
+        for name in (FLOOR_SOURCE_STEP, FLOOR_TOKEN_STEP, FLOOR_STEP):
+            self.assertIn(name, names, f"{file_name}: {job} lost the step {name!r} (AWS #168)")
+            # Every one of the three carries exactly the expected condition: a
+            # narrower one skips the check, and a skipped floor check is a pass.
+            self.assertEqual(
+                workflow_step(file_name, job, name).get("if"),
+                condition,
+                f"{file_name}: {name!r} must run whenever an older image can be deployed",
+            )
+        self.assertLess(names.index(FLOOR_SOURCE_STEP), names.index(FLOOR_TOKEN_STEP))
+        self.assertLess(names.index(FLOOR_TOKEN_STEP), names.index(FLOOR_STEP))
+        for later in before:
+            self.assertLess(
+                names.index(FLOOR_STEP),
+                names.index(later),
+                f"{file_name}: the floor check must run before {later!r}",
+            )
+
+        source_step = workflow_step(file_name, job, FLOOR_SOURCE_STEP)
+        self.assertTrue(invokes_core_source_guard(source_step))
+
+        token_step = workflow_step(file_name, job, FLOOR_TOKEN_STEP)
+        self.assertTrue(token_step["uses"].startswith(APP_TOKEN_ACTION))
+        self.assertEqual(token_step["with"].get("permission-contents"), "read")
+        self.assertEqual(token_step["with"].get("repositories"), "${{ vars.CORE_REPO }}")
+        self.assertEqual(token_step["with"].get("owner"), "${{ vars.CORE_OWNER }}")
+
+        floor_step = workflow_step(file_name, job, FLOOR_STEP)
+        code = strip_yaml_comments(floor_step["run"])
+        self.assertIn(FLOOR_SCRIPT, code)
+        self.assertIn("python3", code)
+        self.assertNotIn("|| true", code, "a refusal must fail the step")
+        self.assertEqual(
+            floor_step["env"].get("GH_TOKEN"), f"${{{{ steps.{token_step['id']}.outputs.token }}}}"
+        )
+        return floor_step
+
+    def test_210_rollback_checks_every_effective_image_before_terraform_and_credentials(self):
+        floor_step = self.assert_floor_gate(
+            "210-deploy.yml",
+            "policy-gates",
+            before=("Set up Terraform", "Configure AWS credentials (OIDC)"),
+            condition=ROLLBACK_ONLY,
+        )
+        names = job_step_names("210-deploy.yml", "policy-gates")
+        self.assertLess(names.index("Resolve Docker Hub image defaults"), names.index(FLOOR_STEP))
+        code = strip_yaml_comments(floor_step["run"])
+        for variable in ("EFFECTIVE_API_IMAGE", "EFFECTIVE_WEB_IMAGE", "EFFECTIVE_MIGRATOR_IMAGE"):
+            self.assertIn(f'"${variable}"', code)
+
+    def test_210_plan_and_apply_cannot_run_past_policy_gates(self):
+        workflow = yaml.safe_load((WORKFLOWS / "210-deploy.yml").read_text(encoding="utf-8"))
+        needs = workflow["jobs"]["plan"]["needs"]
+        needs = [needs] if isinstance(needs, str) else needs
+        self.assertIn("policy-gates", needs)
+
+    def test_220_checks_its_images_before_credentials_and_rollout(self):
+        floor_step = self.assert_floor_gate(
+            "220-fast-redeploy.yml",
+            "refresh",
+            before=(
+                "Configure AWS credentials (OIDC)",
+                "Update cna-api image",
+                "Update cna-web image",
+            ),
+        )
+        code = strip_yaml_comments(floor_step["run"])
+        self.assertIn("INPUT_API_IMAGE", code)
+        self.assertIn("INPUT_WEB_IMAGE", code)
+
+
+class MigrationFloorFastRedeployShellTests(_ShellStepTestCase):
+    """Runs 220's floor step with a recording stand-in for the script."""
+
+    def setUp(self):
+        super().setUp()
+        self.workspace = self.bin / "workspace"
+        (self.workspace / "scripts" / "ci").mkdir(parents=True)
+        self.argv_log = self.bin / "argv.log"
+        # The step calls python3 on the workspace path; stub python3 so the
+        # test sees exactly the arguments and controls the exit code.
+        self.stub(
+            "python3",
+            'for a in "$@"; do printf "%s\\n" "$a"; done > "$ARGV_LOG"\nexit "${FLOOR_EXIT:-0}"\n',
+        )
+        self.script = workflow_step("220-fast-redeploy.yml", "refresh", FLOOR_STEP)["run"]
+
+    def run_step(self, api, web, exit_code):
+        return self.run_script(
+            self.script,
+            {
+                "GITHUB_WORKSPACE": str(self.workspace),
+                "INPUT_API_IMAGE": api,
+                "INPUT_WEB_IMAGE": web,
+                "ARGV_LOG": str(self.argv_log),
+                "FLOOR_EXIT": str(exit_code),
+                "GH_TOKEN": "synthetic-value-not-a-real-credential",
+                "CORE_OWNER": "synthetic-owner",
+                "CORE_REPO": "synthetic-repo",
+            },
+        )
+
+    def logged(self):
+        return self.argv_log.read_text(encoding="utf-8").splitlines()
+
+    def test_only_the_images_being_rolled_are_checked(self):
+        result = self.run_step("", pinned("web", "b"), 0)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        argv = self.logged()
+        self.assertTrue(argv[0].endswith(FLOOR_SCRIPT), argv)
+        self.assertEqual(argv[1:], [pinned("web", "b")])
+
+    def test_both_images_are_checked_when_both_are_given(self):
+        result = self.run_step(pinned("api", "a"), pinned("web", "b"), 0)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.logged()[1:], [pinned("api", "a"), pinned("web", "b")])
+
+    def test_a_refusal_fails_the_step(self):
+        result = self.run_step(pinned("api", "a"), "", 1)
+        self.assertNotEqual(result.returncode, 0)
 
 
 # ---------------------------------------------------------------------------
