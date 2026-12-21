@@ -60,8 +60,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The ACM resources move above the CloudFront policy lookups in `modules/security/main.tf`.
   - The README notes the 75-minute validation wait when the zone is not authoritative.
 
-  The workflow preflights still pair the domain with `CNA_CLOUDFRONT_CERTIFICATE_ARN` only; a
-  repository variable for the zone is a follow-up. Not run: issuance against a live zone.
+  - New optional environment variable `CNA_ROUTE53_ZONE_ID`. The preflights in `100`, `210`,
+    `350` and `360` accept `CNA_CUSTOM_DOMAIN_NAME` with exactly one of it or
+    `CNA_CLOUDFRONT_CERTIFICATE_ARN`. Every workload plan step exports `TF_VAR_route53_zone_id`
+    only when it is set, never on the command line; the `210` approval-binding steps are
+    unchanged. `.secrets.baseline` moves the `100-validate-prereqs.yml` entry from line 240 to
+    246 (same hash).
+
+  Not run: issuance against a live zone.
 - **Egress DNS allowlist for the app tier
   ([#59](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/59),
   REVIEW.md R-006).** Decision, for owner confirmation: a Route 53 Resolver DNS Firewall rule

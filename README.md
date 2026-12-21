@@ -147,8 +147,8 @@ or files.
   ([Distribution settings](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/DownloadDistValuesGeneral.html)).
   Supply `CNA_CUSTOM_DOMAIN_NAME` and `CNA_CLOUDFRONT_CERTIFICATE_ARN` (ACM, `us-east-1`) and the
   distribution moves to `TLSv1.2_2021`; leave them unset and the TLSv1 floor is what you have
-  accepted. If the domain's public hosted zone is in Route 53 in the same account, the workload
-  root variable `route53_zone_id` (default off,
+  accepted. If the domain's public hosted zone is in Route 53 in the same account, set the
+  environment variable `CNA_ROUTE53_ZONE_ID` (workload root variable `route53_zone_id`, default off,
   [#51](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/51)) can be used
   in place of the certificate ARN. With it set, the security module requests a DNS-validated ACM
   certificate for `custom_domain_name` in `us-east-1`, writes only ACM's `_…` validation CNAME,
@@ -167,9 +167,10 @@ or files.
   first apply fails on the record and a re-run succeeds. `aws_acm_certificate_validation` waits up
   to its 75-minute default for issuance: if the zone is not the one the domain's registrar
   delegates to, ACM never sees the record and the apply hangs for that long before failing
-  ([ACM DNS validation](https://docs.aws.amazon.com/acm/latest/userguide/dns-validation.html)). The workflows do not yet take a
-  repository variable for the zone: they still require the domain and ARN together, so this path
-  is a reviewed change to the root variable default until that plumbing lands. The Terraform deliberately keeps the literal `TLSv1` on the default-certificate arm
+  ([ACM DNS validation](https://docs.aws.amazon.com/acm/latest/userguide/dns-validation.html)).
+  The preflights in `100`, `210` and the drift workflows accept the domain with exactly one of
+  `CNA_CLOUDFRONT_CERTIFICATE_ARN` or `CNA_ROUTE53_ZONE_ID`, and the plan steps pass the zone as
+  `TF_VAR_route53_zone_id` only when it is set. The Terraform deliberately keeps the literal `TLSv1` on the default-certificate arm
   rather than writing a stronger value AWS would ignore, and
   `scripts/ci/test_cloudfront_viewer_tls.py` fails the build if either arm moves. Whether prod must
   have a custom domain is tracked as AWS R-004
@@ -775,6 +776,7 @@ workflow input or a `-var`.
 | `CNA_ALB_CERTIFICATE_ARN` | `dev` and `hub` environment variables | An `ISSUED` ACM certificate in that account and Region; you own its domain and DNS |
 | `CNA_BEDROCK_MODEL_ID` | `dev` and `hub` environment variables | `ai_mode: saas` only (see step 7) |
 | `CNA_CUSTOM_DOMAIN_NAME`, `CNA_CLOUDFRONT_CERTIFICATE_ARN` | Environment variables, optional, together | Certificate in `us-east-1`; DNS is yours |
+| `CNA_ROUTE53_ZONE_ID` | Environment variable, optional, replaces `CNA_CLOUDFRONT_CERTIFICATE_ARN` | Hosted zone for `CNA_CUSTOM_DOMAIN_NAME` in the target account; re-run the bootstrap script with `-Route53ZoneId` first |
 | `CNA_ALARM_NOTIFICATION_EMAIL` | Environment variable, optional | Confirm the subscription email AWS sends |
 
 You do **not** supply the database master password, `CNA_NEXTAUTH_SECRET` or
@@ -1142,6 +1144,7 @@ Configuration comes from three places, in this order of authority:
 | Variable | `CNA_ENTRA_TENANT_ID`, `CNA_ENTRA_CLIENT_ID`, `CNA_NEXTAUTH_URL` | Environment wiring (the tenant is a variable here because AWS has no Azure OIDC secret to read it from) |
 | Variable | `CNA_ALB_CERTIFICATE_ARN` | Required ACM certificate in the target account and deployment region; without it the HTTPS-only origin cannot serve requests |
 | Variable | `CNA_CUSTOM_DOMAIN_NAME`, `CNA_CLOUDFRONT_CERTIFICATE_ARN` | Optional together; certificate must be in the same target account and `us-east-1` |
+| Variable | `CNA_ROUTE53_ZONE_ID` | Optional, in place of `CNA_CLOUDFRONT_CERTIFICATE_ARN`: the Route 53 public hosted zone for `CNA_CUSTOM_DOMAIN_NAME` in the target account. Terraform then issues and DNS-validates the us-east-1 certificate itself |
 | Variable | `CNA_ALARM_NOTIFICATION_EMAIL` | Optional: the address CloudWatch alarms are emailed to. Unset, the alarm SNS topic is still created and every alarm still points at it — the alarms fire and are visible in CloudWatch, nobody is emailed. Set, `210` and the drift workflows pass it as `-var="alarm_notification_email=..."` and Terraform subscribes it; AWS then emails the address a confirmation link that a human must accept before the first alarm is delivered. Prefer a monitored distribution list over an individual |
 | Variable | `CNA_AZURE_MCP_ENDPOINT`, `CNA_AZURE_MCP_TRANSPORT`, `CNA_AWS_MCP_ENDPOINT`, `CNA_AWS_MCP_TRANSPORT`, `CNA_DRAWIO_MCP_URL` | Optional MCP integrations (transports default to `streamable-http`) |
 | Environment variables | `CNA_AI_ENGINE_DEFAULT`, `CNA_BYO_AI_PROVIDERS` | Set in `dev` and `hub` when using BYO; the default engine must be in the non-empty JSON allowlist (e.g. `["anthropic"]`). Empty `[]` is the fail-closed placeholder and is rejected for a BYO plan |

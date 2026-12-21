@@ -137,6 +137,7 @@ jobs:
           CNA_ALB_CERTIFICATE_ARN: ${{ vars.CNA_ALB_CERTIFICATE_ARN }}
           CNA_CUSTOM_DOMAIN_NAME:  ${{ vars.CNA_CUSTOM_DOMAIN_NAME }}
           CNA_CLOUDFRONT_CERTIFICATE_ARN: ${{ vars.CNA_CLOUDFRONT_CERTIFICATE_ARN }}
+          CNA_ROUTE53_ZONE_ID: ${{ vars.CNA_ROUTE53_ZONE_ID }}
         run: |
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "## Variable Check" >> "$GITHUB_STEP_SUMMARY"
@@ -205,7 +206,12 @@ jobs:
             echo "::error::CNA_ALB_CERTIFICATE_ARN must be an ACM certificate ARN in AWS_REGION and AWS_TARGET_ACCOUNT_ID."
             FAILED=1
           fi
-          if [[ -n "$CNA_CUSTOM_DOMAIN_NAME" || -n "$CNA_CLOUDFRONT_CERTIFICATE_ARN" ]]; then
+          if [[ -n "$CNA_ROUTE53_ZONE_ID" ]]; then
+            if [[ -n "$CNA_CLOUDFRONT_CERTIFICATE_ARN" || -z "$CNA_CUSTOM_DOMAIN_NAME" || ! "$CNA_CUSTOM_DOMAIN_NAME" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ || ! "$CNA_ROUTE53_ZONE_ID" =~ ^[A-Z0-9]{1,32}$ ]]; then
+              echo "::error::CNA_ROUTE53_ZONE_ID needs CNA_CUSTOM_DOMAIN_NAME and replaces CNA_CLOUDFRONT_CERTIFICATE_ARN: set the domain, leave the certificate ARN empty, and give the hosted zone ID (uppercase letters and digits)."
+              FAILED=1
+            fi
+          elif [[ -n "$CNA_CUSTOM_DOMAIN_NAME" || -n "$CNA_CLOUDFRONT_CERTIFICATE_ARN" ]]; then
             if [[ -z "$CNA_CUSTOM_DOMAIN_NAME" || -z "$CNA_CLOUDFRONT_CERTIFICATE_ARN" || ! "$CNA_CUSTOM_DOMAIN_NAME" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ || ! "$CNA_CLOUDFRONT_CERTIFICATE_ARN" =~ ^arn:[a-z0-9-]+:acm:us-east-1:${AWS_TARGET_ACCOUNT_ID}:certificate/[0-9a-f-]{36}$ ]]; then
               echo "::error::CNA_CUSTOM_DOMAIN_NAME and CNA_CLOUDFRONT_CERTIFICATE_ARN must be supplied together; the domain must be valid and its certificate must be in us-east-1 and the target account."
               FAILED=1

@@ -21,6 +21,11 @@ guard pins the shape of the second path:
    Terraform and in the bootstrap script alike, and is scoped to that one
    hosted zone and to `_*.<custom_domain_name>` CNAMEs; the script splices the
    same statement into the inline policy and the boundary.
+7. The workflows reach the zone path: every domain/certificate preflight
+   (100, 210, 350, 360) accepts the domain with exactly one of
+   CNA_CLOUDFRONT_CERTIFICATE_ARN or CNA_ROUTE53_ZONE_ID, and every workload
+   plan step exports TF_VAR_route53_zone_id only when the variable is set,
+   never as a -var on the command line.
 
 Static only. That ACM issues the certificate and CloudFront accepts it is the
 live step after a customer supplies a zone.
@@ -40,6 +45,14 @@ TERRAFORM_DIR = ROOT / "infra" / "terraform"
 SCRIPT = ROOT / "scripts" / "Initialize-CnaAwsGitHubSecrets.ps1"
 SECURITY = "modules/security"
 WORKLOAD_ROOTS = ("environments/dev/workload", "environments/prod/workload")
+WORKFLOWS = ROOT / ".github" / "workflows"
+# Workflow -> (env-var prefix in its preflight, number of workload plan steps).
+PREFLIGHTS = {
+    "100-validate-prereqs.yml": ("CNA_", 0),
+    "210-deploy.yml": ("", 3),
+    "350-drift-dev.yml": ("", 1),
+    "360-drift-prod.yml": ("", 1),
+}
 
 SOURCES = {}
 
@@ -180,6 +193,63 @@ class CloudFrontCertificateValidationTests(unittest.TestCase):
         self.assertEqual(script.count(") + $iamScopedStatements + $certificateValidationStatements\n"), 2)
         self.assertRegex(script, r"\$CustomDomainName = \$CustomDomainName\.Trim\(\)\.ToLowerInvariant\(\)")
         self.assertRegex(script, r"(?m)^\s*\[string\]\$Route53ZoneId = \"\",?$")
+
+
+
+def workflow_steps(text):
+    """(name, body) for every `- name:` step in a workflow."""
+    starts = [m.start() for m in re.finditer(r"(?m)^ {6}- name: ", text)]
+    for k, start in enumerate(starts):
+        end = starts[k + 1] if k + 1 < len(starts) else len(text)
+        body = text[start:end]
+        yield body.split("\n", 1)[0].split("- name: ", 1)[1].strip(), body
+
+
+class WorkflowsReachTheZonePath(unittest.TestCase):
+    def test_preflights_take_the_zone_instead_of_the_certificate(self):
+        for name, (prefix, plans) in PREFLIGHTS.items():
+            text = tf_source.normalise_newlines((WORKFLOWS / name).read_text(encoding="utf-8"))
+            zone, domain, arn = ("$" + prefix + v for v in ("ROUTE53_ZONE_ID", "CUSTOM_DOMAIN_NAME", "CLOUDFRONT_CERTIFICATE_ARN"))
+            with self.subTest(workflow=name):
+                self.assertIn("%sROUTE53_ZONE_ID: ${{ vars.CNA_ROUTE53_ZONE_ID }}" % prefix, text)
+                branch = re.search(
+                    r'(?m)^( +)if \[\[ -n "%s" \]\]; then\n([\s\S]*?)\n\1elif \[\[ -n "%s" \|\| -n "%s" \]\]; then\n'
+                    % tuple(map(re.escape, (zone, domain, arn))),
+                    text,
+                )
+                self.assertIsNotNone(branch, "the zone branch must come first and the pair check must be its elif")
+                check = branch.group(2)
+                # Zone set: the ARN must be empty, the domain present and valid,
+                # and the zone a bare ID, or the preflight fails.
+                for clause in (
+                    '-n "%s"' % arn,
+                    '-z "%s"' % domain,
+                    '! "%s" =~ ^([A-Za-z0-9]' % domain,
+                    '! "%s" =~ ^[A-Z0-9]{1,32}$' % zone,
+                ):
+                    self.assertIn(clause, check)
+                self.assertRegex(check, r"FAILED=1|exit 1")
+                # One preflight branch, plus (unprefixed workflows) one export per plan step.
+                self.assertEqual(text.count('if [[ -n "%s" ]]; then\n' % zone), 1 + (0 if prefix else plans))
+
+    def test_plan_steps_export_the_zone_only_when_set(self):
+        for name, (_, plans) in PREFLIGHTS.items():
+            text = tf_source.normalise_newlines((WORKFLOWS / name).read_text(encoding="utf-8"))
+            with self.subTest(workflow=name):
+                # Never on a command line, in any step.
+                self.assertNotRegex(text, r"-var[= ]\"?route53_zone_id")
+                self.assertNotRegex(text, r"TF_VAR_route53_zone_id: ")
+                steps = [body for _, body in workflow_steps(text) if 'custom_domain_name=${CUSTOM_DOMAIN_NAME}' in body]
+                self.assertEqual(len(steps), plans)
+                for body in steps:
+                    self.assertIn("ROUTE53_ZONE_ID: ${{ vars.CNA_ROUTE53_ZONE_ID }}", body)
+                    self.assertIn('ROUTE53_ZONE_ID=$(optional_var "$ROUTE53_ZONE_ID")', body)
+                    self.assertRegex(
+                        body,
+                        r'(?m)^( +)if \[\[ -n "\$ROUTE53_ZONE_ID" \]\]; then\n\1  export TF_VAR_route53_zone_id="\$ROUTE53_ZONE_ID"\n\1fi\n',
+                    )
+                    # The export precedes the plan that must see it.
+                    self.assertLess(body.index("export TF_VAR_route53_zone_id"), body.index("terraform plan"))
 
 
 if __name__ == "__main__":
