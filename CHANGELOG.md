@@ -292,6 +292,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Standard logging v2 field selection is the recorded follow-up. Remaining exposure, and the
   response to it (revoke the token), are in the README. Not applied or verified in an
   account. Cloud-specific; no sibling file changed.
+- **The ECS task execution role could not write to the CMK-encrypted container
+  log groups (board AWS ARCH-14,
+  [#83](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/83)).**
+  The awslogs driver calls `PutLogEvents` as the execution role, which held
+  only `kms:Decrypt` on the platform key plus `AmazonECSTaskExecutionRolePolicy`
+  (no KMS). CloudWatch Logs documents that a caller writing to a log group
+  encrypted with a customer managed key "needs additional AWS KMS permissions"
+  ([Encrypt log data in CloudWatch Logs using AWS KMS](https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/encrypt-log-data-kms.html),
+  Step 3, retrieved 2026-12-21). `ecs_task_execution_secrets` in
+  `modules/identity` gains `UseCmkForEncryptedLogGroups`: `kms:Encrypt`,
+  `kms:ReEncrypt*`, `kms:Decrypt`, `kms:GenerateDataKey*`, `kms:Describe*` on
+  `aws_kms_key.this.arn` only, with `StringEquals kms:ViaService =
+  logs.${data.aws_region.current.name}.amazonaws.com`. It is deliberately not
+  also conditioned on `kms:EncryptionContext:aws:logs:arn`: the page documents
+  that context for the logs service-principal grant (the key policy already
+  uses it), not for the caller grant, and `DescribeKey` carries no encryption
+  context, so the condition would fail closed and drop every log line. The key
+  policy's `EnableIamUserPermissions` statement delegates to IAM, and the
+  deploy boundary's `ServiceCeiling` allows `kms:*`, so neither caps the grant.
+  `test_kms_key_policy.py` now pins the statement (exact actions, the one key,
+  exactly one `StringEquals` `kms:ViaService` value with an interpolated
+  Region, and none of the four non-Decrypt actions granted elsewhere without
+  the condition), and `test_terraform_guard_mutations.py` gains two cases —
+  the condition dropped and the resource widened to `*` — each turning only
+  that guard red. Not verified live: on the first deploy confirm a container
+  line actually lands in its `/ecs/<name_prefix>/…` group. Related to AWS
+  R-011 ([#64](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/64)):
+  IAM least privilege still awaiting account-backed verification; the deploy
+  role is unchanged.
 - **The production approval gate could never pass, because `github_token` is
   minted per job
   ([#169](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/169),

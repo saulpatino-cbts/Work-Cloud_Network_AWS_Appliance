@@ -336,6 +336,41 @@ def _mutation_containers_are_encoded_as_strings(base):
 _REFUSE = REFUSE_UNREADABLE_TREE
 _DEPLOY_ROLE = {"test_deploy_role_least_privilege.py"}
 
+#: AWS #83. The execution role's encrypted-logs grant, located by its sid so
+#: the anchor cannot land on the DecryptWithCmk statement above it.
+_LOGS_GRANT_SID = '    sid    = "UseCmkForEncryptedLogGroups"\n'
+_VIA_SERVICE_CONDITION = (
+    "    condition {\n"
+    '      test     = "StringEquals"\n'
+    '      variable = "kms:ViaService"\n'
+    '      values   = ["logs.${data.aws_region.current.name}.amazonaws.com"]\n'
+    "    }\n"
+)
+
+
+def _logs_grant_mutation(base, old, new):
+    path = base / "infra/terraform/modules/identity/main.tf"
+    text = _read(path)
+    start = text.index(_LOGS_GRANT_SID)
+    end = text.index("\n  }\n", start)
+    section = text[start:end]
+    assert old in section, "mutation anchor missing in the #83 statement: %r" % old
+    _write(path, text[:start] + section.replace(old, new, 1) + text[end:])
+
+
+def _mutation_the_logs_grant_loses_its_via_service_condition(base):
+    """AWS #83. Without kms:ViaService the execution role could Encrypt and
+    GenerateDataKey through any service, not just CloudWatch Logs."""
+    _logs_grant_mutation(base, "\n" + _VIA_SERVICE_CONDITION.rstrip("\n"), "")
+
+
+def _mutation_the_logs_grant_is_widened_to_every_key(base):
+    """AWS #83. `*` would reach every key in the account through Logs."""
+    _logs_grant_mutation(
+        base, "    resources = [aws_kms_key.this.arn]\n", '    resources = ["*"]\n'
+    )
+
+
 MUTATIONS = (
     (
         "a /* */ hides a permissions boundary",
@@ -396,6 +431,16 @@ MUTATIONS = (
         "a task definition encodes its containers as JSON strings",
         _mutation_containers_are_encoded_as_strings,
         {"test_container_definitions_shape.py"},
+    ),
+    (
+        "the execution role's encrypted-logs grant loses kms:ViaService",
+        _mutation_the_logs_grant_loses_its_via_service_condition,
+        {"test_kms_key_policy.py"},
+    ),
+    (
+        "the execution role's encrypted-logs grant is widened to Resource *",
+        _mutation_the_logs_grant_is_widened_to_every_key,
+        {"test_kms_key_policy.py"},
     ),
     (
         'a variable\'s default is the string "/*"',

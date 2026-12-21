@@ -822,6 +822,22 @@ and application health in the customer account. The web and API services always 
 one task; `210` rolls both to pick up updated secrets (waking either one to a single task if it was
 scaled to zero by hand), then waits for service stability.
 
+The container log groups (`/ecs/<name_prefix>/*`) are encrypted with the platform customer-managed
+key, and the awslogs driver writes to them as the ECS **task execution role**. That role therefore
+carries the CloudWatch Logs caller grant — `kms:Encrypt`, `kms:ReEncrypt*`, `kms:Decrypt`,
+`kms:GenerateDataKey*` and `kms:Describe*` on the platform key ARN only, conditioned on
+`kms:ViaService` = `logs.<region>.amazonaws.com` — as documented in
+[Encrypt log data in CloudWatch Logs using AWS KMS](https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/encrypt-log-data-kms.html)
+(retrieved 2026-12-21), board issue AWS ARCH-14
+([#83](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/83)).
+`scripts/ci/test_kms_key_policy.py` pins that shape offline. It has not been exercised against a
+live account: **on the first deploy, confirm that a line from each container actually appears in
+its `/ecs/<name_prefix>/…` log group** before calling the environment healthy. The grant does not
+touch the deploy role; like that role's remaining breadth in AWS R-011
+([#64](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/64)), it is IAM
+least privilege that still needs account-backed verification, and it sits under the same
+`<name_prefix>-deploy-boundary`, whose `ServiceCeiling` allows `kms:*`.
+
 Flipping `ai_mode` on a live environment destroys or creates the cloud AI resources — record the
 decision in a board issue first.
 

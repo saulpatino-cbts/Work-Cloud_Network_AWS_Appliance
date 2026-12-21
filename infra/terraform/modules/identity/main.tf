@@ -183,6 +183,47 @@ data "aws_iam_policy_document" "ecs_task_execution_secrets" {
     actions   = ["kms:Decrypt"]
     resources = [aws_kms_key.this.arn]
   }
+
+  # Board AWS ARCH-14 (#83). The awslogs driver writes the containers' stdout
+  # to the CMK-encrypted /ecs/<name_prefix>/* log groups as THIS role.
+  # AmazonECSTaskExecutionRolePolicy grants logs:PutLogEvents but no KMS
+  # action, and the key policy's AllowCloudWatchLogs statement names the logs
+  # service principal, not the caller. CloudWatch Logs documents the caller
+  # half separately ("Step 3: Set permissions on the calling IAM principal",
+  # https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/encrypt-log-data-kms.html,
+  # retrieved 2026-12-21): a principal that calls PutLogEvents on a log group
+  # encrypted with a customer managed key "needs additional AWS KMS
+  # permissions", and its IAM form is exactly these five actions on the key ARN
+  # with kms:ViaService = logs.<region>.amazonaws.com. The key policy's
+  # EnableIamUserPermissions statement is what lets this identity policy take
+  # effect, and the deploy boundary's ServiceCeiling allows kms:*.
+  #
+  # Scoped to the one key and to calls CloudWatch Logs makes in this Region.
+  # Deliberately NOT narrowed further with kms:EncryptionContext:aws:logs:arn:
+  # that page documents the encryption context for the logs SERVICE PRINCIPAL
+  # grant (the key policy uses it), not for this caller grant, whose documented
+  # example carries ViaService only; and kms:Describe* (DescribeKey) carries no
+  # encryption context at all, so the condition would deny it. A condition the
+  # request does not carry fails closed — every container log line would be
+  # lost silently. Whether a line actually lands stays a first-deploy check.
+  statement {
+    sid    = "UseCmkForEncryptedLogGroups"
+    effect = "Allow"
+    actions = [
+      "kms:Encrypt",
+      "kms:ReEncrypt*",
+      "kms:Decrypt",
+      "kms:GenerateDataKey*",
+      "kms:Describe*",
+    ]
+    resources = [aws_kms_key.this.arn]
+
+    condition {
+      test     = "StringEquals"
+      variable = "kms:ViaService"
+      values   = ["logs.${data.aws_region.current.name}.amazonaws.com"]
+    }
+  }
 }
 
 resource "aws_iam_role_policy" "ecs_task_execution_secrets" {
