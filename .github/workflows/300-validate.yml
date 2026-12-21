@@ -142,6 +142,8 @@ jobs:
         run: python3 scripts/ci/test_cloudfront_viewer_tls.py
       - name: Delivery-portal route reaches the web tier uncached (#167)
         run: python3 scripts/ci/test_cloudfront_portal_route.py
+      - name: Portal token kept out of WAF, CloudFront and ALB access logs (#167)
+        run: python3 scripts/ci/test_portal_token_log_protection.py
       - name: In-VPC encryption in transit guard (ARCH-06)
         run: python3 scripts/ci/test_service_connect_tls.py
       - name: Origin protection wiring and statement guard (ARCH-24)

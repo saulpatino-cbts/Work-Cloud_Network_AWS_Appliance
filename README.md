@@ -857,9 +857,36 @@ An environment that has never been deployed is never touched by `230`.
   the build if a cache behaviour, response headers policy or edge function that can match any
   portal path (`*.png` included) would cache or reroute it, or if an ALB listener rule that can
   match one does anything but forward to the web service (#167). It cannot see the deployed
-  distribution or model listener rule priority. The token is in the URL
-  path, so it reaches CloudFront standard logs when `enable_edge_logging` is on; whether to
-  redact, shorten retention or accept that is an open decision on #167.
+  distribution or model listener rule priority. The token is in the URL path, so every
+  access log that records the path can hold it (#167). What this repository does about it:
+  - **WAF logs:** a priority-0 `Count` rule labels every request whose decoded, normalised,
+    lower-cased path contains `/api/portal/`, and the web ACL's logging filter **drops** every
+    record with that label, whatever the request's final action. Blocked portal requests are
+    dropped too: WAF can redact a field only in all records, not in one, and a blocked request
+    can still carry a valid token. The rule changes no allow/block decision. Its CloudWatch metric
+    still counts portal requests, and other requests are logged as before. Sources (read
+    2026-12-21):
+    [logging filters](https://docs.aws.amazon.com/waf/latest/developerguide/logging-management-configure.html),
+    [Count and labels](https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-action.html),
+    [LoggingFilter](https://docs.aws.amazon.com/waf/latest/APIReference/API_LoggingFilter.html).
+  - **CloudFront standard logs:** legacy standard logging has no field selection, so the path is
+    still written. The edge log bucket now expires objects after
+    `edge_access_log_retention_days` (default **7**, 1–30, separate from `log_retention_days`).
+    Moving to standard logging v2 and leaving out `cs-uri-stem` is the recorded follow-up. It
+    removes the path from every request and needs a new delivery path that cannot be verified
+    offline
+    ([standard logging v2](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/standard-logging.html)).
+  - **ALB:** no access or connection logs are configured. The web container's own request
+    logging belongs to the core.
+  - **What is left:**
+    - The edge logs hold portal tokens for up to the retention period.
+    - The web ACL's request samples can show a portal path for up to 3 hours to anyone with
+      `wafv2:GetSampledRequests`. Redaction and logging filters do not apply to samples.
+
+    If a token may have leaked, **revoke it** in the application. The web tier checks
+    revocation on every exchange, so a logged token stops working at once.
+    `scripts/ci/test_portal_token_log_protection.py` fails the build if any of these
+    protections is removed. It cannot see the deployed web ACL.
 
 ---
 

@@ -155,6 +155,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Fixing such a value later diverges from the live value, as described above.
   No environment had been deployed when this landed, because the release
   catalog was empty.
+- **The client portal token is kept out of WAF logs, and edge access logs expire sooner
+  ([#167](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/167)).**
+  The 30-day portal link `GET /api/portal/<token>` (core #260) carries a bearer token in
+  the URL path, and every access log that records the path stored it.
+  - **WAF:** a new priority-0 `Count` rule (`portal-token-path-label`, about 40 WCU) labels
+    any request whose URL-decoded, normalised, lower-cased path contains `/api/portal/`. The
+    WAF logging configuration gains a `logging_filter` that drops every record with that
+    fully qualified label and keeps everything else. Blocked portal requests are dropped too,
+    because redaction applies to every record, not one. The rule has request sampling off;
+    its CloudWatch metric stays on.
+  - **CloudFront:** legacy standard logs cannot leave out the path. The edge log bucket now
+    expires objects after the new `edge_access_log_retention_days` (default 7, validated to
+    1–30) instead of `log_retention_days` (30). It is declared in the storage module and
+    both workload roots. **Applying this shortens retention on existing edge logs.**
+  - **ALB:** confirmed there are no ALB access logs.
+  - **Guard:** `scripts/ci/test_portal_token_log_protection.py` pins all of this, is
+    registered in `300-validate`, and is in the Terraform guard mutation matrix with a new
+    case.
+
+  Standard logging v2 field selection is the recorded follow-up. Remaining exposure, and the
+  response to it (revoke the token), are in the README. Not applied or verified in an
+  account. Cloud-specific; no sibling file changed.
 - **The production approval gate could never pass, because `github_token` is
   minted per job
   ([#169](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/169),
