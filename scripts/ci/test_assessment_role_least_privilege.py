@@ -296,11 +296,46 @@ def actions(fragment):
 
 
 def action_list_elements(fragment):
-    """Every element of every `Action = @(...)` list, verbatim."""
+    """Every element of every `Action = @(...)` list or `Action = "..."` scalar, verbatim."""
     found = set()
     for body in ACTION_LIST.findall(fragment):
         found.update(e for e in QUOTED.findall(body) if e)
+    found.update(m.group(2) for m in ACTION_SCALAR.finditer(fragment) if m.group(2))
     return found
+
+
+ACTION_SCALAR = re.compile(r"\bAction\s*=\s*([\"'])([^\"'\r\n]*)\1", re.I)
+#: Every way the script writes a policy action value: a PowerShell list or
+#: scalar (`Action = @("a", "b")`, `Action = "a"`) and the StackSet template's
+#: YAML (`Action: a`, `Action: [a, b]`, `Action: "a"`). `NotAction` is matched
+#: too: it grants everything it does not name.
+ACTION_VALUE = re.compile(
+    r"\b(Not)?Action\b(?:\s*=\s*(?:@\(([^)]*)\)|([\"'][^\"'\r\n]*[\"']))|:[ \t]*([^\r\n]+))",
+    re.I,
+)
+
+
+def broad_action_problems(code):
+    """Actions that match a withdrawn service without naming it.
+
+    `"*"`, `"*:*"`, `"*:Get*"` or `"?uardduty:Get*"` grant Security Hub,
+    GuardDuty and AWS Config reads without the prefix the guard looks for, and
+    `NotAction` grants everything outside its list. `code` is lexed text with
+    comments blanked and strings kept.
+    """
+    problems = []
+    for match in ACTION_VALUE.finditer(code):
+        if match.group(1):
+            problems.append(f"NotAction grants every action it does not name: {match.group(0).strip()}")
+            continue
+        value = match.group(2) or match.group(3) or match.group(4) or ""
+        for element in re.findall(r"[^\s\"',\[\]]+", value):
+            service, colon, _ = element.partition(":")
+            if not colon or re.search(r"[*?]", service):
+                problems.append(
+                    f"the action `{element}` matches every service, including the withdrawn ones"
+                )
+    return problems
 
 
 WITHDRAWN_PREFIX_ACTION = re.compile(
@@ -360,6 +395,7 @@ def withdrawn_security_problems(text):
     # Same length as `text`, so offsets found in one index the other.
     uncommented, _ = lex_powershell(text, keep_line_comments=True)
     code, _ = lex_powershell(text)
+    problems.extend(broad_action_problems(code))
     uses = len(SECURITY_SWITCH_USE.findall(code))
     if uses == 0:
         return problems
@@ -1357,6 +1393,33 @@ class WithdrawnSecurityCollectionTests(unittest.TestCase):
             "# aws sts get-caller-identity\n<# Invoke-Aws @('sts') #>"
         )
         self.assertEqual(withdrawn_security_problems(commented), [])
+
+    def test_all_actions_and_service_wildcards_are_refused(self):
+        # None of these names a withdrawn prefix, yet each grants its reads.
+        at = self.text.find('Action   = @("ec2:DescribeRegions")')
+        self.assertGreater(at, -1)
+        for replacement in (
+            'Action   = "*"',
+            'Action   = "*:*"',
+            "Action   = '*:Get*'",
+            'Action   = "?uardduty:Get*"',
+            'Action   = @("ec2:DescribeRegions", "*")',
+            'Action   = @("*:Get*")',
+            'NotAction = @("ec2:DescribeRegions")',
+        ):
+            with self.subTest(replacement=replacement):
+                mutated = self.text.replace('Action   = @("ec2:DescribeRegions")', replacement, 1)
+                problems = withdrawn_security_problems(mutated)
+                self.assertTrue(
+                    any("matches every service" in p or "NotAction" in p for p in problems), problems
+                )
+
+    def test_a_wildcard_in_the_stackset_template_is_refused(self):
+        anchor = "Action: sts:AssumeRole"
+        self.assertEqual(self.text.count(anchor), 1)
+        for replacement in ('Action: "*"', "Action: ['*:*']", "NotAction: sts:AssumeRole"):
+            with self.subTest(replacement=replacement):
+                self.assertNotEqual(withdrawn_security_problems(self.text.replace(anchor, replacement)), [])
 
     def test_a_scalar_question_mark_wildcard_action_is_refused(self):
         # IAM's `?` matches one character: this is guardduty:GetFindings.
