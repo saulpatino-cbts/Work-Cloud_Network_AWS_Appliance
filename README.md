@@ -264,7 +264,8 @@ or files.
   - **Drift is seen only when someone runs a plan.**
 
   The apply job in `210-deploy.yml` therefore runs **Verify Service Connect TLS on the live
-  services** after every apply:
+  services** after every apply. It closes the first gap at deploy time only: between deploys the
+  drift checks 350/360 still run `terraform plan` alone and do not read the live value. The step:
   - It calls `aws ecs describe-services` with the session that applied. `ecs:Describe*` is
     already in the deploy role's `ECSRead` statement, so no IAM change was needed.
   - It checks that the PRIMARY deployment of every service in the `service_connect_tls` Terraform
@@ -279,7 +280,8 @@ or files.
     shape the check does not know.
   - **`not_applicable`:** recorded only when `enable_service_connect_tls` is false.
 
-  The step never fails the apply. However, the verify job's evaluator does not report `healthy`
+  A `failed` or `unreadable` verdict does not fail the apply itself; a crash of the recorder does,
+  and then the manifest is not uploaded, so verification still fails closed. The verify job's evaluator does not report `healthy`
   unless the verdict is `passed` or `not_applicable`, so a check that could not read the value is
   never counted as a pass. `scripts/ci/record_service_connect_tls_evidence.py` holds the logic,
   and `test_service_connect_tls_live.py` tests it.

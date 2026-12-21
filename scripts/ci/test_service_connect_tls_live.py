@@ -372,7 +372,7 @@ class ShellBehaviourTests(twr._ShellStepTestCase):
     def test_matching_tls_passes_and_reads_only_the_expected_service(self):
         state, calls = self._run(expected(), describe())
         self.assertEqual(state, "passed")
-        self.assertIn(f"ecs describe-services --cluster cna-dev-use1 --services {SERVICE} --output json", calls)
+        self.assertIn(f"ecs describe-services --cluster cna-dev-use1 --services {SERVICE} --output json --query ", calls)
 
     def test_missing_tls_fails(self):
         self.assertEqual(self._run(expected(), describe(endpoints=[endpoint(tls=None)]))[0], "failed")

@@ -186,7 +186,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     and `role_arn`. Removing TLS or swapping its CA therefore shows up as a plan diff, unlike
     Azure's `mutual_tls_enabled`.
   - **What it misses.** The refresh is skipped when the PRIMARY deployment has no Service Connect
-    configuration (the guard at L1417), and drift is seen only when someone runs a plan.
+    configuration (the guard at L1417), and drift is seen only when someone runs a plan. The new
+    check reads the live value at deploy time only; 350/360 still plan without it.
   - **The new check.** `210-deploy.yml` gained the step **Verify Service Connect TLS on the live
     services**, which runs after apply. It calls `aws ecs describe-services` and compares the
     result with the new `service_connect_tls` workload output (enabled flag, CA ARN and service

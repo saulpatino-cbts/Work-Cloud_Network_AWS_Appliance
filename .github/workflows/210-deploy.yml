@@ -2040,8 +2040,8 @@ jobs:
       # sees drift when somebody runs one. This is the one place the live value is
       # read on every deploy: after the roll above, so PRIMARY is the deployment the
       # tasks run, and with the session that applied it (ecs:DescribeServices is in
-      # the deploy role's ECSRead statement). Like the Bedrock check it never fails
-      # the apply: the verdict is the evidence, and the verify job's evaluator
+      # the deploy role's ECSRead statement). A verdict other than `passed` does not
+      # fail the apply (a recorder crash does, and withholds the manifest): the verdict is the evidence, and the verify job's evaluator
       # refuses `healthy` unless it is `passed` — or `not_applicable`, recorded only
       # when the root's enable_service_connect_tls is false. Everything expected
       # (flag, CA ARN, service names) comes from the `service_connect_tls` output.
@@ -2074,9 +2074,12 @@ jobs:
               # `tls` from the response, which reads as a missing block.
               aws --version || true
               mapfile -t SERVICE_LIST <<< "$SERVICES"
-              # stderr is not silenced: an AccessDenied must stay visible.
+              # stderr is not silenced: an AccessDenied must stay visible. The query
+              # keeps only what the recorder reads, so the reply (events, network
+              # config) cannot outgrow the 128 KiB limit on one environment string.
               RAW=$(aws ecs describe-services --cluster "$CLUSTER" \
-                --services "${SERVICE_LIST[@]}" --output json) || DESCRIBE_EXIT=$?
+                --services "${SERVICE_LIST[@]}" --output json \
+                --query '{services: services[].{serviceName: serviceName, deployments: deployments[].{status: status, serviceConnectConfiguration: serviceConnectConfiguration}}, failures: failures}') || DESCRIBE_EXIT=$?
             fi
           fi
           SC_TLS_DESCRIBE_RAW="$RAW" SC_TLS_DESCRIBE_EXIT="$DESCRIBE_EXIT" \
