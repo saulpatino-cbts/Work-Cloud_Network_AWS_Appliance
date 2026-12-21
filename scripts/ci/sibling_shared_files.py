@@ -40,7 +40,8 @@ and the reason neither is wired into CI here:
     repository and on that repository being reachable. Fail-closed means an
     expired token or a GitHub incident blocks merges in this repository over a
     property that changes a few times a year. That trade is a human decision,
-    not an agent's; it is recorded on the board rather than taken here.
+    not an agent's; the owner has now taken it, and the answer is no (AWS
+    #164, closed). It is recorded there rather than built here.
 
 Until then the sibling comparison is a one-command local step for whoever
 holds both checkouts -- which `CLAUDE.md` already describes as the normal way
@@ -106,11 +107,15 @@ CHANGING A SHARED FILE
 This file is itself shared with the sibling, and it is the one copy the
 mechanism cannot check, for two separate reasons. It cannot record its own
 digest -- a file cannot contain its own hash. And it is MIRRORED rather than
-byte-identical: `SIBLING_REPOSITORY` and `SIBLING_REPOSITORY_NAME` below name
-the *other* repository, so the sibling's copy necessarily differs on those two
-lines and must never become a row above. Everything else in it is meant to be
-the same text on both sides, compared by eye at mirror time like any other
-shared file. That is stated here and asserted by
+byte-identical: it names the sibling throughout, so the two copies are mirror
+images of each other and never the same bytes. `SIBLING_REPOSITORY` and
+`SIBLING_REPOSITORY_NAME` below are the two the code reads -- this copy names
+`Work-Cloud_Network_Azure_Appliance` and the sibling's copy names
+`Work-Cloud_Network_AWS_Appliance` -- and the prose differs wherever it says
+which repository is which, or which issue number opened the work here. It must
+never become a row above. Everything that is not a mention of the sibling is
+meant to be the same text on both sides, compared by eye at mirror time like
+any other shared file. That is stated here and asserted by
 `test_sibling_shared_files.py` so the statement cannot be quietly dropped.
 """
 
@@ -174,7 +179,7 @@ SHARED_WITH_SIBLING = {
         "The test of the shared documentation-model guard below.",
     ),
     "scripts/ci/test_verify_image_signature.sh": (
-        "1743-63a7-799b-5881-c627-4d35-00e6-59e7-82a4-be3f-07da-c8df-0350-c336-7668-0bfa",
+        "cc32-579f-c4fa-a303-4e3e-819f-cb98-40ac-546b-dd00-0f0d-0f22-fdfd-fe59-d06d-4e19",
         "CHANGELOG (T-114): the verifier and its test script are byte-identical.",
     ),
     "scripts/ci/update_apply_evidence.py": (
@@ -186,7 +191,7 @@ SHARED_WITH_SIBLING = {
         "230-image-update calls it 'one shared guard'; three workflows inherit it.",
     ),
     "scripts/ci/verify_image_signature.sh": (
-        "cc1a-9148-f594-eadb-ca52-6db1-c3d4-53e2-a909-97ce-b377-9ed6-e2c7-ae64-584c-bf50",
+        "86e6-efd4-1588-2763-a978-52c7-a1e5-2d64-2e26-7954-7373-a429-f4ce-f0e2-a5cc-971d",
         "Its own header: shared across both appliances -- keep byte-identical.",
     ),
     "scripts/validate_documentation_model.py": (

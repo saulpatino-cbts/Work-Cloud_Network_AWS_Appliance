@@ -104,6 +104,13 @@ core and is mirrored into both appliances by the core's own `CLAUDE.md` rule:
   reaches a plan. `320-publish-portal` is in that list because it is a
   privileged run too: it resolves the CLI digest from the core manifest and
   hands the container an AWS session, so it verifies before it runs.
+  Since core #207 each digest also carries a signed `role=<role>` annotation;
+  the verifier requires it (`cosign verify -a role=<role>`) only when the
+  repository variable `REQUIRE_SIGNED_IMAGE_ROLE` is the literal `true`
+  (AWS #125). It is off and must stay off until the oldest rollback target
+  carries the annotation — a human decision recorded on #125 — and the
+  tag-prefix role check runs either way. Annotations need cosign ≥ v3.0.3,
+  which `CosignPinInventoryTests` enforces as a floor.
   `COSIGN_VERSION` is pinned in **eight** workflow files that must
   be bumped together: `210-deploy.yml`, `220-fast-redeploy.yml` and
   `320-publish-portal.yml` here, the same three in the sibling appliance, and the

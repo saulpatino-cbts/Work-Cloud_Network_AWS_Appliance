@@ -245,7 +245,7 @@ jobs:
       # its policies. Destroying them would cut the branch we are sitting on —
       # and break every other workflow. Forget them in state instead; they stay
       # in the account, owned by the bootstrap script, ready for the next deploy
-      # to import again (exactly as the script's hand-off instructs).
+      # to adopt again through the workload root's imports.tf.
       #
       # This list drifted once and nothing noticed, because the loop skips an
       # address that is not in state without saying so. It named three
@@ -427,10 +427,10 @@ jobs:
       #      removal step — find out why before going further.
       #   2. Do NOT re-dispatch 330 to "get past it". Finish or abandon the
       #      teardown deliberately.
-      #   3. If the teardown is abandoned, the next 210-deploy fails with
-      #      EntityAlreadyExists until the six identity addresses are
-      #      imported back; the bootstrap script's hand-off lists the import
-      #      commands.
+      #   3. If the teardown is abandoned, the next 210-deploy re-adopts the
+      #      OIDC provider and deploy role through the workload root's
+      #      imports.tf; the two managed deploy policies are recreated, or fail
+      #      with EntityAlreadyExists if they survived and must be imported.
       #
       # This is not a regression — the ordering predates this change — but
       # before the guard there was no path that stopped here, so it is newly

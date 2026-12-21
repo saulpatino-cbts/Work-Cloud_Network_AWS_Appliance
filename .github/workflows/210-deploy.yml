@@ -184,6 +184,12 @@ env:
   # step with the core's COSIGN_VERSION, one of eight pins -- see CLAUDE.md).
   IMAGE_SIGNING_IDENTITY: ${{ vars.IMAGE_SIGNING_IDENTITY }}
   SIGSTORE_OIDC_ISSUER: https://token.actions.githubusercontent.com
+  # Optional; only the literal `true` makes the verifier also require the core's
+  # signed `role=<role>` annotation (core #207, AWS #125). Unset is off. Leave it
+  # off until the oldest digest a rollback can reach carries the annotation.
+  REQUIRE_SIGNED_IMAGE_ROLE: ${{ vars.REQUIRE_SIGNED_IMAGE_ROLE }}
+  # cosign >= v3.0.3 is the floor: earlier 3.x mishandles annotations in the
+  # default (new) bundle format.
   COSIGN_VERSION: v3.1.6
 
 jobs:
@@ -434,33 +440,78 @@ jobs:
             fi
           fi
 
-      # The identity module CREATES the GitHub OIDC provider, but AWS permits
-      # exactly one per account. If the target account already federates GitHub
-      # Actions, the first apply fails on a duplicate create (review AWS-F-01 /
-      # REVIEW.md R-003). This read-only check surfaces the collision now and
-      # prints the exact import command, instead of a confusing mid-apply
-      # EntityAlreadyExists. Non-fatal: a greenfield account simply has none.
-      - name: Check for an existing GitHub OIDC provider (AWS-F-01)
+      # The identity module declares the GitHub OIDC provider and the deploy
+      # role, and AWS permits exactly one GitHub OIDC provider per account
+      # (review AWS-F-01 / REVIEW.md R-003). The bootstrap script creates both
+      # before the first apply, and the workload root's imports.tf adopts them
+      # inside this run's plan, so no local `terraform import` is needed. This
+      # read-only check fails closed when the provider is missing: the job is
+      # already running as the deploy role, so a missing provider means the
+      # account was not bootstrapped as documented and the import would fail
+      # mid-plan with a less useful error.
+      - name: Check the bootstrap-created GitHub OIDC provider (AWS-F-01)
         run: |
-          ARN="arn:aws:iam::${ACCOUNT_ID}:oidc-provider/token.actions.githubusercontent.com"
-          if aws iam get-open-id-connect-provider --open-id-connect-provider-arn "$ARN" >/dev/null 2>&1; then
-            echo "::warning::A GitHub OIDC provider already exists in account ${ACCOUNT_ID}. AWS allows only one, so the identity module's create will fail the first apply. Import it first: terraform -chdir=infra/terraform/environments/${ENVIRONMENT}/workload import module.identity.aws_iam_openid_connect_provider.github ${ARN}"
+          PARTITION=$(aws sts get-caller-identity --query Arn --output text | cut -d: -f2)
+          ARN="arn:${PARTITION}:iam::${ACCOUNT_ID}:oidc-provider/token.actions.githubusercontent.com"
+          # Capture stderr: AccessDenied or throttling must not be reported as
+          # a missing provider (review L3). Both branches fail closed.
+          if ERR=$(aws iam get-open-id-connect-provider --open-id-connect-provider-arn "$ARN" 2>&1 >/dev/null); then
+            echo "GitHub OIDC provider present in ${ACCOUNT_ID}; infra/terraform/environments/${ENVIRONMENT}/workload/imports.tf adopts it on the first apply."
+          elif [[ "$ERR" == *NoSuchEntity* ]]; then
+            echo "::error::No GitHub OIDC provider ${ARN}. Run scripts/Initialize-CnaAwsGitHubSecrets.ps1 for ${ENVIRONMENT} first (README 'First deploy of an environment')."
+            exit 1
           else
-            echo "No existing GitHub OIDC provider in ${ACCOUNT_ID}; the identity module will create it."
-          fi
-
-      - name: Validate PostgreSQL password is set
-        env:
-          PG_PASSWORD: ${{ secrets.CNA_POSTGRES_ADMIN_PASSWORD }}
-        run: |
-          if [ -z "$PG_PASSWORD" ]; then
-            echo "::error::CNA_POSTGRES_ADMIN_PASSWORD secret is not set."
+            echo "::error::Could not read the GitHub OIDC provider ${ARN} (not a missing-provider answer, so the initializer is not the fix): ${ERR}"
             exit 1
           fi
-          if echo "$PG_PASSWORD" | grep -qP '[@:/?#%\[\]]'; then
+
+      # The PostgreSQL master password, the Auth.js secret and the credential-
+      # encryption key are generated inside the deployment by default
+      # (workload secrets.tf, board AWS R-008); each GitHub secret is an
+      # optional override. A supplied override must satisfy the same floor the
+      # Terraform variable validation enforces and must not be a placeholder,
+      # so a bad override fails here and not mid-plan (review M1). Whether an
+      # override is set must stay the same for the environment's lifetime:
+      # ignore_changes protects the live value, so toggling one later diverges
+      # Terraform's value from the deployed one (README 'Where runtime secrets
+      # live').
+      - name: Check the optional generated-secret overrides
+        env:
+          PG_PASSWORD: ${{ secrets.CNA_POSTGRES_ADMIN_PASSWORD }}
+          NEXTAUTH_SECRET_OVERRIDE: ${{ secrets.CNA_NEXTAUTH_SECRET }}
+          CREDENTIAL_KEY_OVERRIDE: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
+        run: |
+          FAILED=0
+          is_placeholder() {
+            local normalized="${1,,}"
+            [[ "$normalized" == *placeholder* || "$normalized" == *change-me* || "$normalized" == *change_me* || "$normalized" == *replace-me* || "$normalized" == *replace_me* || "$normalized" == "your-secret" ]]
+          }
+          check_override() {
+            local name="$1" value="$2" min="$3" pattern="$4"
+            if [[ -z "$value" ]]; then
+              echo "$name not set: Terraform generates the value and stores it in Secrets Manager. Adding this override after the first apply is ignored; do not."
+              return 0
+            fi
+            if is_placeholder "$value"; then
+              echo "::error::$name is set to a placeholder. Set the real value, or delete the secret to use the generated one (only on an environment that was first applied without it)."
+              FAILED=1
+            elif [[ "${#value}" -lt "$min" ]]; then
+              echo "::error::$name is set but shorter than $min characters. Fix it, or delete the secret to use the generated one (only on an environment that was first applied without it)."
+              FAILED=1
+            elif [[ -n "$pattern" && ! "$value" =~ $pattern ]]; then
+              echo "::error::$name is set but is not standard Base64 of exactly 32 bytes."
+              FAILED=1
+            else
+              echo "::notice::$name override: OK. Keep it set for this environment's lifetime; removing it later does not change the live value and makes Terraform's value diverge from it (README 'Where runtime secrets live')."
+            fi
+          }
+          check_override CNA_POSTGRES_ADMIN_PASSWORD "$PG_PASSWORD" 8 ""
+          check_override CNA_NEXTAUTH_SECRET "$NEXTAUTH_SECRET_OVERRIDE" 32 ""
+          check_override CNA_CREDENTIAL_ENCRYPTION_KEY "$CREDENTIAL_KEY_OVERRIDE" 44 '^[A-Za-z0-9+/]{43}=$'
+          if [[ "$PG_PASSWORD" == *[@:/?#%\[\]]* ]]; then
             echo "::notice::CNA_POSTGRES_ADMIN_PASSWORD contains URL-special characters -- they will be percent-encoded by Terraform urlencode() in the connection string."
           fi
-          echo "Password: OK"
+          exit "$FAILED"
 
       - name: Validate Docker Hub image pull access
         env:

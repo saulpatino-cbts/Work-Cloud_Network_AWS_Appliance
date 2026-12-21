@@ -119,9 +119,15 @@ variable "db_admin_username" {
 }
 
 variable "db_admin_password" {
-  description = "RDS master password."
+  description = "Optional RDS master password override. Empty (the default) uses the password generated in secrets.tf, so no person handles it (board AWS R-008)."
   type        = string
   sensitive   = true
+  default     = ""
+
+  validation {
+    condition     = var.db_admin_password == "" || (length(var.db_admin_password) >= 8 && !can(regex("placeholder|change[-_]me|replace[-_]me|^your-secret$", lower(var.db_admin_password))))
+    error_message = "db_admin_password, when supplied, must be at least 8 characters and not a placeholder. Leave it empty to use the generated password."
+  }
 }
 
 variable "db_instance_class" {
@@ -192,9 +198,15 @@ variable "enable_edge_logging" {
 }
 
 variable "nextauth_secret" {
-  description = "Auth.js JWT signing secret."
+  description = "Optional Auth.js JWT signing secret override. Empty (the default) uses the value generated in secrets.tf (board AWS R-008)."
   type        = string
   sensitive   = true
+  default     = ""
+
+  validation {
+    condition     = var.nextauth_secret == "" || (length(var.nextauth_secret) >= 32 && !can(regex("placeholder|change[-_]me|replace[-_]me|^your-secret$", lower(var.nextauth_secret))))
+    error_message = "nextauth_secret, when supplied, must be at least 32 characters and not a placeholder. Leave it empty to use the generated secret."
+  }
 }
 
 variable "entra_client_secret" {
@@ -204,9 +216,16 @@ variable "entra_client_secret" {
 }
 
 variable "credential_encryption_key" {
-  description = "Base64-encoded AES-256 key for encrypting stored credentials."
+  description = "Optional override for the Base64-encoded AES-256 key that encrypts stored credentials. Empty (the default) uses the key generated in secrets.tf (board AWS R-008)."
   type        = string
   sensitive   = true
+  default     = ""
+
+  # Standard Base64 of exactly 32 bytes is 43 characters plus one '=' pad.
+  validation {
+    condition     = var.credential_encryption_key == "" || (can(regex("^[A-Za-z0-9+/]{43}=$", var.credential_encryption_key)) && !can(regex("placeholder|change[-_]me|replace[-_]me|^your-secret$", lower(var.credential_encryption_key))))
+    error_message = "credential_encryption_key, when supplied, must be standard Base64 of exactly 32 bytes and not a placeholder. Leave it empty to use the generated key."
+  }
 }
 
 variable "dockerhub_username" {
