@@ -631,6 +631,23 @@ connections. The ECS task group's NAT egress is unchanged: Docker Hub, public EC
 identity and configured integrations still require outbound access. Changing the web target port
 requires a coordinated platform/workload change; verify target health after updating the rules.
 
+**Diagram editing is self-hosted (#154, core #183).** The web image serves the draw.io editor
+itself at `/drawio`. Editing a diagram needs no outbound access to `*.diagrams.net` or any other
+third-party editor, and diagram content is not sent to one. Do not add a network or
+content-security allow-list entry for it. `CNA_DRAWIO_MCP_URL` is a separate, optional MCP
+endpoint, not the editor. The web image is about 45 MiB larger uncompressed (about 18.6 MiB
+compressed). Nothing here is sized close to that:
+- The web task sets no `ephemeralStorage`, so Fargate gives it at least 20 GiB, which also holds
+  the pulled image
+  ([Fargate task storage](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/fargate-task-storage.html),
+  read 2026-12-21).
+- The container health check's 60-second `startPeriod` starts after the pull, so a slower pull
+  does not count against it.
+- The service sets no health-check grace period.
+
+`scripts/ci/test_no_third_party_diagram_egress.py` fails the build if any Terraform, workflow or
+script in this repository names `diagrams.net`.
+
 ### First deploy of an environment
 
 This is the whole path from a fresh clone to a verified first `dev` deploy, in order. Every step

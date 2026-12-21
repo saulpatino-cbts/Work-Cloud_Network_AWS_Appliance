@@ -80,6 +80,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   v3.1.6). Both shell files are shared with the Azure appliance, so their
   `sibling_shared_files.py` digests move here and must move identically there.
   Not verified: no real cosign has checked `-a role=` against the registry yet.
+- **Diagram editing is self-hosted; no rule may name the hosted draw.io
+  ([#154](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/154),
+  core #183).** The core now serves the draw.io editor from its own web image
+  at `/drawio`, so the appliance needs no egress to `*.diagrams.net` and
+  diagram content is not sent to a third-party editor. A whole-repository
+  search found no egress rule, allow-list entry, WAF rule or content security
+  policy naming the hosted editor, and no data-handling text claiming it, so
+  nothing was removed. The only draw.io references left are the optional,
+  separate `CNA_DRAWIO_MCP_URL` endpoint and an ignore pattern. README.md
+  records the data handling and network prerequisite, and the web image
+  growth (about +45 MiB uncompressed, about 18.6 MiB compressed). It also
+  records the sizing review: the task sets no `ephemeral_storage`, so Fargate
+  gives at least 20 GiB including the pulled image; the container health-check
+  `startPeriod` of 60 seconds starts after the pull; and the service sets no
+  load-balancer grace period. None of these is tight for the larger image.
+  The new guard `scripts/ci/test_no_third_party_diagram_egress.py` fails if
+  any Terraform, workflow or script file names a `diagrams.net` host or a
+  `draw.io` URL. It runs in 300 and is part of the mutation matrix. The
+  wording is cloud-neutral where it is shared with the Azure sibling (Azure
+  #116).
 - **The approval-gate fingerprint is pinned by golden vectors shared with the
   Azure appliance
   ([#171](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/171),

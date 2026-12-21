@@ -57,6 +57,7 @@ TERRAFORM_GUARDS = (
     "test_deploy_role_least_privilege.py",
     "test_kms_key_policy.py",
     "test_log_group_consumers.py",
+    "test_no_third_party_diagram_egress.py",
     "test_portal_token_log_protection.py",
     "test_prereq_role_checks.py",
     "test_refuse_destructive_plan.py",
@@ -305,6 +306,18 @@ def _mutation_the_waf_log_filter_keeps_portal_records(base):
     )
 
 
+def _mutation_a_csp_names_the_hosted_draw_io(base):
+    """AWS #154. A response-headers CSP that frames the hosted editor, in a
+    file of its own so no other guard reads a changed resource. Only the
+    hosted-editor guard may go red."""
+    _write(
+        base / "infra/terraform/modules/security/zz_drawio.tf",
+        "locals {\n"
+        '  drawio_frame_src = "frame-src \'self\' https://embed.diagrams.net"\n'
+        "}\n",
+    )
+
+
 _REFUSE = REFUSE_UNREADABLE_TREE
 _DEPLOY_ROLE = {"test_deploy_role_least_privilege.py"}
 
@@ -358,6 +371,11 @@ MUTATIONS = (
         "the WAF logging filter keeps portal-labelled records",
         _mutation_the_waf_log_filter_keeps_portal_records,
         {"test_portal_token_log_protection.py"},
+    ),
+    (
+        "a CSP local frames the hosted draw.io editor",
+        _mutation_a_csp_names_the_hosted_draw_io,
+        {"test_no_third_party_diagram_egress.py"},
     ),
     (
         'a variable\'s default is the string "/*"',
