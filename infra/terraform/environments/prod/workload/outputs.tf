@@ -81,3 +81,10 @@ output "alb_origin_verify_secret_names" {
   description = "Secrets Manager secret name per origin-verify slot. The value lives there, not here."
   value       = module.runtime.origin_verify_secret_names
 }
+
+# AWS #156. Consumed by 210's "Verify Service Connect TLS on the live services"
+# step; see modules/compute/outputs.tf.
+output "service_connect_tls" {
+  description = "Expected live Service Connect TLS (enabled flag, issuer CA ARN, services to read)."
+  value       = module.compute.service_connect_tls
+}

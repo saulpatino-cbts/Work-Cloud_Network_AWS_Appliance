@@ -173,6 +173,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it, and "Re-run failed jobs" keeps an earlier successful `policy-gates`
   result. Operators start a fresh `210` or `220` run from current `main`
   instead of re-running an old one (README, *Migration floor*).
+  Known limit: the image tag is registry metadata that the signature does not
+  cover, so a deliberately mislabelled tag would pass.
+- **Every deploy now reads the live Service Connect TLS configuration back
+  ([#156](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/156),
+  the AWS counterpart of
+  [Azure #114](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/114)).**
+  - **The provider is not write-only here.** In `hashicorp/aws` 5.100.0
+    (`internal/service/ecs/service.go`, read 2026-12-21), `resourceServiceRead` (L1415-1421)
+    reads the PRIMARY deployment's `serviceConnectConfiguration`, and
+    `flattenServiceConnectTLSConfiguration` (L2769-2783) refreshes the issuer CA ARN, `kms_key`
+    and `role_arn`. Removing TLS or swapping its CA therefore shows up as a plan diff, unlike
+    Azure's `mutual_tls_enabled`.
+  - **What it misses.** The refresh is skipped when the PRIMARY deployment has no Service Connect
+    configuration (the guard at L1417), and drift is seen only when someone runs a plan. The new
+    check reads the live value at deploy time only; 350/360 still plan without it.
+  - **The new check.** `210-deploy.yml` gained the step **Verify Service Connect TLS on the live
+    services**, which runs after apply. It calls `aws ecs describe-services` and compares the
+    result with the new `service_connect_tls` workload output (enabled flag, CA ARN and service
+    names). It records `validation_checks.service_connect_tls` as one of `passed`, `failed`,
+    `unreadable` or `not_applicable`.
+    - `passed` requires the PRIMARY deployment to be the service's only deployment. When a
+      correct PRIMARY is still listed beside an older deployment (a rollout the services-stable
+      waiter did not wait out), the verdict is `unreadable`, because those older tasks may not
+      use TLS.
+    - A PRIMARY deployment that is itself wrong is `failed`.
+  - **How the verdict is used.** The plan job seeds the check as `pending`. The unchanged shared
+    evaluator then refuses to report `healthy` unless the check is `passed`, or `not_applicable`
+    when TLS is disabled by variable.
+  - **New files:** `scripts/ci/record_service_connect_tls_evidence.py` and
+    `scripts/ci/test_service_connect_tls_live.py`. The test file runs as its own step in
+    `300-validate.yml` and is registered in the Terraform guard-mutation matrix. It reads
+    Terraform through `tf_source`, so a tree holding an override file or a `.tf.json` file that
+    could redefine the output is refused.
+  - **What did not change.** No shared file and no IAM statement changed: `ecs:Describe*` was
+    already in `ECSRead`. The README go/no-go steps for the `http://` inference must still be
+    run on dev. Environments bootstrapped before 2026-12-13 must still re-run
+    `Initialize-CnaAwsGitHubSecrets.ps1`.
 - **The approval-gate fingerprint is pinned by golden vectors shared with the
   Azure appliance
   ([#171](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/171),
