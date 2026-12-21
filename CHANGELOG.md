@@ -170,7 +170,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   module injects it as `CNA_WEB_TLS_MODE` into the web container only, and
   derives the web target group's protocol and health-check protocol
   (`HTTPS`/`HTTP`, always `protocol_version = "HTTP1"`), its name
-  (`<prefix>-web-tls`/`<prefix>-web`) and the ECS container health check from
+  (`<prefix>-tls`/`<prefix>-web`) and the ECS container health check from
   it. The target group now has `create_before_destroy`, so a mode change moves
   the listener rule and the ECS service (both in place) before the old group is
   deleted; expect a short 503 window while new tasks register. With the default
@@ -179,7 +179,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   web service once. 210's target-health gate now reads the group's ARN from
   `terraform output web_target_group_arn` instead of its name (which differs by
   mode) and refuses if it is missing; a plan-time precondition rejects a name
-  over 32 characters. New guard `scripts/ci/test_web_tls_mode.py`;
+  over 32 characters. The mode travels as the repository variable
+  `CNA_WEB_TLS_MODE` (only `self-signed` opts in) into every workload plan in
+  210, 330, 350 and 360. The TLS target group is `<prefix>-tls`, which fits the
+  same 28-character prefix as the ALB. Enforcing CORE #251+ web images while the
+  mode is on is AWS #194. New guard `scripts/ci/test_web_tls_mode.py`;
   `test_service_connect_tls.py` now requires the target group's protocols to be
   `local.web_target_protocol` instead of the literal `"HTTP"`. Opt-in, rollback
   and the live-only checks are in README → "Encryption in transit inside the

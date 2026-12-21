@@ -60,7 +60,7 @@ locals {
   # old one is destroyed (create_before_destroy on the resource): two target
   # groups may not share a name. `off` keeps the name every existing deployment
   # already has, so the default is no diff at all.
-  web_target_group_name = local.web_tls_enabled ? "${var.name_prefix}-web-tls" : "${var.name_prefix}-web"
+  web_target_group_name = local.web_tls_enabled ? "${var.name_prefix}-tls" : "${var.name_prefix}-web"
 
   # The ECS container health check must speak the container's protocol, or a
   # self-signed task is marked unhealthy and replaced forever. Off: the exact

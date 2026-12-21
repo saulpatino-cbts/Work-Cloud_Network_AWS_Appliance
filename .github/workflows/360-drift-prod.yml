@@ -192,6 +192,8 @@ jobs:
           TF_VAR_dockerhub_token: ${{ secrets.DOCKERHUB_TOKEN }}
           TF_VAR_credential_encryption_key: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
           TF_VAR_github_token: ""
+          # AWS #180: only the literal "self-signed" opts in; anything else is the default.
+          TF_VAR_web_tls_mode: ${{ vars.CNA_WEB_TLS_MODE == 'self-signed' && 'self-signed' || 'off' }}
           TFSTATE_BUCKET: ${{ vars.TFSTATE_BUCKET }}
           TFSTATE_LOCK_TABLE: ${{ vars.TFSTATE_LOCK_TABLE }}
           ALB_CERTIFICATE_ARN: ${{ vars.CNA_ALB_CERTIFICATE_ARN }}

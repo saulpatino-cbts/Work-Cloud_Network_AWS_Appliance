@@ -46,7 +46,7 @@ the ALB or ECS probes it with the other) or the variable becomes a lie:
 
 What this does NOT prove: that a real plan or apply succeeds, that the image in
 ECR was built at or after CORE #251, that targets turn healthy, or that the
-container logs its single `[cna-web] TLS` line. Those are live-only and are
+container logs its single `[cna-web] CNA_WEB_TLS_MODE=self-signed: TLS on` line. Those are live-only and are
 listed in README.md. `test_service_connect_tls.py` independently asserts that
 the target group's protocols are the local and never a literal.
 """
@@ -87,7 +87,7 @@ REQUIRED_LOCALS = (
     'web_tls_enabled = var.web_tls_mode == "self-signed"',
     'web_target_protocol = local.web_tls_enabled ? "HTTPS" : "HTTP"',
     'web_target_protocol_version = "HTTP1"',
-    'web_target_group_name = local.web_tls_enabled ? "${var.name_prefix}-web-tls" '
+    'web_target_group_name = local.web_tls_enabled ? "${var.name_prefix}-tls" '
     ': "${var.name_prefix}-web"',
     "web_container_health_command = local.web_tls_enabled ? (",
 )
@@ -121,7 +121,7 @@ README_REQUIRED = (
     "CNA_WEB_TLS_MODE",
     "self-signed",
     "create_before_destroy",
-    "[cna-web] TLS",
+    "[cna-web] CNA_WEB_TLS_MODE=self-signed: TLS on",
     "scripts/ci/test_web_tls_mode.py",
     "load-balancer-target-groups.html",
 )
@@ -395,17 +395,35 @@ TG_ARN_OUTPUT = 'web_target_group_arn=$(terraform output -raw web_target_group_a
 TG_ARN_JOB_OUTPUT = "web_target_group_arn: ${{ steps.export_ids.outputs.web_target_group_arn }}"
 TG_ARN_CONSUMER = "WEB_TARGET_GROUP_ARN: ${{ needs.apply.outputs.web_target_group_arn }}"
 ROOT_OUTPUT = 'output "web_target_group_arn"'
+# Every workload plan reads the mode from one repository variable, so deploy,
+# drift and teardown plan the same target group (Copilot review on #191).
+MODE_FROM_VARIABLE = (
+    "TF_VAR_web_tls_mode: ${{ vars.CNA_WEB_TLS_MODE == 'self-signed' && 'self-signed' || 'off' }}"
+)
+WORKLOAD_PLANS = {
+    "210-deploy.yml": 3,
+    "330-teardown.yml": 1,
+    "350-drift-dev.yml": 1,
+    "360-drift-prod.yml": 1,
+}
 
 
 def workflow_findings(workflows, deploy):
     """The web target group's name depends on the mode: no workflow may look it up by name."""
     findings = [
         f"{name}: looks a target group up by name (`describe-target-groups --names`); "
-        "the web group is `-web` or `-web-tls` by web_tls_mode, so read "
+        "the web group is `-web` or `-tls` by web_tls_mode, so read "
         "`terraform output web_target_group_arn` instead."
         for name, text in sorted(workflows.items())
         if TG_NAME_LOOKUP.search(text)
     ]
+    for name, expected in WORKLOAD_PLANS.items():
+        found = workflows.get(name, "").count(MODE_FROM_VARIABLE)
+        if found != expected:
+            findings.append(
+                f"{name}: `{MODE_FROM_VARIABLE}` appears {found} time(s), expected "
+                f"{expected} — one per workload plan, so every plan sees the same mode."
+            )
     for required in (TG_ARN_OUTPUT, TG_ARN_JOB_OUTPUT, TG_ARN_CONSUMER):
         if required not in deploy:
             findings.append(
@@ -459,9 +477,18 @@ class RepositoryTests(unittest.TestCase):
             '              TG_ARN=$(aws elbv2 describe-target-groups --names "$TG" --output text)',
         )
         self.assertNotEqual(regressed, deploy)
-        findings = workflow_findings({"210-deploy.yml": regressed}, regressed)
+        workflows = {p.name: p.read_text(encoding="utf-8") for p in WORKFLOWS.glob("*.yml")}
+        workflows["210-deploy.yml"] = regressed
+        findings = workflow_findings(workflows, regressed)
         self.assertEqual(len(findings), 1, findings)
         self.assertIn("by name", findings[0])
+
+    def test_a_workload_plan_without_the_mode_is_a_finding(self):
+        workflows = {p.name: p.read_text(encoding="utf-8") for p in WORKFLOWS.glob("*.yml")}
+        workflows["350-drift-dev.yml"] = workflows["350-drift-dev.yml"].replace(MODE_FROM_VARIABLE, "")
+        findings = workflow_findings(workflows, workflows["210-deploy.yml"])
+        self.assertEqual(len(findings), 1, findings)
+        self.assertIn("350-drift-dev.yml", findings[0])
 
     def test_the_docs_describe_it(self):
         self.assertEqual(
@@ -519,7 +546,7 @@ LOCALS_FIXTURE = """locals {
   web_target_protocol = local.web_tls_enabled ? "HTTPS" : "HTTP"
 
   web_target_protocol_version = "HTTP1"
-  web_target_group_name = local.web_tls_enabled ? "${var.name_prefix}-web-tls" : "${var.name_prefix}-web"
+  web_target_group_name = local.web_tls_enabled ? "${var.name_prefix}-tls" : "${var.name_prefix}-web"
 
   web_container_health_command = local.web_tls_enabled ? (
     "node -e \\"require('https').get({host:'127.0.0.1',path:'/api/health',rejectUnauthorized:false})\\""
