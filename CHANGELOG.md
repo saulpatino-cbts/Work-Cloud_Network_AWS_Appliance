@@ -187,14 +187,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     publishing role's `MaxSessionDuration` is shorter, STS refuses and the run fails before
     publishing; a follow-up step names the variable and the role setting.
   - The publish step prints a `::notice::` and a step summary giving the latest time the link
-    can still work.
+    can still work. That time is the session's issue time plus its duration. The issue time
+    is recorded by a new step directly after `configure-aws-credentials`, so the login,
+    signature-verification and pull steps in between cannot push it past the real expiry.
   - The `workflow_dispatch` inputs (shared with the Azure sibling), the image-signature step
     and the `COSIGN_VERSION` pin are unchanged.
   - `PublishLinkLifetimeTests` in `test_workflow_regressions.py` pins all of this.
 
   The 30-day client link remains the web tier's `/api/portal/<token>` route (core #260); the
   README says which link to give clients. The Azure sibling's `320` needs the same variable
-  name and contract (its user-delegation SAS can last up to 7 days, so its bound may differ).
+  name and contract (its user-delegation SAS can last up to 7 days, so its bound may differ)
+  ([Azure #148](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/148)).
 - **The client portal token is kept out of WAF logs, and edge access logs expire sooner
   ([#167](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/167)).**
   The 30-day portal link `GET /api/portal/<token>` (core #260) carries a bearer token in

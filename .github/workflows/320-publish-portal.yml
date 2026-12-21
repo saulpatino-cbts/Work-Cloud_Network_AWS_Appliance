@@ -395,6 +395,15 @@ jobs:
           # As long as the link it signs (AWS #165); the action's default is one hour.
           role-duration-seconds: ${{ steps.link_ttl.outputs.session_seconds }}
 
+      # Directly after the session is issued (AWS #165): the session began at or
+      # before this instant, so this instant plus its duration is an upper bound
+      # on when it, and every link it signs, expires.
+      - name: Record when the role session was issued
+        id: session_clock
+        run: |
+          set -euo pipefail
+          printf 'issued_at=%s\n' "$(date -u +%s)" >> "$GITHUB_OUTPUT"
+
       - name: Explain a refused session length
         if: failure() && steps.aws.outcome == 'failure' && steps.link_ttl.outputs.ttl_hours != '1'
         env:
@@ -458,6 +467,7 @@ jobs:
           PUBLISH_BUCKET: ${{ secrets.CNA_PUBLISH_BUCKET }}
           TTL_HOURS: ${{ steps.link_ttl.outputs.ttl_hours }}
           SESSION_SECONDS: ${{ steps.link_ttl.outputs.session_seconds }}
+          SESSION_ISSUED_AT: ${{ steps.session_clock.outputs.issued_at }}
         run: |
           set -euo pipefail
 
@@ -473,9 +483,15 @@ jobs:
           ARGS=(publish run --engagement-id "$ENGAGEMENT_ID" --cloud "$CLOUD" --ttl-hours "$TTL_HOURS")
           ARGS+=(--bucket "$PUBLISH_BUCKET")
 
-          # The session was assumed before this step, so it ends no later than
-          # now + its duration; the link dies with it (AWS #165).
-          LINK_EXPIRES_BY=$(date -u -d "@$(( $(date -u +%s) + SESSION_SECONDS ))" '+%Y-%m-%dT%H:%M:%SZ')
+          # The session ends no later than the instant recorded just after it
+          # was issued plus its duration, not "now" plus it: the login, cosign
+          # and pull steps in between would push the printed time past the
+          # real expiry. The link dies with the session (AWS #165).
+          if ! [[ "$SESSION_ISSUED_AT" =~ ^[0-9]+$ && "$SESSION_SECONDS" =~ ^[0-9]+$ ]]; then
+            echo "::error::The role session issue time or duration is missing; refusing to print a link expiry that cannot be bounded."
+            exit 1
+          fi
+          LINK_EXPIRES_BY=$(date -u -d "@$(( SESSION_ISSUED_AT + SESSION_SECONDS ))" '+%Y-%m-%dT%H:%M:%SZ')
 
           docker run --rm \
             -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN \

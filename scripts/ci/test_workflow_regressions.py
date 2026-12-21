@@ -3009,10 +3009,52 @@ class PublishLinkLifetimeTests(unittest.TestCase):
         self.assertIn("MaxSessionDuration", step["run"])
 
     def test_the_real_expiry_is_printed(self):
-        body = PublishDigestReassertionTests.run_step()["run"]
-        self.assertIn("SESSION_SECONDS", body)
+        """The expiry is the session's issue time plus its duration. The issue
+        time is recorded in the step right after the credentials step, so it
+        is an upper bound that is never later than the real expiry by more
+        than that step's own runtime (review F2: "now" at the publish step
+        came after login, cosign and pull, so it overstated the expiry)."""
+        steps = publish_steps()
+        ids = [step.get("id") for step in steps]
+        self.assertIn("aws", ids)
+        self.assertEqual(
+            ids[ids.index("aws") + 1],
+            "session_clock",
+            "the session issue time is not recorded directly after the credentials step",
+        )
+        clock = steps[ids.index("session_clock")]
+        self.assertNotIn("if", clock, "the issue time must be recorded unconditionally")
+        self.assertIn("date -u +%s", clock["run"])
+        self.assertIn("issued_at=", clock["run"])
+
+        step = PublishDigestReassertionTests.run_step()
+        self.assertEqual(
+            step["env"].get("SESSION_ISSUED_AT"),
+            "${{ steps.session_clock.outputs.issued_at }}",
+        )
+        body = step["run"]
+        self.assertIn("SESSION_ISSUED_AT + SESSION_SECONDS", body)
+        self.assertIsNone(
+            re.search(r"\$\(date -u \+%s\)\s*\+\s*SESSION_SECONDS", body),
+            "the expiry is computed from the publish step's clock again",
+        )
         self.assertIn("::notice::", body)
+        self.assertIn("no later than", body)
         self.assertIn("LINK_EXPIRES_BY", body.split("docker run", 1)[1])
+
+    @unittest.skipUnless(BASH, "no bash that can execute a script")
+    def test_the_printed_expiry_is_the_issue_time_plus_the_session(self):
+        body = PublishDigestReassertionTests.run_step()["run"]
+        computation = next(
+            line.strip() for line in body.splitlines() if line.strip().startswith("LINK_EXPIRES_BY=")
+        )
+        completed, _ = run_shell(
+            "set -euo pipefail\n" + computation + '\nprintf "%s" "$LINK_EXPIRES_BY"\n',
+            {"SESSION_ISSUED_AT": "1798000000", "SESSION_SECONDS": "3600"},
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+        # 1798000000 + 3600 = 2026-12-23T05:26:40Z, independent of the host clock.
+        self.assertEqual(completed.stdout.strip(), "2026-12-23T05:26:40Z")
 
     @unittest.skipUnless(BASH, "no bash that can execute a script")
     def test_unset_means_one_hour(self):
