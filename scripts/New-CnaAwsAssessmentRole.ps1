@@ -50,8 +50,12 @@ the role can see:
     Gateway, RDS or CloudTrail log groups would let this role read those
     groups' records too.
   * -IncludeCostCollection adds Cost Explorer reads.
-  * -IncludeSecurityCollection adds Security Hub, GuardDuty and Config finding
-    reads.
+
+There is no switch that grants Security Hub, GuardDuty or AWS Config finding
+reads. -IncludeSecurityCollection used to, but no core collector ever called
+those APIs, so it was a standing read of the customer's security findings with
+nothing to justify it; it was withdrawn (AWS #151) and now stops the script
+with an explanation before any AWS call.
 
 It deliberately does NOT carry the AWS managed policies this script used to
 attach. `ReadOnlyAccess` in particular is not configuration-only: AWS documents
@@ -114,10 +118,6 @@ with:
 .PARAMETER IncludeCostCollection
 Also allow Cost Explorer reads (ce:GetCostAndUsage), used by the optional
 network-spend collector. Off by default.
-
-.PARAMETER IncludeSecurityCollection
-Also allow Security Hub, GuardDuty and AWS Config finding reads, used by the
-optional security-posture collector. Off by default.
 
 .PARAMETER OrganizationWide
 Also deploy the role to every member account through a service-managed
@@ -192,6 +192,11 @@ param(
 
     [switch]$IncludeCostCollection,
 
+    # WITHDRAWN (AWS #151); grants nothing. Hidden from tab completion and
+    # Get-Help, and kept only so a caller still passing it is told why it went
+    # instead of getting PowerShell's bare "a parameter cannot be found". The
+    # guard:withdrawn-switches block below stops the script before any AWS call.
+    [Parameter(DontShow = $true)]
     [switch]$IncludeSecurityCollection,
 
     [switch]$OrganizationWide,
@@ -207,6 +212,15 @@ param(
 
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
+
+# --- guard:withdrawn-switches-begin ---
+if ($IncludeSecurityCollection) {
+    throw ("-IncludeSecurityCollection was withdrawn (AWS #151). It granted Security Hub, " +
+        "GuardDuty and AWS Config finding reads that no CNA collector calls, i.e. a standing " +
+        "read of your security findings with nothing to justify it. Re-run without it; " +
+        "nothing has been changed in your account.")
+}
+# --- guard:withdrawn-switches-end ---
 
 function Write-Step { param([string]$Message) Write-Host ""; Write-Host "==> $Message" -ForegroundColor Cyan }
 function Write-Ok { param([string]$Message) Write-Host "    [OK] $Message" -ForegroundColor Green }
@@ -256,9 +270,8 @@ function New-ScannerPolicyDocument {
     <#
     The complete IAM action inventory CNA network discovery calls, and nothing
     beyond it. Every action below is justified by a call site in the core
-    repository's `cna/modules/network/discovery/` (and, for the optional groups,
-    `cna/modules/network/discovery/aws_cost.py` and
-    `cna/modules/security/discovery/aws_security.py`). Resources are "*" where
+    repository's `cna/modules/network/discovery/` (and, for the optional cost
+    group, `cna/modules/network/discovery/aws_cost.py`). Resources are "*" where
     the action has no resource form (the EC2 Describe family) or the resource is
     unknown until it is discovered; the narrow action list is what bounds those
     statements. The one statement that reads log *content* is the exception: it
@@ -267,8 +280,7 @@ function New-ScannerPolicyDocument {
     param(
         [switch]$WithFlowLogSummary,
         [string[]]$FlowLogGroupResources = @(),
-        [switch]$WithCostCollection,
-        [switch]$WithSecurityCollection
+        [switch]$WithCostCollection
     )
 
     # --- guard:base-actions-begin ---
@@ -372,24 +384,6 @@ function New-ScannerPolicyDocument {
             Sid      = "ReadNetworkSpend"
             Effect   = "Allow"
             Action   = @("ce:GetCostAndUsage")
-            Resource = @("*")
-        }
-    }
-    if ($WithSecurityCollection) {
-        $statements += [ordered]@{
-            # aws_security.AWSSecurityDiscovery — existing findings from the
-            # customer's own security services. Off unless asked for: findings
-            # can name hosts, users and vulnerabilities outside the network
-            # scope of the assessment.
-            Sid      = "ReadSecurityFindings"
-            Effect   = "Allow"
-            Action   = @(
-                "securityhub:GetFindings",
-                "guardduty:ListDetectors",
-                "guardduty:ListFindings",
-                "guardduty:GetFindings",
-                "config:DescribeComplianceByConfigRule"
-            )
             Resource = @("*")
         }
     }
@@ -551,14 +545,12 @@ if ($IncludeFlowLogSummary) {
 $scannerPolicyDocument = New-ScannerPolicyDocument `
     -WithFlowLogSummary:$IncludeFlowLogSummary `
     -FlowLogGroupResources $flowLogResourcesLocal `
-    -WithCostCollection:$IncludeCostCollection `
-    -WithSecurityCollection:$IncludeSecurityCollection
+    -WithCostCollection:$IncludeCostCollection
 
 $scannerPolicyDocumentForTemplate = New-ScannerPolicyDocument `
     -WithFlowLogSummary:$IncludeFlowLogSummary `
     -FlowLogGroupResources $flowLogResourcesTemplate `
-    -WithCostCollection:$IncludeCostCollection `
-    -WithSecurityCollection:$IncludeSecurityCollection
+    -WithCostCollection:$IncludeCostCollection
 
 $externalIdGenerated = $false
 if ([string]::IsNullOrWhiteSpace($ExternalId)) {
@@ -874,7 +866,7 @@ if ($CreateScannerUser) {
 Write-Host ""
 Write-Host "  Accounts covered : $($coveredAccounts.Count)$(if (-not $OrganizationWide) { ' — re-run with -OrganizationWide to cover every member account' })"
 Write-Host "  Assume-role scope: $($assumeRoleAccountIds.Count) named account(s); no wildcard account is granted."
-Write-Host "  Role grant       : read-only, $script:ScannerPolicyName$(if ($IncludeFlowLogSummary) { ' +flow-log summary' })$(if ($IncludeCostCollection) { ' +cost' })$(if ($IncludeSecurityCollection) { ' +security findings' })"
+Write-Host "  Role grant       : read-only, $script:ScannerPolicyName$(if ($IncludeFlowLogSummary) { ' +flow-log summary' })$(if ($IncludeCostCollection) { ' +cost' })"
 if ($IncludeFlowLogSummary) {
     Write-Warn "The flow-log summary reads log CONTENT, limited to log groups matching '$FlowLogGroupNamePrefix*'. Confirm that prefix matches only flow-log groups."
 } else {
@@ -900,7 +892,6 @@ $reportStackSet = if ($OrganizationWide) { $stackSetName } else { $null }
     flow_log_summary      = [bool]$IncludeFlowLogSummary
     flow_log_group_prefix = $(if ($IncludeFlowLogSummary) { $FlowLogGroupNamePrefix } else { $null })
     cost_collection       = [bool]$IncludeCostCollection
-    security_collection   = [bool]$IncludeSecurityCollection
     scanner_principal_arn = $ScannerPrincipalArn
     access_key_id         = $accessKeyId
     organization_wide     = [bool]$OrganizationWide
