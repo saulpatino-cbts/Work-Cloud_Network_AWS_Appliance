@@ -366,16 +366,38 @@ or files.
   adds `CNA_WEB_TLS_MODE=off` (which the image already treats as the default), so the web service
   rolls its tasks once.
 
-  **To opt in** — dev first, in a maintenance window:
+  **To opt in** — dev first, in a maintenance window; prod later, in its own:
 
   1. Make sure the web image on Docker Hub was built from the core at or after CORE #251. An older image
      ignores the variable, keeps serving HTTP, and every HTTPS health check fails.
-  2. Set the repository (or `dev`/`hub` environment) variable `CNA_WEB_TLS_MODE` to`self-signed`and
-     run 210. Every workload plan — 210, the drift checks 350/360 and teardown 330 — passes it as
-     `TF_VAR_web_tls_mode`; only the literal `self-signed` opts in, anything else (unset included)
-     is `off`. Do not edit the root variable's default (the guard requires `off`) or a local
-     tfvars (ignored by git, so the pipeline never sees it).
-  3. Read the plan. Changing the mode **replaces** `aws_lb_target_group.web` (a target group's
+  2. **Pause automatic dev updates.** `230` redeploys dev through 210 whenever the core publishes
+     an image set (a dispatch, or its six-hourly poll), so without a pause a 210 run can start
+     right after the variable changes, outside the window. Its `update-dev` job runs only while
+     `vars.AUTO_UPDATE_DEV != 'false'`; that job has no environment, so this is a **repository**
+     variable. Note its current value (usually unset), then set `AUTO_UPDATE_DEV` to `false`.
+  3. **Wait for active deployments to finish.** Actions → *210 · Deploy* and *230 · Image Update*
+     must show no queued or in-progress run for dev. 210 serialises per environment
+     (`concurrency: cna-<environment>`, `cancel-in-progress: false`), so a run that was already
+     queued still runs after the pause, and it would plan with whatever the variable holds then.
+  4. Set `CNA_WEB_TLS_MODE` to `self-signed` as a **`dev` environment variable** (Settings →
+     Environments → `dev` → Environment variables), **not** a repository variable. A repository
+     variable is inherited by every environment, `hub` (prod) included, so the next prod plan — a
+     210 run or 360's drift check — would pick it up outside prod's window. An environment
+     variable overrides a repository one of the same name ("if an organization, repository, and
+     environment all have a variable with the same name, the environment-level variable takes
+     precedence" —
+     [Variables reference](https://docs.github.com/en/actions/reference/workflows-and-actions/variables),
+     retrieved 2026-12-21). Set it on `hub` separately, only in prod's own window, repeating these
+     steps for prod (230 never deploys prod, so steps 2 and 8 do not apply there).
+  5. Run 210 for dev. Every workload plan — 210, the drift checks 350/360 and teardown 330 —
+     passes the raw variable to its step and resolves `TF_VAR_web_tls_mode` in bash with an exact
+     `=`: only the literal `self-signed` opts in, and anything else — `SELF-SIGNED`, a stray
+     space, unset — is `off`. It is not resolved in an expression because "GitHub ignores case when
+     comparing strings"
+     ([Expressions](https://docs.github.com/en/actions/reference/workflows-and-actions/expressions),
+     retrieved 2026-12-21). Do not edit the root variable's default (the guard requires `off`) or
+     a local tfvars (ignored by git, so the pipeline never sees it).
+  6. Read the plan. Changing the mode **replaces** `aws_lb_target_group.web` (a target group's
      protocol cannot change in place). The resource carries `create_before_destroy`, and the name
      differs per mode, so Terraform creates the new HTTPS target group, updates
      `aws_lb_listener_rule.origin_verify` and `aws_ecs_service.web` in place to point at it, and
@@ -388,20 +410,27 @@ or files.
      retrieved 2026-12-21), and the pinned provider (hashicorp/aws 5.100.0) does not force a new
      service when `load_balancer` changes. A plan that shows the service or the listener being
      replaced is not this change — stop.
-  4. **Expect a short outage.** Once the listener rule forwards to the new target group it has no
+  7. **Expect a short outage.** Once the listener rule forwards to the new target group it has no
      healthy target until the new web tasks start, register and pass their first HTTPS health
      check; until then the ALB answers 503. Typically a minute or two.
-  5. **Verify (live only — nothing in this repository can).** The target group `<prefix>-tls`
+  8. **Verify (live only — nothing in this repository can).** The target group `<prefix>-tls`
      reports its targets `healthy`; the site loads through CloudFront; and each new web task's log
      shows exactly one `[cna-web] CNA_WEB_TLS_MODE=self-signed: TLS on` line at start-up.
+  9. **Restore automatic dev updates**: put `AUTO_UPDATE_DEV` back to the value noted in step 2
+     (delete it if it was unset).
 
   **Older images.** While the mode is `self-signed`, every web image must be from CORE #251 or later.
   A 210 rollback to a catalog release, or a 220 image-only redeploy, that picks an older web image
   keeps the HTTPS target group and probe, the old image serves HTTP, and the web tier never becomes
-  healthy. Set `CNA_WEB_TLS_MODE` back to `off` (and run 210) before deploying such an image; 220
-  bypasses Terraform and cannot change the mode at all. Nothing enforces this yet (AWS #194).
+  healthy. Set that environment's `CNA_WEB_TLS_MODE` back to `off` (and run 210) before deploying
+  such an image; 220 bypasses Terraform and cannot change the mode at all. Nothing enforces this
+  yet (AWS #194).
 
-  **To roll back**, set `CNA_WEB_TLS_MODE` to `off` (or delete it) and run 210: the same create-before-destroy dance
+  **To roll back**, repeat steps 2–9 in a window, except that at step 4 you set the
+  environment's `CNA_WEB_TLS_MODE` variable explicitly to `off` (and at step 8 it is `<prefix>-web`
+  whose targets must be `healthy`). **Do not delete it**: a deleted
+  environment variable falls back to a repository variable of the same name, if one exists, so a
+  repository-level `self-signed` would silently keep TLS on. The same create-before-destroy dance
   brings back the HTTP target group `<prefix>-web`, with the same short 503 window. The app
   security group rule on port 3000 is unchanged in both modes. The ALB's HTTPS listener uses a TLS
   1.3 policy, so its connections to HTTPS targets use `ELBSecurityPolicy-TLS13-1-0-2021-06`, which
@@ -411,7 +440,9 @@ or files.
 
   `scripts/ci/test_web_tls_mode.py` fails the build if the variable's values or default, the root
   wiring, the derived locals, the target group's protocols, name and `create_before_destroy`, the
-  container health check, or the web-only placement of `CNA_WEB_TLS_MODE` move.
+  container health check, the web-only placement of `CNA_WEB_TLS_MODE`, or the case-sensitive
+  bash resolver in every workload plan move; it runs that resolver and proves `SELF-SIGNED` does
+  not opt in.
 
   `scripts/ci/test_service_connect_tls.py` pins all of this — the gate's default, the CA's mode
   and tag, the `tls` block, the scheme of `CNA_API_INTERNAL_URL` that must stay plain, and a web

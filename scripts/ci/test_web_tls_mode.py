@@ -43,6 +43,10 @@ the ALB or ECS probes it with the other) or the variable becomes a lie:
    and never as a literal anywhere else in the tree.
 6. README.md documents the opt-in and CLAUDE.md lists the env var in the
    runtime contract.
+7. Every workload plan (210 x3, 330, 350, 360) passes the raw
+   `vars.CNA_WEB_TLS_MODE` and resolves it in bash with an exact,
+   case-sensitive `=`, so only the literal `self-signed` opts in;
+   `ResolverTests` runs that resolver, `SELF-SIGNED` included.
 
 What this does NOT prove: that a real plan or apply succeeds, that the image in
 ECR was built at or after CORE #251, that targets turn healthy, or that the
@@ -51,7 +55,10 @@ listed in README.md. `test_service_connect_tls.py` independently asserts that
 the target group's protocols are the local and never a literal.
 """
 
+import os
 import re
+import shutil
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -404,10 +411,17 @@ TG_ARN_OUTPUT = 'web_target_group_arn=$(terraform output -raw web_target_group_a
 TG_ARN_JOB_OUTPUT = "web_target_group_arn: ${{ steps.export_ids.outputs.web_target_group_arn }}"
 TG_ARN_CONSUMER = "WEB_TARGET_GROUP_ARN: ${{ needs.apply.outputs.web_target_group_arn }}"
 ROOT_OUTPUT = 'output "web_target_group_arn"'
-# Every workload plan reads the mode from one repository variable, so deploy,
-# drift and teardown plan the same target group (Copilot review on #191).
-MODE_FROM_VARIABLE = (
-    "TF_VAR_web_tls_mode: ${{ vars.CNA_WEB_TLS_MODE == 'self-signed' && 'self-signed' || 'off' }}"
+# Every workload plan reads the mode from one variable, so deploy, drift and
+# teardown plan the same target group (Copilot review on #191). The step passes
+# the raw value and its `run` script resolves it with bash's exact `=`: an
+# expression's `==` cannot do this, because "GitHub ignores case when comparing
+# strings" (and contains/startsWith/endsWith are "not case sensitive" either) —
+# https://docs.github.com/en/actions/reference/workflows-and-actions/expressions
+# (retrieved 2026-12-21) — so `vars.X == 'self-signed'` lets `SELF-SIGNED` opt in.
+MODE_FROM_VARIABLE = "VAR_WEB_TLS_MODE: ${{ vars.CNA_WEB_TLS_MODE }}"
+MODE_RESOLVER = (
+    'if [ "$VAR_WEB_TLS_MODE" = "self-signed" ]; then export TF_VAR_web_tls_mode=self-signed; '
+    "else export TF_VAR_web_tls_mode=off; fi"
 )
 WORKLOAD_PLANS = {
     "210-deploy.yml": 3,
@@ -415,6 +429,9 @@ WORKLOAD_PLANS = {
     "350-drift-dev.yml": 1,
     "360-drift-prod.yml": 1,
 }
+# The mode must never again be resolved by an expression (case-insensitive) or
+# set straight from the step's env.
+EXPRESSION_MODE = re.compile(r"CNA_WEB_TLS_MODE\s*[!=]=|TF_VAR_web_tls_mode\s*:")
 
 
 def workflow_findings(workflows, deploy):
@@ -427,12 +444,20 @@ def workflow_findings(workflows, deploy):
         if TG_NAME_LOOKUP.search(text)
     ]
     for name, expected in WORKLOAD_PLANS.items():
-        found = workflows.get(name, "").count(MODE_FROM_VARIABLE)
-        if found != expected:
-            findings.append(
-                f"{name}: `{MODE_FROM_VARIABLE}` appears {found} time(s), expected "
-                f"{expected} — one per workload plan, so every plan sees the same mode."
-            )
+        for required in (MODE_FROM_VARIABLE, MODE_RESOLVER):
+            found = workflows.get(name, "").count(required)
+            if found != expected:
+                findings.append(
+                    f"{name}: `{required}` appears {found} time(s), expected "
+                    f"{expected} — one per workload plan, so every plan sees the same mode."
+                )
+    findings += [
+        f"{name}: resolves web_tls_mode in an expression or step env "
+        f"(`{match.group(0)}`); an expression's `==` ignores case, so resolve it in "
+        f"bash with `{MODE_RESOLVER}`."
+        for name, text in sorted(workflows.items())
+        for match in EXPRESSION_MODE.finditer(text)
+    ]
     for required in (TG_ARN_OUTPUT, TG_ARN_JOB_OUTPUT, TG_ARN_CONSUMER):
         if required not in deploy:
             findings.append(
@@ -503,6 +528,24 @@ class RepositoryTests(unittest.TestCase):
         findings = workflow_findings(workflows, workflows["210-deploy.yml"])
         self.assertEqual(len(findings), 1, findings)
         self.assertIn("350-drift-dev.yml", findings[0])
+
+    def test_a_plan_without_the_resolver_is_a_finding(self):
+        workflows = {p.name: p.read_text(encoding="utf-8") for p in WORKFLOWS.glob("*.yml")}
+        workflows["360-drift-prod.yml"] = workflows["360-drift-prod.yml"].replace(MODE_RESOLVER, "")
+        findings = workflow_findings(workflows, workflows["210-deploy.yml"])
+        self.assertEqual(len(findings), 1, findings)
+        self.assertIn("360-drift-prod.yml", findings[0])
+
+    def test_a_case_insensitive_expression_is_a_finding(self):
+        """The pre-review form: `==` in an expression ignores case (Copilot review on #191)."""
+        workflows = {p.name: p.read_text(encoding="utf-8") for p in WORKFLOWS.glob("*.yml")}
+        workflows["330-teardown.yml"] = workflows["330-teardown.yml"].replace(
+            MODE_FROM_VARIABLE,
+            "TF_VAR_web_tls_mode: ${{ vars.CNA_WEB_TLS_MODE == 'self-signed' && 'self-signed' || 'off' }}",
+        )
+        findings = workflow_findings(workflows, workflows["210-deploy.yml"])
+        self.assertTrue(any("330-teardown.yml" in f and "ignores case" in f for f in findings), findings)
+        self.assertTrue(all("330-teardown.yml" in f for f in findings), findings)
 
     def test_the_docs_describe_it(self):
         self.assertEqual(
@@ -577,6 +620,39 @@ LOCALS_FIXTURE = """locals {
   ]
 }
 """
+
+
+class ResolverTests(unittest.TestCase):
+    """Run the bash resolver lifted from every workload plan step (Copilot review on #191)."""
+
+    BASH = shutil.which("bash")
+
+    def resolve(self, value):
+        lines = {
+            line.strip()
+            for path in WORKFLOWS.glob("*.yml")
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if "TF_VAR_web_tls_mode=" in line
+        }
+        self.assertEqual(lines, {MODE_RESOLVER}, "every plan must run the one pinned resolver")
+        env = {k: v for k, v in os.environ.items() if k not in ("VAR_WEB_TLS_MODE", "TF_VAR_web_tls_mode")}
+        if value is not None:
+            env["VAR_WEB_TLS_MODE"] = value
+        result = subprocess.run(
+            [self.BASH, "-c", MODE_RESOLVER + '\nprintf %s "$TF_VAR_web_tls_mode"'],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        return result.stdout
+
+    @unittest.skipUnless(BASH, "bash is not on PATH")
+    def test_only_the_exact_literal_opts_in(self):
+        self.assertEqual(self.resolve("self-signed"), "self-signed")
+
+    @unittest.skipUnless(BASH, "bash is not on PATH")
+    def test_an_uppercase_or_other_value_does_not_opt_in(self):
+        for value in ("SELF-SIGNED", "Self-Signed", "self-signed ", " self-signed", "on", "off", "", None):
+            with self.subTest(value=value):
+                self.assertEqual(self.resolve(value), "off")
 
 
 class FixtureTests(unittest.TestCase):

@@ -179,9 +179,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   web service once. 210's target-health gate now reads the group's ARN from
   `terraform output web_target_group_arn` instead of its name (which differs by
   mode) and refuses if it is missing; a plan-time precondition rejects a name
-  over 32 characters. The mode travels as the repository variable
-  `CNA_WEB_TLS_MODE` (only `self-signed` opts in) into every workload plan in
-  210, 330, 350 and 360. The TLS target group is `<prefix>-tls`, which fits the
+  over 32 characters. The mode travels as the GitHub variable
+  `CNA_WEB_TLS_MODE` (set per environment: `dev`, then `hub`) into every
+  workload plan in 210, 330, 350 and 360; each plan step passes the raw value
+  and resolves it in bash with an exact `=`, because an expression's `==`
+  ignores case and would have let `SELF-SIGNED` opt in. Only the literal
+  `self-signed` opts in. The TLS target group is `<prefix>-tls`, which fits the
   same 28-character prefix as the ALB. Enforcing CORE #251+ web images while the
   mode is on is AWS #194. New guard `scripts/ci/test_web_tls_mode.py`;
   `test_service_connect_tls.py` now requires the target group's protocols to be
