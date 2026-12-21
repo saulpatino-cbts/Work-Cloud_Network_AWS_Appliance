@@ -179,7 +179,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   web service once. 210's target-health gate now reads the group's ARN from
   `terraform output web_target_group_arn` instead of its name (which differs by
   mode) and refuses if it is missing; a plan-time precondition rejects a name
-  over 32 characters. The mode travels as the GitHub variable
+  over 32 characters in either mode (`-web` and `-tls` are the same length). The mode travels as the GitHub variable
   `CNA_WEB_TLS_MODE` (set per environment: `dev`, then `hub`) into every
   workload plan in 210, 330, 350 and 360; each plan step passes the raw value
   and resolves it in bash with an exact `=`, because an expression's `==`
@@ -188,9 +188,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   same 28-character prefix as the ALB. Enforcing CORE #251+ web images while the
   mode is on is AWS #194. New guard `scripts/ci/test_web_tls_mode.py`;
   `test_service_connect_tls.py` now requires the target group's protocols to be
-  `local.web_target_protocol` instead of the literal `"HTTP"`. Opt-in, rollback
-  and the live-only checks are in README → "Encryption in transit inside the
-  VPC". Closes the code side of the AWS #75 accepted risk; not yet verified
+  `local.web_target_protocol` instead of the literal `"HTTP"`. Opt-in (preview
+  with 350 in dev, run 210 with the catalog's `ai_mode` and pinned images),
+  rollback and the live-only checks are in README → "Encryption in transit
+  inside the VPC". Closes the code side of the AWS #75 accepted risk; not yet verified
   against a live account. The container health probe keeps its pass rule
   (status < 500, so a 503 fails); the comment that says otherwise is AWS #189.
 - **A fresh customer clone now has one ordered, fail-closed path to its first

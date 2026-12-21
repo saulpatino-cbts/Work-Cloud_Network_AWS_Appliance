@@ -217,11 +217,12 @@ resource "aws_lb_target_group" "web" {
   lifecycle {
     create_before_destroy = true
 
-    # A target group name is at most 32 characters. `-tls` leaves the prefix the
-    # same 28 the ALB's `-alb` does; this states the limit at plan time (AWS #180).
+    # A target group name is at most 32 characters. `-web` and `-tls` are both four,
+    # so the limit is the same in either web_tls_mode: name_prefix at most 28, the
+    # same 28 the ALB's `-alb` allows. This states it at plan time (AWS #180).
     precondition {
       condition     = length(local.web_target_group_name) <= 32
-      error_message = "The web target group name ${local.web_target_group_name} exceeds 32 characters; shorten project_name or environment before setting web_tls_mode = self-signed."
+      error_message = "The web target group name ${local.web_target_group_name} exceeds 32 characters (in either web_tls_mode); shorten name_prefix, which the workload root builds as project_name-environment-region_short."
     }
   }
 }

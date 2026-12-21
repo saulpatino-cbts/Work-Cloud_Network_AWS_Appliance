@@ -1,6 +1,6 @@
 """Offline guard: the in-VPC encryption decision, in both directions.
 
-Board AWS ARCH-06 (#75). Two hops inside the VPC are plain HTTP. The owner's
+Board AWS ARCH-06 (#75). Two hops inside the VPC were plain HTTP. The owner's
 answer was "fix now, would prefer HTTPS", and the two hops turned out to need
 opposite treatments. This guard pins both, because each one regresses in a
 different direction and each regression is silent.
@@ -68,15 +68,18 @@ WHAT THIS GUARD ASSERTS, exactly:
     as a reference. `test_deploy_role_least_privilege.py` asserts this across
     the whole tree; it is repeated here because this is the role that would
     otherwise be added without one.
- 7. THE HOPS THAT MUST STAY PLAIN, STAY PLAIN. `api_internal_url` begins
-    `http://` (the Service Connect proxy terminates TLS; the application talks
-    to its own sidecar, so `https://` there would break the call and harden
-    nothing), and the web target group and its health check name
-    `local.web_target_protocol` — never a literal — so their protocol is the
-    one `var.web_tls_mode` gives the container (AWS #180).
+ 7. THE API CONNECTION STAYS HTTP; THE WEB HOP FOLLOWS ITS MODE.
+    `api_internal_url` begins `http://`: the application's connection to the
+    api is HTTP because the Service Connect proxy terminates TLS and the
+    application talks to its own sidecar, so `https://` there would break the
+    call and harden nothing. The ALB -> web hop is not fixed to either
+    protocol: it depends on `var.web_tls_mode` (AWS #180), so the web target
+    group and its health check name `local.web_target_protocol` — never a
+    literal — and their protocol is the one the mode gives the container.
  8. THE STATEMENT SURVIVES. README.md still carries the operator-facing
     section: the price, the pricing URL, the extra grants an apply needs, and
-    the cross-repo reason the ALB hop is still plain.
+    why the ALB -> web hop's TLS depended on the core web image and is now
+    the opt-in `web_tls_mode`.
 
 WHAT IT DOES NOT PROVE:
 
@@ -149,7 +152,8 @@ PERMISSIONS_BOUNDARY_REFERENCES = (
 )
 
 # Phrases the operator-facing section must keep. Each is a fact a reader needs
-# before flipping the gate or before trying to "fix" the ALB hop here.
+# before flipping the gate or before changing how the ALB -> web hop follows
+# web_tls_mode.
 README_REQUIRED = (
     "Encryption in transit inside the VPC",
     GATE_VARIABLE,
@@ -175,7 +179,8 @@ README_REQUIRED = (
     # roleSessionName AWS documents for this role, which is what shows the
     # handshake machinery actually ran.
     "ECSServiceConnectForTLS",
-    # Why the ALB hop is still plain, and where its fix lives.
+    # Why the ALB -> web hop's TLS needed the core web image, and where it is
+    # now: opt-in through web_tls_mode (AWS #180), not plain by rule.
     "the core web image",
     "scripts/ci/test_service_connect_tls.py",
 )
@@ -626,7 +631,7 @@ def bounded_role_findings(text, where):
     return findings
 
 
-# ─── 7. The hops that must stay plain ────────────────────────────────────────
+# ─── 7. The api connection stays HTTP; the web hop follows web_tls_mode ─────
 
 
 def api_internal_url_findings(text, where):
@@ -1145,7 +1150,7 @@ class GuardCatchesTheDefectTests(unittest.TestCase):
         self.assertEqual(len(findings), 1, findings)
         self.assertIn("permissions_boundary", findings[0])
 
-    # ── the hops that must stay plain ────────────────────────────────────────
+    # ── the api connection stays HTTP ────────────────────────────────────────
 
     def test_the_real_url_passes(self):
         self.assertEqual(api_internal_url_findings(URL_LOCALS, "fixture"), [])

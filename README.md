@@ -388,8 +388,28 @@ or files.
      precedence" —
      [Variables reference](https://docs.github.com/en/actions/reference/workflows-and-actions/variables),
      retrieved 2026-12-21). Set it on `hub` separately, only in prod's own window, repeating these
-     steps for prod (230 never deploys prod, so steps 2 and 8 do not apply there).
-  5. Run 210 for dev. Every workload plan — 210, the drift checks 350/360 and teardown 330 —
+     steps for prod (230 never deploys prod, so steps 2 and 9 — the `AUTO_UPDATE_DEV` pause and
+     restore — do not apply there; step 8's live verification does).
+  5. **Preview the plan, then run 210 with what is already deployed.**
+     - *Preview (dev).* 210 has no plan-only or dry-run input — its dispatch inputs are
+       `environment`, `api_image`, `web_image`, `migrator_image`, `previous_api_image`,
+       `previous_web_image`, `deploy_mode` and `ai_mode` — and in dev it goes from plan to
+       `terraform apply -auto-approve` without stopping. The plan-only path is **350 · Drift
+       Detection · dev** (Run workflow): it plans the dev workload with the catalog's images and
+       `ai_mode`, the `dev` variables (this one included), and never applies. Its log shows the
+       step 6 changes as "drift". Review that before running 210. For prod, 360 is the same
+       preview, and 210 itself pauses there: its `apply` job waits for its own `hub` approval
+       after `apply_platform` has published the final workload plan's address/action table.
+     - *Inputs.* Open `.deployment-catalog/<env>/latest.json` (the latest release for that
+       environment) and run 210 with `environment` = that environment, `deploy_mode` = `release`,
+       **`ai_mode` = its `ai_mode`**, and `api_image`, `web_image`, `migrator_image` = its
+       `api_image`, `web_image`, `migrator_image` pinned references, pasted unchanged. Leave the
+       `previous_*` inputs empty. The dialog defaults `ai_mode` to `saas`: accepting that default
+       on an environment recorded with another mode would switch its AI mode, and other images
+       would turn the TLS change into an image release too. This change should move only the web
+       tier's TLS.
+
+     Every workload plan — 210, the drift checks 350/360 and teardown 330 —
      passes the raw variable to its step and resolves `TF_VAR_web_tls_mode` in bash with an exact
      `=`: only the literal `self-signed` opts in, and anything else — `SELF-SIGNED`, a stray
      space, unset — is `off`. It is not resolved in an expression because "GitHub ignores case when
@@ -409,7 +429,9 @@ or files.
      ([UpdateService](https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_UpdateService.html),
      retrieved 2026-12-21), and the pinned provider (hashicorp/aws 5.100.0) does not force a new
      service when `load_balancer` changes. A plan that shows the service or the listener being
-     replaced is not this change — stop.
+     replaced is not this change — stop: in dev, do not run 210 after such a 350 preview; in prod,
+     reject the `hub` approval. A dev 210 run applies without a stop, so its own plan output can
+     only be reviewed afterwards; the 350 preview and the dev window are the safeguards there.
   7. **Expect a short outage.** Once the listener rule forwards to the new target group it has no
      healthy target until the new web tasks start, register and pass their first HTTPS health
      check; until then the ALB answers 503. Typically a minute or two.
@@ -427,8 +449,11 @@ or files.
   yet (AWS #194).
 
   **To roll back**, repeat steps 2–9 in a window, except that at step 4 you set the
-  environment's `CNA_WEB_TLS_MODE` variable explicitly to `off` (and at step 8 it is `<prefix>-web`
-  whose targets must be `healthy`). **Do not delete it**: a deleted
+  environment's `CNA_WEB_TLS_MODE` variable explicitly to `off`, and at step 8 it is
+  `<prefix>-web` whose targets must be `healthy` and the site must load through CloudFront. Skip
+  step 8's log check: in `off` mode the core's `apps/cna-web/runtime/start.mjs` loads the Next.js
+  standalone server and returns before the TLS start-up log line (core `main` at `93b1508`,
+  read 2026-12-21), so there is no start-up line to look for. **Do not delete it**: a deleted
   environment variable falls back to a repository variable of the same name, if one exists, so a
   repository-level `self-signed` would silently keep TLS on. The same create-before-destroy dance
   brings back the HTTP target group `<prefix>-web`, with the same short 503 window. The app
