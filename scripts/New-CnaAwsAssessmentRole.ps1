@@ -217,8 +217,12 @@ Set-StrictMode -Version Latest
 if ($IncludeSecurityCollection) {
     throw ("-IncludeSecurityCollection was withdrawn (AWS #151). It granted Security Hub, " +
         "GuardDuty and AWS Config finding reads that no CNA collector calls, i.e. a standing " +
-        "read of your security findings with nothing to justify it. Re-run without it; " +
-        "nothing has been changed in your account.")
+        "read of your security findings with nothing to justify it. Nothing has been changed " +
+        "in your account. Re-run without it, as before: pass the role's original -ExternalId " +
+        "(omitting it generates a new one and breaks saved connections), add -SkipAccessKey " +
+        "when reusing the scanner user, and repeat the same -OrganizationWide arguments. A " +
+        "findings grant from an earlier run stays on the role until that re-run completes " +
+        "with every StackSet account SUCCEEDED.")
 }
 # --- guard:withdrawn-switches-end ---
 

@@ -313,8 +313,9 @@ def withdrawn_security_problems(text):
 
     The switch may be gone entirely (PowerShell then rejects it as an unknown
     parameter) or survive in exactly one shape: a hidden switch whose only use
-    is an unconditional `throw` that runs before any function is defined, so
-    before anything can call AWS. Any other use of it is a path back to a grant.
+    is an unconditional `throw` with nothing but the param block, comments,
+    `$ErrorActionPreference` and `Set-StrictMode` before it, so before anything
+    can call AWS. Any other use of it is a path back to a grant.
     """
     problems = []
     lowered = text.lower()
@@ -367,6 +368,92 @@ def withdrawn_security_problems(text):
             "the withdrawal gate runs after a function is defined; it must stop the "
             "script before anything can call AWS"
         )
+    gate_at = text.find("# --- guard:withdrawn-switches-begin ---")
+    problems.extend(pre_gate_problems(text[:gate_at]))
+    return problems
+
+
+#: The only statements allowed to run before the withdrawal gate, once comments
+#: and the param block are removed. An allowlist, not a denylist of `aws` and
+#: `Invoke-Aws`: `& aws`, `$id = aws ...`, `Get-STSCallerIdentity` or a dot-sourced
+#: helper would each slip past a list of known AWS commands.
+PRE_GATE_ALLOWED = (
+    re.compile(r"\[CmdletBinding\([^()]*\)\]", re.I),
+    re.compile(r"\$ErrorActionPreference\s*=\s*(['\"])Stop\1", re.I),
+    re.compile(r"Set-StrictMode\s+-Version\s+[\w.]+", re.I),
+)
+
+
+def strip_powershell_comments(code):
+    """`code` with `#` and `<# #>` comments blanked, quoted strings kept.
+
+    A small lexer rather than a regex: the param block holds `#` inside quoted
+    ValidatePattern strings and apostrophes inside comments, and either one
+    mis-read would hide code from the check below.
+    """
+    out = []
+    i, n = 0, len(code)
+    while i < n:
+        c = code[i]
+        if code.startswith("<#", i):
+            stop = code.find("#>", i + 2)
+            stop = n if stop < 0 else stop + 2
+            out.append(re.sub(r"[^\n]", " ", code[i:stop]))
+            i = stop
+        elif c == "#":
+            stop = code.find("\n", i)
+            stop = n if stop < 0 else stop
+            out.append(" " * (stop - i))
+            i = stop
+        elif c in "'\"":
+            j = i + 1
+            while j < n and code[j] != c:
+                j += 2 if (c == '"' and code[j] == "`") else 1
+            out.append(code[i : j + 1])
+            i = j + 1
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def pre_gate_problems(pre_gate):
+    """Why code before the withdrawal gate's `throw` could reach AWS first.
+
+    Apart from the param block, comments, `[CmdletBinding()]`,
+    `$ErrorActionPreference = "Stop"` and `Set-StrictMode`, nothing may run
+    before the gate. Parameter default values are out of scope: they are
+    expressions in the param block, which this check skips.
+    """
+    code = strip_powershell_comments(pre_gate)
+    param = re.search(r"^\s*param\s*\(", code, re.I | re.M)
+    if param:
+        depth, at = 0, param.end() - 1
+        while at < len(code):
+            ch = code[at]
+            if ch in "'\"":
+                at = code.find(ch, at + 1)
+                if at < 0:
+                    return ["the param block before the withdrawal gate has an unterminated string"]
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            at += 1
+        else:
+            return ["the param block before the withdrawal gate is unbalanced"]
+        code = code[: param.start()] + "\n" + code[at + 1 :]
+    problems = []
+    for line in code.splitlines():
+        statement = line.strip()
+        if statement and not any(p.fullmatch(statement) for p in PRE_GATE_ALLOWED):
+            problems.append(
+                f"`{statement}` runs before the withdrawal gate; only the param block, "
+                "$ErrorActionPreference and Set-StrictMode may, so that the gate stops "
+                "the script before anything can call AWS"
+            )
     return problems
 
 
@@ -962,6 +1049,51 @@ class WithdrawnSecurityCollectionTests(unittest.TestCase):
         gate = self.text[start - len(begin) : stop + len(end)]
         moved = self.text.replace(gate, "", 1) + "\n" + gate + "\n"
         self.assert_refused(moved, "after a function is defined")
+
+    def insert_before_gate(self, statement):
+        anchor = "Set-StrictMode -Version Latest\n"
+        self.assertEqual(self.text.count(anchor), 1)
+        return self.text.replace(anchor, anchor + statement + "\n", 1)
+
+    def test_the_pre_gate_code_is_only_the_allowed_statements(self):
+        gate_at = self.text.find("# --- guard:withdrawn-switches-begin ---")
+        self.assertEqual(pre_gate_problems(self.text[:gate_at]), [])
+
+    def test_a_direct_aws_call_before_the_gate_is_refused(self):
+        self.assert_refused(
+            self.insert_before_gate("aws sts get-caller-identity"),
+            "`aws sts get-caller-identity` runs before the withdrawal gate",
+        )
+
+    def test_an_invoke_aws_call_before_the_gate_is_refused(self):
+        self.assert_refused(
+            self.insert_before_gate('$caller = Invoke-Aws @("sts", "get-caller-identity")'),
+            "Invoke-Aws",
+        )
+
+    def test_a_call_chained_onto_an_allowed_statement_is_refused(self):
+        chained = self.text.replace(
+            "Set-StrictMode -Version Latest\n",
+            "Set-StrictMode -Version Latest; & aws sts get-caller-identity\n",
+            1,
+        )
+        self.assertNotEqual(chained, self.text)
+        self.assert_refused(chained, "runs before the withdrawal gate")
+
+    def test_a_commented_call_before_the_gate_is_accepted(self):
+        commented = self.insert_before_gate(
+            "# aws sts get-caller-identity\n<# Invoke-Aws @('sts') #>"
+        )
+        self.assertEqual(withdrawn_security_problems(commented), [])
+
+    def test_a_call_after_the_param_block_on_its_line_is_refused(self):
+        closed = self.text.replace(
+            '    [string]$ReportDirectory = ".reports/assessment"\n)\n',
+            '    [string]$ReportDirectory = ".reports/assessment"\n) aws sts get-caller-identity\n',
+            1,
+        )
+        self.assertNotEqual(closed, self.text)
+        self.assert_refused(closed, "runs before the withdrawal gate")
 
     def test_removing_the_switch_entirely_is_accepted(self):
         start, stop = span(self.text, "withdrawn-switches")
