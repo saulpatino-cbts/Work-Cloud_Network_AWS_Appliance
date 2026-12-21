@@ -40,7 +40,9 @@ over-approximates on purpose.
    `authenticate-*` step are all findings. A rule with no `path_pattern`
    condition counts as capturing even when a host or header condition scopes
    it, because this reader cannot prove that scope excludes the portal. And at
-   least one rule or default action must forward every portal path to web.
+   least one rule or default action must forward every portal path to web; a
+   rule scoped by `host_header` or `source_ip` does not count as that route,
+   since it may not serve the portal's hostname.
 
 Anything this reader cannot resolve — a `dynamic` behaviour, origin or action
 block, a `path_pattern` that is not a literal, a cache-policy reference it
@@ -111,6 +113,7 @@ ACTION = _nested_header("action")
 DEFAULT_ACTION = _nested_header("default_action")
 CONDITION = _nested_header("condition")
 PATH_PATTERN = _nested_header("path_pattern")
+SCOPING_CONDITION = re.compile(r"(?m)^[ \t]*(?:host_header|source_ip)[ \t]*\{")
 DYNAMIC = re.compile(
     r'(?m)^[ \t]*dynamic[ \t]+"(?P<name>origin|default_cache_behavior|'
     r'ordered_cache_behavior|action|default_action|condition)"[ \t]*\{'
@@ -469,6 +472,11 @@ def listener_findings(text, label):
             continue
         actions = [action for _, action in tf_source.blocks(body, DEFAULT_ACTION)]
         kinds = [string_literal(attribute(a, "type")) for a in actions]
+        if None in kinds:
+            findings.append(
+                f"{where}: CANNOT VERIFY: a default action whose type is not a literal."
+            )
+            continue
         # A 403 or a redirect default is the origin-verify design (ARCH-13);
         # only a default that forwards can carry the portal anywhere.
         if "forward" not in kinds:
@@ -497,7 +505,14 @@ def listener_findings(text, label):
                 else:
                     patterns.extend(values)
         if not elsewhere:
-            if not unreadable and (
+            # A rule scoped to a host or a client address may not serve the
+            # portal's hostname at all, so it does not count as the route.
+            # A header condition does: that is the origin-verify secret.
+            scoped = any(
+                SCOPING_CONDITION.search(condition)
+                for _, condition in tf_source.blocks(body, CONDITION)
+            )
+            if not unreadable and not scoped and (
                 not patterns or any(covers_every_portal_path(p) for p in patterns)
             ):
                 routes += 1
@@ -820,6 +835,36 @@ class AlbMutationTests(unittest.TestCase):
         )
         self.assertNotEqual(renamed, self.text, "mutation anchor missing in modules/compute")
         self.assertEqual(listener_findings(renamed, "compute")[1], 0)
+
+    def test_a_host_scoped_web_rule_does_not_count_as_the_route(self):
+        scoped = (
+            'resource "aws_lb_listener_rule" "other_host" {\n'
+            "  listener_arn = aws_lb_listener.https[0].arn\n"
+            "  action {\n"
+            f'    type             = "forward"\n    target_group_arn = {WEB}\n'
+            "  }\n"
+            "  condition {\n    host_header {\n"
+            '      values = ["status.example.invalid"]\n    }\n  }\n'
+            "}\n"
+        )
+        renamed = self.text.replace(
+            "    target_group_arn = aws_lb_target_group.web.arn\n  }\n\n  condition",
+            "    target_group_arn = aws_lb_target_group.api.arn\n  }\n\n  condition",
+            1,
+        )
+        self.assertEqual(listener_findings(renamed + "\n" + scoped, "compute")[1], 0)
+
+    def test_a_default_action_with_a_computed_type_cannot_be_verified(self):
+        listener = (
+            'resource "aws_lb_listener" "extra" {\n'
+            "  load_balancer_arn = aws_lb.this.arn\n"
+            "  default_action {\n"
+            "    type             = var.default_type\n"
+            f"    target_group_arn = {API}\n"
+            "  }\n"
+            "}\n"
+        )
+        self.assertTrue(any("CANNOT VERIFY" in f for f in self.findings(listener)))
 
 
 class PatternFamilyTests(unittest.TestCase):
