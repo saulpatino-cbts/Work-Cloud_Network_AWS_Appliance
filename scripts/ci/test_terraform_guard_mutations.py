@@ -51,6 +51,7 @@ TERRAFORM_GUARDS = (
     "test_alb_ingress_restricted.py",
     "test_cloudfront_managed_policies.py",
     "test_cloudfront_origin_wiring.py",
+    "test_cloudfront_portal_route.py",
     "test_cloudfront_viewer_tls.py",
     "test_database_tier_network.py",
     "test_deploy_role_least_privilege.py",
@@ -96,6 +97,7 @@ REFUSE_UNREADABLE_TREE = frozenset(
         "test_alarm_delivery.py",
         "test_alb_ingress_restricted.py",
         "test_cloudfront_origin_wiring.py",
+        "test_cloudfront_portal_route.py",
         "test_cloudfront_viewer_tls.py",
         "test_database_tier_network.py",
         "test_deploy_role_least_privilege.py",
@@ -264,6 +266,26 @@ def _mutation_a_quoted_block_comment_opener_appears(base):
     )
 
 
+def _mutation_an_ordered_behaviour_caches_the_api(base):
+    """AWS #167. A cached `/api/*` behaviour would cache the portal's 302,
+    handing one client another client's presigned URL. Only the portal-route
+    guard may go red: the policy is a reference, not a literal ID, so the
+    managed-policy guard has nothing to say about it."""
+    _sub(
+        base / "infra/terraform/modules/security/main.tf",
+        "  default_cache_behavior {\n",
+        "  ordered_cache_behavior {\n"
+        '    path_pattern           = "/api/*"\n'
+        '    allowed_methods        = ["GET", "HEAD"]\n'
+        '    cached_methods         = ["GET", "HEAD"]\n'
+        "    target_origin_id       = local.alb_origin_id\n"
+        '    viewer_protocol_policy = "redirect-to-https"\n'
+        "    cache_policy_id        = aws_cloudfront_cache_policy.cached.id\n"
+        "  }\n\n"
+        "  default_cache_behavior {\n",
+    )
+
+
 _REFUSE = REFUSE_UNREADABLE_TREE
 _DEPLOY_ROLE = {"test_deploy_role_least_privilege.py"}
 
@@ -307,6 +329,11 @@ MUTATIONS = (
         "a public-access block is declared with an empty for_each",
         _mutation_a_protective_resource_has_an_empty_for_each,
         {"test_terraform_source_integrity.py"},
+    ),
+    (
+        "an ordered behaviour caches /api/*, and with it the portal",
+        _mutation_an_ordered_behaviour_caches_the_api,
+        {"test_cloudfront_portal_route.py"},
     ),
     (
         'a variable\'s default is the string "/*"',

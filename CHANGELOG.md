@@ -11,6 +11,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **An offline guard that the delivery-portal route reaches the web tier uncached
+  ([#167](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/167),
+  notified from [core #260](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/260)).**
+  Core #260 moved the 30-day portal link into the web tier: `/api/portal/<token>`
+  answers with a 302 to a 300-second presigned URL, marked `no-store`. The core
+  found no Terraform change was needed here — CloudFront's default behaviour
+  already sends everything to the ALB under CachingDisabled, and the ALB's only
+  forward is to the web service — but nothing pinned that, and a single cached
+  `/api/*` behaviour would hand one client another client's presigned URL and keep
+  serving it after revocation. `scripts/ci/test_cloudfront_portal_route.py`
+  resolves the behaviour CloudFront would pick for each portal path (first
+  matching `ordered_cache_behavior`, case-sensitive, else the default) and fails
+  unless it is CachingDisabled with no legacy TTLs, targets the ALB origin, allows
+  GET, and carries no edge function or response headers policy that overrides
+  `Cache-Control`; and it fails on any ALB listener rule or default action that
+  forwards a portal path anywhere but the web target group. What it cannot read
+  (a `dynamic` block, a non-literal `path_pattern`) is reported as CANNOT VERIFY,
+  never passed. It is in `300-validate` and in the guard-mutation matrix, where a
+  cached `/api/*` behaviour turns it — and only it — red. Not covered: the
+  deployed distribution, and the token reaching CloudFront access logs, which
+  remains a decision on #167.
+
 ### Fixed
 - **The production approval gate could never pass, because `github_token` is
   minted per job
