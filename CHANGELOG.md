@@ -12,6 +12,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **The approval-gate fingerprint is pinned by golden vectors shared with the
+  Azure appliance
+  ([#171](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/171),
+  mirroring [Azure #132](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/132)).**
+  `scripts/ci/plan_fingerprint.py` duplicates an algorithm the Azure appliance
+  also carries, and the two files cannot be whole-file identical, so
+  `sibling_shared_files.py` cannot hold them. `PlanFingerprintVectorTests` in
+  `test_workflow_regressions.py` now runs the twenty synthetic, cloud-neutral
+  plans in `scripts/ci/plan_fingerprint_vectors.json` — byte-identical to the
+  Azure appliance's file (blob `3d25e99`) — and requires the recorded digest
+  (or the `SentinelCollision` refusal) for each; this copy at `56a4f8f`
+  produced every recorded value. A second test applies fourteen source
+  mutations to a copy of the script and fails unless the corpus notices each
+  one without relying on a crash. Two of those mutation anchors are spelled for
+  this copy's `_is_noop()` helper; the mutations are the same. It proves this
+  copy agrees with the corpus, not that the Azure copy still does. The vector
+  file is not yet a `sibling_shared_files.py` row — adding it is a coordinated
+  change in both repositories — so the shared count stays eleven. The
+  `SentinelCollision` docstring no longer says the Azure copy lacks the
+  refusal; the corpus records it as an outcome both copies produce. No
+  behaviour change.
 - **An offline guard that the delivery-portal route reaches the web tier uncached
   ([#167](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/167),
   notified from [core #260](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/260)).**
