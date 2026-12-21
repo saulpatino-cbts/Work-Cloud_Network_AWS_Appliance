@@ -1543,6 +1543,21 @@ class CosignPinInventoryTests(unittest.TestCase):
             f"this repository's workflows verify with different cosign releases: {self._pins()}",
         )
 
+    def test_every_verification_site_reads_the_role_requirement_from_the_variable(self):
+        """AWS #125, mirroring Azure #86: the requirement is the repository variable, nowhere else.
+
+        A literal `true` in one workflow would make every pre-core-#207 digest
+        undeployable there -- rollback included -- while the other sites still
+        accepted it; a literal `false` would quietly ignore the variable.
+        """
+        for name in sorted(self.PINNED_WORKFLOWS):
+            document = yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
+            self.assertEqual(
+                (document.get("env") or {}).get("REQUIRE_SIGNED_IMAGE_ROLE"),
+                "${{ vars.REQUIRE_SIGNED_IMAGE_ROLE }}",
+                f"{name} must pass REQUIRE_SIGNED_IMAGE_ROLE from the repository variable at workflow level",
+            )
+
     def test_claude_md_states_the_real_count_and_names_the_files(self):
         contract = (ROOT / "CLAUDE.md").read_text(encoding="utf-8")
         self.assertIn(
@@ -1586,15 +1601,17 @@ class SignedImageRoleTests(unittest.TestCase):
     """AWS #125 / Azure #86, phase 2 of core #207.
 
     The core signs `role=<role>` into every digest. `REQUIRE_SIGNED_IMAGE_ROLE`
-    -- a repository variable, off unless it is the literal `true` -- makes the
-    shared verifier pass `-a role=<role>` to `cosign verify`. It must reach
+    -- a repository variable: `true` turns it on, unset, empty or `false` leave
+    it off, and any other value fails the run -- makes the shared verifier
+    pass `-a role=<role>` to `cosign verify`. It must reach
     every step that calls the verifier from the repository variable (a step it
     does not reach silently verifies without the role), and it must never be
     hardcoded on: every digest signed before core #207 carries no annotation,
     so turning it on early breaks rollback to them.
 
-    The behaviour -- `-a` present when true, absent otherwise, never given to
-    `verify-attestation` -- is exercised against a fake cosign in
+    The behaviour -- `-a` present when true, absent when off, any other value
+    refused before cosign runs, never given to `verify-attestation` -- is
+    exercised against a fake cosign in
     `test_verify_image_signature.sh`. These are the static halves.
     """
 
@@ -1649,16 +1666,39 @@ class SignedImageRoleTests(unittest.TestCase):
     def _verifier_text(self):
         return (ROOT / self.VERIFIER).read_text(encoding="utf-8")
 
-    def test_only_the_literal_true_turns_the_annotation_on(self):
+    def _role_requirement_case(self):
         text = self._verifier_text()
-        self.assertRegex(
-            text,
-            r'case "\$\{REQUIRE_SIGNED_IMAGE_ROLE:-\}" in\n\s+true\)\n\s+ROLE_ANNOTATION_ARGS=\(-a "role=\$\{ROLE\}"\)',
-        )
+        match = re.search(r'case "\$\{REQUIRE_SIGNED_IMAGE_ROLE:-\}" in\n(.*?)\nesac\n', text, re.S)
+        self.assertIsNotNone(match, "the REQUIRE_SIGNED_IMAGE_ROLE case statement was not found")
+        return text, match.group(1)
+
+    def test_only_the_literal_true_turns_the_annotation_on(self):
+        text, case = self._role_requirement_case()
+        self.assertRegex(case, r'(?m)^\s+true\)\s+ROLE_ANNOTATION_ARGS=\(-a "role=\$\{ROLE\}"\) ;;$')
+        self.assertRegex(case, r'(?m)^\s+""\|false\)\s+ROLE_ANNOTATION_ARGS=\(\) ;;$')
         self.assertEqual(
             text.count("ROLE_ANNOTATION_ARGS=(-a"),
             1,
             "the role annotation must be set in exactly one place, under the literal `true`",
+        )
+
+    def test_any_other_value_fails_closed(self):
+        # Converged with the Azure appliance (AWS #125): a `True`, `yes` or `1`
+        # is refused with an error, not read as off behind a warning -- an
+        # operator who meant to turn the check on must not get a green run
+        # that never checked the role.
+        _, case = self._role_requirement_case()
+        other = re.search(r"(?ms)^\s+\*\)\n(.*?)\n\s+;;", case)
+        self.assertIsNotNone(other, "the catch-all branch of the role-requirement case was not found")
+        self.assertIn("::error::", other.group(1))
+        self.assertNotIn("::warning::", other.group(1))
+        self.assertRegex(other.group(1), r"(?m)^\s+exit 1$")
+
+    def test_the_role_requirement_is_read_before_cosign_runs(self):
+        text = self._verifier_text()
+        self.assertLess(
+            text.index('case "${REQUIRE_SIGNED_IMAGE_ROLE:-}" in'),
+            text.index('echo "${ROLE}: verifying signature on ${REF}"'),
         )
 
     def test_verify_attestation_is_never_given_an_annotation(self):
@@ -1672,7 +1712,18 @@ class SignedImageRoleTests(unittest.TestCase):
         self.assertIsNotNone(call, "the verify-attestation call was not found")
         self.assertNotIn("-a", call.group(0).split())
         self.assertNotIn("ROLE_ANNOTATION", call.group(0))
-        self.assertIn('if [ "$subcommand" = "verify" ]', text)
+        # The annotation is passed at the `verify` call site only; the shared
+        # timestamp helper must not add it on its own, or verify-attestation
+        # would inherit it.
+        helper = re.search(r"(?ms)^cosign_verify_with_either_timestamp\(\) \{\n.*?^\}\n", text)
+        self.assertIsNotNone(helper, "cosign_verify_with_either_timestamp was not found")
+        self.assertNotIn("ROLE_ANNOTATION", helper.group(0))
+        verify_call = re.search(
+            r"cosign_verify_with_either_timestamp \"\$WORK/signatures\.json\" verify \\\n(?:[^\n]*\\\n)*[^\n]*\n",
+            text,
+        )
+        self.assertIsNotNone(verify_call, "the signature verify call was not found")
+        self.assertIn('${ROLE_ANNOTATION_ARGS[@]+"${ROLE_ANNOTATION_ARGS[@]}"}', verify_call.group(0))
 
     def test_the_tag_prefix_check_is_unconditional(self):
         # It catches a caller-side role/reference transposition before cosign
@@ -1684,7 +1735,7 @@ class SignedImageRoleTests(unittest.TestCase):
 
     def test_the_two_failure_modes_are_reported_distinctly(self):
         text = self._verifier_text()
-        self.assertIn("is signed, but not as role '${ROLE}'", text)
+        self.assertIn("but not as role '${ROLE}'", text)
         self.assertIn("no signature from the expected identity", text)
 
 
