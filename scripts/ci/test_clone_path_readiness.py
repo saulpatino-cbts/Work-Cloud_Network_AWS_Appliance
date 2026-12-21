@@ -32,6 +32,10 @@ import textwrap
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import tf_source  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 PREFLIGHT = ROOT / "scripts" / "Test-CnaAwsClonePreflight.ps1"
 WORKFLOWS = ROOT / ".github" / "workflows"
@@ -271,7 +275,7 @@ def audit_generated_secrets(root_files):
 
 
 def _root_files(root):
-    return {path.name: _read(path) for path in root.glob("*.tf")}
+    return {path.name: _read(path) for path in tf_source.terraform_files(root)}
 
 
 def _step(workflow_text, name_pattern):
