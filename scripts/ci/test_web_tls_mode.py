@@ -95,6 +95,12 @@ REQUIRED_LOCALS = (
 #: The self-signed health probe must speak HTTPS and must not verify the
 #: per-start certificate (there is no trust anchor to verify it against).
 HTTPS_PROBE_TOKENS = ("require('https')", "rejectUnauthorized:false", "/api/health")
+# The `off` branch is the probe every existing deployment runs today; an edit to
+# it would roll the web tier on the default path, so it is pinned byte for byte.
+OFF_PROBE = (
+    '"node -e \\"fetch(\'http://127.0.0.1:${var.web_target_port}/api/health\')'
+    '.then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))\\""'
+)
 
 WEB_ENVIRONMENT = (
     "web_environment = [ for k, v in merge(var.web_environment, { "
@@ -258,7 +264,13 @@ def locals_findings(text, where):
     if health is None:
         findings.append(f"{where}: no `web_container_health_command` local.")
     else:
-        https_branch = health.split(" : ", 1)[0]
+        https_branch, _, off_branch = health.partition(" : ")
+        if off_branch.strip().strip("()").strip() != OFF_PROBE:
+            findings.append(
+                f"{where}: the `off` branch of `web_container_health_command` is "
+                "not the unchanged HTTP probe; editing it rolls every default "
+                "deployment's web tier (AWS #180)."
+            )
         for token in HTTPS_PROBE_TOKENS:
             if token not in https_branch:
                 findings.append(
@@ -375,6 +387,33 @@ def doc_findings(readme, claude):
 # ─── tests ───────────────────────────────────────────────────────────────────
 
 
+# ─── 7. the deploy's target-health gate (AWS #180 review H-1) ────────────────
+
+WORKFLOWS = ROOT / ".github" / "workflows"
+TG_NAME_LOOKUP = re.compile(r"describe-target-groups[^\n]*--names")
+TG_ARN_OUTPUT = 'web_target_group_arn=$(terraform output -raw web_target_group_arn)'
+TG_ARN_JOB_OUTPUT = "web_target_group_arn: ${{ steps.export_ids.outputs.web_target_group_arn }}"
+TG_ARN_CONSUMER = "WEB_TARGET_GROUP_ARN: ${{ needs.apply.outputs.web_target_group_arn }}"
+ROOT_OUTPUT = 'output "web_target_group_arn"'
+
+
+def workflow_findings(workflows, deploy):
+    """The web target group's name depends on the mode: no workflow may look it up by name."""
+    findings = [
+        f"{name}: looks a target group up by name (`describe-target-groups --names`); "
+        "the web group is `-web` or `-web-tls` by web_tls_mode, so read "
+        "`terraform output web_target_group_arn` instead."
+        for name, text in sorted(workflows.items())
+        if TG_NAME_LOOKUP.search(text)
+    ]
+    for required in (TG_ARN_OUTPUT, TG_ARN_JOB_OUTPUT, TG_ARN_CONSUMER):
+        if required not in deploy:
+            findings.append(
+                f"210-deploy.yml: expected `{required}` — the target-health gate "
+                "must read the ARN Terraform resolved for this mode."
+            )
+    return findings
+
 class RepositoryTests(unittest.TestCase):
     def test_the_variable_is_declared_with_a_safe_default_everywhere(self):
         findings = []
@@ -401,6 +440,28 @@ class RepositoryTests(unittest.TestCase):
 
     def test_the_env_var_is_set_once_for_the_web_container_only(self):
         self.assertEqual(env_var_findings(tf_source.terraform_sources(TERRAFORM)), [])
+
+    def test_the_deploy_reads_the_target_group_arn_not_its_name(self):
+        workflows = {
+            p.name: p.read_text(encoding="utf-8")
+            for p in sorted(WORKFLOWS.glob("*.yml"))
+        }
+        self.assertEqual(workflow_findings(workflows, workflows["210-deploy.yml"]), [])
+        for root in ROOTS:
+            text = (root / "outputs.tf").read_text(encoding="utf-8")
+            self.assertIn(ROOT_OUTPUT, text, f"{root}: 210 needs this output")
+
+    def test_a_name_lookup_is_a_finding(self):
+        deploy = (WORKFLOWS / "210-deploy.yml").read_text(encoding="utf-8")
+        regressed = deploy.replace(
+            'for TG_ARN in "$WEB_TARGET_GROUP_ARN"; do',
+            'for TG in "${NAME_PREFIX}-web"; do\n'
+            '              TG_ARN=$(aws elbv2 describe-target-groups --names "$TG" --output text)',
+        )
+        self.assertNotEqual(regressed, deploy)
+        findings = workflow_findings({"210-deploy.yml": regressed}, regressed)
+        self.assertEqual(len(findings), 1, findings)
+        self.assertIn("by name", findings[0])
 
     def test_the_docs_describe_it(self):
         self.assertEqual(
@@ -463,7 +524,7 @@ LOCALS_FIXTURE = """locals {
   web_container_health_command = local.web_tls_enabled ? (
     "node -e \\"require('https').get({host:'127.0.0.1',path:'/api/health',rejectUnauthorized:false})\\""
     ) : (
-    "node -e \\"fetch('http://127.0.0.1/api/health')\\""
+    "node -e \\"fetch('http://127.0.0.1:${var.web_target_port}/api/health').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))\\""
   )
 
   api_environment = [for k, v in var.api_environment : { name = k, value = v }]
@@ -561,6 +622,11 @@ class FixtureTests(unittest.TestCase):
         )
         self.assertEqual(len(container_health_findings(text, "f")), 1)
 
+    def test_an_edited_off_probe_is_a_finding(self):
+        source = LOCALS_FIXTURE.replace("r.status<500?0:1", "r.ok?0:1")
+        findings = locals_findings(source, "fixture")
+        self.assertEqual(len(findings), 1, findings)
+        self.assertIn("`off` branch", findings[0])
     def test_a_verifying_https_probe_is_a_finding(self):
         text = LOCALS_FIXTURE.replace("rejectUnauthorized:false", "rejectUnauthorized:true")
         self.assertEqual(len(locals_findings(text, "f")), 1)

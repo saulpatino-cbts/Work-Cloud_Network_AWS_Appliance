@@ -174,9 +174,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it. The target group now has `create_before_destroy`, so a mode change moves
   the listener rule and the ECS service (both in place) before the old group is
   deleted; expect a short 503 window while new tasks register. With the default
-  an existing deployment plans no change to the target group, listener or
-  service, only a new web task definition revision carrying
-  `CNA_WEB_TLS_MODE=off`. New guard `scripts/ci/test_web_tls_mode.py`;
+  an existing deployment plans no change to the target group or listener; a
+  new web task definition revision carrying `CNA_WEB_TLS_MODE=off` rolls the
+  web service once. 210's target-health gate now reads the group's ARN from
+  `terraform output web_target_group_arn` instead of its name (which differs by
+  mode) and refuses if it is missing; a plan-time precondition rejects a name
+  over 32 characters. New guard `scripts/ci/test_web_tls_mode.py`;
   `test_service_connect_tls.py` now requires the target group's protocols to be
   `local.web_target_protocol` instead of the literal `"HTTP"`. Opt-in, rollback
   and the live-only checks are in README → "Encryption in transit inside the

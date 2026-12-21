@@ -362,12 +362,13 @@ or files.
   `/api/health` fails either — a known mismatch with the code comments, tracked as
   [#189](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/189)). With
   the default an existing deployment plans no
-  change to its target group, listener rule or service — only a new web task definition revision
-  that adds `CNA_WEB_TLS_MODE=off`, which the image already treats as the default.
+  change to its target group or listener rule; it gets a new web task definition revision that
+  adds `CNA_WEB_TLS_MODE=off` (which the image already treats as the default), so the web service
+  rolls its tasks once.
 
   **To opt in** — dev first, in a maintenance window:
 
-  1. Make sure the web image in ECR was built from the core at or after CORE #251. An older image
+  1. Make sure the web image on Docker Hub was built from the core at or after CORE #251. An older image
      ignores the variable, keeps serving HTTP, and every HTTPS health check fails.
   2. Set `web_tls_mode = "self-signed"` for that workload root (its tfvars, or the root
      variable's default) and deploy. The deploy workflow has no input for it today.
