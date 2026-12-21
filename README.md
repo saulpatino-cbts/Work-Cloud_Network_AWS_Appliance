@@ -675,7 +675,13 @@ requires a coordinated platform/workload change; verify target health after upda
 Each platform root (`environments/{dev,prod}/platform/dns_firewall.tf`, identical in both)
 attaches a Route 53 Resolver DNS Firewall rule group to the VPC: an ALLOW rule for an allowlist,
 then a catch-all `*` rule. Every lookup is written to the CloudWatch log group
-`/vpc/resolver-query-logs/<name prefix>`, kept for `flow_log_retention_days`. DNS Firewall was
+`/vpc/resolver-query-logs/<name prefix>`, kept for `flow_log_retention_days`. That group is
+encrypted with the CloudWatch Logs service key, not a customer managed key, and every query the
+tasks make is ingested at the CloudWatch Logs rate, so a chatty task shows up on the bill as log
+ingestion rather than as DNS Firewall queries
+([CloudWatch pricing](https://aws.amazon.com/cloudwatch/pricing/),
+[query logging](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/resolver-query-logs.html)).
+DNS Firewall was
 chosen over AWS Network Firewall because it needs no routing change and is billed per query and
 per domain rather than per endpoint-hour, which is proportionate for a non-production clone
 ([Route 53 pricing](https://aws.amazon.com/route53/pricing/),
@@ -693,7 +699,12 @@ AWS recommends testing new rules with ALERT before blocking
 ([rule actions](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/resolver-dns-firewall-rule-actions.html),
 [fail-open setting](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/resolver-dns-firewall-vpc-configuration.html)).
 The allowlist was derived from this repository and the core: AWS service APIs
-(`amazonaws.com`), Docker Hub (`docker.io`, its blob CDN), `public.ecr.aws`, Entra ID and Azure
+(`amazonaws.com`), Docker Hub (`docker.io` plus the three exact layer-blob hosts Docker documents:
+`production.cloudfront.docker.com`, `production.cloudflare.docker.com` and the
+`docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com` bucket used for
+Personal and anonymous pulls,
+[Docker allowlist](https://docs.docker.com/desktop/setup/allow-list/), read 2026-12-21; no
+`*.cloudfront.net` or `*.r2.cloudflarestorage.com` wildcard), `public.ecr.aws`, Entra ID and Azure
 discovery hosts, the two `CNA_BYO_AI_PROVIDERS` endpoints (`api.anthropic.com`,
 `api.openai.com`) and VPC-private `*.internal` names. To review what alert mode saw, run this in
 CloudWatch Logs Insights against the query log group:
@@ -705,12 +716,23 @@ fields query_name, firewall_rule_action
 | sort count() desc
 ```
 
-Add each legitimate host (customer MCP servers, an alternative registry CDN) to
+Before switching to `block`, confirm from these alert-mode logs which host ECR Public redirects
+image-layer downloads to (the X-Ray daemon image is pulled from `public.ecr.aws`, and AWS does not
+document the layer host), and check that a new Docker blob host has not appeared: either one
+missing from the list fails the next task start in block mode. Add each legitimate host (customer
+MCP servers, an alternative registry CDN) to
 `dns_firewall_additional_domains` in **both** platform roots, then change `dns_firewall_mode` to
 `block` in both by a reviewed change; the workflows do not take either as an input, so dev, prod
 and the drift checks always agree with the code. Residual risk: a task can still connect to a raw
 IP address, use another resolver, or tunnel DNS over HTTPS; the security groups, not this rule
-group, are the network boundary.
+group, are the network boundary. The allowlist also carries `*.amazonaws.com`, so a task can
+resolve any account's S3 bucket and every AWS endpoint: the firewall does not stop exfiltration to an
+attacker-owned bucket. The complementary control is a policy on the S3 gateway endpoint that each
+platform root already creates when `enable_vpc_endpoints` is true: today it carries no policy, so it
+allows every bucket. A policy limited to this account's buckets (for example with
+`aws:ResourceAccount`) must still allow the AWS-owned bucket ECR serves image layers from, so it is a
+follow-up with its own live test, not part of this change
+([gateway endpoint policies](https://docs.aws.amazon.com/vpc/latest/privatelink/vpc-endpoints-s3.html#vpc-endpoints-policies-s3)).
 
 ### First deploy of an environment
 

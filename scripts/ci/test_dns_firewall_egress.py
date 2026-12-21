@@ -22,12 +22,17 @@ This guard pins the decision:
    store wildcard).
 4. Every decision lands in a Resolver query log associated with the VPC.
 5. The deploy role holds the resolver actions as suffix patterns, never
-   `route53resolver:*` and never a *Policy action (RAM sharing).
+   `route53resolver:*`; expanded against a snapshot of the Service
+   Authorization Reference, the patterns grant exactly the 30 actions the
+   provider needs and never a *Policy action (RAM sharing).
+6. `dns_firewall_additional_domains` rejects "*" and a TLD wildcard such as
+   "*.com".
 
 Static only: whether alert mode logs what the README says it does is the live
 step after the first apply.
 """
 
+import fnmatch
 import re
 import sys
 import unittest
@@ -57,6 +62,14 @@ REQUIRED_DOMAINS = {
     "*.amazonaws.com",
     "docker.io",
     "*.docker.io",
+    # Docker's layer-blob hosts (https://docs.docker.com/desktop/setup/allow-list/,
+    # read 2026-12-21): CloudFront on the current page, Cloudflare for paid
+    # plans, the R2 bucket for Personal and anonymous pulls. Without them a
+    # block-mode pull fetches the manifest and then fails on the first layer.
+    "production.cloudfront.docker.com",
+    "production.cloudflare.docker.com",
+    "docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com",
+    "public.ecr.aws",
     "login.microsoftonline.com",
     "api.anthropic.com",
     "api.openai.com",
@@ -68,6 +81,78 @@ FORBIDDEN_DOMAINS = re.compile(
     r"^(\*|\*\.(?!internal$)[A-Za-z0-9-]+|\*\.cloudfront\.net|\*\.r2\.cloudflarestorage\.com"
     r"|\*\.amazonaws\.com\.cn|\*\.blob\.core\.windows\.net|\*\.azurewebsites\.net)$"
 )
+
+
+#: Every route53resolver action in the Service Authorization Reference, read
+#: 2026-12-21 from
+#: https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazonroute53resolver.html
+#: Refresh it when AWS adds actions: a new action a pattern happens to match is
+#: then a visible test failure instead of a silent grant.
+RESOLVER_ACTIONS = frozenset(
+    """
+    AssociateFirewallRuleGroup AssociateFirewallRuleGroupWithService
+    AssociateResolverEndpointIpAddress AssociateResolverQueryLogConfig
+    AssociateResolverRule CreateFirewallDomainList CreateFirewallRule
+    CreateFirewallRuleGroup CreateOutpostResolver CreateResolverEndpoint
+    CreateResolverQueryLogConfig CreateResolverRule DeleteFirewallDomainList
+    DeleteFirewallRule DeleteFirewallRuleGroup DeleteOutpostResolver
+    DeleteResolverEndpoint DeleteResolverQueryLogConfig DeleteResolverRule
+    DisassociateFirewallRuleGroup DisassociateResolverEndpointIpAddress
+    DisassociateResolverQueryLogConfig DisassociateResolverRule
+    GetFirewallConfig GetFirewallDomainList GetFirewallRuleGroup
+    GetFirewallRuleGroupAssociation GetFirewallRuleGroupPolicy
+    GetOutpostResolver GetResolverConfig GetResolverDnssecConfig
+    GetResolverEndpoint GetResolverQueryLogConfig
+    GetResolverQueryLogConfigAssociation GetResolverQueryLogConfigPolicy
+    GetResolverRule GetResolverRuleAssociation GetResolverRulePolicy
+    ImportFirewallDomains ListFirewallConfigs ListFirewallDomainLists
+    ListFirewallDomains ListFirewallRuleDomains
+    ListFirewallRuleGroupAssociations ListFirewallRuleGroups
+    ListFirewallRuleTypes ListFirewallRules ListOutpostResolvers
+    ListResolverConfigs ListResolverDnssecConfigs
+    ListResolverEndpointIpAddresses ListResolverEndpoints
+    ListResolverQueryLogConfigAssociations ListResolverQueryLogConfigs
+    ListResolverRuleAssociations ListResolverRules ListTagsForResource
+    PutFirewallRuleGroupPolicy PutResolverQueryLogConfigPolicy
+    PutResolverRulePolicy TagResource UntagResource UpdateFirewallConfig
+    UpdateFirewallDomains UpdateFirewallRule
+    UpdateFirewallRuleGroupAssociation UpdateOutpostResolver
+    UpdateResolverConfig UpdateResolverDnssecConfig UpdateResolverEndpoint
+    UpdateResolverRule
+    """.split()
+)
+
+#: What the patterns must expand to: the 27 calls the provider's DNS Firewall
+#: and query-log resources make (hashicorp/terraform-provider-aws v5.100.0,
+#: internal/service/route53resolver) plus GetFirewallConfig,
+#: ListFirewallDomainLists and ImportFirewallDomains, which the same patterns
+#: cover and which are read-only or limited to the domain lists the role owns.
+EXPECTED_RESOLVER_GRANT = frozenset(
+    """
+    AssociateFirewallRuleGroup AssociateResolverQueryLogConfig
+    CreateFirewallDomainList CreateFirewallRule CreateFirewallRuleGroup
+    CreateResolverQueryLogConfig DeleteFirewallDomainList DeleteFirewallRule
+    DeleteFirewallRuleGroup DeleteResolverQueryLogConfig
+    DisassociateFirewallRuleGroup DisassociateResolverQueryLogConfig
+    GetFirewallConfig GetFirewallDomainList GetFirewallRuleGroup
+    GetFirewallRuleGroupAssociation GetResolverQueryLogConfig
+    GetResolverQueryLogConfigAssociation ImportFirewallDomains
+    ListFirewallConfigs ListFirewallDomainLists ListFirewallDomains
+    ListFirewallRules ListTagsForResource TagResource UntagResource
+    UpdateFirewallConfig UpdateFirewallDomains UpdateFirewallRule
+    UpdateFirewallRuleGroupAssociation
+    """.split()
+)
+
+#: The validation regex must turn these away (F-06) and keep these.
+ADDITIONAL_DOMAIN_REJECTED = ("*", "*.com", "*.io", "*.", "https://x.example.com", "a..b", "*.*.com")
+ADDITIONAL_DOMAIN_ACCEPTED = ("mcp.example.com", "*.example.com", "*.a.b.example.com")
+
+
+def expand(patterns):
+    """IAM matches action names case-insensitively; so does this."""
+    patterns = list(patterns)
+    return {a for a in RESOLVER_ACTIONS for p in patterns if fnmatch.fnmatchcase(a.lower(), p.lower())}
 
 
 def setUpModule():
@@ -208,6 +293,32 @@ class DnsFirewallEgressTests(unittest.TestCase):
             self.assertFalse(bad, "%s grants %s" % (label, bad))
             for needed in ("*FirewallRuleGroupAssociation", "*ResolverQueryLogConfig", "*FirewallConfig*"):
                 self.assertIn("route53resolver:" + needed, actions, label)
+            granted = expand(a.split(":", 1)[1] for a in actions)
+            self.assertEqual(
+                granted,
+                EXPECTED_RESOLVER_GRANT,
+                "%s: the route53resolver patterns grant %s and miss %s against the "
+                "Service Authorization Reference snapshot"
+                % (label, sorted(granted - EXPECTED_RESOLVER_GRANT), sorted(EXPECTED_RESOLVER_GRANT - granted)),
+            )
+            self.assertEqual(len(granted), 30, label)
+            self.assertFalse([a for a in granted if a.endswith("Policy")], label)
+
+    def test_snapshot_catches_a_policy_grant(self):
+        """The expansion is what the check above relies on; prove it bites."""
+        self.assertIn("PutFirewallRuleGroupPolicy", expand(["*FirewallRuleGroup*"]))
+        self.assertIn("UntagResource", expand(["*Tag*"]))
+
+    def test_additional_domains_reject_hollow_wildcards(self):
+        for root in PLATFORM_ROOTS:
+            body = only(SOURCES["%s/variables.tf" % root], VARIABLE_HEADER, "dns_firewall_additional_domains")
+            match = re.search(r'can\(regex\("((?:[^"\\]|\\.)*)", d\)\)', body)
+            self.assertIsNotNone(match, "%s: the additional-domains validation regex moved" % root)
+            pattern = re.compile(match.group(1).replace("\\\\", "\\"))
+            for value in ADDITIONAL_DOMAIN_REJECTED:
+                self.assertIsNone(pattern.match(value), "%s accepts %r" % (root, value))
+            for value in ADDITIONAL_DOMAIN_ACCEPTED:
+                self.assertIsNotNone(pattern.match(value), "%s rejects %r" % (root, value))
 
 
 if __name__ == "__main__":

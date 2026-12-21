@@ -36,10 +36,20 @@
 # "Egress DNS allowlist"):
 #   AWS APIs            amazonaws.com, *.amazonaws.com (Bedrock, S3, Secrets
 #                       Manager, Logs, STS, X-Ray, RDS endpoints, ECR)
-#   Docker Hub          docker.io, *.docker.io, production.cloudflare.docker.com
-#                       (image pulls and cna-web's image-update check against
-#                       registry-1.docker.io / auth.docker.io)
-#   ECR Public          public.ecr.aws (the pinned X-Ray daemon image)
+#   Docker Hub          docker.io, *.docker.io (registry-1.docker.io and
+#                       auth.docker.io: image pulls and cna-web's image-update
+#                       check) plus the three exact layer-blob hosts Docker
+#                       documents: production.cloudfront.docker.com (current
+#                       allow-list page), production.cloudflare.docker.com
+#                       (paid plans) and the
+#                       docker-images-prod.<id>.r2.cloudflarestorage.com bucket
+#                       (Personal and anonymous pulls). Exact names only, never
+#                       a *.r2.cloudflarestorage.com or *.cloudfront.net
+#                       wildcard. Read 2026-12-21:
+#                       https://docs.docker.com/desktop/setup/allow-list/
+#   ECR Public          public.ecr.aws (the pinned X-Ray daemon image). Its
+#                       layer redirect host is not documented; confirm it from
+#                       the alert-mode query log before switching to block.
 #   Entra ID sign-in    login.microsoftonline.com, graph.microsoft.com
 #   Azure discovery     management.azure.com, api.loganalytics.io (the cna
 #                       scanner's azure-mgmt-* and LogsQueryClient defaults)
@@ -63,7 +73,9 @@ locals {
       "*.amazonaws.com",
       "docker.io",
       "*.docker.io",
+      "production.cloudfront.docker.com",
       "production.cloudflare.docker.com",
+      "docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com",
       "public.ecr.aws",
       "login.microsoftonline.com",
       "graph.microsoft.com",

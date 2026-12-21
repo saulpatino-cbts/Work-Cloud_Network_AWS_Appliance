@@ -68,6 +68,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     in [#51](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/51). Record
     changes are limited to `CNAME` names that start with `_`.
   - New guard `scripts/ci/test_dns_firewall_egress.py`.
+  - Review follow-ups on the same branch:
+    - The allowlist gains Docker's exact layer-blob hosts, `production.cloudfront.docker.com` and
+      the `docker-images-prod.<id>.r2.cloudflarestorage.com` bucket used for Personal and
+      anonymous pulls, beside `production.cloudflare.docker.com`. Without them a block-mode pull
+      would fail on the first layer.
+    - `dns_firewall_additional_domains` now rejects `*` and TLD wildcards such as `*.com`.
+    - The guard expands the deploy role's resolver patterns against an embedded Service
+      Authorization Reference snapshot and asserts exactly the 30 expected actions, none of them
+      a `*Policy` action.
+    - The README now covers the ECR Public layer host to confirm before `block`, the
+      `*.amazonaws.com` S3 exfiltration risk (an S3 gateway-endpoint policy is the follow-up),
+      and the query log's ingestion cost and service-key encryption.
 
   The API-key path is unchanged: keys are entered only on the AI Engine page. Not run: an apply,
   and a review of the alert-mode log.
