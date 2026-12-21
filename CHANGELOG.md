@@ -141,7 +141,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   migration, the floor commit and the consequence — "all sign-in stops; existing
   sessions survive; roll forward to restore". `210` runs it in both release and
   rollback mode, because a release can name an old image too (pasted
-  references, a stale update-available issue, a re-run of an old `230` run). It
+  references, a stale update-available issue, a new `230` run that names old
+  images). It
   runs in the policy-gates job, after the
   references are resolved and before Terraform or any AWS credential. `220`
   runs it for every image it is given, before any AWS credential. Each run first
@@ -149,14 +150,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   App token limited to `contents: read` on the core repository. There is no
   override. The script and its test, `test_check_rollback_schema_floor.py`, are
   cloud-neutral and meant to be the same bytes as the Azure appliance's copies.
-  They join `sibling_shared_files.py` once both pull requests settle, so the
-  shared count stays eleven. `MigrationFloorWiringTests` and
+  They join `sibling_shared_files.py` once both appliances have merged them;
+  the shared-file count then goes from eleven to thirteen in both repositories
+  together, and until then byte-for-byte parity is what is kept in sync.
+  `MigrationFloorWiringTests` and
   `MigrationFloorFastRedeployShellTests` pin the call sites.
   `resolve_rollback_target.py` is unchanged: the check judges whatever reference
   the resolver or the operator produced. The release catalog in this repository
   holds no deployed record yet, so no catalog entry predates the floor today.
-  Known limit: the image tag is registry metadata that the signature does not
-  cover, so a deliberately mislabelled tag would pass.
+  Known limits: the image tag is registry metadata that the signature does not
+  cover, so a deliberately mislabelled tag would pass. And a GitHub Actions
+  re-run executes the workflow file of the original run's commit, so re-running
+  a `210`, `220` or `230`→`210` run that started before this check never runs
+  it, and "Re-run failed jobs" keeps an earlier successful `policy-gates`
+  result. Operators start a fresh `210` or `220` run from current `main`
+  instead of re-running an old one (README, *Migration floor*).
 - **The approval-gate fingerprint is pinned by golden vectors shared with the
   Azure appliance
   ([#171](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/171),
@@ -206,6 +214,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   decision on #167.
 
 ### Fixed
+- **The migration floor check refuses every unreadable GitHub answer cleanly
+  (PR #187 review follow-ups, AWS #168).**
+  `check_rollback_schema_floor.py` now also treats `http.client.HTTPException`
+  as cannot-verify. That covers a truncated body (`IncompleteRead`) and a
+  malformed response, which previously escaped the handled exceptions and
+  left only a traceback. It checks that the comparison `status` is a string
+  before looking it up, so `{"status": []}` is refused instead of raising
+  `TypeError`. As a last line of defence, `main()` turns any unexpected
+  exception into the same `::error::` and step-summary refusal that names the
+  migration and its consequence, so a traceback is never the only signal.
+  New tests cover a truncated body, a protocol error, non-UTF-8 bytes, a
+  string or null top level, and list, object, number and boolean statuses,
+  plus an unexpected error with valid and with broken floor data. README,
+  this changelog and the `210` comment now state that a GitHub Actions re-run
+  of a run that started before the check existed does not run it, and that
+  "Re-run failed jobs" keeps an earlier `policy-gates` result. Operators
+  start a fresh `210` or `220` run from current `main` instead.
 - **Both ECS task definitions encoded their containers as JSON strings, which
   would have failed the first plan of every workload root.** The compute
   module wrote `container_definitions = jsonencode(compact([jsonencode(...),

@@ -384,8 +384,13 @@ jobs:
       # mode can name an image built before a core migration that cannot be
       # undone: a rollback (catalog-resolved or with pasted references), a
       # manual release with pasted old references, a stale update-available
-      # issue, or a re-run of an old 230 run. So it runs in BOTH modes, on the
-      # references actually being deployed. Core cf4d389
+      # issue, or a new 230 run that names old images. So it runs in BOTH
+      # modes, on the references actually being deployed. It cannot reach a
+      # RE-RUN of a run that started before this step existed: a re-run uses
+      # the workflow file of the original run's commit, and "Re-run failed
+      # jobs" keeps an earlier successful policy-gates result. Operators start
+      # a fresh 210/220 run from current main instead (README, Migration
+      # floor). Core cf4d389
       # dropped three Account columns, so every image built before it fails
       # every sign-in against the migrated schema while existing sessions
       # keep working: a quiet outage, and the schema cannot go back.

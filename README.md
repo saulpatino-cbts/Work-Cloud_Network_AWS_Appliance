@@ -866,7 +866,8 @@ An environment that has never been deployed is never touched by `230`.
   `Account` columns: an older image fails **every sign-in** while existing sessions keep
   working, so the outage is quiet. `scripts/ci/check_rollback_schema_floor.py` holds the list
   of such floors. `210` (both release and rollback mode, so a pasted old reference, a stale
-  update-available issue or a re-run of an old `230` run is caught too; in the policy-gates job,
+  update-available issue or a new `230` run that names old images is caught too; in the
+  policy-gates job,
   after the references are resolved and before Terraform or any AWS credential) and `220`
   (every image given, before any
   AWS credential) read each image's core commit from its `<role>-sha-<7>` tag, ask the core
@@ -875,7 +876,12 @@ An environment that has never been deployed is never touched by `230`.
   commit as the merge base — `behind`, `diverged`, a missing token, an API failure, an
   unresolvable commit or a response whose merge base is not the floor is a refusal, not a pass. The `::error::` names the migration, the floor commit and the
   consequence. There is no override; roll forward to an image built from the floor commit or
-  later. When the core adds another irreversible migration, add a row to `MIGRATION_FLOORS` in
+  later. **Start a fresh run; never re-run an old one.** A GitHub Actions re-run executes the
+  workflow file as it was at the original run's commit, so re-running a `210`, `220` or
+  `230`→`210` run that started before this check existed (PR #187) never runs it. "Re-run
+  failed jobs" also keeps an earlier successful `policy-gates` result instead of checking again,
+  against whatever floors existed at the time. To roll back or redeploy, dispatch a new `210` or
+  `220` run from current `main`. When the core adds another irreversible migration, add a row to `MIGRATION_FLOORS` in
   both appliances (the file is meant to be the same bytes as the Azure appliance's copy).
 - **Emergency image swap:** `220` — fast, but it bypasses Terraform and the catalog; follow with a
   real `210` release. It does not bypass the signature check or the migration floor.
