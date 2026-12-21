@@ -89,13 +89,17 @@ jobs:
 
           # Core — required for workflows 000-320
           check_secret "AWS_DEPLOY_ROLE_ARN"           "$V_AWS_DEPLOY_ROLE_ARN"
-          check_secret "CNA_POSTGRES_ADMIN_PASSWORD"   "$V_CNA_POSTGRES_ADMIN_PASSWORD"
           check_secret "CNA_ENTRA_CLIENT_SECRET"       "$V_CNA_ENTRA_CLIENT_SECRET"
-          check_secret "CNA_NEXTAUTH_SECRET"           "$V_CNA_NEXTAUTH_SECRET"
-          check_secret "CNA_CREDENTIAL_ENCRYPTION_KEY" "$V_CNA_CREDENTIAL_ENCRYPTION_KEY"
           check_secret "DOCKERHUB_TOKEN"               "$V_DOCKERHUB_TOKEN"
           check_secret "GH_APP_ID"                     "$V_GH_APP_ID"
           check_secret "GH_APP_PRIVATE_KEY"            "$V_GH_APP_PRIVATE_KEY"
+
+          # Optional overrides — generated inside the deployment when unset
+          # (workload secrets.tf, board AWS R-008). Set one only to keep a value
+          # an environment was first applied with.
+          check_secret "CNA_POSTGRES_ADMIN_PASSWORD"   "$V_CNA_POSTGRES_ADMIN_PASSWORD"   "override only (generated when unset)"
+          check_secret "CNA_NEXTAUTH_SECRET"           "$V_CNA_NEXTAUTH_SECRET"           "override only (generated when unset)"
+          check_secret "CNA_CREDENTIAL_ENCRYPTION_KEY" "$V_CNA_CREDENTIAL_ENCRYPTION_KEY" "override only (generated when unset)"
 
           # Optional — required only for specific workflows
           check_secret "CNA_AWS_ROLE_ARN"   "$V_CNA_AWS_ROLE_ARN"   "workflow 320 (publish portal)"
@@ -103,7 +107,7 @@ jobs:
 
           if [[ "$FAILED" -eq 1 ]]; then
             echo ""
-            echo "::error::One or more required secrets are missing. Run scripts/Initialize-CnaAwsGitHubSecrets.ps1 for the AWS-side ones; the others are entered by hand (CNA Total Workboard, issue AWS R-008)."
+            echo "::error::One or more required secrets are missing. Run scripts/Initialize-CnaAwsGitHubSecrets.ps1 for AWS_DEPLOY_ROLE_ARN; CNA_ENTRA_CLIENT_SECRET, DOCKERHUB_TOKEN, GH_APP_ID and GH_APP_PRIVATE_KEY are issued outside AWS and entered by hand (README 'First deploy of an environment', issue AWS R-008)."
             exit 1
           fi
           echo "All secrets present ✅"

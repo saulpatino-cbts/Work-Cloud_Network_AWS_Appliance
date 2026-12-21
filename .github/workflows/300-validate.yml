@@ -161,6 +161,10 @@ jobs:
         # suite above. Needs the PyYAML the step before installed. Preventive:
         # the repository had no instance of the pattern when it was added.
         run: python3 scripts/ci/test_no_secrets_on_command_lines.py
+      - name: Clone path readiness guard (AWS R-001..R-003, R-008, T-105, T-106)
+        # Read-only preflight, generated runtime secrets, and the import blocks
+        # that adopt the bootstrap-created deploy identity.
+        run: python3 scripts/ci/test_clone_path_readiness.py
       - name: Verify BYO AI configuration regression cases
         run: |
           bash -n scripts/ci/resolve_byo_ai_config.sh

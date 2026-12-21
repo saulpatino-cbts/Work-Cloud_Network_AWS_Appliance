@@ -434,33 +434,47 @@ jobs:
             fi
           fi
 
-      # The identity module CREATES the GitHub OIDC provider, but AWS permits
-      # exactly one per account. If the target account already federates GitHub
-      # Actions, the first apply fails on a duplicate create (review AWS-F-01 /
-      # REVIEW.md R-003). This read-only check surfaces the collision now and
-      # prints the exact import command, instead of a confusing mid-apply
-      # EntityAlreadyExists. Non-fatal: a greenfield account simply has none.
-      - name: Check for an existing GitHub OIDC provider (AWS-F-01)
+      # The identity module declares the GitHub OIDC provider and the deploy
+      # role, and AWS permits exactly one GitHub OIDC provider per account
+      # (review AWS-F-01 / REVIEW.md R-003). The bootstrap script creates both
+      # before the first apply, and the workload root's imports.tf adopts them
+      # inside this run's plan, so no local `terraform import` is needed. This
+      # read-only check fails closed when the provider is missing: the job is
+      # already running as the deploy role, so a missing provider means the
+      # account was not bootstrapped as documented and the import would fail
+      # mid-plan with a less useful error.
+      - name: Check the bootstrap-created GitHub OIDC provider (AWS-F-01)
         run: |
-          ARN="arn:aws:iam::${ACCOUNT_ID}:oidc-provider/token.actions.githubusercontent.com"
+          PARTITION=$(aws sts get-caller-identity --query Arn --output text | cut -d: -f2)
+          ARN="arn:${PARTITION}:iam::${ACCOUNT_ID}:oidc-provider/token.actions.githubusercontent.com"
           if aws iam get-open-id-connect-provider --open-id-connect-provider-arn "$ARN" >/dev/null 2>&1; then
-            echo "::warning::A GitHub OIDC provider already exists in account ${ACCOUNT_ID}. AWS allows only one, so the identity module's create will fail the first apply. Import it first: terraform -chdir=infra/terraform/environments/${ENVIRONMENT}/workload import module.identity.aws_iam_openid_connect_provider.github ${ARN}"
+            echo "GitHub OIDC provider present in ${ACCOUNT_ID}; infra/terraform/environments/${ENVIRONMENT}/workload/imports.tf adopts it on the first apply."
           else
-            echo "No existing GitHub OIDC provider in ${ACCOUNT_ID}; the identity module will create it."
+            echo "::error::No GitHub OIDC provider ${ARN}. Run scripts/Initialize-CnaAwsGitHubSecrets.ps1 for ${ENVIRONMENT} first (README 'First deploy of an environment')."
+            exit 1
           fi
 
-      - name: Validate PostgreSQL password is set
+      # The PostgreSQL master password is generated inside the deployment by
+      # default (workload secrets.tf, board AWS R-008); the GitHub secret is an
+      # optional override. When it is supplied it must still satisfy the same
+      # floor Terraform's variable validation enforces, so a bad override fails
+      # here and not mid-plan.
+      - name: Check the optional PostgreSQL password override
         env:
           PG_PASSWORD: ${{ secrets.CNA_POSTGRES_ADMIN_PASSWORD }}
         run: |
           if [ -z "$PG_PASSWORD" ]; then
-            echo "::error::CNA_POSTGRES_ADMIN_PASSWORD secret is not set."
+            echo "CNA_POSTGRES_ADMIN_PASSWORD not set: Terraform generates the master password and stores it in Secrets Manager."
+            exit 0
+          fi
+          if [ "${#PG_PASSWORD}" -lt 8 ]; then
+            echo "::error::CNA_POSTGRES_ADMIN_PASSWORD is set but shorter than 8 characters. Fix it, or delete the secret to use the generated password."
             exit 1
           fi
           if echo "$PG_PASSWORD" | grep -qP '[@:/?#%\[\]]'; then
             echo "::notice::CNA_POSTGRES_ADMIN_PASSWORD contains URL-special characters -- they will be percent-encoded by Terraform urlencode() in the connection string."
           fi
-          echo "Password: OK"
+          echo "Password override: OK"
 
       - name: Validate Docker Hub image pull access
         env:

@@ -289,13 +289,10 @@ resource "aws_iam_role_policy" "ecs_task_xray" {
 # not a real thumbprint and never was. migrate/ is queued for retirement in
 # TODO.md T-401.
 #
-# Deploy note: AWS permits exactly ONE GitHub OIDC provider per account. If the
-# target account already has one — likely if anything else in the org deploys
-# from GitHub Actions — this resource must be imported rather than created, or
-# the duplicate create fails the entire apply:
-#
-#   terraform import module.identity.aws_iam_openid_connect_provider.github \
-#     arn:aws:iam::<account-id>:oidc-provider/token.actions.githubusercontent.com
+# Deploy note: AWS permits exactly ONE GitHub OIDC provider per account. The
+# bootstrap script creates it (or finds an existing one) before the first apply,
+# and each workload root's imports.tf adopts it into state, so the apply never
+# attempts a duplicate create. The same imports.tf adopts aws_iam_role.github_deploy.
 resource "aws_iam_openid_connect_provider" "github" {
   url            = "https://token.actions.githubusercontent.com"
   client_id_list = ["sts.amazonaws.com"]

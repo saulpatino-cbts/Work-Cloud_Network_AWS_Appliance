@@ -27,8 +27,9 @@ ensures, idempotently:
 
 The OIDC provider and the deploy role are ALSO declared by
 infra/terraform/modules/identity. Creating them here first is what lets CI
-authenticate at all; the script prints the `terraform import` commands that
-hand them to Terraform so the first apply adopts rather than duplicates them.
+authenticate at all; the import blocks in each workload root's imports.tf
+hand them to Terraform inside the first 210 apply, so it adopts rather than
+duplicates them.
 
 Secrets policy: this script never reads, prints or stores a credential value.
 Cloud access is the operator's `aws` CLI session; GitHub access is `gh`. The
@@ -1005,15 +1006,15 @@ if (-not $SkipGitHub) {
 }
 
 # ─── Hand-off ─────────────────────────────────────────────────────────────────
-Write-Step "Hand the OIDC provider and role to Terraform before the first apply"
+Write-Step "Next steps"
 Write-Host ""
-Write-Host "  The identity module declares both. Import them into the $Environment workload" -ForegroundColor White
-Write-Host "  state so the first apply adopts them instead of failing on a duplicate create:" -ForegroundColor White
-Write-Host ""
-Write-Host "    cd infra/terraform/environments/$Environment/workload"
-Write-Host "    terraform init -backend-config=`"bucket=$TfstateBucket`" -backend-config=`"dynamodb_table=$TfstateLockTable`" -backend-config=`"region=$Region`" -backend-config=`"encrypt=true`" -backend-config=`"key=$Environment/workload.tfstate`""
-Write-Host "    terraform import module.identity.aws_iam_openid_connect_provider.github $oidcProviderArn"
-Write-Host "    terraform import module.identity.aws_iam_role.github_deploy $deployRoleName"
+Write-Host "  The identity module declares the OIDC provider and the deploy role. The" -ForegroundColor White
+Write-Host "  $Environment workload root's imports.tf adopts both inside the first 210 apply," -ForegroundColor White
+Write-Host "  so no local terraform import is needed:" -ForegroundColor White
+Write-Host "    $oidcProviderArn"
+Write-Host "    $deployRoleName"
+Write-Host "  Configure required reviewers on the GitHub hub environment, then run 000, 100" -ForegroundColor White
+Write-Host "  and 210 as README 'First deploy of an environment' lists." -ForegroundColor White
 Write-Host ""
 Write-Host "  After that apply has attached $namePrefix-deploy-write, re-run this script with" -ForegroundColor White
 Write-Host "  -RemoveBootstrapPolicy to drop the inline bootstrap copy." -ForegroundColor White
