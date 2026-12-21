@@ -70,6 +70,8 @@ TERRAFORM_GUARDS = (
 #: has to be placed in one list or the other.
 NON_TERRAFORM_GUARDS = (
     "test_assessment_role_least_privilege.py",
+    # Reads only check_rollback_schema_floor.py and a faked GitHub API (AWS #168).
+    "test_check_rollback_schema_floor.py",
     # Reads only the two workload roots' own files, through
     # tf_source.terraform_files, so an override or .tf.json there is refused.
     # It is left out of the matrix because it also runs workflow shell under

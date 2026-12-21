@@ -96,6 +96,10 @@ jobs:
           python3 scripts/ci/test_refuse_destructive_plan.py
       - name: Rollback target resolver regression tests
         run: python3 scripts/ci/test_resolve_rollback_target.py
+      # AWS #168: the irreversible-migration floor that 210 and 220 call
+      # before deploying any image. Offline; the GitHub API is faked.
+      - name: Rollback schema floor regression tests
+        run: python3 scripts/ci/test_check_rollback_schema_floor.py
       # AWS #159. Eleven files here are copies of the Azure appliance's, and
       # before this step one of them said so and nothing checked it. The guard
       # is offline on purpose: it reads only this checkout, so there is no

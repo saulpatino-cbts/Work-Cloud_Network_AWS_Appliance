@@ -380,6 +380,51 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
           fi
 
+      # Irreversible-migration floor (AWS #168, after CORE #166). Either deploy
+      # mode can name an image built before a core migration that cannot be
+      # undone: a rollback (catalog-resolved or with pasted references), a
+      # manual release with pasted old references, a stale update-available
+      # issue, or a re-run of an old 230 run. So it runs in BOTH modes, on the
+      # references actually being deployed. Core cf4d389
+      # dropped three Account columns, so every image built before it fails
+      # every sign-in against the migrated schema while existing sessions
+      # keep working: a quiet outage, and the schema cannot go back.
+      # scripts/ci/check_rollback_schema_floor.py (cloud-neutral, the same
+      # bytes as the sibling appliance's copy, AZURE #127) reads each
+      # EFFECTIVE_* image's core commit from its tag, asks the core repository
+      # whether that commit contains every floor, and exits 1 unless it does.
+      # "Cannot verify" (no token, API failure, unresolvable commit) is a
+      # refusal. There is no override: roll forward. It judges the references
+      # the step above resolved, before Terraform or any AWS credential, and
+      # the plan job (`needs: policy-gates`) re-derives the same ones, so
+      # nothing downstream -- plan, apply_platform, apply -- runs past it.
+      - name: Validate upstream source for the migration floor check
+        working-directory: ${{ github.workspace }}
+        env:
+          CORE_OWNER: ${{ vars.CORE_OWNER }}
+          CORE_REPO: ${{ vars.CORE_REPO }}
+        # One shared guard — scripts/ci/validate_core_source.sh — so that no two
+        # workflows can hold patterns that drift apart (board AWS ARCH-17).
+        run: bash scripts/ci/validate_core_source.sh
+
+      # Reads commits and comparisons in the core repository, nothing else.
+      - name: Generate GitHub App token (core repository, read)
+        id: core-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1  # v3.2.0
+        with:
+          client-id: ${{ secrets.GH_APP_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          owner: ${{ vars.CORE_OWNER }}
+          repositories: ${{ vars.CORE_REPO }}
+          permission-contents: read
+
+      - name: Refuse images older than an irreversible migration floor
+        env:
+          GH_TOKEN: ${{ steps.core-token.outputs.token }}
+          CORE_OWNER: ${{ vars.CORE_OWNER }}
+          CORE_REPO: ${{ vars.CORE_REPO }}
+        run: python3 "$GITHUB_WORKSPACE/scripts/ci/check_rollback_schema_floor.py" "$EFFECTIVE_API_IMAGE" "$EFFECTIVE_WEB_IMAGE" "$EFFECTIVE_MIGRATOR_IMAGE"
+
       - name: Set up Terraform
         uses: ./.github/actions/setup-terraform
 
