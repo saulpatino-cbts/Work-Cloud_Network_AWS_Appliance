@@ -303,7 +303,9 @@ def action_list_elements(fragment):
 
 
 WITHDRAWN_PREFIX_ACTION = re.compile(
-    r"\b(?:" + "|".join(WITHDRAWN_SECURITY_PREFIXES) + r"):[A-Za-z*]", re.I
+    # IAM matches both `*` and `?` in an action name, so `guardduty:?etFindings`
+    # is a findings read too.
+    r"\b(?:" + "|".join(WITHDRAWN_SECURITY_PREFIXES) + r"):[A-Za-z*?]", re.I
 )
 SECURITY_SWITCH_VARIABLE = "$IncludeSecurityCollection"
 #: Every spelling PowerShell resolves to the switch: names are case-insensitive,
@@ -314,8 +316,16 @@ SECURITY_SWITCH_USE = re.compile(r"\$\{?(?:\w+:)?IncludeSecurityCollection\b", r
 #: with no `$` at all (no variable, no `$(...)` subexpression), joined by `+`,
 #: optionally in one pair of parentheses. `[^{}]*` used to accept
 #: `throw ("AWS #151 $(aws sts get-caller-identity)")`, which calls AWS while
-#: building the message.
-_INERT_LITERAL = r"(?:'(?:[^']|'')*'|\"(?:[^\"`$]|`.|\"\")*\")"
+#: building the message. PowerShell also ends a string at a typographic quote
+#: (U+201C/U+201D/U+201E for "..." and U+2018/U+2019/U+201A/U+201B for '...'),
+#: so `"a “ + (aws sts get-caller-identity) + “ b"` is two strings around a
+#: call; those characters are refused inside a literal.
+_TYPOGRAPHIC_DOUBLE = "\u201c\u201d\u201e"
+_TYPOGRAPHIC_SINGLE = "\u2018\u2019\u201a\u201b"
+_INERT_LITERAL = (
+    rf"(?:'(?:[^'{_TYPOGRAPHIC_SINGLE}]|'')*'"
+    rf"|\"(?:[^\"`${_TYPOGRAPHIC_DOUBLE}]|`.|\"\")*\")"
+)
 _INERT_CONCAT = rf"{_INERT_LITERAL}(?:\s*\+\s*{_INERT_LITERAL})*"
 WITHDRAWAL_GATE = re.compile(
     r"\s*if\s*\(\s*\$IncludeSecurityCollection\s*\)\s*\{\s*throw\s*"
@@ -498,13 +508,78 @@ def lex_powershell(code, keep_line_comments=False):
     return "".join(out), None
 
 
+#: The only parameter defaults the script needs: an inert string literal, an
+#: empty array, `$null`/`$true`/`$false` or a plain number. Anything else
+#: (`$(aws ...)`, `(Invoke-Aws ...)`, a variable) is evaluated before the gate.
+_PARAM_DEFAULT = re.compile(
+    rf"{_INERT_LITERAL}|@\(\s*\)|\$(?:null|true|false)|-?\d+(?:\.\d+)?", re.I
+)
+#: `[Type]`, `[Type[]]` or `[Attribute(...)]` with string placeholders, names,
+#: `=`, `,` and `$true`/`$false`/`$null` only: no script block (`ValidateScript`,
+#: `ArgumentCompleter`) and no subexpression, which would also run at binding.
+_PARAM_ATTRIBUTE = re.compile(
+    r"\[\s*[\w.]+\s*(?:\[\s*\]\s*)?(?:\((?:[\w\s.=,\x00\d]|\$(?:true|false|null)\b)*\))?\s*\]",
+    re.I,
+)
+_PARAM_LITERAL = re.compile(r"'(?:[^']|'')*'|\"(?:[^\"`]|`.|\"\")*\"")
+
+
+def param_block_problems(body):
+    """Why a parameter default or attribute in the param block could run code.
+
+    `body` is the lexed text inside `param(...)` (comments blanked). Each
+    top-level, comma-separated declaration must be attributes, then `$Name`,
+    then optionally `= <inert default>`.
+    """
+    literals = []
+
+    def mask(match):
+        literals.append(match.group(0))
+        return f"\x00{len(literals) - 1}\x00"
+
+    masked = _PARAM_LITERAL.sub(mask, body)
+    declarations, depth, start = [], 0, 0
+    for i, ch in enumerate(masked):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            declarations.append(masked[start:i])
+            start = i + 1
+    declarations.append(masked[start:])
+    problems = []
+    for declaration in (d.strip() for d in declarations):
+        if not declaration:
+            continue
+        rest = declaration
+        while attribute := _PARAM_ATTRIBUTE.match(rest):
+            rest = rest[attribute.end() :].lstrip()
+        shown = re.sub(r"\x00(\d+)\x00", lambda m: literals[int(m.group(1))], declaration)
+        decl = re.fullmatch(r"\$\w+(?:\s*=\s*(.+))?", rest, re.S)
+        if not decl:
+            problems.append(f"the parameter declaration `{shown}` is not plain attributes and a name")
+            continue
+        default = decl.group(1)
+        if default is None:
+            continue
+        default = re.sub(r"\x00(\d+)\x00", lambda m: literals[int(m.group(1))], default.strip())
+        if not _PARAM_DEFAULT.fullmatch(default):
+            problems.append(
+                f"the parameter default `{default}` is evaluated before the withdrawal "
+                "gate; only inert literals may be"
+            )
+    return problems
+
+
 def pre_gate_problems(pre_gate):
     """Why code before the withdrawal gate's `throw` could reach AWS first.
 
     Apart from the param block, comments, `[CmdletBinding()]`,
     `$ErrorActionPreference = "Stop"` and `Set-StrictMode`, nothing may run
-    before the gate. Parameter default values are out of scope: they are
-    expressions in the param block, which this check skips. A block comment or
+    before the gate. Parameter defaults and attribute arguments are evaluated
+    while parameters bind, also before the gate, so `param_block_problems`
+    holds them to inert literals. A block comment or
     string still open where the gate begins is refused: the gate is then not
     code, and whatever follows it is hidden from this check.
     """
@@ -532,8 +607,9 @@ def pre_gate_problems(pre_gate):
             at += 1
         else:
             return ["the param block before the withdrawal gate is unbalanced"]
+        param_problems = param_block_problems(code[param.end() : at])
         code = code[: param.start()] + "\n" + code[at + 1 :]
-    problems = []
+    problems = list(param_problems) if param else []
     for line in code.splitlines():
         statement = line.strip()
         if statement and not any(p.fullmatch(statement) for p in PRE_GATE_ALLOWED):
@@ -1256,6 +1332,52 @@ class WithdrawnSecurityCollectionTests(unittest.TestCase):
             "# aws sts get-caller-identity\n<# Invoke-Aws @('sts') #>"
         )
         self.assertEqual(withdrawn_security_problems(commented), [])
+
+    def test_a_scalar_question_mark_wildcard_action_is_refused(self):
+        # IAM's `?` matches one character: this is guardduty:GetFindings.
+        scalar = self.text + '\n$s = [ordered]@{ Action = "guardduty:?etFindings"; Resource = "*" }\n'
+        self.assert_refused(scalar, "guardduty:?")
+
+    def gate_throwing(self, operand):
+        start, stop = span(self.text, "withdrawn-switches")
+        return (
+            self.text[:start]
+            + f"\nif ($IncludeSecurityCollection) {{\n    throw {operand}\n}}\n"
+            + self.text[stop:]
+        )
+
+    def test_typographic_quotes_in_the_throw_operand_are_refused(self):
+        # PowerShell closes "..." at “ ” „ and '...' at ‘ ’ ‚ ‛, so each operand
+        # below is two strings joined around a call to AWS.
+        for operand in (
+            '("AWS #151 \u201c + (aws sts get-caller-identity) + \u201d end")',
+            "('AWS #151 \u2018 + (aws sts get-caller-identity) + \u2019 end')",
+        ):
+            with self.subTest(operand=operand):
+                self.assert_refused(self.gate_throwing(operand), "withdrawn-switches block must be exactly")
+
+    def test_a_plain_throw_operand_is_accepted(self):
+        self.assertEqual(withdrawn_security_problems(self.gate_throwing("('AWS #151 ' + \"withdrawn\")")), [])
+
+    def test_a_parameter_default_that_runs_code_is_refused(self):
+        anchor = '[string]$Region = "us-east-1",'
+        self.assertEqual(self.text.count(anchor), 1)
+        for default in (
+            "$(aws sts get-caller-identity)",
+            "(Invoke-Aws @('sts', 'get-caller-identity'))",
+            '"$(aws configure get region)"',
+            '"us-\u201d + (aws sts get-caller-identity) + \u201ceast-1"',
+        ):
+            with self.subTest(default=default):
+                mutated = self.text.replace(anchor, f"[string]$Region = {default},", 1)
+                self.assert_refused(mutated, "is evaluated before the withdrawal gate")
+
+    def test_a_script_block_attribute_is_refused(self):
+        anchor = '[string]$Region = "us-east-1",'
+        mutated = self.text.replace(
+            anchor, "[ValidateScript({ aws sts get-caller-identity; $true })]\n    " + anchor, 1
+        )
+        self.assert_refused(mutated, "is not plain attributes and a name")
 
     def test_a_call_after_the_param_block_on_its_line_is_refused(self):
         closed = self.text.replace(
