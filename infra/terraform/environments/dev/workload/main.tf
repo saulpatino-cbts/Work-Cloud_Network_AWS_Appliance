@@ -89,7 +89,7 @@ module "database" {
   subnet_ids               = var.database_subnet_ids
   security_group_ids       = [var.database_security_group_id]
   admin_username           = var.db_admin_username
-  admin_password           = var.db_admin_password
+  admin_password           = local.db_admin_password
   instance_class           = var.db_instance_class
   allocated_storage_gb     = var.db_allocated_storage_gb
   postgres_major_version   = var.postgres_major_version
@@ -209,11 +209,11 @@ module "runtime" {
   environment               = var.environment
   db_endpoint               = module.database.endpoint
   db_username               = var.db_admin_username
-  db_password               = var.db_admin_password
+  db_password               = local.db_admin_password
   db_name                   = module.database.db_name
-  nextauth_secret           = var.nextauth_secret
+  nextauth_secret           = local.nextauth_secret
   entra_client_secret       = var.entra_client_secret
-  credential_encryption_key = var.credential_encryption_key
+  credential_encryption_key = local.credential_encryption_key
   dockerhub_username        = var.dockerhub_username
   dockerhub_token           = var.dockerhub_token
 

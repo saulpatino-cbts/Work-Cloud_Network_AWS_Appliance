@@ -101,18 +101,6 @@ jobs:
           role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ inputs.region }}
 
-      - name: Validate PostgreSQL password is set
-        env:
-          PG_PASSWORD: ${{ secrets.CNA_POSTGRES_ADMIN_PASSWORD }}
-        run: |
-          if [ -z "$PG_PASSWORD" ]; then
-            echo "::error::CNA_POSTGRES_ADMIN_PASSWORD secret is not set."
-            exit 1
-          fi
-          if echo "$PG_PASSWORD" | grep -qP '[@:/?#%\[\]]'; then
-            echo "::notice::CNA_POSTGRES_ADMIN_PASSWORD contains URL-special characters -- they will be percent-encoded by Terraform urlencode() in the connection string."
-          fi
-          echo "Password: OK"
 
       - name: Resolve bootstrap targets
         run: |

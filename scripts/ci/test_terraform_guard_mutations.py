@@ -70,6 +70,12 @@ TERRAFORM_GUARDS = (
 #: has to be placed in one list or the other.
 NON_TERRAFORM_GUARDS = (
     "test_assessment_role_least_privilege.py",
+    # Reads only the two workload roots' own files, through
+    # tf_source.terraform_files, so an override or .tf.json there is refused.
+    # It is left out of the matrix because it also runs workflow shell under
+    # bash and the preflight under pwsh, and none of the mutations below
+    # touches a workload root (AWS #61).
+    "test_clone_path_readiness.py",
     "test_no_secrets_on_command_lines.py",
     "test_origin_protection_contract.py",
     "test_resolve_rollback_target.py",

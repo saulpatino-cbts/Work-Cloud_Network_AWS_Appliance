@@ -73,10 +73,17 @@ jobs:
             local value="$2"
             local scope="${3:-all workflows}"
             local normalized="${value,,}"
-            if [[ -z "$value" || "$normalized" == *placeholder* || "$normalized" == *change-me* || "$normalized" == *change_me* || "$normalized" == *replace-me* || "$normalized" == *replace_me* || "$normalized" == "your-secret" ]]; then
+            # A non-empty placeholder fails in EVERY scope: an optional
+            # override set to "change-me" would otherwise reach Terraform as
+            # the real value (review M1). Empty is decided by scope below.
+            if [[ -n "$value" && ( "$normalized" == *placeholder* || "$normalized" == *change-me* || "$normalized" == *change_me* || "$normalized" == *replace-me* || "$normalized" == *replace_me* || "$normalized" == "your-secret" ) ]]; then
+              echo "| \`$name\` | $scope | ❌ Placeholder value |" >> "$GITHUB_STEP_SUMMARY"
+              echo "::error::Secret $name still contains a placeholder. Set the real value, or delete the secret if it is an override that is generated when unset."
+              FAILED=1
+            elif [[ -z "$value" ]]; then
               if [[ "$scope" == "all workflows" ]]; then
-                echo "| \`$name\` | $scope | ❌ Missing or placeholder |" >> "$GITHUB_STEP_SUMMARY"
-                echo "::error::Secret $name is missing or still contains a placeholder."
+                echo "| \`$name\` | $scope | ❌ Missing |" >> "$GITHUB_STEP_SUMMARY"
+                echo "::error::Secret $name is missing."
                 FAILED=1
               else
                 echo "| \`$name\` | $scope | ⚠️ Not set (optional) |" >> "$GITHUB_STEP_SUMMARY"
@@ -89,13 +96,19 @@ jobs:
 
           # Core — required for workflows 000-320
           check_secret "AWS_DEPLOY_ROLE_ARN"           "$V_AWS_DEPLOY_ROLE_ARN"
-          check_secret "CNA_POSTGRES_ADMIN_PASSWORD"   "$V_CNA_POSTGRES_ADMIN_PASSWORD"
           check_secret "CNA_ENTRA_CLIENT_SECRET"       "$V_CNA_ENTRA_CLIENT_SECRET"
-          check_secret "CNA_NEXTAUTH_SECRET"           "$V_CNA_NEXTAUTH_SECRET"
-          check_secret "CNA_CREDENTIAL_ENCRYPTION_KEY" "$V_CNA_CREDENTIAL_ENCRYPTION_KEY"
           check_secret "DOCKERHUB_TOKEN"               "$V_DOCKERHUB_TOKEN"
           check_secret "GH_APP_ID"                     "$V_GH_APP_ID"
           check_secret "GH_APP_PRIVATE_KEY"            "$V_GH_APP_PRIVATE_KEY"
+
+          # Optional overrides — generated inside the deployment when unset
+          # (workload secrets.tf, board AWS R-008). Whether an override is set
+          # must not change over an environment's lifetime: the live value is
+          # protected by ignore_changes, so adding or removing one later makes
+          # Terraform's value diverge from the deployed one (review M2).
+          check_secret "CNA_POSTGRES_ADMIN_PASSWORD"   "$V_CNA_POSTGRES_ADMIN_PASSWORD"   "override only (generated when unset)"
+          check_secret "CNA_NEXTAUTH_SECRET"           "$V_CNA_NEXTAUTH_SECRET"           "override only (generated when unset)"
+          check_secret "CNA_CREDENTIAL_ENCRYPTION_KEY" "$V_CNA_CREDENTIAL_ENCRYPTION_KEY" "override only (generated when unset)"
 
           # Optional — required only for specific workflows
           check_secret "CNA_AWS_ROLE_ARN"   "$V_CNA_AWS_ROLE_ARN"   "workflow 320 (publish portal)"
@@ -103,7 +116,7 @@ jobs:
 
           if [[ "$FAILED" -eq 1 ]]; then
             echo ""
-            echo "::error::One or more required secrets are missing. Run scripts/Initialize-CnaAwsGitHubSecrets.ps1 for the AWS-side ones; the others are entered by hand (CNA Total Workboard, issue AWS R-008)."
+            echo "::error::One or more required secrets are missing. Run scripts/Initialize-CnaAwsGitHubSecrets.ps1 for AWS_DEPLOY_ROLE_ARN; CNA_ENTRA_CLIENT_SECRET, DOCKERHUB_TOKEN, GH_APP_ID and GH_APP_PRIVATE_KEY are issued outside AWS and entered by hand (README 'First deploy of an environment', issue AWS R-008)."
             exit 1
           fi
           echo "All secrets present ✅"

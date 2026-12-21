@@ -25,7 +25,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that AWS #164 closed with "no CI parity gate". The eleven rows and their
   digests are unchanged. `python scripts/ci/sibling_shared_files.py --sibling`
   against Azure `main` `6ba5fcb` still reports all eleven files byte-identical.
+
 ### Added
+- **A fresh customer clone now has one ordered, fail-closed path to its first
+  `dev` deploy
+  ([#54](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/54),
+  [#55](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/55),
+  [#56](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/56),
+  [#48](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/48),
+  [#49](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/49),
+  [#50](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/50),
+  [#61](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/61)).**
+  New `scripts/Test-CnaAwsClonePreflight.ps1` is a read-only preflight run with
+  the customer's own credentials before the bootstrap. It checks PowerShell 7,
+  AWS CLI v2, `gh` and Terraform at the pinned version; that the active account
+  is the expected one, the accounts differ and the Region is enabled; that the
+  ALB certificate is `ISSUED`; repository admin rights; that `dev` and `hub`
+  exist with `hub` reviewers; and every hand-entered secret and variable, by
+  name only. It lists every failure and exits non-zero, and prints both
+  bootstrap commands with each environment's lock-table name computed, which
+  the first (dev) bootstrap needs before prod exists. Its AWS calls go through
+  an allow-list of three describe/get operations and its `gh` calls refuse any
+  write flag. The workload roots gain `imports.tf`, which adopts the
+  bootstrap-created OIDC provider and deploy role inside the first reviewed
+  `210` plan, replacing the local `terraform import` step that needed
+  administrator access to remote state; `330`'s destroy is unaffected (a
+  destroy plan ignores import blocks). `210` now fails closed, instead of
+  warning, when the OIDC provider is missing. README "First deploy of an
+  environment" is rewritten as the ten-step runbook with the exact command and
+  inputs for each step. `scripts/ci/test_clone_path_readiness.py`, wired into
+  `300`, holds all of it.
 - **Opt-in cryptographic proof of an image's role: `REQUIRE_SIGNED_IMAGE_ROLE`
   ([#125](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/125),
   phase 2 of [core #207](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/207),
@@ -100,6 +129,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   decision on #167.
 
 ### Fixed
+- **Review fixes to the clone-path change
+  ([#61](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/61),
+  [#48](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/48),
+  [#49](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/49)).**
+  A placeholder override no longer passes: `100`'s `check_secret` fails any
+  non-empty placeholder in every scope (empty optional overrides still pass,
+  because the value is generated), `210` checks all three generated-secret
+  overrides for placeholders and floors (database password 8 characters,
+  Auth.js secret 32, key exactly 32 bytes of Base64), and both workload roots
+  validate the same rules in Terraform. `210`'s OIDC provider check now tells
+  `NoSuchEntity` (run the initializer) apart from any other error, such as
+  AccessDenied or throttling, which it prints; both fail closed. The preflight
+  refuses a non-default `-ProjectName`, because `210` never passes
+  `project_name` to Terraform and `imports.tf` would look for `cna-` names; it
+  also states that `-SkipGitHub` skips the certificate check. README now says
+  an environment must keep its override decision for its lifetime: the live
+  values ignore later input, so removing or adding an override diverges
+  Terraform's value from the deployed one, and for the credential-encryption
+  key a later recreation would make stored credentials undecryptable. It no
+  longer promises an `import` row in the value-free approval summary, which
+  omits no-op entries. **Upgrade note:** before merging, check every existing
+  override secret against the new rules. A short or placeholder-looking value
+  now fails `210`, `330`, `350` and `360` at plan time (they fail closed).
+  Fixing such a value later diverges from the live value, as described above.
+  No environment had been deployed when this landed, because the release
+  catalog was empty.
 - **The production approval gate could never pass, because `github_token` is
   minted per job
   ([#169](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/169),
@@ -407,6 +462,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the flag has never been true in an account.
 
 ### Changed
+- **Runtime secrets that can be generated are generated (AWS R-008,
+  [#61](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/61)).**
+  Each workload root's new `secrets.tf` generates the RDS master password,
+  the Auth.js secret and the 32-byte credential-encryption key, and the
+  existing runtime module writes them to Secrets Manager under the platform
+  key, so no person handles them. `CNA_POSTGRES_ADMIN_PASSWORD`,
+  `CNA_NEXTAUTH_SECRET` and `CNA_CREDENTIAL_ENCRYPTION_KEY` become optional
+  overrides; a non-empty override still wins, so an existing environment
+  replaces nothing, and every affected secret version already ignores later
+  input changes. `100` now checks those three as optional and still requires
+  the externally issued `CNA_ENTRA_CLIENT_SECRET`, `DOCKERHUB_TOKEN` and the
+  GitHub App secrets; `000` no longer requires the PostgreSQL password it never
+  used; `210` accepts an absent password override. A supplied key must be
+  standard Base64 of exactly 32 bytes. RDS-managed master passwords are the AWS
+  pattern but are documented, not adopted: their rotation would break the
+  core's static `DATABASE_URL` until a core change lands.
 - **Service Connect TLS turned on in both workload roots, and the deploy-role
   blocker that stood in its way removed
   ([#75](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/75)).**
