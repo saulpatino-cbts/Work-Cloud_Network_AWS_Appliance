@@ -436,18 +436,6 @@ resource "aws_wafv2_web_acl_logging_configuration" "platform" {
 # one day be served from S3, add the origin, the behaviour and the OAC in one
 # change; the guard is what makes "in one change" enforceable.
 
-# ─── AWS-managed CloudFront policies ──────────────────────────────────────────
-# Looked up by their documented ID rather than used as bare literals, so a wrong
-# ID fails at PLAN with "no matching policy found" instead of mid-apply at
-# CreateDistribution. That is the whole difference AWS ARCH-26 turned on: both
-# IDs were wrong, nothing resolved them before apply, and the first deploy of
-# the appliance would have failed partway through creating the distribution.
-#
-# By id, not by name: the ID is quoted verbatim from the AWS page (see
-# locals.tf), whereas the lookup name would be an inferred string. This keeps
-# the documented value AND gains the plan-time check.
-#
-# Gated with the distribution — no distribution, no API call.
 # ─── Optional DNS-validated CloudFront certificate (AWS #51) ──────────────────
 #
 # Default off. Created only when the customer supplies route53_zone_id, a public
@@ -501,6 +489,18 @@ resource "aws_acm_certificate_validation" "cloudfront" {
   validation_record_fqdns = aws_route53_record.cloudfront_certificate_validation[*].fqdn
 }
 
+# ─── AWS-managed CloudFront policies ──────────────────────────────────────────
+# Looked up by their documented ID rather than used as bare literals, so a wrong
+# ID fails at PLAN with "no matching policy found" instead of mid-apply at
+# CreateDistribution. That is the whole difference AWS ARCH-26 turned on: both
+# IDs were wrong, nothing resolved them before apply, and the first deploy of
+# the appliance would have failed partway through creating the distribution.
+#
+# By id, not by name: the ID is quoted verbatim from the AWS page (see
+# locals.tf), whereas the lookup name would be an inferred string. This keeps
+# the documented value AND gains the plan-time check.
+#
+# Gated with the distribution — no distribution, no API call.
 data "aws_cloudfront_cache_policy" "caching_disabled" {
   count = var.enable_cloudfront ? 1 : 0
 
