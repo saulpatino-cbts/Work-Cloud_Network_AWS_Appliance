@@ -682,8 +682,11 @@ An environment that has never been deployed is never touched by `230`.
   302 to a 300-second presigned URL and marks it `no-store`. CloudFront must therefore send that
   route to the ALB origin under CachingDisabled, and the ALB to the web service; a cached 302 would
   hand one client another client's URL and outlive revocation.
-  `scripts/ci/test_cloudfront_portal_route.py` fails the build if any cache behaviour, response
-  headers policy, edge function or listener rule changes that (#167). The token is in the URL
+  `scripts/ci/test_cloudfront_portal_route.py` reads the Terraform in this repository and fails
+  the build if a cache behaviour, response headers policy or edge function that can match any
+  portal path (`*.png` included) would cache or reroute it, or if an ALB listener rule that can
+  match one does anything but forward to the web service (#167). It cannot see the deployed
+  distribution. The token is in the URL
   path, so it reaches CloudFront standard logs when `enable_edge_logging` is on; whether to
   redact, shorten retention or accept that is an open decision on #167.
 

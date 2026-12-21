@@ -14,29 +14,41 @@ and never add a CDN caching rule for `/api/portal/*`", because:
     web service breaks every portal link in the field at once.
 
 Nothing pinned either property. This guard does, for every
-`aws_cloudfront_distribution` and every ALB listener under `infra/terraform`:
+`aws_cloudfront_distribution` and every `aws_lb_*`/`aws_alb_*` listener and
+listener rule under `infra/terraform`. Patterns are judged against the whole
+family of portal paths (`/api/portal/<token>` and `.../d/<name>`), not a
+sample: a pattern whose literal prefix leaves room for a portal path counts as
+capturing, so `*.png` and `/api/portal/a*` do, and `/_next/*` does not. That
+over-approximates on purpose.
 
-1. CDN. The behaviour CloudFront would pick for each sample portal path — the
-   first `ordered_cache_behavior` whose `path_pattern` matches (CloudFront path
-   patterns are case-sensitive, `*` and `?` are the only wildcards, and a
-   pattern written without a leading `/` is treated as if it had one), else
-   `default_cache_behavior` — must:
+1. CDN. Every `ordered_cache_behavior` that can capture a portal path, in
+   order, until one captures them all (`<prefix of /api/portal/>*`), and then
+   `default_cache_behavior` unless such a behaviour shielded it, must:
      a. use a cache policy that resolves to the AWS-managed CachingDisabled ID,
         and carry no legacy `forwarded_values` or `*_ttl` cache settings;
-     b. target an origin whose `domain_name` is the ALB;
+     b. target an origin (compared by resolved ID) whose `domain_name` is the
+        ALB;
      c. allow GET;
      d. attach no response-headers policy that overrides or removes
         `Cache-Control`, and no CloudFront Function or Lambda@Edge, which this
         text reader cannot prove leave the no-store answer and the path alone.
-2. ALB. No listener rule and no listener default action forwards a portal path
-   to a target group other than the web service's.
+   CloudFront path patterns are case-sensitive, `*` and `?` are the only
+   wildcards, and a leading `/` is optional.
+2. ALB. No listener rule that can capture a portal path, and no forwarding
+   listener default action, does anything but forward to the web target group
+   — a forward elsewhere, a `fixed-response`, a `redirect` or an
+   `authenticate-*` step are all findings. A rule with no `path_pattern`
+   condition counts as capturing even when a host or header condition scopes
+   it, because this reader cannot prove that scope excludes the portal. And at
+   least one rule or default action must forward every portal path to web.
 
-Anything this reader cannot resolve — a `dynamic` behaviour or origin block, a
-`path_pattern` that is not a literal, a cache-policy reference it cannot follow
-— is reported as CANNOT VERIFY, never passed.
+Anything this reader cannot resolve — a `dynamic` behaviour, origin or action
+block, a `path_pattern` that is not a literal, a cache-policy reference it
+cannot follow — is reported as CANNOT VERIFY, never passed.
 
-Not covered: what is deployed. This reads the repository, so it says nothing
-about a distribution edited out of band, and nothing about access logs. The
+Not covered: what is deployed, listener rule priority (any capturing rule is a
+finding wherever it sits), and access logs. This reads the repository, so it
+says nothing about a distribution edited out of band. The
 token sits in the URL path and therefore reaches CloudFront standard logs when
 `enable_edge_logging` is on; redacting, shortening retention or accepting that
 is a decision recorded on #167, not something this guard can make.
@@ -62,13 +74,18 @@ TERRAFORM_DIR = ROOT / "infra" / "terraform"
 CACHING_DISABLED_ID = "4135ea2d-6df8-44a3-9df3-4b5a84be39ad"
 CACHING_DISABLED_NAME = "Managed-CachingDisabled"
 WEB_ORIGIN_DOMAIN = "var.alb_dns_name"
-WEB_TARGET_GROUP = "aws_lb_target_group.web.arn"
-
-#: One sample of each portal route. The token and file names are synthetic.
-PORTAL_PATHS = (
-    "/api/portal/SyntheticToken0",
-    "/api/portal/SyntheticToken0/d/report.pdf",
+#: The provider still accepts the `aws_alb_*` aliases, so both spellings count.
+WEB_TARGET_GROUPS = frozenset(
+    {"aws_lb_target_group.web.arn", "aws_alb_target_group.web.arn"}
 )
+
+#: Every portal URL starts here. The token is opaque and the file name is the
+#: client's, so a pattern is judged against the whole family of portal paths,
+#: never against a sample: `*.png` captures `/api/portal/<token>/d/x.png`, and
+#: `/api/portal/a*` captures one token in sixty-four.
+PORTAL_PREFIX = "/api/portal/"
+#: `/api/portal/<token>` and `/api/portal/<token>/d/<name>`.
+PORTAL_PATH = re.compile(r"/api/portal/[^/]+(?:/d/.+)?")
 
 
 def _resource_header(kind, type_name):
@@ -84,13 +101,12 @@ def _nested_header(name):
 DISTRIBUTION = _resource_header("resource", "aws_cloudfront_distribution")
 CACHE_POLICY_DATA = _resource_header("data", "aws_cloudfront_cache_policy")
 HEADERS_POLICY = _resource_header("resource", "aws_cloudfront_response_headers_policy")
-LISTENER = _resource_header("resource", "aws_lb_listener")
-LISTENER_RULE = _resource_header("resource", "aws_lb_listener_rule")
+LISTENER = _resource_header("resource", r"aws_(?:lb|alb)_listener")
+LISTENER_RULE = _resource_header("resource", r"aws_(?:lb|alb)_listener_rule")
 LOCALS = re.compile(r"(?m)^[ \t]*locals[ \t]*\{")
 ORIGIN = _nested_header("origin")
 DEFAULT_BEHAVIOUR = _nested_header("default_cache_behavior")
 ORDERED_BEHAVIOUR = _nested_header("ordered_cache_behavior")
-CUSTOM_ORIGIN_CONFIG = _nested_header("custom_origin_config")
 ACTION = _nested_header("action")
 DEFAULT_ACTION = _nested_header("default_action")
 CONDITION = _nested_header("condition")
@@ -165,16 +181,38 @@ def string_list(expression):
     return values
 
 
-def wildcard_matches(pattern, path):
-    """CloudFront and ALB path-pattern semantics: case-sensitive, `*` matches
-    any run of characters including `/`, `?` matches exactly one. A pattern
-    without a leading `/` matches as if it had one."""
-    if not pattern.startswith("/"):
-        pattern = "/" + pattern
-    regex = "".join(
-        ".*" if c == "*" else "." if c == "?" else re.escape(c) for c in pattern
+def _rooted(pattern):
+    return pattern if pattern.startswith("/") else "/" + pattern
+
+
+def could_capture(pattern):
+    """True when the pattern can match SOME portal path.
+
+    Without a wildcard the pattern is one path, tested exactly. With one, its
+    literal prefix decides: a prefix that is a prefix of `/api/portal/`, or
+    that extends it, leaves room for a portal path (`*.png`, `/api/*`,
+    `/api/portal/a*`, `/api/portal/*.xlsx`); any other prefix (`/_next/*`,
+    `/API/*`, `/api/portals*`) cannot. Over-approximating is the safe side:
+    a pattern that only looks as if it could match is reported, not passed."""
+    pattern = _rooted(pattern)
+    first = min((i for i, c in enumerate(pattern) if c in "*?"), default=None)
+    if first is None:
+        return PORTAL_PATH.fullmatch(pattern) is not None
+    prefix = pattern[:first]
+    return PORTAL_PREFIX.startswith(prefix) or prefix.startswith(PORTAL_PREFIX)
+
+
+def covers_every_portal_path(pattern):
+    """True when the pattern matches EVERY portal path: `<prefix>*` with a
+    prefix of `/api/portal/` and no other wildcard (`*`, `/api/*`,
+    `/api/portal/*`). Behind such a behaviour nothing later is reached."""
+    pattern = _rooted(pattern)
+    return (
+        pattern.endswith("*")
+        and "*" not in pattern[:-1]
+        and "?" not in pattern
+        and PORTAL_PREFIX.startswith(pattern[:-1])
     )
-    return re.fullmatch(regex, path) is not None
 
 
 def directories(terraform_dir=TERRAFORM_DIR):
@@ -260,6 +298,20 @@ def _headers_policy_findings(expression, text, where):
     ]
 
 
+def _origin_key(expression, text):
+    """An origin ID compared by value: `"alb"` and a `local.alb_origin_id`
+    that resolves to `"alb"` are the same origin."""
+    if expression is None:
+        return None
+    local = re.fullmatch(r"local\.(\w+)", expression)
+    if local:
+        value = string_literal(_local_value(text, local.group(1)))
+        if value is not None:
+            return value
+    literal = string_literal(expression)
+    return literal if literal is not None else expression
+
+
 def _behaviour_findings(behaviour, text, origins, where):
     findings = []
     verdict = resolves_to_caching_disabled(attribute(behaviour, "cache_policy_id"), text)
@@ -282,7 +334,7 @@ def _behaviour_findings(behaviour, text, origins, where):
             "route; caching there must come only from CachingDisabled."
         )
     target = attribute(behaviour, "target_origin_id")
-    if origins.get(target) != WEB_ORIGIN_DOMAIN:
+    if origins.get(_origin_key(target, text)) != WEB_ORIGIN_DOMAIN:
         findings.append(
             f"{where}: target_origin_id {target} is not the ALB origin "
             f"(domain_name = {WEB_ORIGIN_DOMAIN}); the portal route lives in "
@@ -322,42 +374,42 @@ def distribution_findings(text, label):
                 "from this reader."
             )
             continue
-        origins = {}
-        for _, origin in tf_source.blocks(body, ORIGIN):
-            if CUSTOM_ORIGIN_CONFIG.search(origin):
-                origins[attribute(origin, "origin_id")] = attribute(origin, "domain_name")
+        origins = {
+            _origin_key(attribute(origin, "origin_id"), text): attribute(origin, "domain_name")
+            for _, origin in tf_source.blocks(body, ORIGIN)
+        }
         ordered = [
             behaviour for _, behaviour in tf_source.blocks(body, ORDERED_BEHAVIOUR)
         ]
         defaults = [
             behaviour for _, behaviour in tf_source.blocks(body, DEFAULT_BEHAVIOUR)
         ]
-        for path in PORTAL_PATHS:
-            serving = None
-            where = None
-            for index, behaviour in enumerate(ordered):
-                pattern = string_literal(attribute(behaviour, "path_pattern"))
-                if pattern is None:
-                    findings.append(
-                        f"{name}: CANNOT VERIFY ordered_cache_behavior #{index}: "
-                        "its path_pattern is not a literal, so whether it "
-                        f"captures {path} is unknown."
-                    )
-                    serving = False
-                    break
-                if wildcard_matches(pattern, path):
-                    serving = behaviour
-                    where = f'{name} ordered_cache_behavior "{pattern}" for {path}'
-                    break
-            if serving is False:
+        # CloudFront takes the first ordered behaviour that matches, so every
+        # one that can match some portal path must itself be safe, until one
+        # matches them all; only then is the default unreachable for them.
+        reaches_default = True
+        for index, behaviour in enumerate(ordered):
+            pattern = string_literal(attribute(behaviour, "path_pattern"))
+            if pattern is None:
+                findings.append(
+                    f"{name}: CANNOT VERIFY ordered_cache_behavior #{index}: its "
+                    "path_pattern is not a literal, so whether it captures "
+                    "portal paths is unknown."
+                )
                 continue
-            if serving is None:
-                if len(defaults) != 1:
-                    findings.append(f"{name}: expected one default_cache_behavior.")
-                    continue
-                serving = defaults[0]
-                where = f"{name} default_cache_behavior for {path}"
-            findings.extend(_behaviour_findings(serving, text, origins, where))
+            if not could_capture(pattern):
+                continue
+            where = f'{name} ordered_cache_behavior "{pattern}" (portal paths)'
+            findings.extend(_behaviour_findings(behaviour, text, origins, where))
+            if covers_every_portal_path(pattern):
+                reaches_default = False
+                break
+        if reaches_default:
+            if len(defaults) != 1:
+                findings.append(f"{name}: expected one default_cache_behavior.")
+            else:
+                where = f"{name} default_cache_behavior (portal paths)"
+                findings.extend(_behaviour_findings(defaults[0], text, origins, where))
     return sorted(set(findings)), seen
 
 
@@ -365,10 +417,8 @@ def distribution_findings(text, label):
 
 
 def _forward_targets(action):
-    """Every target group an `action`/`default_action` forwards to, or None
-    when it forwards somewhere this reader cannot name."""
-    if string_literal(attribute(action, "type")) != "forward":
-        return []
+    """Every target group a `forward` action names, or None when it forwards
+    somewhere this reader cannot name."""
     single = attribute(action, "target_group_arn")
     if single is not None:
         return [single]
@@ -379,33 +429,64 @@ def _forward_targets(action):
     return targets or None
 
 
+def _off_web(actions):
+    """What, in this list of actions, is not a forward to the web service.
+
+    A `fixed-response` or `redirect` on the portal path breaks every link in
+    the field at once; an `authenticate-*` step puts a sign-in in front of a
+    link the client opens without one. Both are as wrong as a forward to
+    another target group. An empty result means "forwards only to web"."""
+    found = []
+    for action in actions:
+        kind = string_literal(attribute(action, "type"))
+        if kind is None:
+            found.append("an action whose type is not a literal")
+        elif kind == "forward":
+            targets = _forward_targets(action)
+            if targets is None:
+                found.append("a forward this reader cannot name")
+            else:
+                found.extend(t for t in targets if t not in WEB_TARGET_GROUPS)
+        else:
+            found.append(f"a {kind} action")
+    if not actions:
+        found.append("no action")
+    return found
+
+
 def listener_findings(text, label):
+    """(findings, routes) for one module directory.
+
+    `routes` counts the listener rules and default actions that forward every
+    portal path to the web service and nowhere else; the tree must have one,
+    or the portal is reachable through no listener at all."""
     findings = []
+    routes = 0
     for match, body in tf_source.blocks(text, LISTENER):
-        where = f"{label}: aws_lb_listener.{match.group('name')}"
+        where = f"{label}: listener {match.group('name')}"
         if DYNAMIC.search(body):
             findings.append(f"{where}: CANNOT VERIFY: a dynamic action block.")
             continue
-        for _, action in tf_source.blocks(body, DEFAULT_ACTION):
-            targets = _forward_targets(action)
-            if targets is None or any(t != WEB_TARGET_GROUP for t in targets):
-                findings.append(
-                    f"{where}: the default action forwards to {targets}, not "
-                    "only the web target group, so the portal route can land "
-                    "outside the web tier."
-                )
+        actions = [action for _, action in tf_source.blocks(body, DEFAULT_ACTION)]
+        kinds = [string_literal(attribute(a, "type")) for a in actions]
+        # A 403 or a redirect default is the origin-verify design (ARCH-13);
+        # only a default that forwards can carry the portal anywhere.
+        if "forward" not in kinds:
+            continue
+        elsewhere = _off_web(actions)
+        if elsewhere:
+            findings.append(
+                f"{where}: the default action sends portal paths to "
+                f"{elsewhere}, not only the web target group."
+            )
+        else:
+            routes += 1
     for match, body in tf_source.blocks(text, LISTENER_RULE):
-        where = f"{label}: aws_lb_listener_rule.{match.group('name')}"
+        where = f"{label}: listener rule {match.group('name')}"
         if DYNAMIC.search(body):
             findings.append(f"{where}: CANNOT VERIFY: a dynamic action or condition.")
             continue
-        targets = []
-        for _, action in tf_source.blocks(body, ACTION):
-            found = _forward_targets(action)
-            targets.extend(found if found is not None else [None])
-        elsewhere = [t for t in targets if t != WEB_TARGET_GROUP]
-        if not elsewhere:
-            continue
+        elsewhere = _off_web([action for _, action in tf_source.blocks(body, ACTION)])
         patterns = []
         unreadable = False
         for _, condition in tf_source.blocks(body, CONDITION):
@@ -415,36 +496,50 @@ def listener_findings(text, label):
                     unreadable = True
                 else:
                     patterns.extend(values)
+        if not elsewhere:
+            if not unreadable and (
+                not patterns or any(covers_every_portal_path(p) for p in patterns)
+            ):
+                routes += 1
+            continue
         if unreadable:
             findings.append(
-                f"{where}: CANNOT VERIFY: it forwards to {elsewhere} on a "
+                f"{where}: CANNOT VERIFY: it sends requests to {elsewhere} on a "
                 "path_pattern that is not a literal list."
             )
         elif not patterns:
+            # Deliberately red even when a host or header condition scopes it:
+            # this reader cannot prove that scope excludes the portal's host.
             findings.append(
-                f"{where}: forwards to {elsewhere} with no path_pattern "
-                "condition, so it can capture the portal route."
+                f"{where}: sends requests to {elsewhere} with no path_pattern "
+                "condition, so it can capture portal paths."
             )
         else:
-            captured = [
-                (p, path) for p in patterns for path in PORTAL_PATHS if wildcard_matches(p, path)
-            ]
+            captured = [p for p in patterns if could_capture(p)]
             if captured:
                 findings.append(
-                    f"{where}: path_pattern {captured[0][0]!r} sends "
-                    f"{captured[0][1]} to {elsewhere}, not the web tier."
+                    f"{where}: path_pattern {captured[0]!r} can match portal "
+                    f"paths and sends them to {elsewhere}, not the web tier."
                 )
-    return sorted(set(findings))
+    return sorted(set(findings)), routes
 
 
 def tree_findings(terraform_dir=TERRAFORM_DIR):
     findings = []
     distributions = 0
+    routes = 0
     for label, text in sorted(directories(terraform_dir).items()):
         cdn, seen = distribution_findings(text, label)
         findings.extend(cdn)
         distributions += seen
-        findings.extend(listener_findings(text, label))
+        alb, found = listener_findings(text, label)
+        findings.extend(alb)
+        routes += found
+    if not routes:
+        findings.append(
+            "no listener rule or default action forwards every portal path to "
+            "the web target group, so the portal route reaches no web task."
+        )
     return findings, distributions
 
 
@@ -522,11 +617,56 @@ class CdnMutationTests(unittest.TestCase):
             with self.subTest(pattern=pattern):
                 self.assertNotEqual(self.findings(self.insert(_ordered(pattern))), [])
 
+    def test_a_pattern_matching_only_some_portal_paths_is_red(self):
+        # Review of #167: these passed while only two sample paths were
+        # tested. `*.png` caches `/api/portal/<token>/d/diagram.png`, and
+        # `/api/portal/a*` caches one token in sixty-four.
+        for pattern in ("*.png", "*.js", "/api/portal/a*", "/api/portal/*.xlsx", "/api/portal/?*"):
+            with self.subTest(pattern=pattern):
+                block = _ordered(pattern, policy='"658327ea-f89d-4fab-a63d-7e88639e58f6"')
+                self.assertTrue(
+                    any("not CachingDisabled" in f for f in self.findings(self.insert(block)))
+                )
+
+    def test_a_safe_partial_behaviour_does_not_hide_a_cached_default(self):
+        # An uncached `/api/portal/a*` covers only some tokens: the rest still
+        # reach the default, which must therefore be checked too.
+        block = _ordered(
+            "/api/portal/a*",
+            policy="data.aws_cloudfront_cache_policy.caching_disabled[0].id",
+        )
+        text = self.insert(block).replace(
+            DEFAULT_POLICY,
+            "    cache_policy_id          = aws_cloudfront_cache_policy.cached.id\n",
+        )
+        self.assertTrue(any("default_cache_behavior" in f for f in self.findings(text)))
+
+    def test_a_safe_covering_behaviour_shields_the_default(self):
+        block = _ordered(
+            "/api/portal/*",
+            policy="data.aws_cloudfront_cache_policy.caching_disabled[0].id",
+        )
+        text = self.insert(block).replace(
+            DEFAULT_POLICY,
+            "    cache_policy_id          = aws_cloudfront_cache_policy.cached.id\n",
+        )
+        self.assertEqual(self.findings(text), [])
+
     def test_a_cached_static_behaviour_is_green(self):
         # The benign control: caching elsewhere is not this guard's business.
-        for pattern in ("/_next/static/*", "/API/*", "/api/portals"):
+        for pattern in ("/_next/static/*", "/API/*", "/api/portals", "/api/portals*", "/favicon.ico"):
             with self.subTest(pattern=pattern):
                 self.assertEqual(self.findings(self.insert(_ordered(pattern))), [])
+
+    def test_an_origin_id_is_compared_by_value(self):
+        # `"alb"` is what local.alb_origin_id resolves to: the same origin.
+        block = _ordered(
+            "/api/portal/*",
+            policy="data.aws_cloudfront_cache_policy.caching_disabled[0].id",
+            origin='"alb"',
+        )
+        self.assertEqual(_origin_key("local.alb_origin_id", self.text), "alb")
+        self.assertEqual(self.findings(self.insert(block)), [])
 
     def test_an_uncached_portal_behaviour_on_the_web_origin_is_green(self):
         block = _ordered(
@@ -589,66 +729,117 @@ class CdnMutationTests(unittest.TestCase):
 
 
 RULE = (
-    'resource "aws_lb_listener_rule" "split" {\n'
+    'resource "{kind}" "split" {\n'
     "  listener_arn = aws_lb_listener.https[0].arn\n"
     "  priority     = 5\n"
     "  action {\n"
-    '    type             = "forward"\n'
-    "    target_group_arn = {target}\n"
+    "{action}"
     "  }\n"
     "{condition}"
     "}\n"
 )
+API = "aws_lb_target_group.api.arn"
+WEB = "aws_lb_target_group.web.arn"
 
 
-def _rule(target, values=None):
+def _rule(target=None, values=None, kind="aws_lb_listener_rule", action=None):
     condition = ""
     if values is not None:
         condition = (
             "  condition {\n    path_pattern {\n"
             f"      values = {values}\n    }}\n  }}\n"
         )
-    return RULE.replace("{target}", target).replace("{condition}", condition)
+    if action is None:
+        action = f'    type             = "forward"\n    target_group_arn = {target}\n'
+    return (
+        RULE.replace("{kind}", kind)
+        .replace("{action}", action)
+        .replace("{condition}", condition)
+    )
+
+
+FIXED_RESPONSE = (
+    '    type = "fixed-response"\n'
+    "    fixed_response {\n"
+    '      content_type = "text/plain"\n'
+    '      status_code  = "503"\n'
+    "    }\n"
+)
 
 
 class AlbMutationTests(unittest.TestCase):
     def setUp(self):
         self.text = _module_text(COMPUTE)
-        self.assertEqual(listener_findings(self.text, "compute"), [])
+        self.assertEqual(listener_findings(self.text, "compute"), ([], 1))
 
-    def findings(self, extra):
-        return listener_findings(self.text + "\n" + extra, "compute")
+    def findings(self, extra, text=None):
+        return listener_findings((text or self.text) + "\n" + extra, "compute")[0]
 
     def test_an_api_split_that_captures_the_portal_is_red(self):
-        for values in ('["/api/*"]', '["/health", "/api/portal/*"]', '["/*"]'):
+        for values in ('["/api/*"]', '["/health", "/api/portal/*"]', '["/*"]', '["*.png"]'):
             with self.subTest(values=values):
-                self.assertNotEqual(self.findings(_rule("aws_lb_target_group.api.arn", values)), [])
+                self.assertNotEqual(self.findings(_rule(API, values)), [])
 
     def test_a_rule_elsewhere_with_no_path_condition_is_red(self):
-        self.assertNotEqual(self.findings(_rule("aws_lb_target_group.api.arn")), [])
+        self.assertNotEqual(self.findings(_rule(API)), [])
+
+    def test_the_alb_alias_spelling_is_read(self):
+        self.assertNotEqual(self.findings(_rule(API, '["/api/*"]', kind="aws_alb_listener_rule")), [])
+
+    def test_a_fixed_response_or_sign_in_on_the_portal_is_red(self):
+        authenticate = (
+            '    type = "authenticate-oidc"\n'
+            "  }\n  action {\n"
+            f'    type             = "forward"\n    target_group_arn = {WEB}\n'
+        )
+        for label, action in (("fixed-response", FIXED_RESPONSE), ("authenticate", authenticate)):
+            with self.subTest(action=label):
+                found = self.findings(_rule(values='["/api/*"]', action=action))
+                self.assertNotEqual(found, [])
 
     def test_a_split_that_misses_the_portal_is_green(self):
-        for values in ('["/healthz-api"]', '["/API/portal/*"]'):
+        for values in ('["/healthz-api"]', '["/API/portal/*"]', '["/api/portals*"]'):
             with self.subTest(values=values):
-                self.assertEqual(self.findings(_rule("aws_lb_target_group.api.arn", values)), [])
+                self.assertEqual(self.findings(_rule(API, values)), [])
+        self.assertEqual(self.findings(_rule(values='["/maintenance"]', action=FIXED_RESPONSE)), [])
 
     def test_another_rule_to_the_web_tier_is_green(self):
-        self.assertEqual(self.findings(_rule(WEB_TARGET_GROUP, '["/*"]')), [])
+        self.assertEqual(self.findings(_rule(WEB, '["/*"]')), [])
 
     def test_an_unreadable_path_list_cannot_be_verified(self):
-        found = self.findings(_rule("aws_lb_target_group.api.arn", "var.paths"))
+        found = self.findings(_rule(API, "var.paths"))
         self.assertTrue(any("CANNOT VERIFY" in f for f in found))
 
+    def test_removing_the_only_web_route_is_red(self):
+        rule = 'resource "aws_lb_listener_rule" "origin_verify" {'
+        self.assertEqual(self.text.count(rule), 1)
+        renamed = self.text.replace(
+            "    target_group_arn = aws_lb_target_group.web.arn\n  }\n\n  condition",
+            "    target_group_arn = aws_lb_target_group.api.arn\n  }\n\n  condition",
+            1,
+        )
+        self.assertNotEqual(renamed, self.text, "mutation anchor missing in modules/compute")
+        self.assertEqual(listener_findings(renamed, "compute")[1], 0)
 
-class WildcardTests(unittest.TestCase):
-    def test_cloudfront_and_alb_wildcard_semantics(self):
-        self.assertTrue(wildcard_matches("/api/*", "/api/portal/t/d/x.pdf"))
-        self.assertTrue(wildcard_matches("api/*", "/api/portal/t"))
-        self.assertTrue(wildcard_matches("/api/portal/Synthetic?oken/*", "/api/portal/SyntheticToken/d"))
-        self.assertTrue(wildcard_matches("*", "/api/portal/t"))
-        self.assertFalse(wildcard_matches("/API/*", "/api/portal/t"))
-        self.assertFalse(wildcard_matches("/api/portal", "/api/portal/t"))
-        self.assertFalse(wildcard_matches("/api/[p]ortal/*", "/api/portal/t"))
+
+class PatternFamilyTests(unittest.TestCase):
+    def test_could_capture(self):
+        for pattern in ("*", "/*", "/api/*", "api/*", "*.png", "/api/portal/a*",
+                        "/api/portal/*.xlsx", "/api/p*", "/api/portal/tok", "/api/portal/tok/d/x.pdf"):
+            with self.subTest(pattern=pattern):
+                self.assertTrue(could_capture(pattern))
+        for pattern in ("/API/*", "/_next/static/*", "/api/portals*", "/api/portal",
+                        "/api/portal/", "/api/portals", "/favicon.ico", "/api/portal/t/e"):
+            with self.subTest(pattern=pattern):
+                self.assertFalse(could_capture(pattern))
+
+    def test_covers_every_portal_path(self):
+        for pattern in ("*", "/*", "/api/*", "api/*", "/api/portal/*", "/api/por*"):
+            with self.subTest(pattern=pattern):
+                self.assertTrue(covers_every_portal_path(pattern))
+        for pattern in ("*.png", "/api/portal/a*", "/api/portal/?*", "/api/*/x", "/api/portal"):
+            with self.subTest(pattern=pattern):
+                self.assertFalse(covers_every_portal_path(pattern))
 
 
 if __name__ == "__main__":

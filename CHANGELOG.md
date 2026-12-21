@@ -43,17 +43,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   forward is to the web service — but nothing pinned that, and a single cached
   `/api/*` behaviour would hand one client another client's presigned URL and keep
   serving it after revocation. `scripts/ci/test_cloudfront_portal_route.py`
-  resolves the behaviour CloudFront would pick for each portal path (first
-  matching `ordered_cache_behavior`, case-sensitive, else the default) and fails
-  unless it is CachingDisabled with no legacy TTLs, targets the ALB origin, allows
-  GET, and carries no edge function or response headers policy that overrides
-  `Cache-Control`; and it fails on any ALB listener rule or default action that
-  forwards a portal path anywhere but the web target group. What it cannot read
-  (a `dynamic` block, a non-literal `path_pattern`) is reported as CANNOT VERIFY,
-  never passed. It is in `300-validate` and in the guard-mutation matrix, where a
-  cached `/api/*` behaviour turns it — and only it — red. Not covered: the
-  deployed distribution, and the token reaching CloudFront access logs, which
-  remains a decision on #167.
+  judges every cache behaviour and ALB listener rule against the whole family
+  of portal paths, not a sample — a pattern whose literal prefix leaves room
+  for one counts, so `*.png` and `/api/portal/a*` do. Each CloudFront
+  behaviour that can match a portal path, and the default unless a safe
+  behaviour already matches them all, must be CachingDisabled with no legacy
+  TTLs, target the ALB origin, allow GET, and carry no edge function or
+  response headers policy that overrides `Cache-Control`. An `aws_lb_*` or
+  `aws_alb_*` listener rule that can match a portal path may only forward to
+  the web target group (a forward elsewhere, `fixed-response`, `redirect` or
+  `authenticate-*` is a finding), and some rule must still forward every
+  portal path to web. What it cannot read (a `dynamic` block, a non-literal
+  `path_pattern`) is reported as CANNOT VERIFY. It is in `300-validate` and in
+  the guard-mutation matrix, where a cached `/api/*` behaviour turns it — and
+  only it — red. Not covered: the deployed distribution, listener rule
+  priority, and the token reaching CloudFront access logs, which remains a
+  decision on #167.
 
 ### Fixed
 - **The production approval gate could never pass, because `github_token` is
