@@ -156,7 +156,7 @@ ids only — never the external ID or a key.
 
 .EXAMPLE
 # Two named accounts only, with the optional cost collector enabled:
-./scripts/New-CnaAwsAssessmentRole.ps1 -CreateScannerUser -AssumeRoleAccountIds 111111111111,222222222222 -IncludeCostCollection
+./scripts/New-CnaAwsAssessmentRole.ps1 -CreateScannerUser -AssumeRoleAccountIds '111111111111','222222222222' -IncludeCostCollection
 
 .EXAMPLE
 # Add the flow-log summary, scoped to the log groups that hold flow logs:
@@ -230,7 +230,8 @@ if ($IncludeSecurityCollection) {
         "-SkipAccessKey when reusing the scanner user, and -OrganizationWide with its " +
         "-OrganizationalUnitIds only if the role was deployed that way. With " +
         "-CreateScannerUser, pass -AssumeRoleAccountIds with the account ids already in the " +
-        "user's inline policy cna-assessment-scanner (aws iam get-user-policy; the README " +
+        "user's inline policy cna-assessment-scanner, each quoted ('012345678901') so a " +
+        "leading zero survives (aws iam get-user-policy; the README " +
         "has the command): without it an organisation-wide re-run lets the user assume the " +
         "role in every account now ACTIVE. Then verify as the README section on AWS #151 lists: the " +
         "role's inline policy cna-assessment-discovery names no securityhub, guardduty or " +
@@ -818,13 +819,13 @@ Resources:
             }
             Write-Ok "Existing StackSet targets: $(if ($stackSetTargets -is [string]) { $stackSetTargets } elseif (@($stackSetTargets).Count) { $stackSetTargets -join ', ' } else { 'none (no instances)' })"
             if ($OrganizationalUnitIds.Count -gt 0) {
-                Write-Warn "-OrganizationalUnitIds ($($OrganizationalUnitIds -join ', ')) is ignored: the StackSet exists, and an update adds no instances. Add OUs with aws cloudformation create-stack-instances."
+                Write-Warn "-OrganizationalUnitIds ($($OrganizationalUnitIds -join ', ')) is ignored: the StackSet exists, and an update adds no instances."
             }
             $createInstancesHint = $null
             if ($confirmedNoInstances) {
                 $intendedOus = if ($OrganizationalUnitIds.Count -gt 0) { $OrganizationalUnitIds -join ',' } else { "<ou-ids>" }
                 $createInstancesHint = "aws cloudformation create-stack-instances --stack-set-name $stackSetName --deployment-targets OrganizationalUnitIds=$intendedOus --regions $Region --operation-preferences FailureTolerancePercentage=100,MaxConcurrentPercentage=100 $cliScope"
-                Write-Warn "StackSet $stackSetName has no stack instances, so no member account has the role. Do not create any until the update below SUCCEEDS; the command is printed then."
+                Write-Warn "StackSet $stackSetName has no stack instances tracked. Do not create any until the update below SUCCEEDS and its template is verified clean (README AWS #151, step 3.2)."
             }
             if ($PSCmdlet.ShouldProcess($stackSetName, "update StackSet")) {
                 # No --deployment-targets / --regions: UpdateStackSet rejects them
@@ -833,7 +834,9 @@ Resources:
                 # AWS updates *all* of the StackSet's instances, in every OU and
                 # Region. A targeted update would mark every other instance
                 # OUTDATED and leave it on the old template (API_UpdateStackSet,
-                # checked 2026-12-21).
+                # checked 2026-12-21). No --auto-deployment either: it is optional
+                # on update, and passing it would overwrite whatever automatic-
+                # deployment setting the operator chose since creation.
                 $op = Invoke-Aws -Arguments (@(
                     "cloudformation", "update-stack-set",
                     "--stack-set-name", $stackSetName,
@@ -841,7 +844,6 @@ Resources:
                     "--parameters") + $parameters + @(
                     "--capabilities", "CAPABILITY_NAMED_IAM",
                     "--permission-model", "SERVICE_MANAGED",
-                    "--auto-deployment", "Enabled=true,RetainStacksOnAccountRemoval=false",
                     "--operation-preferences", "FailureTolerancePercentage=100,MaxConcurrentPercentage=100"
                 ))
                 $operationId = [string]$op.OperationId
@@ -902,7 +904,7 @@ Resources:
             } else {
                 Write-Ok "StackSet operation succeeded. Every instance must now be CURRENT (this must print nothing; an INOPERABLE one needs the manual recovery in the README, and an empty StackSet proves nothing): $pending"
                 if ($createInstancesHint) {
-                    Write-Warn "The StackSet still has no instances. Its template is now this run's; confirm it names no findings action (README AWS #151, step 3.2), then create them with the intended OUs: $createInstancesHint"
+                    Write-Warn "The StackSet still has no stack instances tracked. Its template is now this run's; confirm it names no findings action (README AWS #151, step 3.2). Zero tracked instances does not mean no member account has the role: stacks retained by --retain-stacks or account removal keep it and any findings grant, and no update reaches them. Before creating replacements, check suspect accounts with: aws iam get-role-policy --role-name $RoleName --policy-name cna-assessment-discovery. Then create them with the intended OUs: $createInstancesHint"
                 }
             }
         }

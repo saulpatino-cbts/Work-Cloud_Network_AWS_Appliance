@@ -59,6 +59,7 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_SCRIPT = REPO_ROOT / "scripts" / "New-CnaAwsAssessmentRole.ps1"
 SCRIPT = Path(os.environ.get("CNA_ASSESSMENT_ROLE_SCRIPT") or DEFAULT_SCRIPT)
+README = REPO_ROOT / "README.md"
 
 POLICY_FUNCTION = "New-ScannerPolicyDocument"
 
@@ -1138,7 +1139,7 @@ class AssessmentRoleLeastPrivilegeTests(unittest.TestCase):
         self.assertEqual(stackset_call_problems(self.text), [])
 
     def test_a_targeted_update_is_refused(self):
-        anchor = '"--auto-deployment", "Enabled=true,RetainStacksOnAccountRemoval=false",\n'
+        anchor = '"--permission-model", "SERVICE_MANAGED",\n'
         at = self.text.find('"update-stack-set"')
         stop = self.text.find(anchor, at) + len(anchor)
         self.assertGreater(stop, at)
@@ -1197,6 +1198,30 @@ class AssessmentRoleLeastPrivilegeTests(unittest.TestCase):
         self.assertGreater(guard, -1)
         self.assertGreater(assigned, guard)
         self.assertEqual(before.count("$stackSetTargets = @("), 1)
+
+    def test_update_preserves_the_auto_deployment_setting(self):
+        # Creation sets it once; an update must not overwrite an operator's change.
+        calls = stackset_calls(self.text)
+        self.assertNotIn('"--auto-deployment"', calls["update-stack-set"])
+        self.assertIn('"--auto-deployment"', calls["create-stack-set"])
+
+    def test_pre_update_warnings_never_advise_creating_instances(self):
+        update = self.text.find('"update-stack-set"')
+        before = self.text[self.text.rfind("if ($existing)", 0, update) : update]
+        warnings = [ln for ln in before.splitlines() if "Write-" in ln]
+        for line in warnings:
+            self.assertNotIn("create-stack-instances", line)
+        self.assertTrue(any("no stack instances tracked" in ln for ln in warnings))
+
+    def test_create_hint_warns_about_retained_stacks(self):
+        line = next(ln for ln in self.text.splitlines() if "Write-" in ln and "$createInstancesHint" in ln)
+        self.assertIn("retain", line)
+        self.assertIn("aws iam get-role-policy --role-name $RoleName --policy-name cna-assessment-discovery", line)
+
+    def test_account_id_examples_are_quoted(self):
+        # Unquoted, PowerShell binds 012345678901 as a number and drops the zero.
+        for text in (self.text, README.read_text(encoding="utf-8")):
+            self.assertIsNone(re.search(r"-AssumeRoleAccountIds \d", text))
 
     def test_create_instances_hint_waits_for_a_successful_update(self):
         update = self.text.find('"update-stack-set"')

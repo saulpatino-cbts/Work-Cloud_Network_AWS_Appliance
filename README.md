@@ -1362,7 +1362,7 @@ access key. Nothing in this repository ever holds the customer's AWS credentials
 ./scripts/New-CnaAwsAssessmentRole.ps1 -CreateScannerUser -OrganizationWide
 
 # Two named accounts only:
-./scripts/New-CnaAwsAssessmentRole.ps1 -CreateScannerUser -AssumeRoleAccountIds 111111111111,222222222222
+./scripts/New-CnaAwsAssessmentRole.ps1 -CreateScannerUser -AssumeRoleAccountIds '111111111111','222222222222'
 
 # Add the flow-log summary, scoped to the log groups that hold flow logs:
 ./scripts/New-CnaAwsAssessmentRole.ps1 -CreateScannerUser -IncludeFlowLogSummary -FlowLogGroupNamePrefix /aws/vpc/flow-logs
@@ -1412,7 +1412,10 @@ collector ever called those APIs, so the switch was withdrawn (AWS #151).
 Passing it now stops the script with an explanation before any AWS call. A role
 created with it keeps that statement until the script is re-run without the
 switch, which rewrites the role's inline policy `cna-assessment-discovery` and,
-organisation-wide, the StackSet `cna-assessment-scanner-role`. In the commands
+organisation-wide, the StackSet `cna-assessment-scanner-role`'s tracked stack
+instances. A stack the StackSet no longer tracks (retained by `--retain-stacks`
+or when an account left the organisation) keeps the role and its grant; no
+re-run reaches it, so check such accounts directly (step 3). In the commands
 below, `<Region>` is the script's `-Region` (default `us-east-1`), add
 `--profile <AwsProfile>` only if you passed `-AwsProfile`, and `<RoleName>` is
 `-RoleName` (default `CNA-Assessment-Scanner`).
@@ -1430,13 +1433,15 @@ below, `<Region>` is the script's `-Region` (default `us-east-1`), add
    - With `-CreateScannerUser`, `-AssumeRoleAccountIds` set to the accounts the
      user can already assume the role in. Without it an organisation-wide
      re-run grants every account that is ACTIVE now, including ones added
-     since. Read them from the user's inline policy (prints e.g.
-     `111111111111,222222222222`; add `--profile` as above):
+     since. Read them from the user's inline policy; this prints them quoted and
+     comma-separated, e.g. `'111111111111','222222222222'`, ready to paste after
+     `-AssumeRoleAccountIds` (add `--profile` as above). Keep the quotes: unquoted,
+     PowerShell reads an ID as a number and drops a leading zero.
 
      ```bash
      aws iam get-user-policy --user-name cna-assessment-scanner --policy-name cna-assessment-scanner \
        --query "PolicyDocument.Statement[?Sid=='AssumeScannerRoleInScopedAccounts'].Resource" \
-       --output text | tr -s '\t' '\n' | cut -d: -f5 | paste -sd, -
+       --output text | tr -s '\t' '\n' | cut -d: -f5 | sed "s/.*/'&'/" | paste -sd, -
      ```
 
      Use your `-ScannerUserName` if it was not the default.
@@ -1448,7 +1453,8 @@ below, `<Region>` is the script's `-Region` (default `us-east-1`), add
      `DeploymentTargets` and `Regions` are omitted, and rejects them alongside
      `AutoDeployment`
      ([UpdateStackSet](https://docs.aws.amazon.com/AWSCloudFormation/latest/APIReference/API_UpdateStackSet.html),
-     checked 2026-12-21).
+     checked 2026-12-21). The update passes no `AutoDeployment` either, so the
+     StackSet keeps whatever automatic-deployment setting it has now.
 2. **Verify the local role (every mode; it is the one in this account).** This
    must print nothing:
 
@@ -1485,12 +1491,23 @@ below, `<Region>` is the script's `-Region` (default `us-east-1`), add
    list-stack-set-operation-results --stack-set-name cna-assessment-scanner-role
    --operation-id <id> --region <Region>` says why. Fix that and repeat step 1.
 
-   An empty list proves nothing if the StackSet has no instances at all (an
-   earlier run created it but failed before `create-stack-instances`; an update
-   adds none, and the script warns). `aws cloudformation list-stack-instances
-   --stack-set-name cna-assessment-scanner-role --region <Region> --query
-   "length(Summaries)"` must be above 0; if it is 0, run the
-   `create-stack-instances` command the script printed, with your intended OUs.
+   An empty list proves nothing if the StackSet has no stack instances tracked
+   (an earlier run created it but failed before `create-stack-instances`; an
+   update adds none, and the script warns). `aws cloudformation
+   list-stack-instances --stack-set-name cna-assessment-scanner-role --region
+   <Region> --query "length(Summaries)"` must be above 0. Zero tracked does not
+   mean no member account has the role: a retained stack keeps it and the
+   grant. Before creating replacements, run this with each suspect account's
+   credentials; any `securityhub`, `guardduty` or `config` action needs the
+   `delete-role-policy` fix in step 4:
+
+   ```bash
+   aws iam get-role-policy --role-name <RoleName> --policy-name cna-assessment-discovery \
+     --query "PolicyDocument.Statement[].Action" --output text
+   ```
+
+   Then, only after 3.1 and 3.2, run the `create-stack-instances` command the
+   script printed, with your intended OUs.
 4. **An `INOPERABLE` instance needs manual recovery.** AWS excludes it from
    further `UpdateStackSet` operations, so a re-run cannot repair it
    ([StackInstanceSummary](https://docs.aws.amazon.com/AWSCloudFormation/latest/APIReference/API_StackInstanceSummary.html),
@@ -1618,7 +1635,8 @@ The scanner principal may assume the role only in accounts named explicitly in
 its policy — never "any account with a role of this name". The list is resolved
 when the script runs:
 
-- `-AssumeRoleAccountIds 1111…,2222…` — exactly these accounts.
+- `-AssumeRoleAccountIds '1111…','2222…'` — exactly these accounts (quote each
+  ID, so PowerShell keeps a leading zero).
 - `-OrganizationWide` with no list — every ACTIVE account in the organization at
   that moment.
 - Neither — the account the script ran in, alone.
