@@ -12,6 +12,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **The signed-role verifier is byte-identical with the Azure appliance again
+  ([#125](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/125),
+  converging with
+  [Azure #145](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/pull/145)).**
+  Both appliances implemented `REQUIRE_SIGNED_IMAGE_ROLE` independently (AWS
+  #179, Azure #145) and merged different bytes, so `sibling_shared_files.py
+  --sibling` reported `verify_image_signature.sh` and
+  `test_verify_image_signature.sh` as diverged. This appliance adopts Azure
+  `main` `f639ef2`'s bytes for both. The one behavioural change is stricter: a
+  value other than `true`, `false` or empty now fails the run with an
+  `::error::` before cosign runs, where it used to log a `::warning::` and
+  verify without the role. The "signed, but not as role" versus "no signature
+  from the expected identity" diagnosis is kept; it now re-runs the
+  unannotated verify only after the annotated one fails, and names a cause
+  only when that re-run succeeds. `SignedImageRoleTests` now pins the
+  fail-closed branch, and `CosignPinInventoryTests` gains Azure's
+  workflow-level `REQUIRE_SIGNED_IMAGE_ROLE` assertion. Both manifest digests
+  move to Azure's. `--sibling` against Azure `f639ef2` reports all eleven
+  shared files identical.
 - **The shared-file tooling takes back the Azure mirror's fixes
   ([#52](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/52),
   from [Azure #124](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/124)).**
@@ -65,8 +84,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   timestamp-policy paths of `cosign verify` — never to `cosign verify-attestation`,
   which cannot carry it — and, on failure, re-runs without it so the error says
   either "no signature from the expected identity" or "signed, but not as role
-  `<role>`" instead of blaming the timestamp. Unset, empty or any other value is
-  off (a value other than `false` logs a warning). `210`, `220` and `320` pass
+  `<role>`" instead of blaming the timestamp. Unset, empty or `false` is off;
+  any other value (`True`, `yes`, `1`) fails the run before cosign is called
+  rather than being read as off. `210`, `220` and `320` pass
   `${{ vars.REQUIRE_SIGNED_IMAGE_ROLE }}` at workflow level. The tag-prefix role
   check stays unconditional. **The variable is not created and stays off**: every
   digest signed before core #207 has no annotation, so turning it on before the

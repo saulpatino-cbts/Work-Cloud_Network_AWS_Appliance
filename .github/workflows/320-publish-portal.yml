@@ -97,8 +97,9 @@ env:
   IMAGE_SIGNING_IDENTITY: ${{ vars.IMAGE_SIGNING_IDENTITY }}
   SIGSTORE_OIDC_ISSUER: https://token.actions.githubusercontent.com
   # Optional; only the literal `true` makes the verifier also require the core's
-  # signed `role=<role>` annotation (core #207, AWS #125). Unset is off. Leave it
-  # off until the oldest digest a rollback can reach carries the annotation.
+  # signed `role=<role>` annotation (core #207, AWS #125). Unset or `false`
+  # is off; any other value fails the run. Leave it off until the oldest digest
+  # a rollback can reach carries the annotation.
   REQUIRE_SIGNED_IMAGE_ROLE: ${{ vars.REQUIRE_SIGNED_IMAGE_ROLE }}
   # cosign >= v3.0.3 is the floor: earlier 3.x mishandles annotations in the
   # default (new) bundle format.
