@@ -70,6 +70,7 @@ TERRAFORM_GUARDS = (
     "test_service_connect_tls.py",
     "test_service_connect_tls_live.py",
     "test_terraform_source_integrity.py",
+    "test_waf_allow_scope_down.py",
     "test_waf_managed_rule_groups.py",
     "test_web_tls_mode.py",
 )
@@ -131,6 +132,7 @@ REFUSE_UNREADABLE_TREE = frozenset(
         "test_service_connect_tls.py",
         "test_service_connect_tls_live.py",
         "test_terraform_source_integrity.py",
+        "test_waf_allow_scope_down.py",
         "test_web_tls_mode.py",
     }
 )
@@ -391,6 +393,26 @@ def _mutation_the_portal_label_names_another_account(base):
     )
 
 
+
+def _mutation_an_auth_allow_loses_its_dot_segment_exclusion(base):
+    """AWS #198. The first Auth.js Allow rule loses its NOT CONTAINS ".."
+    exclusion, so `/auth/../api/x` is allowed and skips every managed rule
+    group. Only the WAF Allow scope-down guard may go red."""
+    _sub(
+        base / "infra/terraform/modules/security/main.tf",
+        "        statement {\n"
+        "          not_statement {\n"
+        "            statement {\n"
+        "              byte_match_statement {\n"
+        '                search_string         = ".."\n',
+        "        statement {\n"
+        "          or_statement {\n"
+        "            statement {\n"
+        "              byte_match_statement {\n"
+        '                search_string         = "/auth/"\n',
+    )
+
+
 def _mutation_a_csp_names_the_hosted_draw_io(base):
     """AWS #154. A response-headers CSP that frames the hosted editor, in a
     file of its own so no other guard reads a changed resource. Only the
@@ -507,6 +529,11 @@ MUTATIONS = (
         "the portal DROP label names another account",
         _mutation_the_portal_label_names_another_account,
         {"test_portal_token_log_protection.py"},
+    ),
+    (
+        "an Auth.js Allow rule loses its dot-segment exclusion",
+        _mutation_an_auth_allow_loses_its_dot_segment_exclusion,
+        {"test_waf_allow_scope_down.py"},
     ),
     (
         "a CSP local frames the hosted draw.io editor",

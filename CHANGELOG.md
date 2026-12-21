@@ -409,6 +409,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   decision on #167.
 
 ### Fixed
+- **A dot-segment no longer turns the Auth.js WAF Allow rules into a bypass of the managed rule
+  groups
+  ([#198](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/198)).**
+  The three Allow rules on the CloudFront web ACL scoped themselves to `/auth/` and `/api/auth/`
+  with a LOWERCASE-only `STARTS_WITH` on the URI path. An Allow ends evaluation, so
+  `/auth/../api/x` (or `/auth/%2e%2e/api`, `/AUTH/..%2fapi`) was allowed and skipped CRS,
+  KnownBadInputs and SQLi, while the origin resolves it to an API route. Each rule now also
+  requires, as two `not_statement`s, that the URL-decoded path contains neither `..` nor `%`. The
+  `%` test refuses any deeper encoding (`%252e`, `%u002e`) at any depth. Auth.js paths contain
+  neither, so sign-in and the OAuth callback are unaffected. A refused request loses only the
+  Allow and is inspected by the managed groups.
+  URL_DECODE + NORMALIZE_PATH_WIN on the prefix was not chosen, for two reasons. It lets the WAF
+  resolve the path its own way, so `/api/x/..%2f..%2fauth/signin` would become `/auth/signin` and
+  be allowed. It would also cost 60 more WCU.
+  The change adds 120 WCU. The web ACL estimate is 1,409 WCU if a `NONE` transformation is free,
+  or 1,459 if it costs 10. Either is under the 1,500 WCU base price tier; this estimate has not
+  been checked with `CheckCapacity`.
+  `scripts/ci/test_waf_allow_scope_down.py` (in `300-validate` and the guard mutation matrix) runs
+  every Allow rule's statement tree through a model of the documented transformations. It fails
+  if any of 13 bypass paths, including `\auth\..\api` and the reverse case above, would be
+  allowed, or if a legitimate Auth.js route would not be. Sources, read 2026-12-21:
+  [string match](https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-type-string-match.html),
+  [NOT statement](https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-type-not.html),
+  [text transformations](https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-transformation.html),
+  [WCUs](https://docs.aws.amazon.com/waf/latest/developerguide/aws-waf-capacity-units.html).
 - **The Bedrock task-role grant now matches the ARNs Bedrock checks
   ([#58](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/58),
   REVIEW.md R-005).** The application inference profile was granted as

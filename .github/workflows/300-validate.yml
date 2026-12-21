@@ -162,6 +162,8 @@ jobs:
         run: python3 scripts/ci/test_origin_protection_contract.py
       - name: WAF managed rule-group name guard (ARCH-27)
         run: python3 scripts/ci/test_waf_managed_rule_groups.py
+      - name: No WAF Allow is reachable through a dot-segment (#198)
+        run: python3 scripts/ci/test_waf_allow_scope_down.py
       - name: Bedrock invoke grant matches profile and model ARNs (#58)
         run: python3 scripts/ci/test_bedrock_invoke_policy.py
       - name: Artifacts bucket wiring and least-privilege grant (#65)
