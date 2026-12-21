@@ -83,6 +83,7 @@ logging, which is the core's.
 Standard library only; no Terraform, no cloud.
 """
 
+import functools
 import re
 import sys
 import unittest
@@ -190,9 +191,18 @@ def nested(name):
     return re.compile(rf"(?m)^[ \t]*{name}[ \t]*\{{")
 
 
+@functools.lru_cache(maxsize=None)
+def _blocks(text, pattern):
+    return tuple(tf_source.blocks(tf_source.strip_comments(text), pattern))
+
+
 def blocks(text, pattern):
-    """(match, body) for every block `pattern` opens, comments stripped."""
-    return list(tf_source.blocks(tf_source.strip_comments(text), pattern))
+    """(match, body) for every block `pattern` opens, comments stripped.
+
+    Cached: the self-tests and the guard mutation suite re-read the same
+    sources thousands of times, and the lexer is the whole runtime.
+    """
+    return list(_blocks(text, pattern))
 
 
 def top_level(body):
