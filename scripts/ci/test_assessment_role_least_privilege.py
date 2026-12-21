@@ -306,6 +306,22 @@ WITHDRAWN_PREFIX_ACTION = re.compile(
     r"\b(?:" + "|".join(WITHDRAWN_SECURITY_PREFIXES) + r"):[A-Za-z*]", re.I
 )
 SECURITY_SWITCH_VARIABLE = "$IncludeSecurityCollection"
+#: Every spelling PowerShell resolves to the switch: names are case-insensitive,
+#: and `${...}` and a scope prefix (`$script:`) name the same variable.
+SECURITY_SWITCH_USE = re.compile(r"\$\{?(?:\w+:)?IncludeSecurityCollection\b", re.I)
+
+#: An inert `throw` operand: single-quoted strings, or double-quoted strings
+#: with no `$` at all (no variable, no `$(...)` subexpression), joined by `+`,
+#: optionally in one pair of parentheses. `[^{}]*` used to accept
+#: `throw ("AWS #151 $(aws sts get-caller-identity)")`, which calls AWS while
+#: building the message.
+_INERT_LITERAL = r"(?:'(?:[^']|'')*'|\"(?:[^\"`$]|`.|\"\")*\")"
+_INERT_CONCAT = rf"{_INERT_LITERAL}(?:\s*\+\s*{_INERT_LITERAL})*"
+WITHDRAWAL_GATE = re.compile(
+    r"\s*if\s*\(\s*\$IncludeSecurityCollection\s*\)\s*\{\s*throw\s*"
+    rf"(?:\(\s*{_INERT_CONCAT}\s*\)|{_INERT_CONCAT})\s*;?\s*\}}\s*",
+    re.I | re.S,
+)
 
 
 def withdrawn_security_problems(text):
@@ -313,9 +329,11 @@ def withdrawn_security_problems(text):
 
     The switch may be gone entirely (PowerShell then rejects it as an unknown
     parameter) or survive in exactly one shape: a hidden switch whose only use
-    is an unconditional `throw` with nothing but the param block, comments,
-    `$ErrorActionPreference` and `Set-StrictMode` before it, so before anything
-    can call AWS. Any other use of it is a path back to a grant.
+    is an unconditional `throw` of an inert message with nothing but the param
+    block, comments, `$ErrorActionPreference` and `Set-StrictMode` before it,
+    so before anything can call AWS. Any other use of it is a path back to a
+    grant. Block comments are blanked before anything is located, so a gate
+    inside `<# ... #>` is not found and does not count.
     """
     problems = []
     lowered = text.lower()
@@ -328,47 +346,46 @@ def withdrawn_security_problems(text):
     for match in WITHDRAWN_PREFIX_ACTION.finditer(text):
         problems.append(f"an action on a withdrawn service is named: {match.group(0)}...")
 
-    uses = text.count(SECURITY_SWITCH_VARIABLE)
+    # Same length as `text`, so offsets found in one index the other.
+    uncommented, _ = lex_powershell(text, keep_line_comments=True)
+    code, _ = lex_powershell(text)
+    uses = len(SECURITY_SWITCH_USE.findall(code))
     if uses == 0:
         return problems
     try:
-        start, stop = span(text, "withdrawn-switches")
+        start, stop = span(uncommented, "withdrawn-switches")
     except AssertionError as exc:
         return problems + [str(exc)]
-    body = text[start:stop]
+    body = uncommented[start:stop]
     declaration = re.search(
         r"\[Parameter\(\s*DontShow\s*=\s*\$true\s*\)\]\s*\[switch\]\$IncludeSecurityCollection\b",
-        text,
+        code,
+        re.I,
     )
     if not declaration:
         problems.append(
             "-IncludeSecurityCollection survives but is not a hidden "
             "[Parameter(DontShow = $true)] [switch]"
         )
-    gate = re.fullmatch(
-        r"\s*if\s*\(\s*\$IncludeSecurityCollection\s*\)\s*\{\s*throw\b[^{}]*\}\s*",
-        body,
-        re.S,
-    )
-    if not gate:
+    if not WITHDRAWAL_GATE.fullmatch(body):
         problems.append(
             "the guard:withdrawn-switches block must be exactly "
-            "`if ($IncludeSecurityCollection) { throw ... }` and nothing else"
+            "`if ($IncludeSecurityCollection) { throw <string literals> }` and nothing else"
         )
     elif "AWS #151" not in body:
         problems.append("the withdrawal error does not cite AWS #151")
-    if uses != 2 or body.count(SECURITY_SWITCH_VARIABLE) != 1:
+    if uses != 2 or len(SECURITY_SWITCH_USE.findall(code[start:stop])) != 1:
         problems.append(
             f"{SECURITY_SWITCH_VARIABLE} is used {uses} time(s); it may appear only "
             "in its hidden declaration and in the throwing gate"
         )
-    first_function = re.search(r"^function\s", text, re.M)
+    first_function = re.search(r"^function\s", code, re.M | re.I)
     if first_function and first_function.start() < start:
         problems.append(
             "the withdrawal gate runs after a function is defined; it must stop the "
             "script before anything can call AWS"
         )
-    gate_at = text.find("# --- guard:withdrawn-switches-begin ---")
+    gate_at = uncommented.find("# --- guard:withdrawn-switches-begin ---")
     problems.extend(pre_gate_problems(text[:gate_at]))
     return problems
 
@@ -384,12 +401,24 @@ PRE_GATE_ALLOWED = (
 )
 
 
-def strip_powershell_comments(code):
-    """`code` with `#` and `<# #>` comments blanked, quoted strings kept.
+HERE_STRING_OPEN = re.compile(r"@(['\"])[ \t]*\r?\n")
+
+
+def lex_powershell(code, keep_line_comments=False):
+    """(`code` with comments blanked, what is still open at its end).
+
+    Blanking keeps every newline and the overall length, so an offset in the
+    result indexes the same character of `code`. Quoted strings and
+    here-strings are kept. `<# ... #>` is always blanked; `#` line comments
+    only when `keep_line_comments` is false (the guard sentinels are line
+    comments). The second value is "block comment", "string" or None: a slice
+    that ends inside an open `<#` or quote has more of its code hidden than
+    the slice shows.
 
     A small lexer rather than a regex: the param block holds `#` inside quoted
     ValidatePattern strings and apostrophes inside comments, and either one
-    mis-read would hide code from the check below.
+    mis-read would hide code from the checks above. Its known limit: a quote
+    nested in a `"...$(...)..."` subexpression ends the string early.
     """
     out = []
     i, n = 0, len(code)
@@ -397,24 +426,35 @@ def strip_powershell_comments(code):
         c = code[i]
         if code.startswith("<#", i):
             stop = code.find("#>", i + 2)
-            stop = n if stop < 0 else stop + 2
-            out.append(re.sub(r"[^\n]", " ", code[i:stop]))
-            i = stop
+            out.append(re.sub(r"[^\n]", " ", code[i : n if stop < 0 else stop + 2]))
+            if stop < 0:
+                return "".join(out), "block comment"
+            i = stop + 2
         elif c == "#":
             stop = code.find("\n", i)
             stop = n if stop < 0 else stop
-            out.append(" " * (stop - i))
+            out.append(code[i:stop] if keep_line_comments else " " * (stop - i))
             i = stop
+        elif c == "@" and (here := HERE_STRING_OPEN.match(code, i)):
+            close = re.compile(r"\n" + here.group(1) + "@")
+            end = close.search(code, here.end() - 1)
+            if not end:
+                out.append(code[i:])
+                return "".join(out), "string"
+            out.append(code[i : end.end()])
+            i = end.end()
         elif c in "'\"":
             j = i + 1
             while j < n and code[j] != c:
                 j += 2 if (c == '"' and code[j] == "`") else 1
             out.append(code[i : j + 1])
+            if j >= n:
+                return "".join(out), "string"
             i = j + 1
         else:
             out.append(c)
             i += 1
-    return "".join(out)
+    return "".join(out), None
 
 
 def pre_gate_problems(pre_gate):
@@ -423,9 +463,16 @@ def pre_gate_problems(pre_gate):
     Apart from the param block, comments, `[CmdletBinding()]`,
     `$ErrorActionPreference = "Stop"` and `Set-StrictMode`, nothing may run
     before the gate. Parameter default values are out of scope: they are
-    expressions in the param block, which this check skips.
+    expressions in the param block, which this check skips. A block comment or
+    string still open where the gate begins is refused: the gate is then not
+    code, and whatever follows it is hidden from this check.
     """
-    code = strip_powershell_comments(pre_gate)
+    code, still_open = lex_powershell(pre_gate)
+    if still_open:
+        return [
+            f"a {still_open} is still open where the withdrawal gate begins, so the "
+            "gate does not run"
+        ]
     param = re.search(r"^\s*param\s*\(", code, re.I | re.M)
     if param:
         depth, at = 0, param.end() - 1
@@ -1094,6 +1141,75 @@ class WithdrawnSecurityCollectionTests(unittest.TestCase):
         )
         self.assertNotEqual(closed, self.text)
         self.assert_refused(closed, "runs before the withdrawal gate")
+
+    def guard_block(self):
+        begin = "# --- guard:withdrawn-switches-begin ---"
+        end = "# --- guard:withdrawn-switches-end ---"
+        start, stop = self.text.find(begin), self.text.find(end) + len(end)
+        self.assertGreater(start, 0)
+        return self.text[start:stop]
+
+    def test_a_lowercase_switch_without_the_gate_is_refused(self):
+        # PowerShell names are case-insensitive: this is still the switch, now
+        # with nothing stopping the script when it is passed.
+        renamed = self.text.replace(self.guard_block(), "", 1).replace(
+            "$IncludeSecurityCollection", "$includesecuritycollection"
+        )
+        self.assertNotIn("$IncludeSecurityCollection", renamed)
+        self.assert_refused(renamed, "guard:withdrawn-switches sentinels")
+
+    def test_a_braced_or_scoped_use_of_the_switch_is_refused(self):
+        for use in ("${IncludeSecurityCollection}", "$script:includeSecurityCollection"):
+            with self.subTest(use=use):
+                self.assert_refused(self.text + f"\n$x = [bool]{use}\n", "it may appear only")
+
+    def test_a_command_substitution_in_the_message_is_refused(self):
+        start, stop = span(self.text, "withdrawn-switches")
+        substituted = (
+            self.text[:start]
+            + '\nif ($IncludeSecurityCollection) {\n'
+            + '    throw ("AWS #151 $(aws sts get-caller-identity)")\n}\n'
+            + self.text[stop:]
+        )
+        self.assert_refused(substituted, "throw <string literals>")
+
+    def test_a_variable_in_the_message_is_refused(self):
+        start, stop = span(self.text, "withdrawn-switches")
+        expanded = (
+            self.text[:start]
+            + '\nif ($IncludeSecurityCollection) { throw "AWS #151 " + "$env:X" }\n'
+            + self.text[stop:]
+        )
+        self.assert_refused(expanded, "throw <string literals>")
+
+    def test_an_inert_single_quoted_message_is_accepted(self):
+        start, stop = span(self.text, "withdrawn-switches")
+        quoted = (
+            self.text[:start]
+            + "\nif ($IncludeSecurityCollection) { throw 'AWS #151 $(not run)' + \"done\" }\n"
+            + self.text[stop:]
+        )
+        self.assertEqual(withdrawn_security_problems(quoted), [])
+
+    def test_a_gate_inside_a_block_comment_is_refused(self):
+        block = self.guard_block()
+        wrapped = self.text.replace(block, "<#\n" + block + "\n#>", 1)
+        self.assertNotEqual(wrapped, self.text)
+        self.assert_refused(wrapped, "guard:withdrawn-switches sentinels")
+
+    def test_a_gate_body_inside_a_block_comment_is_refused(self):
+        start, stop = span(self.text, "withdrawn-switches")
+        hidden = self.text[:start] + "\n<#" + self.text[start:stop] + "#>\n" + self.text[stop:]
+        self.assert_refused(hidden, "withdrawn-switches block must be exactly")
+
+    def test_a_block_comment_open_at_the_gate_is_refused(self):
+        for pre_gate, fragment in (
+            ("param()\n<#\n", "block comment is still open"),
+            ('param()\n$x = @"\n', "string is still open"),
+        ):
+            with self.subTest(fragment=fragment):
+                problems = pre_gate_problems(pre_gate)
+                self.assertTrue(any(fragment in p for p in problems), problems)
 
     def test_removing_the_switch_entirely_is_accepted(self):
         start, stop = span(self.text, "withdrawn-switches")

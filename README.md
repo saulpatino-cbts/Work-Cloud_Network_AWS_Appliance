@@ -1285,15 +1285,32 @@ before, minus the switch:
   Without it the script generates a new ID and rewrites the role's trust
   condition, and existing CNA connections can no longer assume the role.
 - Pass `-SkipAccessKey` when reusing the scanner user, so no new key is minted.
-- Pass the same `-OrganizationWide` / `-OrganizationalUnitIds` arguments; only
-  that updates the StackSet.
+- Pass `-OrganizationWide` with **every** OU any earlier run targeted, in one
+  run: `-OrganizationalUnitIds` lists them all. The update reaches only the
+  stack instances in the OUs it names; an instance created by an earlier run
+  against another OU keeps the old grant and is marked `OUTDATED`.
+- Pass the same `-Region` and, if you used one, `-AwsProfile`.
 
-The StackSet update tolerates every account failing, and the script reports
-only the overall operation status. So the grant is removed only once
-`aws cloudformation list-stack-set-operation-results --stack-set-name <name>
---operation-id <id>` shows `SUCCEEDED` for **every** member account. Re-run the
-script until no account is left `FAILED`. `scripts/ci/test_assessment_role_least_privilege.py` fails if any of
-those actions, or any other Security Hub, GuardDuty or Config action, comes back.
+The StackSet update tolerates every account failing, the script reports only
+the overall operation status, and an operation's results cover only the
+accounts it targeted. So check the StackSet itself, with the same region and
+profile the script used (`--region` is the script's `-Region`, default
+`us-east-1`; add `--profile` only if you passed `-AwsProfile`):
+
+```bash
+aws cloudformation list-stack-instances \
+  --stack-set-name cna-assessment-scanner-role \
+  --region <Region> [--profile <AwsProfile>] \
+  --query "Summaries[?Status!='CURRENT'].[Account,Region,Status,StatusReason]"
+```
+
+The grant is gone only when that returns no rows: no instance `OUTDATED` (not
+updated, or its update failed) or `INOPERABLE`. To see why one account failed,
+`aws cloudformation list-stack-set-operation-results --stack-set-name
+cna-assessment-scanner-role --operation-id <id> --region <Region> [--profile
+<AwsProfile>]`. Re-run the script, with every OU, until the list is empty.
+`scripts/ci/test_assessment_role_least_privilege.py` fails if any of those
+actions, or any other Security Hub, GuardDuty or Config action, comes back.
 
 > **`-IncludeFlowLogSummary` is the one switch that grants a read of log
 > *content*.** Both actions take a log-group resource

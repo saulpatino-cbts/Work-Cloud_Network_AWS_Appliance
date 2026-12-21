@@ -220,9 +220,11 @@ if ($IncludeSecurityCollection) {
         "read of your security findings with nothing to justify it. Nothing has been changed " +
         "in your account. Re-run without it, as before: pass the role's original -ExternalId " +
         "(omitting it generates a new one and breaks saved connections), add -SkipAccessKey " +
-        "when reusing the scanner user, and repeat the same -OrganizationWide arguments. A " +
-        "findings grant from an earlier run stays on the role until that re-run completes " +
-        "with every StackSet account SUCCEEDED.")
+        "when reusing the scanner user, and with -OrganizationWide pass in one run every " +
+        "-OrganizationalUnitIds value any earlier run targeted. A findings grant from an " +
+        "earlier run stays until 'aws cloudformation list-stack-instances --stack-set-name " +
+        "cna-assessment-scanner-role' shows no instance OUTDATED (same --region and --profile " +
+        "as -Region and -AwsProfile).")
 }
 # --- guard:withdrawn-switches-end ---
 
