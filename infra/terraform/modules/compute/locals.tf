@@ -55,12 +55,45 @@ locals {
   # diff on an existing HTTP target group.
   web_target_protocol_version = "HTTP1"
 
-  # A target group's protocol cannot change in place; the provider replaces it.
-  # The name carries the mode so that the replacement can be created BEFORE the
-  # old one is destroyed (create_before_destroy on the resource): two target
-  # groups may not share a name. `off` keeps the name every existing deployment
-  # already has, so the default is no diff at all.
-  web_target_group_name = local.web_tls_enabled ? "${var.name_prefix}-tls" : "${var.name_prefix}-web"
+  web_target_type = "ip"
+
+  # Every argument the provider replaces the target group for. In
+  # hashicorp/aws 5.100.0 (internal/service/elbv2/target_group.go) port,
+  # protocol, protocol_version, target_type, vpc_id, ip_address_type, name and
+  # name_prefix are ForceNew; the resource sets no ip_address_type and no
+  # name_prefix, so the first five are the whole list.
+  web_target_group_identity = {
+    port             = var.web_target_port
+    protocol         = local.web_target_protocol
+    protocol_version = local.web_target_protocol_version
+    target_type      = local.web_target_type
+    vpc_id           = var.vpc_id
+  }
+
+  # The shape every deployment has had so far: port 3000, HTTP1, ip targets.
+  web_target_group_default_shape = (
+    var.web_target_port == 3000 &&
+    local.web_target_protocol_version == "HTTP1" &&
+    local.web_target_type == "ip"
+  )
+
+  # The web target group carries create_before_destroy, so any replacement
+  # creates the new group while the old one still holds its name, and AWS
+  # refuses a duplicate name. The name must therefore change whenever an
+  # argument in web_target_group_identity does:
+  #   - default shape, mode off:         <prefix>-web (the name every existing
+  #     deployment already has: an upgrade plans no replacement);
+  #   - default shape, mode self-signed: <prefix>-tls (protocol differs);
+  #   - anything else: <prefix>-<7 hex of sha1(identity)>, which changes with
+  #     port, protocol, protocol_version, target_type or vpc_id, and is never
+  #     `web` or `tls`. That form needs name_prefix <= 24 (precondition).
+  # Not covered: moving the VPC while in the default shape keeps the fixed name
+  # (README → "Encryption in transit inside the VPC").
+  web_target_group_name = (
+    local.web_target_group_default_shape
+    ? (local.web_tls_enabled ? "${var.name_prefix}-tls" : "${var.name_prefix}-web")
+    : "${var.name_prefix}-${substr(sha1(jsonencode(local.web_target_group_identity)), 0, 7)}"
+  )
 
   # The ECS container health check must speak the container's protocol, or a
   # self-signed task is marked unhealthy and replaced forever. Off: the exact

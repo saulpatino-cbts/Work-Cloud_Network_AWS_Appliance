@@ -170,7 +170,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   module injects it as `CNA_WEB_TLS_MODE` into the web container only, and
   derives the web target group's protocol and health-check protocol
   (`HTTPS`/`HTTP`, always `protocol_version = "HTTP1"`), its name
-  (`<prefix>-tls`/`<prefix>-web`) and the ECS container health check from
+  (`<prefix>-tls`/`<prefix>-web` at the default port 3000, otherwise
+  `<prefix>-<7 hex>` hashed from port, protocol, protocol version, target type
+  and VPC, so no replacement reuses the old name) and the ECS container health check from
   it. The target group now has `create_before_destroy`, so a mode change moves
   the listener rule and the ECS service (both in place) before the old group is
   deleted; expect a short 503 window while new tasks register. With the default
@@ -179,7 +181,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   web service once. 210's target-health gate now reads the group's ARN from
   `terraform output web_target_group_arn` instead of its name (which differs by
   mode) and refuses if it is missing; a plan-time precondition rejects a name
-  over 32 characters in either mode (`-web` and `-tls` are the same length), and
+  over 32 characters (`-web` and `-tls` are the same length; the hashed form
+  needs `name_prefix` of at most 24), and
   another rejects `self-signed` with port 3001 (`web_target_port` or `PORT` in
   `web_environment`), which the core reserves for its loopback Next.js server
   in that mode. The mode travels as the GitHub variable

@@ -27,11 +27,17 @@ the ALB or ECS probes it with the other) or the variable becomes a lie:
 3. `modules/compute/locals.tf` derives everything from it: `web_tls_enabled`,
    `web_target_protocol` (HTTPS / HTTP), `web_target_protocol_version`
    (`"HTTP1"` — the container's forwarder offers no ALPN / HTTP/2),
-   `web_target_group_name` (differs per mode), and
+   `web_target_type`, `web_target_group_identity` (every argument the provider
+   replaces the group for), `web_target_group_name` (`<prefix>-web` or
+   `<prefix>-tls` in the default shape — port 3000, HTTP1, ip — and
+   `<prefix>-<7 hex of sha1(identity)>` otherwise, so a replacement never
+   reuses the old name), and
    `web_container_health_command` (an HTTPS probe with
    `rejectUnauthorized:false` when self-signed, the pre-#180 command when off).
 4. `aws_lb_target_group.web` takes name, protocol, protocol_version and the
-   health-check protocol from those locals and carries
+   health-check protocol from those locals, and port, target_type and vpc_id
+   from the same sources as the identity (ip_address_type and name_prefix
+   unset), and carries
    `create_before_destroy = true`, so flipping the mode creates the new target
    group and moves the listener rule onto it before the old one is deleted
    (AWS refuses to delete a target group an action still references). The web
@@ -58,6 +64,8 @@ listed in README.md. `test_service_connect_tls.py` independently asserts that
 the target group's protocols are the local and never a literal.
 """
 
+import hashlib
+import json
 import os
 import re
 import shutil
@@ -97,10 +105,31 @@ REQUIRED_LOCALS = (
     'web_tls_enabled = var.web_tls_mode == "self-signed"',
     'web_target_protocol = local.web_tls_enabled ? "HTTPS" : "HTTP"',
     'web_target_protocol_version = "HTTP1"',
-    'web_target_group_name = local.web_tls_enabled ? "${var.name_prefix}-tls" '
-    ': "${var.name_prefix}-web"',
+    'web_target_type = "ip"',
+    "web_target_group_identity = { port = var.web_target_port "
+    "protocol = local.web_target_protocol "
+    "protocol_version = local.web_target_protocol_version "
+    "target_type = local.web_target_type vpc_id = var.vpc_id }",
+    "web_target_group_default_shape = ( var.web_target_port == 3000 && "
+    'local.web_target_protocol_version == "HTTP1" && local.web_target_type == "ip" )',
+    "web_target_group_name = ( local.web_target_group_default_shape ? "
+    '(local.web_tls_enabled ? "${var.name_prefix}-tls" : "${var.name_prefix}-web") : '
+    '"${var.name_prefix}-${substr(sha1(jsonencode(local.web_target_group_identity)), 0, 7)}" )',
     "web_container_health_command = local.web_tls_enabled ? (",
 )
+
+#: Every argument hashicorp/aws 5.100.0 marks ForceNew on aws_lb_target_group
+#: (internal/service/elbv2/target_group.go), mapped to the one source the
+#: resource and `web_target_group_identity` must both read. `name` is the
+#: derived name; ip_address_type and name_prefix must stay unset.
+FORCE_NEW_SOURCES = {
+    "port": "var.web_target_port",
+    "protocol": "local.web_target_protocol",
+    "protocol_version": "local.web_target_protocol_version",
+    "target_type": "local.web_target_type",
+    "vpc_id": "var.vpc_id",
+}
+FORCE_NEW_UNSET = ("ip_address_type", "name_prefix")
 
 #: The self-signed health probe must speak HTTPS and must not verify the
 #: per-start certificate (there is no trust anchor to verify it against).
@@ -336,6 +365,23 @@ def target_group_findings(text, where):
                 f"{where}: `aws_lb_target_group.web` sets `{attribute} = "
                 f"{attributes.get(attribute)}`, expected `{value}` (derived from "
                 "var.web_tls_mode, AWS #180)."
+            )
+    for attribute, value in FORCE_NEW_SOURCES.items():
+        if attribute not in TARGET_GROUP_ATTRIBUTES and attributes.get(attribute) != value:
+            findings.append(
+                f"{where}: `aws_lb_target_group.web` sets `{attribute} = "
+                f"{attributes.get(attribute)}`, expected `{value}`: it forces "
+                "replacement, so it must come from the same source as "
+                "`web_target_group_identity`, or a change replaces the group "
+                "under its old name and create_before_destroy fails with a "
+                "duplicate name."
+            )
+    for attribute in FORCE_NEW_UNSET:
+        if attribute in attributes:
+            findings.append(
+                f"{where}: `aws_lb_target_group.web` sets `{attribute}`, which "
+                "forces replacement but is not in `web_target_group_identity`; "
+                "add it there (and to this guard) or leave it unset."
             )
     checks = [top_level_attributes(b).get("protocol") for b in nested_blocks(body, "health_check")]
     if checks != ["local.web_target_protocol"]:
@@ -604,6 +650,8 @@ TARGET_GROUP_FIXTURE = """resource "aws_lb_target_group" "web" {
   port             = var.web_target_port
   protocol         = local.web_target_protocol
   protocol_version = local.web_target_protocol_version
+  vpc_id           = var.vpc_id
+  target_type      = local.web_target_type
 
   health_check {
     path     = "/api/health"
@@ -637,7 +685,27 @@ LOCALS_FIXTURE = """locals {
   web_target_protocol = local.web_tls_enabled ? "HTTPS" : "HTTP"
 
   web_target_protocol_version = "HTTP1"
-  web_target_group_name = local.web_tls_enabled ? "${var.name_prefix}-tls" : "${var.name_prefix}-web"
+  web_target_type             = "ip"
+
+  web_target_group_identity = {
+    port             = var.web_target_port
+    protocol         = local.web_target_protocol
+    protocol_version = local.web_target_protocol_version
+    target_type      = local.web_target_type
+    vpc_id           = var.vpc_id
+  }
+
+  web_target_group_default_shape = (
+    var.web_target_port == 3000 &&
+    local.web_target_protocol_version == "HTTP1" &&
+    local.web_target_type == "ip"
+  )
+
+  web_target_group_name = (
+    local.web_target_group_default_shape
+    ? (local.web_tls_enabled ? "${var.name_prefix}-tls" : "${var.name_prefix}-web")
+    : "${var.name_prefix}-${substr(sha1(jsonencode(local.web_target_group_identity)), 0, 7)}"
+  )
 
   web_container_health_command = local.web_tls_enabled ? (
     "node -e \\"require('https').get({host:'127.0.0.1',port:${var.web_target_port},path:'/api/health',rejectUnauthorized:false,timeout:4000},r=>process.exit(r.statusCode<500?0:1)).on('timeout',()=>process.exit(1)).on('error',()=>process.exit(1))\\""
@@ -687,6 +755,79 @@ class ResolverTests(unittest.TestCase):
         for value in ("SELF-SIGNED", "Self-Signed", "self-signed ", " self-signed", "on", "off", "", None):
             with self.subTest(value=value):
                 self.assertEqual(self.resolve(value), "off")
+
+
+class TargetGroupNameTests(unittest.TestCase):
+    """The name changes whenever a ForceNew argument does (Copilot review on #191).
+
+    A Python model of `web_target_group_name` (Terraform's jsonencode sorts
+    object keys and emits no spaces, as json.dumps(sort_keys, compact) does).
+    The vectors were produced by `terraform console` (v1.17.3, 2026-12-21) on the
+    expressions copied from modules/compute/locals.tf with name_prefix
+    cna-dev-use1, so the model is anchored to real Terraform output.
+    """
+
+    PREFIX = "cna-dev-use1"
+    CONSOLE_VECTORS = {
+        ("off", 3000, "vpc-a"): "cna-dev-use1-web",
+        ("off", 3000, "vpc-b"): "cna-dev-use1-web",
+        ("self-signed", 3000, "vpc-a"): "cna-dev-use1-tls",
+        ("off", 8080, "vpc-a"): "cna-dev-use1-f06b1d1",
+        ("off", 8080, "vpc-b"): "cna-dev-use1-b7fb91c",
+        ("self-signed", 8080, "vpc-a"): "cna-dev-use1-69faf74",
+        ("off", 8081, "vpc-a"): "cna-dev-use1-c954d17",
+        ("self-signed", 8081, "vpc-a"): "cna-dev-use1-a63c0d1",
+    }
+
+    @classmethod
+    def name(cls, mode, port, vpc, protocol_version="HTTP1", target_type="ip"):
+        tls = mode == "self-signed"
+        if port == 3000 and protocol_version == "HTTP1" and target_type == "ip":
+            return f"{cls.PREFIX}-{'tls' if tls else 'web'}"
+        identity = {
+            "port": port,
+            "protocol": "HTTPS" if tls else "HTTP",
+            "protocol_version": protocol_version,
+            "target_type": target_type,
+            "vpc_id": vpc,
+        }
+        digest = hashlib.sha1(
+            json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        return f"{cls.PREFIX}-{digest[:7]}"
+
+    def test_the_model_matches_terraform_console(self):
+        for config, expected in self.CONSOLE_VECTORS.items():
+            with self.subTest(config=config):
+                self.assertEqual(self.name(*config), expected)
+
+    def test_the_default_off_name_is_unchanged(self):
+        self.assertEqual(self.name("off", 3000, "vpc-a"), "cna-dev-use1-web")
+
+    def test_every_replacing_change_outside_the_default_shape_renames(self):
+        base = ("off", 8080, "vpc-a", "HTTP1", "ip")
+        changes = {
+            "mode/protocol": ("self-signed", 8080, "vpc-a", "HTTP1", "ip"),
+            "port": ("off", 8081, "vpc-a", "HTTP1", "ip"),
+            "port to default": ("off", 3000, "vpc-a", "HTTP1", "ip"),
+            "vpc": ("off", 8080, "vpc-b", "HTTP1", "ip"),
+            "protocol_version": ("off", 8080, "vpc-a", "HTTP2", "ip"),
+            "target_type": ("off", 8080, "vpc-a", "HTTP1", "instance"),
+        }
+        for label, other in changes.items():
+            with self.subTest(change=label):
+                self.assertNotEqual(self.name(*base), self.name(*other))
+        for label, other in (
+            ("protocol_version from default", ("off", 3000, "vpc-a", "HTTP2", "ip")),
+            ("target_type from default", ("off", 3000, "vpc-a", "HTTP1", "instance")),
+            ("mode at default", ("self-signed", 3000, "vpc-a", "HTTP1", "ip")),
+        ):
+            with self.subTest(change=label):
+                self.assertNotEqual(self.name("off", 3000, "vpc-a"), self.name(*other))
+
+    def test_the_hashed_suffix_is_eight_characters(self):
+        # `-` plus 7 hex: name_prefix <= 24 keeps the name within 32 (precondition).
+        self.assertEqual(len(self.name("off", 8080, "vpc-a")) - len(self.PREFIX), 8)
 
 
 class FixtureTests(unittest.TestCase):
@@ -773,6 +914,46 @@ class FixtureTests(unittest.TestCase):
         findings = target_group_findings(text, "f")
         self.assertEqual(len(findings), 1)
         self.assertIn("3001", findings[0])
+
+    def test_a_name_that_ignores_the_immutable_settings_is_a_finding(self):
+        # The pre-review formula: only the mode reaches the name, so a port or
+        # VPC change replaces the group under the same name.
+        text = re.sub(
+            r"(?s)  web_target_group_name = \(.*?\n  \)\n",
+            '  web_target_group_name = local.web_tls_enabled ? "${var.name_prefix}-tls" : "${var.name_prefix}-web"\n',
+            LOCALS_FIXTURE,
+        )
+        self.assertNotEqual(text, LOCALS_FIXTURE)
+        self.assertEqual(len(locals_findings(text, "f")), 1)
+
+    def test_an_identity_without_the_vpc_is_a_finding(self):
+        text = LOCALS_FIXTURE.replace("    vpc_id           = var.vpc_id\n", "")
+        self.assertNotEqual(text, LOCALS_FIXTURE)
+        self.assertEqual(len(locals_findings(text, "f")), 1)
+
+    def test_a_wider_default_shape_is_a_finding(self):
+        text = LOCALS_FIXTURE.replace("    var.web_target_port == 3000 &&\n", "")
+        self.assertEqual(len(locals_findings(text, "f")), 1)
+
+    def test_a_literal_force_new_argument_is_a_finding(self):
+        for old, new in (
+            ("target_type      = local.web_target_type", 'target_type      = "ip"'),
+            ("port             = var.web_target_port", "port             = 3000"),
+            ("vpc_id           = var.vpc_id", 'vpc_id           = "vpc-1"'),
+        ):
+            with self.subTest(attribute=old.split()[0]):
+                text = TARGET_GROUP_FIXTURE.replace(old, new)
+                self.assertNotEqual(text, TARGET_GROUP_FIXTURE)
+                self.assertEqual(len(target_group_findings(text, "f")), 1)
+
+    def test_an_unhashed_force_new_argument_is_a_finding(self):
+        for attribute in FORCE_NEW_UNSET:
+            with self.subTest(attribute=attribute):
+                text = TARGET_GROUP_FIXTURE.replace(
+                    "  target_type      = local.web_target_type\n",
+                    f'  target_type      = local.web_target_type\n  {attribute} = "x"\n',
+                )
+                self.assertEqual(len(target_group_findings(text, "f")), 1)
 
     def test_a_reserved_port_check_that_ignores_port_in_the_environment_is_a_finding(self):
         text = re.sub(

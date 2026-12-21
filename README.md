@@ -356,7 +356,12 @@ or files.
   `CNA_WEB_TLS_MODE` in the **web** container's environment only (set last, so a caller's
   `web_environment` cannot override it); the target group's protocol and its health check's
   protocol (`HTTPS` or `HTTP`), always with `protocol_version = "HTTP1"` (the container's forwarder
-  offers no ALPN or HTTP/2); the target group's name (`<prefix>-tls` or `<prefix>-web`); and
+  offers no ALPN or HTTP/2); the target group's name (`<prefix>-tls` or `<prefix>-web` with the
+  default `web_target_port` of 3000, otherwise `<prefix>-<7 hex characters>` hashed from every
+  setting that forces a new target group — port, protocol, protocol version, target type and VPC
+  — because the group is created before the old one is destroyed and two groups cannot share a
+  name; that form needs `name_prefix` of at most 24 characters, and a VPC move at port 3000 keeps
+  the fixed name and so still collides); and
   the ECS container health check (an HTTPS probe that skips certificate verification for the
   loopback call, or the unchanged HTTP probe; both pass only below status 500, so a `503` from
   `/api/health` fails either — a known mismatch with the code comments, tracked as
@@ -446,6 +451,7 @@ or files.
      healthy target until the new web tasks start, register and pass their first HTTPS health
      check; until then the ALB answers 503. Typically a minute or two.
   8. **Verify (live only — nothing in this repository can).** The target group `<prefix>-tls`
+     (`<prefix>-<hash>` if `web_target_port` is not 3000; take the name from the plan)
      reports its targets `healthy`; the site loads through CloudFront; and each new web task's log
      shows exactly one `[cna-web] CNA_WEB_TLS_MODE=self-signed: TLS on` line at start-up.
   9. **Restore automatic dev updates**: put `AUTO_UPDATE_DEV` back to the value noted in step 2

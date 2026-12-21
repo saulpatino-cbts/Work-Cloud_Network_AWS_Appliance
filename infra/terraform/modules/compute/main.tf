@@ -180,7 +180,9 @@ resource "aws_lb" "this" {
 # Protocol, health-check protocol and name all follow var.web_tls_mode
 # (locals.tf, AWS #180). Flipping the mode REPLACES this target group: the
 # protocol is not updatable in place. create_before_destroy, together with a
-# name that differs per mode, makes Terraform create the new group, move
+# name that changes with every replacing argument (mode, port, protocol
+# version, target type, VPC; locals.tf `web_target_group_name`), makes
+# Terraform create the new group, move
 # aws_lb_listener_rule.origin_verify and aws_ecs_service.web onto it (both are
 # in-place updates), and only then destroy the old one. Without it the apply
 # would try to delete a target group the listener rule still forwards to, which
@@ -201,7 +203,7 @@ resource "aws_lb_target_group" "web" {
   protocol         = local.web_target_protocol
   protocol_version = local.web_target_protocol_version
   vpc_id           = var.vpc_id
-  target_type      = "ip"
+  target_type      = local.web_target_type
 
   health_check {
     path                = "/api/health"
@@ -217,12 +219,14 @@ resource "aws_lb_target_group" "web" {
   lifecycle {
     create_before_destroy = true
 
-    # A target group name is at most 32 characters. `-web` and `-tls` are both four,
-    # so the limit is the same in either web_tls_mode: name_prefix at most 28, the
-    # same 28 the ALB's `-alb` allows. This states it at plan time (AWS #180).
+    # A target group name is at most 32 characters. In the default shape the
+    # suffix is `-web` or `-tls` (four in either web_tls_mode), so name_prefix
+    # may be 28, the same 28 the ALB's `-alb` allows; any other shape uses an
+    # eight-character `-<hash>` suffix and needs name_prefix <= 24. This
+    # states it at plan time (AWS #180).
     precondition {
       condition     = length(local.web_target_group_name) <= 32
-      error_message = "The web target group name ${local.web_target_group_name} exceeds 32 characters (in either web_tls_mode); shorten name_prefix, which the workload root builds as project_name-environment-region_short."
+      error_message = "The web target group name ${local.web_target_group_name} exceeds 32 characters; shorten name_prefix (at most 28 characters with web_target_port 3000, at most 24 otherwise), which the workload root builds as project_name-environment-region_short."
     }
 
     # In a TLS mode the core web image moves Next.js to 127.0.0.1:3001 and
