@@ -11,6 +11,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **The shared-file tooling takes back the Azure mirror's fixes
+  ([#52](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/52),
+  from [Azure #124](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/124)).**
+  `test_sibling_shared_files.py` gains the Azure appliance's
+  `test_the_sibling_comparison_refuses_a_directory_that_is_not_a_repository`.
+  It covers the not-a-repository branch that the `scripts/ci` case never
+  reached, because `git -C` resolves `scripts/ci` up to this checkout. The
+  wrong-repository case now also asserts that the remote-name check is what
+  refused it. In `sibling_shared_files.py`, the docstring now says this file is
+  mirrored throughout, not only on the two `SIBLING_*` lines, and it records
+  that AWS #164 closed with "no CI parity gate". The eleven rows and their
+  digests are unchanged. `python scripts/ci/sibling_shared_files.py --sibling`
+  against Azure `main` `6ba5fcb` still reports all eleven files byte-identical.
+
 ### Added
 - **A fresh customer clone now has one ordered, fail-closed path to its first
   `dev` deploy
@@ -40,6 +55,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   environment" is rewritten as the ten-step runbook with the exact command and
   inputs for each step. `scripts/ci/test_clone_path_readiness.py`, wired into
   `300`, holds all of it.
+- **Opt-in cryptographic proof of an image's role: `REQUIRE_SIGNED_IMAGE_ROLE`
+  ([#125](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/125),
+  phase 2 of [core #207](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/207),
+  mirrored by [Azure #86](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/86)).**
+  The core now signs `role=<cli|api|web|migrator>` into every digest. When the
+  new repository variable `REQUIRE_SIGNED_IMAGE_ROLE` is the literal `true`,
+  `scripts/ci/verify_image_signature.sh` adds `-a role=<role>` to both
+  timestamp-policy paths of `cosign verify` — never to `cosign verify-attestation`,
+  which cannot carry it — and, on failure, re-runs without it so the error says
+  either "no signature from the expected identity" or "signed, but not as role
+  `<role>`" instead of blaming the timestamp. Unset, empty or any other value is
+  off (a value other than `false` logs a warning). `210`, `220` and `320` pass
+  `${{ vars.REQUIRE_SIGNED_IMAGE_ROLE }}` at workflow level. The tag-prefix role
+  check stays unconditional. **The variable is not created and stays off**: every
+  digest signed before core #207 has no annotation, so turning it on before the
+  oldest rollback target carries one breaks that rollback. New cases in
+  `test_verify_image_signature.sh` drive the fake cosign through on, off,
+  look-alike values and both failure modes; `SignedImageRoleTests` in
+  `test_workflow_regressions.py` requires every verifier call to receive the
+  variable from `vars` and never a literal, and `CosignPinInventoryTests` now
+  requires every `COSIGN_VERSION` pin to be at least v3.0.3, the first release
+  that verifies annotations in the default bundle format (all three are
+  v3.1.6). Both shell files are shared with the Azure appliance, so their
+  `sibling_shared_files.py` digests move here and must move identically there.
+  Not verified: no real cosign has checked `-a role=` against the registry yet.
 - **The approval-gate fingerprint is pinned by golden vectors shared with the
   Azure appliance
   ([#171](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/171),
