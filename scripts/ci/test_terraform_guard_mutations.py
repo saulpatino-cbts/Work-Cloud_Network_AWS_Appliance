@@ -53,6 +53,7 @@ TERRAFORM_GUARDS = (
     "test_cloudfront_origin_wiring.py",
     "test_cloudfront_portal_route.py",
     "test_cloudfront_viewer_tls.py",
+    "test_container_definitions_shape.py",
     "test_database_tier_network.py",
     "test_deploy_role_least_privilege.py",
     "test_kms_key_policy.py",
@@ -105,6 +106,7 @@ REFUSE_UNREADABLE_TREE = frozenset(
         "test_cloudfront_origin_wiring.py",
         "test_cloudfront_portal_route.py",
         "test_cloudfront_viewer_tls.py",
+        "test_container_definitions_shape.py",
         "test_database_tier_network.py",
         "test_deploy_role_least_privilege.py",
         "test_kms_key_policy.py",
@@ -292,6 +294,17 @@ def _mutation_an_ordered_behaviour_caches_the_api(base):
     )
 
 
+def _mutation_containers_are_encoded_as_strings(base):
+    """The shape every task definition had before this guard: each container
+    pre-encoded so `compact` would accept it, producing a JSON array of
+    strings that ECS rejects at plan time. Only the shape guard may go red."""
+    _sub(
+        base / "infra/terraform/modules/compute/main.tf",
+        "  ], local.xray_sidecar != null ? [local.xray_sidecar] : []))\n",
+        "  ], local.xray_sidecar != null ? [jsonencode(local.xray_sidecar)] : []))\n",
+    )
+
+
 _REFUSE = REFUSE_UNREADABLE_TREE
 _DEPLOY_ROLE = {"test_deploy_role_least_privilege.py"}
 
@@ -340,6 +353,11 @@ MUTATIONS = (
         "an ordered behaviour caches /api/*, and with it the portal",
         _mutation_an_ordered_behaviour_caches_the_api,
         {"test_cloudfront_portal_route.py"},
+    ),
+    (
+        "a task definition encodes its containers as JSON strings",
+        _mutation_containers_are_encoded_as_strings,
+        {"test_container_definitions_shape.py"},
     ),
     (
         'a variable\'s default is the string "/*"',

@@ -129,6 +129,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   decision on #167.
 
 ### Fixed
+- **Both ECS task definitions encoded their containers as JSON strings, which
+  would have failed the first plan of every workload root.** The compute
+  module wrote `container_definitions = jsonencode(compact([jsonencode(...),
+  cond ? jsonencode(sidecar) : ""]))`. `compact` accepts only strings, so each
+  container was encoded first and the outer `jsonencode` produced
+  `["{\"name\":\"api\",...}"]`, an array of strings. `terraform validate` cannot
+  see it (the value is unknown until plan); the AWS provider rejects it once it
+  is known. Both are now `jsonencode(concat([merge(...)], sidecar != null ?
+  [sidecar] : []))`, a list of objects with the X-Ray sidecar appended only when
+  enabled. Proven offline by evaluating both expressions in a provider-less
+  configuration (old: array of strings; new: array of objects, with and without
+  the sidecar). New guard `scripts/ci/test_container_definitions_shape.py`,
+  wired into `300-validate` and the Terraform guard mutation matrix (re-encoding
+  the sidecar turns it, and only it, red). Found by the review of AWS #180.
+  Cloud-specific; no sibling file changed. Not verified by a plan against AWS.
 - **Review fixes to the clone-path change
   ([#61](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/61),
   [#48](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/48),
