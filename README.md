@@ -145,7 +145,18 @@ or files.
   ([Distribution settings](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/DownloadDistValuesGeneral.html)).
   Supply `CNA_CUSTOM_DOMAIN_NAME` and `CNA_CLOUDFRONT_CERTIFICATE_ARN` (ACM, `us-east-1`) and the
   distribution moves to `TLSv1.2_2021`; leave them unset and the TLSv1 floor is what you have
-  accepted. The Terraform deliberately keeps the literal `TLSv1` on the default-certificate arm
+  accepted. If the domain's public hosted zone is in Route 53 in the same account, the workload
+  root variable `route53_zone_id` (default off,
+  [#51](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/51)) can be used
+  in place of the certificate ARN. With it set, the security module requests a DNS-validated ACM
+  certificate for `custom_domain_name` in `us-east-1`, writes only ACM's `_…` validation CNAME,
+  waits for issuance and then attaches the certificate
+  ([CloudFront certificate requirements](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/cnames-and-https-requirements.html),
+  [ACM DNS validation](https://docs.aws.amazon.com/acm/latest/userguide/dns-validation.html)).
+  The zone ID and the certificate ARN are mutually exclusive. No alias record is created; pointing
+  the name at the distribution stays with the DNS owner. The workflows do not yet take a
+  repository variable for the zone: they still require the domain and ARN together, so this path
+  is a reviewed change to the root variable default until that plumbing lands. The Terraform deliberately keeps the literal `TLSv1` on the default-certificate arm
   rather than writing a stronger value AWS would ignore, and
   `scripts/ci/test_cloudfront_viewer_tls.py` fails the build if either arm moves. Whether prod must
   have a custom domain is tracked as AWS R-004

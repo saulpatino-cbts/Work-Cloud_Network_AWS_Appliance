@@ -350,6 +350,7 @@ module "security" {
   waf_override_action = var.waf_override_action
   custom_domain_name  = var.custom_domain_name
   acm_certificate_arn = var.acm_certificate_arn
+  route53_zone_id     = var.route53_zone_id
 
   enable_edge_logging    = var.enable_edge_logging
   log_bucket_domain_name = module.storage.logs_bucket_domain_name

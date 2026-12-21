@@ -233,8 +233,11 @@ def terraform_files():
 # ─── The grammar: `<cond> ? <then> : <else>` and the pieces around it ────────
 
 TERNARY = re.compile(r"^(?P<cond>.+?)\s*\?\s*(?P<then>.+?)\s*:\s*(?P<other>.+)$")
-VAR_NOT_NULL = re.compile(r"^var\.(?P<name>[A-Za-z_][A-Za-z0-9_-]*)\s*!=\s*null$")
-VAR_IS_NULL = re.compile(r"^var\.(?P<name>[A-Za-z_][A-Za-z0-9_-]*)\s*==\s*null$")
+# The certificate reference is `var.X`, or `local.X` when the module derives
+# it (AWS #51: the optional Route 53-validated certificate). Either way ONE
+# reference drives every attribute of the block.
+VAR_NOT_NULL = re.compile(r"^(?P<name>(?:var|local)\.[A-Za-z_][A-Za-z0-9_-]*)\s*!=\s*null$")
+VAR_IS_NULL = re.compile(r"^(?P<name>(?:var|local)\.[A-Za-z_][A-Za-z0-9_-]*)\s*==\s*null$")
 QUOTED = re.compile(r'^"(?P<value>[^"\\]*)"$')
 
 
@@ -251,7 +254,7 @@ def arms(expression, attribute):
     if not ternary:
         raise CannotResolve(
             f"`{attribute}` is `{expression}`, not a "
-            "`var.X != null ? <custom> : <default>` ternary"
+            "`var.X != null ? <custom> : <default>` ternary (or local.X)"
         )
     condition = ternary.group("cond").strip()
     match = VAR_NOT_NULL.match(condition)
@@ -360,7 +363,7 @@ def _one_certificate(label, body):
             "and raise the floor with a custom domain and certificate."
         )
 
-    expected_default = f"var.{variable} == null"
+    expected_default = f"{variable} == null"
     if default_certificate is None or collapse(default_certificate) != expected_default:
         findings.append(
             f"{label}: `cloudfront_default_certificate` is "
@@ -368,10 +371,10 @@ def _one_certificate(label, body):
             "track the same variable as the protocol ternary, or the two can "
             "disagree about which certificate is in use."
         )
-    if certificate_arn is None or collapse(certificate_arn) != f"var.{variable}":
+    if certificate_arn is None or collapse(certificate_arn) != f"{variable}":
         findings.append(
             f"{label}: `acm_certificate_arn` is `{certificate_arn}`, expected "
-            f"`var.{variable}`"
+            f"`{variable}`"
         )
     if support_method is None:
         findings.append(f"{label}: `ssl_support_method` is not set")
@@ -385,8 +388,8 @@ def _one_certificate(label, body):
             return findings
         if method_variable != variable:
             findings.append(
-                f"{label}: `ssl_support_method` is gated on var.{method_variable} "
-                f"but the protocol ternary is gated on var.{variable}"
+                f"{label}: `ssl_support_method` is gated on {method_variable} "
+                f"but the protocol ternary is gated on {variable}"
             )
         if unquote(method_custom) != "sni-only":
             findings.append(
@@ -418,9 +421,13 @@ class RepositoryTests(unittest.TestCase):
     def test_viewer_preflights_match_terraform_input_contract(self):
         security = TERRAFORM_DIR / "modules" / "security"
         variables = (security / "variables.tf").read_text(encoding="utf-8")
+        # AWS #51: a custom domain pairs with an existing certificate ARN OR a
+        # Route 53 zone the module validates a new certificate in. The
+        # workflows below still carry only the ARN pairing; the zone path is
+        # reachable from a root variable, not yet from a repository variable.
         pairing = (
             '!var.enable_cloudfront || (var.custom_domain_name == "") '
-            "== (var.acm_certificate_arn == null)"
+            "== (var.acm_certificate_arn == null && var.route53_zone_id == null)"
         )
         self.assertRegex(variables, r"(?m)^\s*condition\s*=\s*" + re.escape(pairing) + r"\s*$")
 

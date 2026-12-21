@@ -366,6 +366,12 @@ variable "custom_domain_name" {
   default     = ""
 }
 
+variable "route53_zone_id" {
+  description = "Optional, default off (AWS #51). Route 53 public hosted zone ID the customer owns for custom_domain_name; when set, the security module requests and DNS-validates the CloudFront certificate in us-east-1 instead of taking acm_certificate_arn. Mutually exclusive with acm_certificate_arn."
+  type        = string
+  default     = null
+}
+
 variable "waf_override_action" {
   description = "WAF managed rule override action: \"none\" enforces, \"count\" only counts."
   type        = string

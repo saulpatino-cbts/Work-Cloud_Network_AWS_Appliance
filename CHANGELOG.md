@@ -12,6 +12,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Optional Route 53-validated CloudFront certificate, default off
+  ([#51](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/51),
+  TODO.md T-109).** New `route53_zone_id` variable in the security module and both workload
+  roots (default `null`). When set, the module does three things:
+  - requests a DNS-validated ACM certificate for `custom_domain_name` through the `aws.us_east_1`
+    provider, because CloudFront accepts ACM certificates only from `us-east-1`;
+  - writes ACM's single validation CNAME into that zone;
+  - gives CloudFront the certificate ARN from `aws_acm_certificate_validation`, so the
+    distribution never references a certificate that is still pending.
+
+  Validation rules:
+  - The zone ID and `acm_certificate_arn` are mutually exclusive.
+  - The zone ID requires CloudFront, and must be a bare zone ID.
+  - `custom_domain_name` pairs with exactly one of the two.
+
+  No alias record is written. `test_cloudfront_viewer_tls.py` now accepts a `local.` certificate
+  reference, provided one reference still drives the whole `viewer_certificate` block. New guard
+  `scripts/ci/test_cloudfront_certificate_validation.py`. The deploy-role grants were added with
+  #59.
+
+  The workflow preflights still pair the domain with `CNA_CLOUDFRONT_CERTIFICATE_ARN` only; a
+  repository variable for the zone is a follow-up. Not run: issuance against a live zone.
 - **Egress DNS allowlist for the app tier
   ([#59](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/59),
   REVIEW.md R-006).** Decision, for owner confirmation: a Route 53 Resolver DNS Firewall rule

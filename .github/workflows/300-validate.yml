@@ -154,6 +154,8 @@ jobs:
         run: python3 scripts/ci/test_artifact_storage_scope.py
       - name: DNS Firewall egress allowlist (#59)
         run: python3 scripts/ci/test_dns_firewall_egress.py
+      - name: Optional Route 53-validated CloudFront certificate (#51)
+        run: python3 scripts/ci/test_cloudfront_certificate_validation.py
       - name: Alarm delivery and reachability guard (ARCH-08)
         run: python3 scripts/ci/test_alarm_delivery.py
       - name: Log group writer/reader guard (ARCH-08 follow-up)
