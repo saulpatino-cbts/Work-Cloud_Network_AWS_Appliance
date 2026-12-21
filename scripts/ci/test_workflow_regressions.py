@@ -2599,16 +2599,16 @@ class RollbackDecisionPathTests(_ShellStepTestCase):
 # scripts/ci/check_rollback_schema_floor.py (tested in
 # test_check_rollback_schema_floor.py) decides; these tests prove that every
 # path able to deploy an older digest calls it before any cloud credential is
-# requested, and that a refusal stops the step. 210 runs it in rollback
-# mode (the shape agreed with the sibling appliance for AZURE #127); 220
-# runs it for every image it is given.
+# requested, and that a refusal stops the step. 210 runs it in BOTH deploy
+# modes -- a release can also name an old image (pasted references, a stale
+# update-available issue, a re-run of an old 230 run) -- and 220 runs it for
+# every image it is given. Neither carries a condition on the floor steps.
 # ---------------------------------------------------------------------------
 
 FLOOR_SCRIPT = "scripts/ci/check_rollback_schema_floor.py"
 FLOOR_STEP = "Refuse images older than an irreversible migration floor"
 FLOOR_TOKEN_STEP = "Generate GitHub App token (core repository, read)"
 FLOOR_SOURCE_STEP = "Validate upstream source for the migration floor check"
-ROLLBACK_ONLY = "inputs.deploy_mode == 'rollback'"
 
 
 def job_step_names(file_name, job):
@@ -2617,15 +2617,16 @@ def job_step_names(file_name, job):
 
 
 class MigrationFloorWiringTests(unittest.TestCase):
-    def assert_floor_gate(self, file_name, job, before, condition=None):
+    def assert_floor_gate(self, file_name, job, before):
         names = job_step_names(file_name, job)
         for name in (FLOOR_SOURCE_STEP, FLOOR_TOKEN_STEP, FLOOR_STEP):
             self.assertIn(name, names, f"{file_name}: {job} lost the step {name!r} (AWS #168)")
-            # Every one of the three carries exactly the expected condition: a
-            # narrower one skips the check, and a skipped floor check is a pass.
-            self.assertEqual(
+            # None of the three carries a condition: any condition skips the
+            # check on some path, and a skipped floor check is a pass. (AWS
+            # #168 review F1: a rollback-only condition let a release with old
+            # references through.)
+            self.assertIsNone(
                 workflow_step(file_name, job, name).get("if"),
-                condition,
                 f"{file_name}: {name!r} must run whenever an older image can be deployed",
             )
         self.assertLess(names.index(FLOOR_SOURCE_STEP), names.index(FLOOR_TOKEN_STEP))
@@ -2656,12 +2657,11 @@ class MigrationFloorWiringTests(unittest.TestCase):
         )
         return floor_step
 
-    def test_210_rollback_checks_every_effective_image_before_terraform_and_credentials(self):
+    def test_210_checks_every_effective_image_in_both_modes_before_terraform_and_credentials(self):
         floor_step = self.assert_floor_gate(
             "210-deploy.yml",
             "policy-gates",
             before=("Set up Terraform", "Configure AWS credentials (OIDC)"),
-            condition=ROLLBACK_ONLY,
         )
         names = job_step_names("210-deploy.yml", "policy-gates")
         self.assertLess(names.index("Resolve Docker Hub image defaults"), names.index(FLOOR_STEP))

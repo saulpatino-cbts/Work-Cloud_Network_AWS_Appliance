@@ -192,11 +192,34 @@ class GitHubCoreHistoryTests(unittest.TestCase):
             ("diverged", floor_check.DIVERGED),
         ):
             with self.subTest(status=status):
-                client = self.client({"/compare/": {"status": status}})
+                client = self.client({"/compare/": {"status": status, "merge_base_commit": {"sha": FLOOR}}})
                 self.assertEqual(client.relation(FLOOR, AFTER), expected)
 
+    def test_a_pass_requires_the_merge_base_to_be_the_floor(self):
+        # `ahead`/`identical` mean "contains the floor" only when the merge
+        # base is the floor commit itself; any other merge base is a body that
+        # does not answer the question asked, and is refused.
+        bad_bodies = {
+            "no merge base": {},
+            "merge base not an object": {"merge_base_commit": FLOOR},
+            "merge base without sha": {"merge_base_commit": {}},
+            "merge base sha not a string": {"merge_base_commit": {"sha": 7}},
+            "another commit": {"merge_base_commit": {"sha": AFTER}},
+            "short floor sha": {"merge_base_commit": {"sha": FLOOR[:7]}},
+        }
+        for status in ("ahead", "identical"):
+            for name, extra in bad_bodies.items():
+                with self.subTest(status=status, case=name):
+                    client = self.client({"/compare/": dict({"status": status}, **extra)})
+                    with self.assertRaises(floor_check.CannotVerify):
+                        client.relation(FLOOR, AFTER)
+
+    def test_the_merge_base_comparison_ignores_case(self):
+        client = self.client({"/compare/": {"status": "ahead", "merge_base_commit": {"sha": FLOOR.upper()}}})
+        self.assertEqual(client.relation(FLOOR, AFTER), floor_check.CONTAINS)
+
     def test_the_token_travels_in_a_header_and_never_in_the_url(self):
-        client = self.client({"/compare/": {"status": "ahead"}})
+        client = self.client({"/compare/": {"status": "ahead", "merge_base_commit": {"sha": FLOOR}}})
         self.assertEqual(client.relation(FLOOR, AFTER[:7]), floor_check.CONTAINS)
         request = self.requests[0]
         self.assertNotIn("synthetic-token", request.full_url)

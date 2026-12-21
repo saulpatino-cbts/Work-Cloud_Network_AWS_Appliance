@@ -526,8 +526,8 @@ configure the required controls, and verify the effective settings (see board is
    pinned references to target a specific release; one without the other is refused. Either way
    the three references are printed in the run summary in the policy-gates job, in time for the
    apply gate. This is an application-image rollback, not a general infrastructure rollback;
-   review the plan before applying. **A rollback cannot cross an irreversible migration**: an
-   image built before one is refused (see *Migration floor* under "Everything else").
+   review the plan before applying. **No deploy can cross an irreversible migration**: in either
+   mode, an image built before one is refused (see *Migration floor* under "Everything else").
 5. To tear down an environment, run `330 · Teardown`, type `DESTROY`, review the target and use
    `hub` approval for prod. Keep `destroy_tfstate_backend=false` unless the owner explicitly
    intends to irreversibly remove that environment's versioned backend after preserving any
@@ -848,12 +848,15 @@ An environment that has never been deployed is never touched by `230`.
   (CORE #166, migration `20261213000017_audit_event_and_drop_oauth_tokens`), which drops three
   `Account` columns: an older image fails **every sign-in** while existing sessions keep
   working, so the outage is quiet. `scripts/ci/check_rollback_schema_floor.py` holds the list
-  of such floors. `210` (rollback mode, in the policy-gates job, after the references are
-  resolved and before Terraform or any AWS credential) and `220` (every image given, before any
+  of such floors. `210` (both release and rollback mode, so a pasted old reference, a stale
+  update-available issue or a re-run of an old `230` run is caught too; in the policy-gates job,
+  after the references are resolved and before Terraform or any AWS credential) and `220`
+  (every image given, before any
   AWS credential) read each image's core commit from its `<role>-sha-<7>` tag, ask the core
   repository through the GitHub App (read-only, the core repository only) to compare it with the
-  floor, and **refuse** the deploy unless the answer is `ahead` or `identical` — `behind`,
-  `diverged`, a missing token, an API failure or an unresolvable commit is a refusal, not a pass. The `::error::` names the migration, the floor commit and the
+  floor, and **refuse** the deploy unless the answer is `ahead` or `identical` with the floor
+  commit as the merge base — `behind`, `diverged`, a missing token, an API failure, an
+  unresolvable commit or a response whose merge base is not the floor is a refusal, not a pass. The `::error::` names the migration, the floor commit and the
   consequence. There is no override; roll forward to an image built from the floor commit or
   later. When the core adds another irreversible migration, add a row to `MIGRATION_FLOORS` in
   both appliances (the file is meant to be the same bytes as the Azure appliance's copy).

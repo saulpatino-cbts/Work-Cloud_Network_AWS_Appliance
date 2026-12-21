@@ -29,10 +29,11 @@ NextAuth Prisma adapter's `getUserByAccount`, whose `include` selects every
 fails. Sessions already issued keep working, which is what makes the failure
 quiet: the environment looks healthy to everyone already signed in.
 
-The deploy workflows reach an older image deliberately in two ways: a rollback
-(resolved from the release catalog or with pasted references) and the
-emergency image swap. Neither knew about migration order. This script is the
-one check both call, before anything is deployed, and it is general:
+Any deploy path can reach an older image: a rollback (resolved from the
+release catalog or with pasted references), a release with pasted references,
+a stale update notice or a re-run of an old update run, and the emergency
+image swap. None of them knew about migration order. This script is the one
+check every deploy path calls, before anything is deployed, and it is general:
 MIGRATION_FLOORS is a list, and the next irreversible migration is one more
 row.
 
@@ -51,9 +52,11 @@ release catalog does not record a core commit at all -- its `commit_sha` is the
 appliance's own -- so it cannot answer this. The tag's short commit is
 compared with the floor through the GitHub REST API:
 
-  GET /repos/{owner}/{repo}/compare/{floor}...{short}   -> status
+  GET /repos/{owner}/{repo}/compare/{floor}...{short}   -> status, merge base
 
-`ahead` and `identical` mean the image contains the floor. `behind` means it
+`ahead` and `identical` mean the image contains the floor -- and are accepted
+only when the response's `merge_base_commit.sha` is the full floor commit,
+which is what containment means. `behind` means it
 predates it. `diverged` means it is on history that never included it; that is
 refused too, because the migration is not in its migrator either. Any other
 answer, a short commit that does not resolve (or resolves ambiguously -- a
@@ -277,7 +280,19 @@ class GitHubCoreHistory:
             raise CannotVerify(
                 "GitHub's comparison of %s with %s returned status %r" % (floor_commit[:7], commit[:7], status)
             )
-        return COMPARE_STATUS[status]
+        relation = COMPARE_STATUS[status]
+        if relation == CONTAINS:
+            # A pass has to be about the floor that was asked for: when the
+            # image contains the floor, the merge base IS the floor commit. A
+            # body that says otherwise is not the answer to this question.
+            merge_base = body.get("merge_base_commit")
+            merge_base_sha = merge_base.get("sha") if isinstance(merge_base, dict) else None
+            if not isinstance(merge_base_sha, str) or merge_base_sha.lower() != floor_commit.lower():
+                raise CannotVerify(
+                    "GitHub's comparison of %s with %s said %r but its merge base is %r, not the floor commit"
+                    % (floor_commit[:7], commit[:7], status, merge_base_sha)
+                )
+        return relation
 
 
 def check(references, floors, history):
