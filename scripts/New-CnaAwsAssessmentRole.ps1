@@ -803,10 +803,16 @@ Resources:
             # never a default this run would not apply; "unknown" if unlisted.
             $stackSetTargets = "unknown"
             if ($instanceLookupOk) {
-                $stackSetTargets = @($instanceSummaries | ForEach-Object {
+                # OrganizationalUnitId is optional on a summary; one missing
+                # makes the target list incomplete, so the whole answer is
+                # "unknown". An empty list means a confirmed zero instances.
+                $instanceOus = @($instanceSummaries | ForEach-Object {
                     $ouProperty = $_.PSObject.Properties["OrganizationalUnitId"]
-                    if ($ouProperty -and $ouProperty.Value) { [string]$ouProperty.Value }
-                } | Sort-Object -Unique)
+                    if ($ouProperty -and $ouProperty.Value) { [string]$ouProperty.Value } else { $null }
+                })
+                if (@($instanceOus | Where-Object { -not $_ }).Count -eq 0) {
+                    $stackSetTargets = @($instanceOus | Sort-Object -Unique)
+                }
             } else {
                 Write-Warn "Could not list the StackSet's instances, so its targets are unknown (check cloudformation:ListStackInstances access). Verify them afterwards as the README section on AWS #151 lists."
             }

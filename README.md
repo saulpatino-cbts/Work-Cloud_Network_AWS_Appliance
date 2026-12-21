@@ -1379,20 +1379,56 @@ below, `<Region>` is the script's `-Region` (default `us-east-1`), add
      (step 2's check must then print nothing). This also drops the scanner's
      discovery read in that account; the instance stays `INOPERABLE`. Or
    - **Re-create the instance, only through `<InstanceOU>`**, an OU the StackSet
-     already targets, and only if the account is still in it. Delete the
-     instance with the stack retained, delete the retained stack in that account
-     (this deletes the scanner role there), then re-create it:
+     already targets, and only if the account is still in it. This works
+     whether or not you removed the policy first, because deleting the retained
+     stack deletes the whole scanner role there. Run each step to completion
+     before the next. `<Region>` is the StackSet's administration Region, and
+     steps a and d need management-account credentials:
 
-     ```bash
-     aws cloudformation delete-stack-instances --stack-set-name cna-assessment-scanner-role \
-       --deployment-targets OrganizationalUnitIds=<InstanceOU>,Accounts=<account>,AccountFilterType=INTERSECTION \
-       --regions <InstanceRegion> --retain-stacks --region <Region>
-     aws cloudformation create-stack-instances --stack-set-name cna-assessment-scanner-role \
-       --deployment-targets OrganizationalUnitIds=<InstanceOU>,Accounts=<account>,AccountFilterType=INTERSECTION \
-       --regions <InstanceRegion> --region <Region>
-     ```
+     a. Record the instance's stack, then delete the instance with the stack
+        retained:
 
-     `INTERSECTION` limits these two requests to that one account
+        ```bash
+        aws cloudformation describe-stack-instance --stack-set-name cna-assessment-scanner-role \
+          --stack-instance-account <account> --stack-instance-region <InstanceRegion> \
+          --region <Region> --query StackInstance.StackId --output text   # <StackId>
+        aws cloudformation delete-stack-instances --stack-set-name cna-assessment-scanner-role \
+          --deployment-targets OrganizationalUnitIds=<InstanceOU>,Accounts=<account>,AccountFilterType=INTERSECTION \
+          --regions <InstanceRegion> --retain-stacks --region <Region> \
+          --query OperationId --output text                               # <OperationId>
+        ```
+
+     b. Wait until that operation is `SUCCEEDED`. StackSet operations are
+        asynchronous and the CLI has no waiter for them; repeat this until it
+        stops printing `RUNNING`/`QUEUED`, and stop if it ends anything other
+        than `SUCCEEDED`:
+
+        ```bash
+        aws cloudformation describe-stack-set-operation --stack-set-name cna-assessment-scanner-role \
+          --operation-id <OperationId> --region <Region> --query StackSetOperation.Status --output text
+        ```
+
+     c. With that member account's credentials, delete the retained stack and
+        wait for it, so the fixed-name role `<RoleName>` is gone before it is
+        created again. A `DELETE_FAILED` stack (see `describe-stack-events`)
+        must be fixed before step d:
+
+        ```bash
+        aws cloudformation delete-stack --stack-name <StackId> --region <InstanceRegion>
+        aws cloudformation wait stack-delete-complete --stack-name <StackId> --region <InstanceRegion>
+        ```
+
+     d. Re-create the instance, then wait for its operation as in step b:
+
+        ```bash
+        aws cloudformation create-stack-instances --stack-set-name cna-assessment-scanner-role \
+          --deployment-targets OrganizationalUnitIds=<InstanceOU>,Accounts=<account>,AccountFilterType=INTERSECTION \
+          --regions <InstanceRegion> --region <Region> --query OperationId --output text
+        ```
+
+        Then step 3.3 must print nothing.
+
+     `INTERSECTION` limits the requests in steps a and d to that one account
      ([DeploymentTargets](https://docs.aws.amazon.com/AWSCloudFormation/latest/APIReference/API_DeploymentTargets.html)),
      but not automatic deployment, which "do[es] not consider account level
      targeting filters"

@@ -1109,6 +1109,19 @@ class AssessmentRoleLeastPrivilegeTests(unittest.TestCase):
         self.assertNotIn("organizational_units  = $OrganizationalUnitIds", self.text)
         self.assertIn('"OrganizationalUnitId"', self.text[: update])
 
+    def test_an_instance_without_an_ou_makes_the_targets_unknown(self):
+        update = self.text.find('"update-stack-set"')
+        before = self.text[self.text.rfind("if ($existing)", 0, update) : update]
+        # Instances lacking OrganizationalUnitId must not be dropped silently:
+        # they are kept as $null, and any $null leaves the answer "unknown".
+        self.assertIn('$stackSetTargets = "unknown"', before)
+        self.assertIn("[string]$ouProperty.Value } else { $null }", before)
+        guard = before.find("if (@($instanceOus | Where-Object { -not $_ }).Count -eq 0)")
+        assigned = before.find("$stackSetTargets = @($instanceOus | Sort-Object -Unique)")
+        self.assertGreater(guard, -1)
+        self.assertGreater(assigned, guard)
+        self.assertEqual(before.count("$stackSetTargets = @("), 1)
+
     def test_create_instances_hint_waits_for_a_successful_update(self):
         update = self.text.find('"update-stack-set"')
         before = self.text[self.text.rfind("if ($existing)", 0, update) : update]
