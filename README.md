@@ -1362,7 +1362,7 @@ access key. Nothing in this repository ever holds the customer's AWS credentials
 ./scripts/New-CnaAwsAssessmentRole.ps1 -CreateScannerUser -OrganizationWide
 
 # Two named accounts only:
-./scripts/New-CnaAwsAssessmentRole.ps1 -CreateScannerUser -AssumeRoleAccountIds 111111111111,222222222222
+./scripts/New-CnaAwsAssessmentRole.ps1 -CreateScannerUser -AssumeRoleAccountIds '111111111111','222222222222'
 
 # Add the flow-log summary, scoped to the log groups that hold flow logs:
 ./scripts/New-CnaAwsAssessmentRole.ps1 -CreateScannerUser -IncludeFlowLogSummary -FlowLogGroupNamePrefix /aws/vpc/flow-logs
@@ -1394,15 +1394,201 @@ delete any resource, and it reads the contents of nothing — no S3 object, no
 DynamoDB item, no secret, no parameter value, no database record, **and no log
 event**: the default grant contains no `logs:*` action at all.
 
-Three collectors are **off unless asked for**, and their permissions are not
+Two collectors are **off unless asked for**, and their permissions are not
 granted unless you pass the switch:
 
 - `-IncludeFlowLogSummary` (with `-FlowLogGroupNamePrefix`) adds
   `logs:StartQuery` and `logs:GetQueryResults` for one bounded CloudWatch Logs
   Insights query that counts source/destination pairs in VPC flow logs.
 - `-IncludeCostCollection` adds `ce:GetCostAndUsage` for network-attributable spend.
-- `-IncludeSecurityCollection` adds Security Hub, GuardDuty and AWS Config
-  finding reads.
+
+The role grants **no read of your security findings**. An earlier version had
+an `-IncludeSecurityCollection` switch that added Security Hub, GuardDuty and
+AWS Config finding reads (`securityhub:GetFindings`, `guardduty:ListDetectors`,
+`guardduty:ListFindings`, `guardduty:GetFindings`,
+`config:DescribeComplianceByConfigRule`) on `Resource "*"`, and with
+`-OrganizationWide` the StackSet pushed them to every member account. No CNA
+collector ever called those APIs, so the switch was withdrawn (AWS #151).
+Passing it now stops the script with an explanation before any AWS call. A role
+created with it keeps that statement until the script is re-run without the
+switch, which rewrites the role's inline policy `cna-assessment-discovery` and,
+organisation-wide, the StackSet `cna-assessment-scanner-role`'s tracked stack
+instances. A stack the StackSet no longer tracks (retained by `--retain-stacks`
+or when an account left the organisation) keeps the role and its grant; no
+re-run reaches it, so check such accounts directly (step 3). In the commands
+below, `<Region>` is the script's `-Region` (default `us-east-1`), add
+`--profile <AwsProfile>` only if you passed `-AwsProfile`, and `<RoleName>` is
+`-RoleName` (default `CNA-Assessment-Scanner`).
+
+1. **Re-run with every original argument, minus the switch.**
+   - All the others, unchanged: `-RoleName` (if custom), `-ScannerPrincipalArn`
+     or `-CreateScannerUser`/`-ScannerUserName`, `-AssumeRoleAccountIds`,
+     `-IncludeFlowLogSummary`/`-FlowLogGroupNamePrefix`, `-IncludeCostCollection`.
+     A missing one rewrites the role differently (another role name, a
+     different trust list, a dropped optional grant).
+   - The original `-ExternalId` (the one saved in the app's AWS connection).
+     Without it the script generates a new ID and rewrites the role's trust
+     condition, and existing CNA connections can no longer assume the role.
+   - `-SkipAccessKey` when reusing the scanner user, so no new key is minted.
+   - With `-CreateScannerUser`, `-AssumeRoleAccountIds` set to the accounts the
+     user can already assume the role in. Without it an organisation-wide
+     re-run grants every account that is ACTIVE now, including ones added
+     since. Read them from the user's inline policy; this prints them quoted and
+     comma-separated, e.g. `'111111111111','222222222222'`, ready to paste after
+     `-AssumeRoleAccountIds` (add `--profile` as above). Keep the quotes: unquoted,
+     PowerShell reads an ID as a number and drops a leading zero.
+
+     ```bash
+     aws iam get-user-policy --user-name cna-assessment-scanner --policy-name cna-assessment-scanner \
+       --query "PolicyDocument.Statement[?Sid=='AssumeScannerRoleInScopedAccounts'].Resource" \
+       --output text | tr -s '\t' '\n' | cut -d: -f5 | sed "s/.*/'&'/" | paste -sd, -
+     ```
+
+     Use your `-ScannerUserName` if it was not the default.
+   - The same `-Region` and `-AwsProfile`.
+   - `-OrganizationWide` (with its `-OrganizationalUnitIds`) **only** if the role
+     was deployed that way; a local-only role stays local-only. On an existing
+     StackSet the update reaches every instance in every OU and Region, because
+     the script names no targets: AWS updates all instances when
+     `DeploymentTargets` and `Regions` are omitted, and rejects them alongside
+     `AutoDeployment`
+     ([UpdateStackSet](https://docs.aws.amazon.com/AWSCloudFormation/latest/APIReference/API_UpdateStackSet.html),
+     checked 2026-12-21). The update passes no `AutoDeployment` either, so the
+     StackSet keeps whatever automatic-deployment setting it has now.
+2. **Verify the local role (every mode; it is the one in this account).** This
+   must print nothing:
+
+   ```bash
+   aws iam get-role-policy --role-name <RoleName> --policy-name cna-assessment-discovery \
+     --query "PolicyDocument.Statement[].Action" --output text \
+     | grep -Ei '(securityhub|guardduty|config):'
+   ```
+
+3. **Organisation-wide only: verify the StackSet, in this order.** `CURRENT`
+   means "matches the StackSet's template", so it proves removal only after
+   3.1 and 3.2. A `-WhatIf` run submits nothing.
+   1. The update succeeded: the script ends with "StackSet operation
+      succeeded", or `aws cloudformation describe-stack-set-operation
+      --stack-set-name cna-assessment-scanner-role --operation-id <id> --region
+      <Region> --query StackSetOperation.Status` is `SUCCEEDED`.
+   2. The template is clean; this must print nothing:
+
+      ```bash
+      aws cloudformation describe-stack-set --stack-set-name cna-assessment-scanner-role \
+        --region <Region> --query StackSet.TemplateBody --output text \
+        | grep -Ei '(securityhub|guardduty|config):'
+      ```
+
+   3. Every instance is `CURRENT`; this must print nothing:
+
+      ```bash
+      aws cloudformation list-stack-instances --stack-set-name cna-assessment-scanner-role \
+        --region <Region> \
+        --query "Summaries[?Status!='CURRENT'].[Account,Region,Status,StatusReason]" --output text
+      ```
+
+   An `OUTDATED` instance failed or was not reached; `aws cloudformation
+   list-stack-set-operation-results --stack-set-name cna-assessment-scanner-role
+   --operation-id <id> --region <Region>` says why. Fix that and repeat step 1.
+
+   An empty list proves nothing if the StackSet has no stack instances tracked
+   (an earlier run created it but failed before `create-stack-instances`; an
+   update adds none, and the script warns). `aws cloudformation
+   list-stack-instances --stack-set-name cna-assessment-scanner-role --region
+   <Region> --query "length(Summaries)"` must be above 0. Zero tracked does not
+   mean no member account has the role: a retained stack keeps it and the
+   grant. Before creating replacements, run this with each suspect account's
+   credentials; any `securityhub`, `guardduty` or `config` action needs the
+   `delete-role-policy` fix in step 4:
+
+   ```bash
+   aws iam get-role-policy --role-name <RoleName> --policy-name cna-assessment-discovery \
+     --query "PolicyDocument.Statement[].Action" --output text
+   ```
+
+   Then, only after 3.1 and 3.2, run the `create-stack-instances` command the
+   script printed, with your intended OUs.
+4. **An `INOPERABLE` instance needs manual recovery.** AWS excludes it from
+   further `UpdateStackSet` operations, so a re-run cannot repair it
+   ([StackInstanceSummary](https://docs.aws.amazon.com/AWSCloudFormation/latest/APIReference/API_StackInstanceSummary.html),
+   checked 2026-12-21). Read the instance's own OU and Region first (add
+   `--profile` as above):
+
+   ```bash
+   aws cloudformation list-stack-instances --stack-set-name cna-assessment-scanner-role \
+     --region <Region> --query "Summaries[?Status=='INOPERABLE'].[Account,Region,OrganizationalUnitId]" --output text
+   ```
+
+   `<InstanceRegion>` and `<InstanceOU>` below are that row's Region and
+   `OrganizationalUnitId` (the OU the instance was deployed through,
+   [StackInstanceSummary](https://docs.aws.amazon.com/AWSCloudFormation/latest/APIReference/API_StackInstanceSummary.html));
+   `--region <Region>` stays the StackSet's administration Region. Then either:
+   - **Remove the grant in that account directly (the default).** Assume a role
+     there or use its console and run
+     `aws iam delete-role-policy --role-name <RoleName> --policy-name cna-assessment-discovery`
+     (step 2's check must then print nothing). This also drops the scanner's
+     discovery read in that account; the instance stays `INOPERABLE`. Or
+   - **Re-create the instance, only through `<InstanceOU>`**, an OU the StackSet
+     already targets, and only if the account is still in it. This works
+     whether or not you removed the policy first, because deleting the retained
+     stack deletes the whole scanner role there. Run each step to completion
+     before the next. `<Region>` is the StackSet's administration Region, and
+     steps a and d need management-account credentials:
+
+     a. Record the instance's stack, then delete the instance with the stack
+        retained:
+
+        ```bash
+        aws cloudformation describe-stack-instance --stack-set-name cna-assessment-scanner-role \
+          --stack-instance-account <account> --stack-instance-region <InstanceRegion> \
+          --region <Region> --query StackInstance.StackId --output text   # <StackId>
+        aws cloudformation delete-stack-instances --stack-set-name cna-assessment-scanner-role \
+          --deployment-targets OrganizationalUnitIds=<InstanceOU>,Accounts=<account>,AccountFilterType=INTERSECTION \
+          --regions <InstanceRegion> --retain-stacks --region <Region> \
+          --query OperationId --output text                               # <OperationId>
+        ```
+
+     b. Wait until that operation is `SUCCEEDED`. StackSet operations are
+        asynchronous and the CLI has no waiter for them; repeat this until it
+        stops printing `RUNNING`/`QUEUED`, and stop if it ends anything other
+        than `SUCCEEDED`:
+
+        ```bash
+        aws cloudformation describe-stack-set-operation --stack-set-name cna-assessment-scanner-role \
+          --operation-id <OperationId> --region <Region> --query StackSetOperation.Status --output text
+        ```
+
+     c. With that member account's credentials, delete the retained stack and
+        wait for it, so the fixed-name role `<RoleName>` is gone before it is
+        created again. A `DELETE_FAILED` stack (see `describe-stack-events`)
+        must be fixed before step d:
+
+        ```bash
+        aws cloudformation delete-stack --stack-name <StackId> --region <InstanceRegion>
+        aws cloudformation wait stack-delete-complete --stack-name <StackId> --region <InstanceRegion>
+        ```
+
+     d. Re-create the instance, then wait for its operation as in step b:
+
+        ```bash
+        aws cloudformation create-stack-instances --stack-set-name cna-assessment-scanner-role \
+          --deployment-targets OrganizationalUnitIds=<InstanceOU>,Accounts=<account>,AccountFilterType=INTERSECTION \
+          --regions <InstanceRegion> --region <Region> --query OperationId --output text
+        ```
+
+        Then step 3.3 must print nothing.
+
+     `INTERSECTION` limits the requests in steps a and d to that one account
+     ([DeploymentTargets](https://docs.aws.amazon.com/AWSCloudFormation/latest/APIReference/API_DeploymentTargets.html)),
+     but not automatic deployment, which "do[es] not consider account level
+     targeting filters"
+     ([automatic deployments](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/stacksets-orgs-manage-auto-deployment.html)),
+     both checked 2026-12-21. Creating through any other OU makes it a target,
+     and every account later added to it gets the role. Do that only with
+     approval to widen coverage.
+
+`scripts/ci/test_assessment_role_least_privilege.py` fails if any of those
+actions, or any other Security Hub, GuardDuty or Config action, comes back.
 
 > **`-IncludeFlowLogSummary` is the one switch that grants a read of log
 > *content*.** Both actions take a log-group resource
@@ -1449,7 +1635,8 @@ The scanner principal may assume the role only in accounts named explicitly in
 its policy — never "any account with a role of this name". The list is resolved
 when the script runs:
 
-- `-AssumeRoleAccountIds 1111…,2222…` — exactly these accounts.
+- `-AssumeRoleAccountIds '1111…','2222…'` — exactly these accounts (quote each
+  ID, so PowerShell keeps a leading zero).
 - `-OrganizationWide` with no list — every ACTIVE account in the organization at
   that moment.
 - Neither — the account the script ran in, alone.

@@ -34,6 +34,13 @@ What it holds:
   8. The StackSet template parses as YAML and its embedded policy parses as
      JSON, so a template defect surfaces here and not in a customer's
      management account during a StackSet operation.
+  9. The security-findings grant withdrawn in AWS #151 stays withdrawn: none of
+     securityhub:GetFindings, guardduty:ListDetectors, guardduty:ListFindings,
+     guardduty:GetFindings or config:DescribeComplianceByConfigRule (nor any
+     other action on those three services, nor the ReadSecurityFindings
+     statement or the WithSecurityCollection function switch) appears anywhere
+     in the script. `-IncludeSecurityCollection` may survive only as a hidden
+     switch whose sole use is a `throw` that runs before any AWS call.
 
 Requires PyYAML (installed by the workflow step that runs this file).
 
@@ -52,6 +59,7 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_SCRIPT = REPO_ROOT / "scripts" / "New-CnaAwsAssessmentRole.ps1"
 SCRIPT = Path(os.environ.get("CNA_ASSESSMENT_ROLE_SCRIPT") or DEFAULT_SCRIPT)
+README = REPO_ROOT / "README.md"
 
 POLICY_FUNCTION = "New-ScannerPolicyDocument"
 
@@ -102,13 +110,22 @@ EXPECTED_OPTIONAL_ACTIONS = {
     "logs:GetQueryResults": "aws_network_depth.FlowLogAnalyzer._summarize_cw",
     # -IncludeCostCollection
     "ce:GetCostAndUsage": "aws_cost.AWSCostCollector",
-    # -IncludeSecurityCollection
-    "securityhub:GetFindings": "aws_security.AWSSecurityDiscovery",
-    "guardduty:ListDetectors": "aws_security.AWSSecurityDiscovery",
-    "guardduty:ListFindings": "aws_security.AWSSecurityDiscovery",
-    "guardduty:GetFindings": "aws_security.AWSSecurityDiscovery",
-    "config:DescribeComplianceByConfigRule": "aws_security.AWSSecurityDiscovery",
 }
+
+# Withdrawn (AWS #151). -IncludeSecurityCollection granted these on Resource "*"
+# for `aws_security.AWSSecurityDiscovery`, which no core code path ever called,
+# so the grant was a standing read of the customer's security findings with
+# nothing to justify it. They must not reappear anywhere in the script, in any
+# spelling, and neither may their statement, function switch or service prefix.
+WITHDRAWN_SECURITY_ACTIONS = (
+    "securityhub:GetFindings",
+    "guardduty:ListDetectors",
+    "guardduty:ListFindings",
+    "guardduty:GetFindings",
+    "config:DescribeComplianceByConfigRule",
+)
+WITHDRAWN_SECURITY_TOKENS = ("ReadSecurityFindings", "WithSecurityCollection", "AWSSecurityDiscovery")
+WITHDRAWN_SECURITY_PREFIXES = ("securityhub", "guardduty", "config")
 
 ALL_EXPECTED_ACTIONS = set(EXPECTED_BASE_ACTIONS) | set(EXPECTED_OPTIONAL_ACTIONS)
 
@@ -125,9 +142,6 @@ ALLOWED_SERVICE_PREFIXES = frozenset(
         "cloudwatch",
         "logs",
         "ce",
-        "securityhub",
-        "guardduty",
-        "config",
     }
 )
 
@@ -193,9 +207,7 @@ QUOTED = re.compile(r"""["']([^"']*)["']""")
 # The optional block's statements are each gated on their own switch. Nothing
 # else may act as the gate — `if ($true)` would make a switch-gated grant
 # unconditional while leaving it inside the optional sentinels.
-EXPECTED_OPTIONAL_GATES = frozenset(
-    {"WithFlowLogSummary", "WithCostCollection", "WithSecurityCollection"}
-)
+EXPECTED_OPTIONAL_GATES = frozenset({"WithFlowLogSummary", "WithCostCollection"})
 
 # The account field of an sts:AssumeRole resource ARN, as written in the script.
 ASSUME_ROLE_ACCOUNT_FIELD = re.compile(r"iam::([^:\"']*):role/")
@@ -284,11 +296,366 @@ def actions(fragment):
 
 
 def action_list_elements(fragment):
-    """Every element of every `Action = @(...)` list, verbatim."""
+    """Every element of every `Action = @(...)` list or `Action = "..."` scalar, verbatim."""
     found = set()
     for body in ACTION_LIST.findall(fragment):
         found.update(e for e in QUOTED.findall(body) if e)
+    found.update(m.group(2) for m in ACTION_SCALAR.finditer(fragment) if m.group(2))
     return found
+
+
+ACTION_SCALAR = re.compile(r"\bAction\s*=\s*([\"'])([^\"'\r\n]*)\1", re.I)
+#: Every way the script writes a policy action value: a PowerShell list or
+#: scalar (`Action = @("a", "b")`, `Action = "a"`) and the StackSet template's
+#: YAML (`Action: a`, `Action: [a, b]`, `Action: "a"`). `NotAction` is matched
+#: too: it grants everything it does not name.
+ACTION_VALUE = re.compile(
+    r"\b(Not)?Action\b(?:\s*=\s*(?:@\(([^)]*)\)|([\"'][^\"'\r\n]*[\"']))|:[ \t]*([^\r\n]+))",
+    re.I,
+)
+
+
+def broad_action_problems(code):
+    """Actions that match a withdrawn service without naming it.
+
+    `"*"`, `"*:*"`, `"*:Get*"` or `"?uardduty:Get*"` grant Security Hub,
+    GuardDuty and AWS Config reads without the prefix the guard looks for, and
+    `NotAction` grants everything outside its list. `code` is lexed text with
+    comments blanked and strings kept.
+    """
+    problems = []
+    for match in ACTION_VALUE.finditer(code):
+        if match.group(1):
+            problems.append(f"NotAction grants every action it does not name: {match.group(0).strip()}")
+            continue
+        value = match.group(2) or match.group(3) or match.group(4) or ""
+        for element in re.findall(r"[^\s\"',\[\]]+", value):
+            service, colon, _ = element.partition(":")
+            if not colon or re.search(r"[*?]", service):
+                problems.append(
+                    f"the action `{element}` matches every service, including the withdrawn ones"
+                )
+    return problems
+
+
+WITHDRAWN_PREFIX_ACTION = re.compile(
+    # IAM matches both `*` and `?` in an action name, so `guardduty:?etFindings`
+    # is a findings read too.
+    r"\b(?:" + "|".join(WITHDRAWN_SECURITY_PREFIXES) + r"):[A-Za-z*?]", re.I
+)
+SECURITY_SWITCH_VARIABLE = "$IncludeSecurityCollection"
+#: Every spelling PowerShell resolves to the switch: names are case-insensitive,
+#: and `${...}` and a scope prefix (`$script:`) name the same variable.
+SECURITY_SWITCH_USE = re.compile(r"\$\{?(?:\w+:)?IncludeSecurityCollection\b", re.I)
+
+#: An inert `throw` operand: single-quoted strings, or double-quoted strings
+#: with no `$` at all (no variable, no `$(...)` subexpression), joined by `+`,
+#: optionally in one pair of parentheses. `[^{}]*` used to accept
+#: `throw ("AWS #151 $(aws sts get-caller-identity)")`, which calls AWS while
+#: building the message. PowerShell also ends a string at a typographic quote
+#: (U+201C/U+201D/U+201E for "..." and U+2018/U+2019/U+201A/U+201B for '...'),
+#: so `"a “ + (aws sts get-caller-identity) + “ b"` is two strings around a
+#: call; those characters are refused inside a literal.
+_TYPOGRAPHIC_DOUBLE = "\u201c\u201d\u201e"
+_TYPOGRAPHIC_SINGLE = "\u2018\u2019\u201a\u201b"
+_INERT_LITERAL = (
+    rf"(?:'(?:[^'{_TYPOGRAPHIC_SINGLE}]|'')*'"
+    rf"|\"(?:[^\"`${_TYPOGRAPHIC_DOUBLE}]|`.|\"\")*\")"
+)
+_INERT_CONCAT = rf"{_INERT_LITERAL}(?:\s*\+\s*{_INERT_LITERAL})*"
+WITHDRAWAL_GATE = re.compile(
+    r"\s*if\s*\(\s*\$IncludeSecurityCollection\s*\)\s*\{\s*throw\s*"
+    rf"(?:\(\s*{_INERT_CONCAT}\s*\)|{_INERT_CONCAT})\s*;?\s*\}}\s*",
+    re.I | re.S,
+)
+
+
+def withdrawn_security_problems(text):
+    """Why `text` still grants, or could quietly re-grant, the AWS #151 reads.
+
+    The switch may be gone entirely (PowerShell then rejects it as an unknown
+    parameter) or survive in exactly one shape: a hidden switch whose only use
+    is an unconditional `throw` of an inert message with nothing but the param
+    block, comments, `$ErrorActionPreference` and `Set-StrictMode` before it,
+    so before anything can call AWS. Any other use of it is a path back to a
+    grant. Block comments are blanked before anything is located, so a gate
+    inside `<# ... #>` is not found and does not count.
+    """
+    problems = []
+    lowered = text.lower()
+    for action in WITHDRAWN_SECURITY_ACTIONS:
+        if action.lower() in lowered:
+            problems.append(f"the withdrawn action {action} is named in the script")
+    for token in WITHDRAWN_SECURITY_TOKENS:
+        if token.lower() in lowered:
+            problems.append(f"the withdrawn {token} is back")
+    for match in WITHDRAWN_PREFIX_ACTION.finditer(text):
+        problems.append(f"an action on a withdrawn service is named: {match.group(0)}...")
+
+    # Same length as `text`, so offsets found in one index the other.
+    uncommented, _ = lex_powershell(text, keep_line_comments=True)
+    code, _ = lex_powershell(text)
+    problems.extend(broad_action_problems(code))
+    uses = len(SECURITY_SWITCH_USE.findall(code))
+    if uses == 0:
+        return problems
+    try:
+        start, stop = span(uncommented, "withdrawn-switches")
+    except AssertionError as exc:
+        return problems + [str(exc)]
+    body = uncommented[start:stop]
+    declaration = re.search(
+        r"\[Parameter\(\s*DontShow\s*=\s*\$true\s*\)\]\s*\[switch\]\$IncludeSecurityCollection\b",
+        code,
+        re.I,
+    )
+    if not declaration:
+        problems.append(
+            "-IncludeSecurityCollection survives but is not a hidden "
+            "[Parameter(DontShow = $true)] [switch]"
+        )
+    if not WITHDRAWAL_GATE.fullmatch(body):
+        problems.append(
+            "the guard:withdrawn-switches block must be exactly "
+            "`if ($IncludeSecurityCollection) { throw <string literals> }` and nothing else"
+        )
+    elif "AWS #151" not in body:
+        problems.append("the withdrawal error does not cite AWS #151")
+    if uses != 2 or len(SECURITY_SWITCH_USE.findall(code[start:stop])) != 1:
+        problems.append(
+            f"{SECURITY_SWITCH_VARIABLE} is used {uses} time(s); it may appear only "
+            "in its hidden declaration and in the throwing gate"
+        )
+    first_function = re.search(r"^function\s", code, re.M | re.I)
+    if first_function and first_function.start() < start:
+        problems.append(
+            "the withdrawal gate runs after a function is defined; it must stop the "
+            "script before anything can call AWS"
+        )
+    gate_at = uncommented.find("# --- guard:withdrawn-switches-begin ---")
+    problems.extend(pre_gate_problems(text[:gate_at]))
+    return problems
+
+
+#: The only statements allowed to run before the withdrawal gate, once comments
+#: and the param block are removed. An allowlist, not a denylist of `aws` and
+#: `Invoke-Aws`: `& aws`, `$id = aws ...`, `Get-STSCallerIdentity` or a dot-sourced
+#: helper would each slip past a list of known AWS commands.
+PRE_GATE_ALLOWED = (
+    re.compile(r"\[CmdletBinding\([^()]*\)\]", re.I),
+    re.compile(r"\$ErrorActionPreference\s*=\s*(['\"])Stop\1", re.I),
+    re.compile(r"Set-StrictMode\s+-Version\s+[\w.]+", re.I),
+)
+
+
+HERE_STRING_OPEN = re.compile(r"@(['\"])[ \t]*\r?\n")
+
+
+def stackset_calls(text):
+    """{subcommand: argument-list text} for every StackSet `Invoke-Aws` call."""
+    calls = {}
+    for match in re.finditer(r'"((?:create|update)-stack-(?:set|instances))"', text):
+        at = text.rfind("-Arguments", 0, match.start())
+        if at < 0:
+            raise AssertionError(f"{SCRIPT.name}: {match.group(1)} is not an Invoke-Aws call")
+        start, stop = balanced_span(text, at, "(", ")")
+        if stop < match.end():
+            raise AssertionError(f"{SCRIPT.name}: {match.group(1)} is outside its Invoke-Aws call")
+        calls[match.group(1)] = text[start:stop]
+    return calls
+
+
+def stackset_call_problems(text):
+    """Why a StackSet call would be rejected by AWS or miss existing instances.
+
+    API_UpdateStackSet (checked 2026-12-21): "If you specify AutoDeployment,
+    don't specify DeploymentTargets or Regions", and "To update all the stack
+    instances associated with this StackSet, do not specify DeploymentTargets
+    or Regions". A targeted update with a new template marks every other
+    instance OUTDATED and leaves it on the old one.
+    """
+    calls = stackset_calls(text)
+    problems = [
+        f"no {name} call found" for name in ("create-stack-set", "update-stack-set") if name not in calls
+    ]
+    for name, args in calls.items():
+        targeted = [flag for flag in ("--deployment-targets", "--regions") if f'"{flag}"' in args]
+        if '"--auto-deployment"' in args and targeted:
+            problems.append(
+                f"{name} passes --auto-deployment with {', '.join(targeted)}, which AWS rejects"
+            )
+        elif name == "update-stack-set" and targeted:
+            problems.append(
+                f"update-stack-set names {', '.join(targeted)}, so it updates only those "
+                "instances and leaves the rest OUTDATED on the old grant"
+            )
+    return problems
+
+
+def lex_powershell(code, keep_line_comments=False):
+    """(`code` with comments blanked, what is still open at its end).
+
+    Blanking keeps every newline and the overall length, so an offset in the
+    result indexes the same character of `code`. Quoted strings and
+    here-strings are kept. `<# ... #>` is always blanked; `#` line comments
+    only when `keep_line_comments` is false (the guard sentinels are line
+    comments). The second value is "block comment", "string" or None: a slice
+    that ends inside an open `<#` or quote has more of its code hidden than
+    the slice shows.
+
+    A small lexer rather than a regex: the param block holds `#` inside quoted
+    ValidatePattern strings and apostrophes inside comments, and either one
+    mis-read would hide code from the checks above. Its known limit: a quote
+    nested in a `"...$(...)..."` subexpression ends the string early.
+    """
+    out = []
+    i, n = 0, len(code)
+    while i < n:
+        c = code[i]
+        if code.startswith("<#", i):
+            stop = code.find("#>", i + 2)
+            out.append(re.sub(r"[^\n]", " ", code[i : n if stop < 0 else stop + 2]))
+            if stop < 0:
+                return "".join(out), "block comment"
+            i = stop + 2
+        elif c == "#":
+            stop = code.find("\n", i)
+            stop = n if stop < 0 else stop
+            out.append(code[i:stop] if keep_line_comments else " " * (stop - i))
+            i = stop
+        elif c == "@" and (here := HERE_STRING_OPEN.match(code, i)):
+            close = re.compile(r"\n" + here.group(1) + "@")
+            end = close.search(code, here.end() - 1)
+            if not end:
+                out.append(code[i:])
+                return "".join(out), "string"
+            out.append(code[i : end.end()])
+            i = end.end()
+        elif c in "'\"":
+            j = i + 1
+            while j < n and code[j] != c:
+                j += 2 if (c == '"' and code[j] == "`") else 1
+            out.append(code[i : j + 1])
+            if j >= n:
+                return "".join(out), "string"
+            i = j + 1
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out), None
+
+
+#: The only parameter defaults the script needs: an inert string literal, an
+#: empty array, `$null`/`$true`/`$false` or a plain number. Anything else
+#: (`$(aws ...)`, `(Invoke-Aws ...)`, a variable) is evaluated before the gate.
+_PARAM_DEFAULT = re.compile(
+    rf"{_INERT_LITERAL}|@\(\s*\)|\$(?:null|true|false)|-?\d+(?:\.\d+)?", re.I
+)
+#: `[Type]`, `[Type[]]` or `[Attribute(...)]` with string placeholders, names,
+#: `=`, `,` and `$true`/`$false`/`$null` only: no script block (`ValidateScript`,
+#: `ArgumentCompleter`) and no subexpression, which would also run at binding.
+_PARAM_ATTRIBUTE = re.compile(
+    r"\[\s*[\w.]+\s*(?:\[\s*\]\s*)?(?:\((?:[\w\s.=,\x00\d]|\$(?:true|false|null)\b)*\))?\s*\]",
+    re.I,
+)
+_PARAM_LITERAL = re.compile(r"'(?:[^']|'')*'|\"(?:[^\"`]|`.|\"\")*\"")
+
+
+def param_block_problems(body):
+    """Why a parameter default or attribute in the param block could run code.
+
+    `body` is the lexed text inside `param(...)` (comments blanked). Each
+    top-level, comma-separated declaration must be attributes, then `$Name`,
+    then optionally `= <inert default>`.
+    """
+    literals = []
+
+    def mask(match):
+        literals.append(match.group(0))
+        return f"\x00{len(literals) - 1}\x00"
+
+    masked = _PARAM_LITERAL.sub(mask, body)
+    declarations, depth, start = [], 0, 0
+    for i, ch in enumerate(masked):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            declarations.append(masked[start:i])
+            start = i + 1
+    declarations.append(masked[start:])
+    problems = []
+    for declaration in (d.strip() for d in declarations):
+        if not declaration:
+            continue
+        rest = declaration
+        while attribute := _PARAM_ATTRIBUTE.match(rest):
+            rest = rest[attribute.end() :].lstrip()
+        shown = re.sub(r"\x00(\d+)\x00", lambda m: literals[int(m.group(1))], declaration)
+        decl = re.fullmatch(r"\$\w+(?:\s*=\s*(.+))?", rest, re.S)
+        if not decl:
+            problems.append(f"the parameter declaration `{shown}` is not plain attributes and a name")
+            continue
+        default = decl.group(1)
+        if default is None:
+            continue
+        default = re.sub(r"\x00(\d+)\x00", lambda m: literals[int(m.group(1))], default.strip())
+        if not _PARAM_DEFAULT.fullmatch(default):
+            problems.append(
+                f"the parameter default `{default}` is evaluated before the withdrawal "
+                "gate; only inert literals may be"
+            )
+    return problems
+
+
+def pre_gate_problems(pre_gate):
+    """Why code before the withdrawal gate's `throw` could reach AWS first.
+
+    Apart from the param block, comments, `[CmdletBinding()]`,
+    `$ErrorActionPreference = "Stop"` and `Set-StrictMode`, nothing may run
+    before the gate. Parameter defaults and attribute arguments are evaluated
+    while parameters bind, also before the gate, so `param_block_problems`
+    holds them to inert literals. A block comment or
+    string still open where the gate begins is refused: the gate is then not
+    code, and whatever follows it is hidden from this check.
+    """
+    code, still_open = lex_powershell(pre_gate)
+    if still_open:
+        return [
+            f"a {still_open} is still open where the withdrawal gate begins, so the "
+            "gate does not run"
+        ]
+    param = re.search(r"^\s*param\s*\(", code, re.I | re.M)
+    if param:
+        depth, at = 0, param.end() - 1
+        while at < len(code):
+            ch = code[at]
+            if ch in "'\"":
+                at = code.find(ch, at + 1)
+                if at < 0:
+                    return ["the param block before the withdrawal gate has an unterminated string"]
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            at += 1
+        else:
+            return ["the param block before the withdrawal gate is unbalanced"]
+        param_problems = param_block_problems(code[param.end() : at])
+        code = code[: param.start()] + "\n" + code[at + 1 :]
+    problems = list(param_problems) if param else []
+    for line in code.splitlines():
+        statement = line.strip()
+        if statement and not any(p.fullmatch(statement) for p in PRE_GATE_ALLOWED):
+            problems.append(
+                f"`{statement}` runs before the withdrawal gate; only the param block, "
+                "$ErrorActionPreference and Set-StrictMode may, so that the gate stops "
+                "the script before anything can call AWS"
+            )
+    return problems
 
 
 class AssessmentRoleLeastPrivilegeTests(unittest.TestCase):
@@ -650,7 +1017,6 @@ class AssessmentRoleLeastPrivilegeTests(unittest.TestCase):
         for switch in (
             "[switch]$IncludeFlowLogSummary",
             "[switch]$IncludeCostCollection",
-            "[switch]$IncludeSecurityCollection",
         ):
             with self.subTest(switch=switch):
                 self.assertTrue(
@@ -804,6 +1170,392 @@ class AssessmentRoleLeastPrivilegeTests(unittest.TestCase):
             "StackSet parameters must be passed through a temp file, like the "
             "policy and trust documents.",
         )
+
+    def test_stackset_calls_are_ones_aws_accepts(self):
+        self.assertEqual(stackset_call_problems(self.text), [])
+
+    def test_a_targeted_update_is_refused(self):
+        anchor = '"--permission-model", "SERVICE_MANAGED",\n'
+        at = self.text.find('"update-stack-set"')
+        stop = self.text.find(anchor, at) + len(anchor)
+        self.assertGreater(stop, at)
+        for targets in ('"--regions", $Region,', '"--deployment-targets", "OrganizationalUnitIds=r-ab12",'):
+            with self.subTest(targets=targets):
+                targeted = self.text[:stop] + "                    " + targets + "\n" + self.text[stop:]
+                problems = stackset_call_problems(targeted)
+                self.assertTrue(any("update-stack-set" in p for p in problems), problems)
+
+    def test_instance_check_prints_nothing_when_clean(self):
+        # The hint says "this must print nothing"; the default JSON output prints [].
+        line = next((ln for ln in self.text.splitlines() if "$pending = " in ln), "")
+        self.assertIn("list-stack-instances", line)
+        self.assertIn("--output text", line)
+
+    def test_withdrawal_rerun_keeps_every_original_argument(self):
+        begin = self.text.find("guard:withdrawn-switches-begin")
+        message = self.text[begin : self.text.find("guard:withdrawn-switches-end", begin)]
+        for name in ("-RoleName", "-AssumeRoleAccountIds", "-ExternalId", "-SkipAccessKey",
+                     "-Region", "-AwsProfile", "-OrganizationalUnitIds"):
+            with self.subTest(argument=name):
+                self.assertIn(name, message)
+
+    def test_withdrawal_rerun_pins_the_scanner_user_account_list(self):
+        begin = self.text.find("guard:withdrawn-switches-begin")
+        message = self.text[begin : self.text.find("guard:withdrawn-switches-end", begin)]
+        self.assertIn("get-user-policy", message)
+        self.assertIn("cna-assessment-scanner", message)
+
+    def test_update_of_an_empty_stackset_warns_with_the_create_command(self):
+        at = self.text.find('"update-stack-set"')
+        branch = self.text[self.text.rfind("if ($existing)", 0, at) : at]
+        self.assertIn('"list-stack-instances"', branch)
+        self.assertIn(".Count -eq 0", branch)
+        self.assertIn("aws cloudformation create-stack-instances --stack-set-name $stackSetName", branch)
+
+    def test_root_default_applies_only_on_creation_and_report_is_truthful(self):
+        roots = self.text.find('"list-roots"')
+        update = self.text.find('"update-stack-set"')
+        create = self.text.find('"create-stack-set"')
+        self.assertEqual(self.text.count('"list-roots"'), 1, "the root default is resolved in one place")
+        self.assertTrue(update < roots < create, "the organization-root default must be resolved only on creation")
+        self.assertIn("organizational_units  = $reportOrganizationalUnits", self.text)
+        self.assertNotIn("organizational_units  = $OrganizationalUnitIds", self.text)
+        self.assertIn('"OrganizationalUnitId"', self.text[: update])
+
+    def test_an_instance_without_an_ou_makes_the_targets_unknown(self):
+        update = self.text.find('"update-stack-set"')
+        before = self.text[self.text.rfind("if ($existing)", 0, update) : update]
+        # Instances lacking OrganizationalUnitId must not be dropped silently:
+        # they are kept as $null, and any $null leaves the answer "unknown".
+        self.assertIn('$stackSetTargets = "unknown"', before)
+        self.assertIn("[string]$ouProperty.Value } else { $null }", before)
+        guard = before.find("if (@($instanceOus | Where-Object { -not $_ }).Count -eq 0)")
+        assigned = before.find("$stackSetTargets = @($instanceOus | Sort-Object -Unique)")
+        self.assertGreater(guard, -1)
+        self.assertGreater(assigned, guard)
+        self.assertEqual(before.count("$stackSetTargets = @("), 1)
+
+    def test_update_preserves_the_auto_deployment_setting(self):
+        # Creation sets it once; an update must not overwrite an operator's change.
+        calls = stackset_calls(self.text)
+        self.assertNotIn('"--auto-deployment"', calls["update-stack-set"])
+        self.assertIn('"--auto-deployment"', calls["create-stack-set"])
+
+    def test_pre_update_warnings_never_advise_creating_instances(self):
+        update = self.text.find('"update-stack-set"')
+        before = self.text[self.text.rfind("if ($existing)", 0, update) : update]
+        warnings = [ln for ln in before.splitlines() if "Write-" in ln]
+        for line in warnings:
+            self.assertNotIn("create-stack-instances", line)
+        self.assertTrue(any("no stack instances tracked" in ln for ln in warnings))
+
+    def test_create_hint_warns_about_retained_stacks(self):
+        line = next(ln for ln in self.text.splitlines() if "Write-" in ln and "$createInstancesHint" in ln)
+        self.assertIn("retain", line)
+        self.assertIn("aws iam get-role-policy --role-name $RoleName --policy-name cna-assessment-discovery", line)
+
+    def test_account_id_examples_are_quoted(self):
+        # Unquoted, PowerShell binds 012345678901 as a number and drops the zero.
+        for text in (self.text, README.read_text(encoding="utf-8")):
+            self.assertIsNone(re.search(r"-AssumeRoleAccountIds \d", text))
+
+    def test_create_instances_hint_waits_for_a_successful_update(self):
+        update = self.text.find('"update-stack-set"')
+        before = self.text[self.text.rfind("if ($existing)", 0, update) : update]
+        # A failed lookup is not a confirmed zero.
+        self.assertIn("$confirmedNoInstances = $instanceLookupOk -and", before)
+        self.assertIn("if ($confirmedNoInstances)", before)
+        # Built before the update, never printed there.
+        for line in before.splitlines():
+            if "Write-" in line:
+                self.assertNotIn("create-stack-instances --stack-set-name", line)
+                self.assertNotIn("$createInstancesHint", line)
+        succeeded = self.text.find("StackSet operation succeeded.")
+        printed = self.text.find("$createInstancesHint", succeeded)
+        self.assertGreater(succeeded, update)
+        self.assertGreater(printed, succeeded, "the create hint must be printed only after SUCCEEDED")
+        self.assertEqual(
+            [ln.strip() for ln in self.text.splitlines() if "Write-" in ln and "$createInstancesHint" in ln],
+            [ln.strip() for ln in self.text[succeeded:].splitlines() if "Write-" in ln and "$createInstancesHint" in ln],
+        )
+
+class WithdrawnSecurityCollectionTests(unittest.TestCase):
+    """AWS #151: the security-findings grant is gone and cannot quietly return.
+
+    `-IncludeSecurityCollection` granted Security Hub, GuardDuty and AWS Config
+    finding reads on Resource "*" for a core collector that nothing calls, and
+    the StackSet path could push that grant to every member account. The
+    negative cases below are the regressions this guard exists to refuse.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.text = read_script()
+
+    def assert_refused(self, text, fragment):
+        problems = withdrawn_security_problems(text)
+        self.assertTrue(
+            any(fragment in p for p in problems),
+            f"expected a problem mentioning {fragment!r}; got {problems}",
+        )
+
+    def test_the_script_carries_no_security_findings_grant(self):
+        self.assertEqual(
+            withdrawn_security_problems(self.text),
+            [],
+            f"{SCRIPT.name} still carries part of the withdrawn security-findings "
+            "grant (AWS #151). No core collector calls those APIs, so the grant is "
+            "a standing read of the customer's security findings.",
+        )
+
+    def test_no_withdrawn_service_is_on_the_allowlist(self):
+        self.assertFalse(set(WITHDRAWN_SECURITY_PREFIXES) & ALLOWED_SERVICE_PREFIXES)
+        self.assertFalse(set(WITHDRAWN_SECURITY_ACTIONS) & ALL_EXPECTED_ACTIONS)
+
+    def test_a_restored_statement_is_refused(self):
+        restored = self.text.replace(
+            "    # --- guard:optional-actions-end ---",
+            "    if ($WithCostCollection) {\n"
+            '        $statements += [ordered]@{ Sid = "Findings"; Effect = "Allow";'
+            ' Action = @("guardduty:GetFindings"); Resource = @("*") }\n'
+            "    }\n"
+            "    # --- guard:optional-actions-end ---",
+        )
+        self.assertNotEqual(restored, self.text)
+        self.assert_refused(restored, "guardduty:GetFindings")
+
+    def test_a_service_wildcard_is_refused(self):
+        self.assert_refused(self.text + '\n# "securityhub:*"\n', "securityhub:*")
+
+    def test_the_old_function_switch_is_refused(self):
+        self.assert_refused(
+            self.text + "\n# -WithSecurityCollection:$x\n", "WithSecurityCollection"
+        )
+
+    def test_a_gate_that_no_longer_throws_is_refused(self):
+        start, stop = span(self.text, "withdrawn-switches")
+        neutered = (
+            self.text[:start]
+            + '\nif ($IncludeSecurityCollection) {\n    Write-Warn "ignored"\n}\n'
+            + self.text[stop:]
+        )
+        self.assert_refused(neutered, "withdrawn-switches block must be exactly")
+
+    def test_a_second_use_of_the_switch_is_refused(self):
+        reused = self.text + "\n$x = [bool]$IncludeSecurityCollection\n"
+        self.assert_refused(reused, "it may appear only")
+
+    def test_a_visible_switch_is_refused(self):
+        visible = re.sub(r"\[Parameter\(\s*DontShow\s*=\s*\$true\s*\)\]\s*", "", self.text, count=1)
+        self.assertNotEqual(visible, self.text)
+        self.assert_refused(visible, "hidden")
+
+    def test_a_gate_after_the_functions_is_refused(self):
+        start, stop = span(self.text, "withdrawn-switches")
+        begin = "# --- guard:withdrawn-switches-begin ---"
+        end = "# --- guard:withdrawn-switches-end ---"
+        gate = self.text[start - len(begin) : stop + len(end)]
+        moved = self.text.replace(gate, "", 1) + "\n" + gate + "\n"
+        self.assert_refused(moved, "after a function is defined")
+
+    def insert_before_gate(self, statement):
+        anchor = "Set-StrictMode -Version Latest\n"
+        self.assertEqual(self.text.count(anchor), 1)
+        return self.text.replace(anchor, anchor + statement + "\n", 1)
+
+    def test_the_pre_gate_code_is_only_the_allowed_statements(self):
+        gate_at = self.text.find("# --- guard:withdrawn-switches-begin ---")
+        self.assertEqual(pre_gate_problems(self.text[:gate_at]), [])
+
+    def test_a_direct_aws_call_before_the_gate_is_refused(self):
+        self.assert_refused(
+            self.insert_before_gate("aws sts get-caller-identity"),
+            "`aws sts get-caller-identity` runs before the withdrawal gate",
+        )
+
+    def test_an_invoke_aws_call_before_the_gate_is_refused(self):
+        self.assert_refused(
+            self.insert_before_gate('$caller = Invoke-Aws @("sts", "get-caller-identity")'),
+            "Invoke-Aws",
+        )
+
+    def test_a_call_chained_onto_an_allowed_statement_is_refused(self):
+        chained = self.text.replace(
+            "Set-StrictMode -Version Latest\n",
+            "Set-StrictMode -Version Latest; & aws sts get-caller-identity\n",
+            1,
+        )
+        self.assertNotEqual(chained, self.text)
+        self.assert_refused(chained, "runs before the withdrawal gate")
+
+    def test_a_commented_call_before_the_gate_is_accepted(self):
+        commented = self.insert_before_gate(
+            "# aws sts get-caller-identity\n<# Invoke-Aws @('sts') #>"
+        )
+        self.assertEqual(withdrawn_security_problems(commented), [])
+
+    def test_all_actions_and_service_wildcards_are_refused(self):
+        # None of these names a withdrawn prefix, yet each grants its reads.
+        at = self.text.find('Action   = @("ec2:DescribeRegions")')
+        self.assertGreater(at, -1)
+        for replacement in (
+            'Action   = "*"',
+            'Action   = "*:*"',
+            "Action   = '*:Get*'",
+            'Action   = "?uardduty:Get*"',
+            'Action   = @("ec2:DescribeRegions", "*")',
+            'Action   = @("*:Get*")',
+            'NotAction = @("ec2:DescribeRegions")',
+        ):
+            with self.subTest(replacement=replacement):
+                mutated = self.text.replace('Action   = @("ec2:DescribeRegions")', replacement, 1)
+                problems = withdrawn_security_problems(mutated)
+                self.assertTrue(
+                    any("matches every service" in p or "NotAction" in p for p in problems), problems
+                )
+
+    def test_a_wildcard_in_the_stackset_template_is_refused(self):
+        anchor = "Action: sts:AssumeRole"
+        self.assertEqual(self.text.count(anchor), 1)
+        for replacement in ('Action: "*"', "Action: ['*:*']", "NotAction: sts:AssumeRole"):
+            with self.subTest(replacement=replacement):
+                self.assertNotEqual(withdrawn_security_problems(self.text.replace(anchor, replacement)), [])
+
+    def test_a_scalar_question_mark_wildcard_action_is_refused(self):
+        # IAM's `?` matches one character: this is guardduty:GetFindings.
+        scalar = self.text + '\n$s = [ordered]@{ Action = "guardduty:?etFindings"; Resource = "*" }\n'
+        self.assert_refused(scalar, "guardduty:?")
+
+    def gate_throwing(self, operand):
+        start, stop = span(self.text, "withdrawn-switches")
+        return (
+            self.text[:start]
+            + f"\nif ($IncludeSecurityCollection) {{\n    throw {operand}\n}}\n"
+            + self.text[stop:]
+        )
+
+    def test_typographic_quotes_in_the_throw_operand_are_refused(self):
+        # PowerShell closes "..." at “ ” „ and '...' at ‘ ’ ‚ ‛, so each operand
+        # below is two strings joined around a call to AWS.
+        for operand in (
+            '("AWS #151 \u201c + (aws sts get-caller-identity) + \u201d end")',
+            "('AWS #151 \u2018 + (aws sts get-caller-identity) + \u2019 end')",
+        ):
+            with self.subTest(operand=operand):
+                self.assert_refused(self.gate_throwing(operand), "withdrawn-switches block must be exactly")
+
+    def test_a_plain_throw_operand_is_accepted(self):
+        self.assertEqual(withdrawn_security_problems(self.gate_throwing("('AWS #151 ' + \"withdrawn\")")), [])
+
+    def test_a_parameter_default_that_runs_code_is_refused(self):
+        anchor = '[string]$Region = "us-east-1",'
+        self.assertEqual(self.text.count(anchor), 1)
+        for default in (
+            "$(aws sts get-caller-identity)",
+            "(Invoke-Aws @('sts', 'get-caller-identity'))",
+            '"$(aws configure get region)"',
+            '"us-\u201d + (aws sts get-caller-identity) + \u201ceast-1"',
+        ):
+            with self.subTest(default=default):
+                mutated = self.text.replace(anchor, f"[string]$Region = {default},", 1)
+                self.assert_refused(mutated, "is evaluated before the withdrawal gate")
+
+    def test_a_script_block_attribute_is_refused(self):
+        anchor = '[string]$Region = "us-east-1",'
+        mutated = self.text.replace(
+            anchor, "[ValidateScript({ aws sts get-caller-identity; $true })]\n    " + anchor, 1
+        )
+        self.assert_refused(mutated, "is not plain attributes and a name")
+
+    def test_a_call_after_the_param_block_on_its_line_is_refused(self):
+        closed = self.text.replace(
+            '    [string]$ReportDirectory = ".reports/assessment"\n)\n',
+            '    [string]$ReportDirectory = ".reports/assessment"\n) aws sts get-caller-identity\n',
+            1,
+        )
+        self.assertNotEqual(closed, self.text)
+        self.assert_refused(closed, "runs before the withdrawal gate")
+
+    def guard_block(self):
+        begin = "# --- guard:withdrawn-switches-begin ---"
+        end = "# --- guard:withdrawn-switches-end ---"
+        start, stop = self.text.find(begin), self.text.find(end) + len(end)
+        self.assertGreater(start, 0)
+        return self.text[start:stop]
+
+    def test_a_lowercase_switch_without_the_gate_is_refused(self):
+        # PowerShell names are case-insensitive: this is still the switch, now
+        # with nothing stopping the script when it is passed.
+        renamed = self.text.replace(self.guard_block(), "", 1).replace(
+            "$IncludeSecurityCollection", "$includesecuritycollection"
+        )
+        self.assertNotIn("$IncludeSecurityCollection", renamed)
+        self.assert_refused(renamed, "guard:withdrawn-switches sentinels")
+
+    def test_a_braced_or_scoped_use_of_the_switch_is_refused(self):
+        for use in ("${IncludeSecurityCollection}", "$script:includeSecurityCollection"):
+            with self.subTest(use=use):
+                self.assert_refused(self.text + f"\n$x = [bool]{use}\n", "it may appear only")
+
+    def test_a_command_substitution_in_the_message_is_refused(self):
+        start, stop = span(self.text, "withdrawn-switches")
+        substituted = (
+            self.text[:start]
+            + '\nif ($IncludeSecurityCollection) {\n'
+            + '    throw ("AWS #151 $(aws sts get-caller-identity)")\n}\n'
+            + self.text[stop:]
+        )
+        self.assert_refused(substituted, "throw <string literals>")
+
+    def test_a_variable_in_the_message_is_refused(self):
+        start, stop = span(self.text, "withdrawn-switches")
+        expanded = (
+            self.text[:start]
+            + '\nif ($IncludeSecurityCollection) { throw "AWS #151 " + "$env:X" }\n'
+            + self.text[stop:]
+        )
+        self.assert_refused(expanded, "throw <string literals>")
+
+    def test_an_inert_single_quoted_message_is_accepted(self):
+        start, stop = span(self.text, "withdrawn-switches")
+        quoted = (
+            self.text[:start]
+            + "\nif ($IncludeSecurityCollection) { throw 'AWS #151 $(not run)' + \"done\" }\n"
+            + self.text[stop:]
+        )
+        self.assertEqual(withdrawn_security_problems(quoted), [])
+
+    def test_a_gate_inside_a_block_comment_is_refused(self):
+        block = self.guard_block()
+        wrapped = self.text.replace(block, "<#\n" + block + "\n#>", 1)
+        self.assertNotEqual(wrapped, self.text)
+        self.assert_refused(wrapped, "guard:withdrawn-switches sentinels")
+
+    def test_a_gate_body_inside_a_block_comment_is_refused(self):
+        start, stop = span(self.text, "withdrawn-switches")
+        hidden = self.text[:start] + "\n<#" + self.text[start:stop] + "#>\n" + self.text[stop:]
+        self.assert_refused(hidden, "withdrawn-switches block must be exactly")
+
+    def test_a_block_comment_open_at_the_gate_is_refused(self):
+        for pre_gate, fragment in (
+            ("param()\n<#\n", "block comment is still open"),
+            ('param()\n$x = @"\n', "string is still open"),
+        ):
+            with self.subTest(fragment=fragment):
+                problems = pre_gate_problems(pre_gate)
+                self.assertTrue(any(fragment in p for p in problems), problems)
+
+    def test_removing_the_switch_entirely_is_accepted(self):
+        start, stop = span(self.text, "withdrawn-switches")
+        begin = "# --- guard:withdrawn-switches-begin ---"
+        end = "# --- guard:withdrawn-switches-end ---"
+        removed = self.text.replace(self.text[start - len(begin) : stop + len(end)], "", 1)
+        removed = re.sub(
+            r"\[Parameter\(\s*DontShow\s*=\s*\$true\s*\)\]\s*\[switch\]\$IncludeSecurityCollection,",
+            "",
+            removed,
+        )
+        self.assertEqual(withdrawn_security_problems(removed), [])
 
 
 if __name__ == "__main__":
