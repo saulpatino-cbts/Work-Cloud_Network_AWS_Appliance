@@ -34,10 +34,93 @@ locals {
   api_desired_count = max(1, var.api_min_count)
   web_desired_count = max(1, var.web_min_count)
 
+  # ── ALB -> web encryption in transit (AWS #180, core CORE #251) ────────────
+  # `off` keeps the web container on plain HTTP; `self-signed` makes the core
+  # web image generate an in-memory ECDSA P-256 certificate at every start and
+  # serve HTTPS on the same port. Everything that has to agree with the
+  # container's listener is derived from the one variable here, so the target
+  # group, its health check and the ECS container health check can never
+  # disagree with what the container serves.
+  #
+  # The ALB does not validate target certificates, so a self-signed one is
+  # enough: "The load balancer does not validate these certificates. Therefore,
+  # you can use self-signed certificates or certificates that have expired."
+  # https://docs.aws.amazon.com/elasticloadbalancing/latest/application/load-balancer-target-groups.html
+  # (retrieved 2026-12-21).
+  web_tls_enabled     = var.web_tls_mode == "self-signed"
+  web_target_protocol = local.web_tls_enabled ? "HTTPS" : "HTTP"
+
+  # HTTP/1.1 to the target in both modes: the container's TLS forwarder offers
+  # no ALPN and no HTTP/2. "HTTP1" is also the AWS default, so stating it is no
+  # diff on an existing HTTP target group.
+  web_target_protocol_version = "HTTP1"
+
+  web_target_type = "ip"
+
+  # Every argument the provider replaces the target group for. In
+  # hashicorp/aws 5.100.0 (internal/service/elbv2/target_group.go) port,
+  # protocol, protocol_version, target_type, vpc_id, ip_address_type, name and
+  # name_prefix are ForceNew; the resource sets no ip_address_type and no
+  # name_prefix, so the first five are the whole list.
+  web_target_group_identity = {
+    port             = var.web_target_port
+    protocol         = local.web_target_protocol
+    protocol_version = local.web_target_protocol_version
+    target_type      = local.web_target_type
+    vpc_id           = var.vpc_id
+  }
+
+  # The shape every deployment has had so far: port 3000, HTTP1, ip targets.
+  web_target_group_default_shape = (
+    var.web_target_port == 3000 &&
+    local.web_target_protocol_version == "HTTP1" &&
+    local.web_target_type == "ip"
+  )
+
+  # The web target group carries create_before_destroy, so any replacement
+  # creates the new group while the old one still holds its name, and AWS
+  # refuses a duplicate name. The name must therefore change whenever an
+  # argument in web_target_group_identity does:
+  #   - default shape, mode off:         <prefix>-web (the name every existing
+  #     deployment already has: an upgrade plans no replacement);
+  #   - default shape, mode self-signed: <prefix>-tls (protocol differs);
+  #   - anything else: <prefix>-<7 hex of sha1(identity)>, which changes with
+  #     port, protocol, protocol_version, target_type or vpc_id, and is never
+  #     `web` or `tls`. That form needs name_prefix <= 24 (precondition).
+  # Not covered: moving the VPC while in the default shape keeps the fixed name
+  # (README → "Encryption in transit inside the VPC").
+  web_target_group_name = (
+    local.web_target_group_default_shape
+    ? (local.web_tls_enabled ? "${var.name_prefix}-tls" : "${var.name_prefix}-web")
+    : "${var.name_prefix}-${substr(sha1(jsonencode(local.web_target_group_identity)), 0, 7)}"
+  )
+
+  # The ECS container health check must speak the container's protocol, or a
+  # self-signed task is marked unhealthy and replaced forever. Off: the exact
+  # command every deployment already runs. Self-signed: the same probe over
+  # HTTPS with certificate verification off for this loopback call only — the
+  # certificate is generated per start and there is no trust anchor to check
+  # (the core's own runtime/healthcheck.mjs makes the same choice). Both keep
+  # the same pass rule, status < 500, so the mode changes only the transport.
+  # (A 503 therefore fails both; that this contradicts the main.tf comment is
+  # tracked as AWS #189 and is not changed by #180.)
+  web_container_health_command = local.web_tls_enabled ? (
+    "node -e \"require('https').get({host:'127.0.0.1',port:${var.web_target_port},path:'/api/health',rejectUnauthorized:false,timeout:4000},r=>process.exit(r.statusCode<500?0:1)).on('timeout',()=>process.exit(1)).on('error',()=>process.exit(1))\""
+    ) : (
+    "node -e \"fetch('http://127.0.0.1:${var.web_target_port}/api/health').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))\""
+  )
+
   # Container-definition env/secret shapes derived from the input maps.
+  # CNA_WEB_TLS_MODE is set by this module, last in the merge, so a caller's
+  # web_environment can never make the container's listener disagree with the
+  # target group above. It goes to the web container only: the api is reached
+  # over Service Connect, never through this target group.
   api_environment = [for k, v in var.api_environment : { name = k, value = v }]
   web_environment = [
-    for k, v in merge(var.web_environment, { CNA_API_INTERNAL_URL = local.api_internal_url }) : { name = k, value = v }
+    for k, v in merge(var.web_environment, {
+      CNA_API_INTERNAL_URL = local.api_internal_url
+      CNA_WEB_TLS_MODE     = var.web_tls_mode
+    }) : { name = k, value = v }
   ]
 
   api_secrets = [for k, arn in var.api_secrets : { name = k, valueFrom = arn }]

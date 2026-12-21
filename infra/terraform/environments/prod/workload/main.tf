@@ -261,6 +261,11 @@ module "compute" {
   enable_service_connect_tls = var.enable_service_connect_tls
   permissions_boundary_arn   = module.identity.permissions_boundary_arn
 
+  # AWS #180: ALB -> web encryption in transit. Off by default; "self-signed"
+  # makes the web container serve HTTPS and moves the listener to an HTTPS
+  # target group. The module injects CNA_WEB_TLS_MODE itself.
+  web_tls_mode = var.web_tls_mode
+
   # AWS ARCH-13: the HTTPS listener's default action is a 403 and the only rule
   # that reaches the web target group conditions on this header. Both slots are
   # accepted so a rotation never has to be ordered against the distribution.

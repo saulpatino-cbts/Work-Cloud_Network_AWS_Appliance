@@ -88,3 +88,11 @@ output "service_connect_tls" {
   description = "Expected live Service Connect TLS (enabled flag, issuer CA ARN, services to read)."
   value       = module.compute.service_connect_tls
 }
+
+# AWS #180: the web target group's name depends on web_tls_mode (`-web` or
+# `-tls`), so 210's target-health gate reads the ARN from here and never
+# reconstructs the name.
+output "web_target_group_arn" {
+  description = "Web target group ARN (its name depends on web_tls_mode)."
+  value       = module.compute.web_target_group_arn
+}

@@ -163,6 +163,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   places `test_sibling_shared_files.py` checks, and the same edit lands in
   both appliances: `sibling_shared_files.py --sibling` reports 13 of 13
   matching in each direction once both merge.
+- **Opt-in in-container TLS on the ALB → web hop
+  ([#180](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/180),
+  core CORE #251).** New variable `web_tls_mode` (`"off"` | `"self-signed"`,
+  default `"off"`, validated) in `modules/compute` and both workload roots. The
+  module injects it as `CNA_WEB_TLS_MODE` into the web container only, and
+  derives the web target group's protocol and health-check protocol
+  (`HTTPS`/`HTTP`, always `protocol_version = "HTTP1"`), its name
+  (`<prefix>-tls`/`<prefix>-web` at the default port 3000, otherwise
+  `<prefix>-<7 hex>` hashed from port, protocol, protocol version, target type
+  and VPC, so no replacement reuses the old name) and the ECS container health check from
+  it. The target group now has `create_before_destroy`, so a mode change moves
+  the listener rule and the ECS service (both in place) before the old group is
+  deleted; expect a short 503 window while new tasks register. With the default
+  an existing deployment plans no change to the target group or listener; a
+  new web task definition revision carrying `CNA_WEB_TLS_MODE=off` rolls the
+  web service once. 210's target-health gate now reads the group's ARN from
+  `terraform output web_target_group_arn` instead of its name (which differs by
+  mode) and refuses if it is missing; a plan-time precondition rejects a name
+  over 32 characters (`-web` and `-tls` are the same length; the hashed form
+  needs `name_prefix` of at most 24), and
+  another rejects `self-signed` with port 3001 (`web_target_port` or `PORT` in
+  `web_environment`), which the core reserves for its loopback Next.js server
+  in that mode. The mode travels as the GitHub variable
+  `CNA_WEB_TLS_MODE` (set per environment: `dev`, then `hub`) into every
+  workload plan in 210, 330, 350 and 360; each plan step passes the raw value
+  and resolves it in bash with an exact `=`, because an expression's `==`
+  ignores case and would have let `SELF-SIGNED` opt in. Only the literal
+  `self-signed` opts in. The TLS target group is `<prefix>-tls`, which fits the
+  same 28-character prefix as the ALB. Enforcing CORE #251+ web images while the
+  mode is on is AWS #194. New guard `scripts/ci/test_web_tls_mode.py`;
+  `test_service_connect_tls.py` now requires the target group's protocols to be
+  `local.web_target_protocol` instead of the literal `"HTTP"`. 330, 350 and
+  360 now pass `CNA_BEDROCK_MODEL_ID` to their workload plans as 210 does, so a
+  `saas` environment's drift or teardown plan no longer fails the
+  `bedrock_model_id` validation; `test_workflow_regressions.py` checks all six
+  plans. Opt-in (preview
+  with 350 in dev, run 210 with the catalog's `ai_mode` and pinned images),
+  rollback and the live-only checks are in README → "Encryption in transit
+  inside the VPC". Closes the code side of the AWS #75 accepted risk; not yet verified
+  against a live account. The container health probe keeps its pass rule
+  (status < 500, so a 503 fails); the comment that says otherwise is AWS #189.
 - **A fresh customer clone now has one ordered, fail-closed path to its first
   `dev` deploy
   ([#54](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/54),
