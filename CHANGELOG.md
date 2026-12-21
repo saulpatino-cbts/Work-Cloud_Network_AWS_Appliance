@@ -109,7 +109,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Terraform's value from the deployed one, and for the credential-encryption
   key a later recreation would make stored credentials undecryptable. It no
   longer promises an `import` row in the value-free approval summary, which
-  omits no-op entries.
+  omits no-op entries. **Upgrade note:** before merging, check every existing
+  override secret against the new rules. A short or placeholder-looking value
+  now fails `210`, `330`, `350` and `360` at plan time (they fail closed).
+  Fixing such a value later diverges from the live value, as described above.
+  No environment had been deployed when this landed, because the release
+  catalog was empty.
 - **The production approval gate could never pass, because `github_token` is
   minted per job
   ([#169](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/169),
