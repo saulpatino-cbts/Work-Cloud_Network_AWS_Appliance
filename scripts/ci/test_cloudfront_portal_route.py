@@ -52,8 +52,9 @@ Not covered: what is deployed, listener rule priority (any capturing rule is a
 finding wherever it sits), and access logs. This reads the repository, so it
 says nothing about a distribution edited out of band. The
 token sits in the URL path and therefore reaches CloudFront standard logs when
-`enable_edge_logging` is on; redacting, shortening retention or accepting that
-is a decision recorded on #167, not something this guard can make.
+`enable_edge_logging` is on; the #167 decision (WAF records of portal requests
+dropped by a label filter, a short separate edge-log retention, no ALB access
+logs) is pinned by `test_portal_token_log_protection.py`, not by this guard.
 
 Standard library only; no Terraform, no cloud.
 """

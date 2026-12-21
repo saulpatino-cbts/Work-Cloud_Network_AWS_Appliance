@@ -54,6 +54,82 @@ resource "aws_wafv2_web_acl" "platform" {
     allow {}
   }
 
+  # ─── Portal token path: label only, never decide (AWS #167) ─────────────────
+  # The core's 30-day client portal link is GET /api/portal/<token> (and
+  # .../<token>/d/<name>): an HMAC-signed bearer token IN THE URL PATH. WAF log
+  # records carry httpRequest.uri, so every portal request would otherwise put
+  # a live token in the aws-waf-logs-* group for log_retention_days. This rule
+  # does nothing but attach local.portal_token_path_label; the logging filter on
+  # aws_wafv2_web_acl_logging_configuration.platform below DROPS every record
+  # carrying it. Sources, read 2026-12-21:
+  #   Count is non-terminating; evaluation continues and the rule can add labels
+  #   https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-action.html
+  #   Logging filters keep or drop records by rule action and by label
+  #   https://docs.aws.amazon.com/waf/latest/developerguide/logging-management-configure.html
+  #   https://docs.aws.amazon.com/waf/latest/APIReference/API_LoggingFilter.html
+  #
+  # Priority 0, below every other rule (auth Allow rules 1-3, managed groups
+  # 10-30): WAF evaluates in priority order and an Allow or Block terminates
+  # evaluation, so the label must be attached before any rule can decide. As a
+  # Count it changes no allow/block outcome.
+  #
+  # CONTAINS (not STARTS_WITH) after URL_DECODE, NORMALIZE_PATH and LOWERCASE:
+  # NORMALIZE_PATH leaves leading duplicate slashes alone, so `//api/portal/..`
+  # or `%2Fapi%2Fportal%2F..` would slip a STARTS_WITH match and log the token.
+  # Over-matching only drops a few more log records. 10 WCU for CONTAINS plus
+  # 10 per transformation = 40 WCU, well inside the 1,500 WCU web ACL base
+  # price tier. Sources, read 2026-12-21:
+  #   https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-type-string-match.html
+  #   https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-transformation.html
+  #
+  # Sampling is OFF for this rule: redaction and logging filters do not apply
+  # to sampled requests ("has no impact on request sampling"), and a rule's own
+  # samples would be a portal-only token list. The web ACL's sampling (below)
+  # can still hold a portal URI for up to 3 hours, readable only by a
+  # principal with wafv2:GetSampledRequests — a residual, documented in the
+  # README. Metrics stay on: the request count is the forensic signal that is
+  # kept.
+  rule {
+    name     = "portal-token-path-label"
+    priority = 0
+
+    action {
+      count {}
+    }
+
+    rule_label {
+      name = local.portal_token_path_label
+    }
+
+    statement {
+      byte_match_statement {
+        search_string         = "/api/portal/"
+        positional_constraint = "CONTAINS"
+        field_to_match {
+          uri_path {}
+        }
+        text_transformation {
+          priority = 0
+          type     = "URL_DECODE"
+        }
+        text_transformation {
+          priority = 1
+          type     = "NORMALIZE_PATH"
+        }
+        text_transformation {
+          priority = 2
+          type     = "LOWERCASE"
+        }
+      }
+    }
+
+    visibility_config {
+      sampled_requests_enabled   = false
+      cloudwatch_metrics_enabled = true
+      metric_name                = "${var.name_prefix}-portal-token-path"
+    }
+  }
+
   # ─── Auth.js v5 exclusion rules (mirrors Azure Front Door WAF exclusions) ───
   # Auth.js v5 Server Actions POST to /auth/signin with a Next-Action header and
   # text/plain body. OAuth callbacks arrive at /api/auth/callback/* with long
@@ -409,6 +485,40 @@ resource "aws_wafv2_web_acl_logging_configuration" "platform" {
       name = "authorization"
     }
   }
+
+  # AWS #167: drop every record the portal-token-path rule labelled, whatever
+  # the terminating action — ALLOW, BLOCK or a managed-rule false positive alike.
+  # A blocked portal request can still carry a valid token, and WAF cannot
+  # redact the path of one record and not another: RedactedFields applies to
+  # every record (UriPath redaction would blank the path of ALL requests and
+  # with it the forensic value of the whole log). Every other record is kept
+  # as before. The CloudWatch metric of the label rule still counts portal
+  # requests, and CloudFront standard logs (short retention, see the storage
+  # module) still record them. label_name must be fully qualified.
+  # Sources, read 2026-12-21:
+  #   https://docs.aws.amazon.com/waf/latest/APIReference/API_LoggingFilter.html
+  #   https://docs.aws.amazon.com/waf/latest/APIReference/API_LabelNameCondition.html
+  #   https://docs.aws.amazon.com/waf/latest/APIReference/API_LoggingConfiguration.html
+  logging_filter {
+    default_behavior = "KEEP"
+
+    filter {
+      behavior    = "DROP"
+      requirement = "MEETS_ANY"
+
+      condition {
+        label_name_condition {
+          label_name = "awswaf:${data.aws_caller_identity.edge.account_id}:webacl:${aws_wafv2_web_acl.platform.name}:${local.portal_token_path_label}"
+        }
+      }
+    }
+  }
+}
+
+# The account the CLOUDFRONT-scoped web ACL lives in, for the fully qualified
+# label name above. Same provider alias as the web ACL.
+data "aws_caller_identity" "edge" {
+  provider = aws.us_east_1
 }
 
 # ─── No S3 origin, and therefore no origin access control ─────────────────────
@@ -514,6 +624,17 @@ resource "aws_cloudfront_distribution" "platform" {
   # Standard access logs to the storage module's edge log bucket (the bucket
   # keeps ACLs enabled for exactly this). Cookies are never logged: the Auth.js
   # session cookie would otherwise land in the log objects.
+  #
+  # AWS #167: legacy standard logging has no field selection, so cs-uri-stem —
+  # and with it the portal token in /api/portal/<token> — is in every portal
+  # request's line. Standard logging v2 (CloudWatch vended log delivery) can
+  # drop the field, but only for ALL requests and through a different delivery
+  # path this repository cannot verify offline; it is the recorded follow-up.
+  # Until then the bucket's objects expire after the storage module's own
+  # short edge_access_log_retention_days, not log_retention_days. Sources, read
+  # 2026-12-21:
+  #   https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/standard-logging-legacy-s3.html
+  #   https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/standard-logging.html
   dynamic "logging_config" {
     for_each = var.enable_edge_logging && var.log_bucket_domain_name != null ? [1] : []
 

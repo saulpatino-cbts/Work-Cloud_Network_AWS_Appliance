@@ -58,4 +58,16 @@ locals {
   # Auth.js v5 paths that trigger false positives in WAF managed rules.
   # Mirrors Azure Front Door WAF's field-specific exclusions.
   auth_paths = ["/auth/*", "/api/auth/*"]
+
+  # AWS #167. Label the portal-token-path rule adds to every request whose path
+  # holds `/api/portal/` (the core's 30-day HMAC portal link), and the label the
+  # WAF logging filter drops records by. A rule_label is written unqualified; a
+  # logging filter's label_name_condition needs the fully qualified form
+  # `awswaf:<account id>:webacl:<web ACL name>:<label>`, which is built from
+  # this value in main.tf. Neither part may use a reserved string (awswaf, aws,
+  # waf, rulegroup, webacl, regexpatternset, ipset, managed), read 2026-12-21:
+  #   https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-label-requirements.html
+  # scripts/ci/test_portal_token_log_protection.py pins the rule and the filter
+  # to this one value.
+  portal_token_path_label = "cna:portal-token-path"
 }

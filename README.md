@@ -632,6 +632,23 @@ connections. The ECS task group's NAT egress is unchanged: Docker Hub, public EC
 identity and configured integrations still require outbound access. Changing the web target port
 requires a coordinated platform/workload change; verify target health after updating the rules.
 
+**Diagram editing is self-hosted (#154, core #183).** The web image serves the draw.io editor
+itself at `/drawio`. Editing a diagram needs no outbound access to `*.diagrams.net` or any other
+third-party editor, and diagram content is not sent to one. Do not add a network or
+content-security allow-list entry for it. `CNA_DRAWIO_MCP_URL` is a separate, optional MCP
+endpoint, not the editor. The web image is about 45 MiB larger uncompressed (about 18.6 MiB
+compressed). Nothing here is sized close to that:
+- The web task sets no `ephemeralStorage`, so Fargate gives it at least 20 GiB, which also holds
+  the pulled image
+  ([Fargate task storage](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/fargate-task-storage.html),
+  read 2026-12-21).
+- The container health check's 60-second `startPeriod` starts after the pull, so a slower pull
+  does not count against it.
+- The service sets no health-check grace period.
+
+`scripts/ci/test_no_third_party_diagram_egress.py` fails the build if any Terraform, workflow or
+script in this repository names `diagrams.net`.
+
 ### First deploy of an environment
 
 This is the whole path from a fresh clone to a verified first `dev` deploy, in order. Every step
@@ -868,16 +885,53 @@ An environment that has never been deployed is never touched by `230`.
 - **Teardown:** `330` — type `DESTROY`; optionally also destroy the state backend.
 - **Client portal:** `320` publishes an engagement's deliverables to Amazon S3. The 30-day link a
   client receives is the web tier's `/api/portal/<token>` route (core #260), which answers with a
-  302 to a 300-second presigned URL and marks it `no-store`. CloudFront must therefore send that
+  302 to a 300-second presigned URL and marks it `no-store`. The direct link `320` itself prints is
+  **short-lived** (#165): it is signed with the run's OIDC role session, and "the presigned URL
+  expires when the role session expires, even if you specify a longer expiration time"
+  ([Amazon S3: using presigned URLs](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html),
+  read 2026-12-21). Its lifetime is `CNA_PORTAL_LINK_TTL_HOURS` (1–12 hours, default 1). `320`
+  requests a role session of the same length and prints when the link stops working. A value
+  above the publishing role's `MaxSessionDuration` (1 hour unless the client raised it; STS
+  never allows more than 12,
+  [AssumeRoleWithWebIdentity](https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRoleWithWebIdentity.html))
+  fails the run before anything is published. Use that link to check a publish, and give clients
+  the `/api/portal/<token>` link. Because each `/api/portal/` 302 is per client, CloudFront must send that
   route to the ALB origin under CachingDisabled, and the ALB to the web service; a cached 302 would
   hand one client another client's URL and outlive revocation.
   `scripts/ci/test_cloudfront_portal_route.py` reads the Terraform in this repository and fails
   the build if a cache behaviour, response headers policy or edge function that can match any
   portal path (`*.png` included) would cache or reroute it, or if an ALB listener rule that can
   match one does anything but forward to the web service (#167). It cannot see the deployed
-  distribution or model listener rule priority. The token is in the URL
-  path, so it reaches CloudFront standard logs when `enable_edge_logging` is on; whether to
-  redact, shorten retention or accept that is an open decision on #167.
+  distribution or model listener rule priority. The token is in the URL path, so every
+  access log that records the path can hold it (#167). What this repository does about it:
+  - **WAF logs:** a priority-0 `Count` rule labels every request whose decoded, normalised,
+    lower-cased path contains `/api/portal/`, and the web ACL's logging filter **drops** every
+    record with that label, whatever the request's final action. Blocked portal requests are
+    dropped too: WAF can redact a field only in all records, not in one, and a blocked request
+    can still carry a valid token. The rule changes no allow/block decision. Its CloudWatch metric
+    still counts portal requests, and other requests are logged as before. Sources (read
+    2026-12-21):
+    [logging filters](https://docs.aws.amazon.com/waf/latest/developerguide/logging-management-configure.html),
+    [Count and labels](https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-action.html),
+    [LoggingFilter](https://docs.aws.amazon.com/waf/latest/APIReference/API_LoggingFilter.html).
+  - **CloudFront standard logs:** legacy standard logging has no field selection, so the path is
+    still written. The edge log bucket now expires objects after
+    `edge_access_log_retention_days` (default **7**, 1–30, separate from `log_retention_days`).
+    Moving to standard logging v2 and leaving out `cs-uri-stem` is the recorded follow-up. It
+    removes the path from every request and needs a new delivery path that cannot be verified
+    offline
+    ([standard logging v2](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/standard-logging.html)).
+  - **ALB:** no access or connection logs are configured. The web container's own request
+    logging belongs to the core.
+  - **What is left:**
+    - The edge logs hold portal tokens for up to the retention period.
+    - The web ACL's request samples can show a portal path for up to 3 hours to anyone with
+      `wafv2:GetSampledRequests`. Redaction and logging filters do not apply to samples.
+
+    If a token may have leaked, **revoke it** in the application. The web tier checks
+    revocation on every exchange, so a logged token stops working at once.
+    `scripts/ci/test_portal_token_log_protection.py` fails the build if any of these
+    protections is removed. It cannot see the deployed web ACL.
 
 ---
 
@@ -1035,6 +1089,7 @@ Configuration comes from three places, in this order of authority:
 | Variable | `CNA_ALB_CERTIFICATE_ARN` | Required ACM certificate in the target account and deployment region; without it the HTTPS-only origin cannot serve requests |
 | Variable | `CNA_CUSTOM_DOMAIN_NAME`, `CNA_CLOUDFRONT_CERTIFICATE_ARN` | Optional together; certificate must be in the same target account and `us-east-1` |
 | Variable | `CNA_ALARM_NOTIFICATION_EMAIL` | Optional: the address CloudWatch alarms are emailed to. Unset, the alarm SNS topic is still created and every alarm still points at it — the alarms fire and are visible in CloudWatch, nobody is emailed. Set, `210` and the drift workflows pass it as `-var="alarm_notification_email=..."` and Terraform subscribes it; AWS then emails the address a confirmation link that a human must accept before the first alarm is delivered. Prefer a monitored distribution list over an individual |
+| Variable | `CNA_PORTAL_LINK_TTL_HOURS` | Optional: lifetime of the direct link `320` prints, in whole hours from 1 to 12; unset means 1. `320` requests a role session of the same length, so the client's publishing role needs a `MaxSessionDuration` at least that long, or the run fails before publishing. The 30-day client link is the web tier's `/api/portal/<token>` route, not this one |
 | Variable | `CNA_AZURE_MCP_ENDPOINT`, `CNA_AZURE_MCP_TRANSPORT`, `CNA_AWS_MCP_ENDPOINT`, `CNA_AWS_MCP_TRANSPORT`, `CNA_DRAWIO_MCP_URL` | Optional MCP integrations (transports default to `streamable-http`) |
 | Environment variables | `CNA_AI_ENGINE_DEFAULT`, `CNA_BYO_AI_PROVIDERS` | Set in `dev` and `hub` when using BYO; the default engine must be in the non-empty JSON allowlist (e.g. `["anthropic"]`). Empty `[]` is the fail-closed placeholder and is rejected for a BYO plan |
 | Environment variable | `CNA_BEDROCK_MODEL_ID` | Required for `ai_mode: saas` in each environment; choose a current Region-supported on-demand model ID or exact system-defined inference-profile ARN. No product/model default is assumed; Terraform validates the input shape and the deployment probe checks live invocation |

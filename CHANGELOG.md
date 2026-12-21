@@ -100,6 +100,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   v3.1.6). Both shell files are shared with the Azure appliance, so their
   `sibling_shared_files.py` digests move here and must move identically there.
   Not verified: no real cosign has checked `-a role=` against the registry yet.
+- **Diagram editing is self-hosted; no rule may name the hosted draw.io
+  ([#154](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/154),
+  core #183).** The core now serves the draw.io editor from its own web image
+  at `/drawio`, so the appliance needs no egress to `*.diagrams.net` and
+  diagram content is not sent to a third-party editor. A whole-repository
+  search found no egress rule, allow-list entry, WAF rule or content security
+  policy naming the hosted editor, and no data-handling text claiming it, so
+  nothing was removed. The only draw.io references left are the optional,
+  separate `CNA_DRAWIO_MCP_URL` endpoint and an ignore pattern. README.md
+  records the data handling and network prerequisite, and the web image
+  growth (about +45 MiB uncompressed, about 18.6 MiB compressed). It also
+  records the sizing review: the task sets no `ephemeral_storage`, so Fargate
+  gives at least 20 GiB including the pulled image; the container health-check
+  `startPeriod` of 60 seconds starts after the pull; and the service sets no
+  load-balancer grace period. None of these is tight for the larger image.
+  The new guard `scripts/ci/test_no_third_party_diagram_egress.py` fails if
+  any Terraform, workflow or script file names a `diagrams.net` host or a
+  `draw.io` URL. It runs in 300 and is part of the mutation matrix. The
+  wording is cloud-neutral where it is shared with the Azure sibling (Azure
+  #116).
 - **Deploys, rollbacks and fast redeploys refuse an image built before an irreversible core migration
   ([#168](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/168),
   after [CORE #166](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/166) /
@@ -227,6 +247,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Fixing such a value later diverges from the live value, as described above.
   No environment had been deployed when this landed, because the release
   catalog was empty.
+- **`320`'s printed portal link no longer claims a lifetime its signing session cannot give
+  ([#165](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/165)).**
+  `320` ran `cna publish run --ttl-hours 168` under the default one-hour OIDC role session.
+  A presigned URL dies with the role session that signed it, so the "7-day" link stopped
+  working within the hour.
+  - The lifetime is now the optional repository variable `CNA_PORTAL_LINK_TTL_HOURS`: whole
+    hours from 1 to 12 (the STS session ceiling), default 1. A new `Resolve portal link
+    lifetime` step validates it and fails closed on anything else.
+  - `configure-aws-credentials` now sets `role-duration-seconds` to the same length. If the
+    publishing role's `MaxSessionDuration` is shorter, STS refuses and the run fails before
+    publishing; a follow-up step names the variable and the role setting.
+  - The publish step prints a `::notice::` and a step summary giving the latest time the link
+    can still work. That time is the session's issue time plus its duration. The issue time
+    is recorded by a new step directly after `configure-aws-credentials`, so the login,
+    signature-verification and pull steps in between cannot push it past the real expiry.
+  - The `workflow_dispatch` inputs (shared with the Azure sibling), the image-signature step
+    and the `COSIGN_VERSION` pin are unchanged.
+  - `PublishLinkLifetimeTests` in `test_workflow_regressions.py` pins all of this.
+
+  The 30-day client link remains the web tier's `/api/portal/<token>` route (core #260); the
+  README says which link to give clients. The Azure sibling's `320` needs the same variable
+  name and contract (its user-delegation SAS can last up to 7 days, so its bound may differ)
+  ([Azure #148](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/148)).
+- **The client portal token is kept out of WAF logs, and edge access logs expire sooner
+  ([#167](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/167)).**
+  The 30-day portal link `GET /api/portal/<token>` (core #260) carries a bearer token in
+  the URL path, and every access log that records the path stored it.
+  - **WAF:** a new priority-0 `Count` rule (`portal-token-path-label`, about 40 WCU) labels
+    any request whose URL-decoded, normalised, lower-cased path contains `/api/portal/`. The
+    WAF logging configuration gains a `logging_filter` that drops every record with that
+    fully qualified label and keeps everything else. Blocked portal requests are dropped too,
+    because redaction applies to every record, not one. The rule has request sampling off;
+    its CloudWatch metric stays on.
+  - **CloudFront:** legacy standard logs cannot leave out the path. The edge log bucket now
+    expires objects after the new `edge_access_log_retention_days` (default 7, validated to
+    1–30) instead of `log_retention_days` (30). It is declared in the storage module and
+    both workload roots. **Applying this shortens retention on existing edge logs.**
+  - **ALB:** confirmed there are no ALB access logs.
+  - **Guard:** `scripts/ci/test_portal_token_log_protection.py` pins all of this, is
+    registered in `300-validate`, and is in the Terraform guard mutation matrix with a new
+    case.
+
+  Standard logging v2 field selection is the recorded follow-up. Remaining exposure, and the
+  response to it (revoke the token), are in the README. Not applied or verified in an
+  account. Cloud-specific; no sibling file changed.
 - **The production approval gate could never pass, because `github_token` is
   minted per job
   ([#169](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/169),

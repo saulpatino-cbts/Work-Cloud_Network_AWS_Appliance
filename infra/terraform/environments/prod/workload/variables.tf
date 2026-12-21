@@ -192,9 +192,16 @@ variable "db_iam_authentication_enabled" {
 }
 
 variable "enable_edge_logging" {
-  description = "CloudFront standard access logs to the edge log bucket and WAF web-ACL logs to CloudWatch (us-east-1). Retention follows log_retention_days."
+  description = "CloudFront standard access logs to the edge log bucket and WAF web-ACL logs to CloudWatch (us-east-1). The WAF log group keeps log_retention_days; the edge log bucket keeps edge_access_log_retention_days. WAF records of client portal requests (/api/portal/<token>) are dropped (AWS #167)."
   type        = bool
   default     = true
+}
+
+variable "edge_access_log_retention_days" {
+  description = "Days before CloudFront standard access logs in the edge log bucket expire. Short, and separate from log_retention_days, because a CloudFront log line records the request path and the client portal link GET /api/portal/<token> carries a bearer token in it (AWS #167). Whole days, 1 to 30; the storage module enforces the range."
+  type        = number
+  default     = 7
+  nullable    = false
 }
 
 variable "nextauth_secret" {

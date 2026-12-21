@@ -146,6 +146,10 @@ jobs:
         run: python3 scripts/ci/test_cloudfront_viewer_tls.py
       - name: Delivery-portal route reaches the web tier uncached (#167)
         run: python3 scripts/ci/test_cloudfront_portal_route.py
+      - name: Portal token kept out of WAF, CloudFront and ALB access logs (#167)
+        run: python3 scripts/ci/test_portal_token_log_protection.py
+      - name: No rule names the hosted draw.io; diagram editing is self-hosted (#154)
+        run: python3 scripts/ci/test_no_third_party_diagram_egress.py
       - name: ECS container definitions are objects, not strings
         run: python3 scripts/ci/test_container_definitions_shape.py
       - name: In-VPC encryption in transit guard (ARCH-06)

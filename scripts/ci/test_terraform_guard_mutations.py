@@ -58,6 +58,8 @@ TERRAFORM_GUARDS = (
     "test_deploy_role_least_privilege.py",
     "test_kms_key_policy.py",
     "test_log_group_consumers.py",
+    "test_no_third_party_diagram_egress.py",
+    "test_portal_token_log_protection.py",
     "test_prereq_role_checks.py",
     "test_refuse_destructive_plan.py",
     "test_secret_origin_header.py",
@@ -113,6 +115,7 @@ REFUSE_UNREADABLE_TREE = frozenset(
         "test_deploy_role_least_privilege.py",
         "test_kms_key_policy.py",
         "test_log_group_consumers.py",
+        "test_portal_token_log_protection.py",
         "test_refuse_destructive_plan.py",
         "test_secret_origin_header.py",
         "test_service_connect_tls.py",
@@ -296,6 +299,29 @@ def _mutation_an_ordered_behaviour_caches_the_api(base):
     )
 
 
+def _mutation_the_waf_log_filter_keeps_portal_records(base):
+    """AWS #167. The logging filter's DROP turned into a KEEP: WAF would then
+    log every portal request's URI, token included. Only the portal-token log
+    guard may go red; the log group still has its writer."""
+    _sub(
+        base / "infra/terraform/modules/security/main.tf",
+        '      behavior    = "DROP"\n',
+        '      behavior    = "KEEP"\n',
+    )
+
+
+def _mutation_a_csp_names_the_hosted_draw_io(base):
+    """AWS #154. A response-headers CSP that frames the hosted editor, in a
+    file of its own so no other guard reads a changed resource. Only the
+    hosted-editor guard may go red."""
+    _write(
+        base / "infra/terraform/modules/security/zz_drawio.tf",
+        "locals {\n"
+        '  drawio_frame_src = "frame-src \'self\' https://embed.diagrams.net"\n'
+        "}\n",
+    )
+
+
 def _mutation_containers_are_encoded_as_strings(base):
     """The shape every task definition had before this guard: each container
     pre-encoded so `compact` would accept it, producing a JSON array of
@@ -355,6 +381,16 @@ MUTATIONS = (
         "an ordered behaviour caches /api/*, and with it the portal",
         _mutation_an_ordered_behaviour_caches_the_api,
         {"test_cloudfront_portal_route.py"},
+    ),
+    (
+        "the WAF logging filter keeps portal-labelled records",
+        _mutation_the_waf_log_filter_keeps_portal_records,
+        {"test_portal_token_log_protection.py"},
+    ),
+    (
+        "a CSP local frames the hosted draw.io editor",
+        _mutation_a_csp_names_the_hosted_draw_io,
+        {"test_no_third_party_diagram_egress.py"},
     ),
     (
         "a task definition encodes its containers as JSON strings",
