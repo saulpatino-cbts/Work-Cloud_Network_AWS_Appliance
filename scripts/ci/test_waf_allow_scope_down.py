@@ -39,7 +39,9 @@ WHAT THIS GUARD ASSERTS, for every `rule` with an `allow {}` action in every
    as `size_constraint_statement` or `regex_pattern_set_reference_statement`,
    and an action the model cannot see: a `dynamic "action"`, an
    `action { dynamic "allow" {...} }`, and a `dynamic "rule"` that holds
-   either one or a literal `allow {}`.
+   either one or a literal `allow {}`. Any `dynamic` block in an Allow rule's
+   statement tree (a `dynamic "statement"` inside an or_statement, say) is
+   refused too: the branch it generates is invisible to the model.
 
 What this guard does NOT prove: how the origin resolves a path, which
 CloudFront forwards unchanged (#198 infers, and does not test, that the web
@@ -102,6 +104,7 @@ WAF_CONTAINERS = re.compile(
 DYNAMIC_RULE = re.compile(r'(?m)^[ \t]*dynamic[ \t]+"rule"[ \t]*\{')
 DYNAMIC_ACTION = re.compile(r'(?m)^[ \t]*dynamic[ \t]+"action"[ \t]*\{')
 DYNAMIC_ALLOW = re.compile(r'(?m)^[ \t]*dynamic[ \t]+"allow"[ \t]*\{')
+DYNAMIC_ANY = re.compile(r'(?m)^[ \t]*dynamic[ \t]+"(?P<label>[^"]*)"[ \t]*\{')
 ANY_ALLOW = re.compile(r'(?m)^[ \t]*(?:allow|dynamic[ \t]+"(?:allow|action)")[ \t]*\{')
 URI_PATH = re.compile(r"(?m)^[ \t]*uri_path[ \t]*\{")
 CHILD_HEAD = re.compile(r"(?m)^[ \t]*(?P<name>[a-z_]+)[ \t]*\{")
@@ -207,6 +210,16 @@ def parse_rule(rule):
             "cannot tell whether it allows, so it is refused."
         )
     statements = children(rule, "statement")
+    generated = [m.group("label") for m in DYNAMIC_ANY.finditer(portal.top_level(rule))]
+    generated = [label for label in generated if label not in ("action",)]
+    for statement in statements:
+        generated += [m.group("label") for m in DYNAMIC_ANY.finditer(statement)]
+    if generated:
+        errors.append(
+            f"its statement tree holds dynamic block(s) {sorted(set(generated))}; a generated "
+            "branch is invisible to the model (it could OR in a header match), so it is refused."
+        )
+        return ("error",), tuple(errors), is_allow
     if len(statements) != 1:
         errors.append("the rule must hold exactly one statement.")
         return ("error",), tuple(errors), is_allow
@@ -446,6 +459,50 @@ class SelfTests(unittest.TestCase):
                 self.assertTrue(
                     any(f"a {statement} inspects uri_path" in f for f in findings), findings
                 )
+
+    def test_a_generated_or_branch_is_refused(self):
+        anchor = (
+            "          or_statement {\n"
+            "            statement {\n"
+            "              byte_match_statement {\n"
+            '                search_string         = "/auth/"\n'
+        )
+        branch = (
+            "          or_statement {\n"
+            '            dynamic "statement" {\n'
+            "              for_each = [1]\n"
+            "              content {\n"
+            "                size_constraint_statement {\n"
+            '                  comparison_operator = "GT"\n'
+            "                  size                = 0\n"
+            "                  field_to_match {\n"
+            "                    single_header {\n"
+            '                      name = "x-anything"\n'
+            "                    }\n"
+            "                  }\n"
+            "                  text_transformation {\n"
+            "                    priority = 0\n"
+            '                    type     = "NONE"\n'
+            "                  }\n"
+            "                }\n"
+            "              }\n"
+            "            }\n"
+        )
+        findings = self.mutated(anchor, anchor.replace("          or_statement {\n", branch, 1))
+        self.assertTrue(any("dynamic block(s) ['statement']" in f for f in findings), findings)
+
+    def test_any_dynamic_block_in_the_statement_tree_is_refused(self):
+        for label in ("text_transformation", "field_to_match"):
+            with self.subTest(label=label):
+                new = DOTS.replace(
+                    "                text_transformation {\n",
+                    f'                dynamic "{label}" {{\n                  for_each = []\n                  content {{}}\n                }}\n'
+                    "                text_transformation {\n",
+                    1,
+                )
+                self.assertNotEqual(new, DOTS)
+                findings = self.mutated(DOTS, new)
+                self.assertTrue(any(f"dynamic block(s) ['{label}']" in f for f in findings), findings)
 
     def test_a_dynamic_action_is_refused(self):
         allow = "    action {\n      allow {}\n    }\n"
