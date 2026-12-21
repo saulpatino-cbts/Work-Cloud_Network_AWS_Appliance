@@ -1284,7 +1284,12 @@ below, `<Region>` is the script's `-Region` (default `us-east-1`), add
 `--profile <AwsProfile>` only if you passed `-AwsProfile`, and `<RoleName>` is
 `-RoleName` (default `CNA-Assessment-Scanner`).
 
-1. **Re-run in the same mode, minus the switch.**
+1. **Re-run with every original argument, minus the switch.**
+   - All the others, unchanged: `-RoleName` (if custom), `-ScannerPrincipalArn`
+     or `-CreateScannerUser`/`-ScannerUserName`, `-AssumeRoleAccountIds`,
+     `-IncludeFlowLogSummary`/`-FlowLogGroupNamePrefix`, `-IncludeCostCollection`.
+     A missing one rewrites the role differently (another role name, a
+     different trust list, a dropped optional grant).
    - The original `-ExternalId` (the one saved in the app's AWS connection).
      Without it the script generates a new ID and rewrites the role's trust
      condition, and existing CNA connections can no longer assume the role.
@@ -1348,11 +1353,13 @@ below, `<Region>` is the script's `-Region` (default `us-east-1`), add
      ```bash
      aws cloudformation delete-stack-instances --stack-set-name cna-assessment-scanner-role \
        --deployment-targets OrganizationalUnitIds=<ou>,Accounts=<account>,AccountFilterType=INTERSECTION \
-       --regions <Region> --retain-stacks --region <Region>
+       --regions <InstanceRegion> --retain-stacks --region <Region>
      ```
 
-     `create-stack-instances` with the same `--deployment-targets` and
-     `--regions` re-creates it (`INTERSECTION` limits both to that one account,
+     `<InstanceRegion>` is the instance's own Region (the `Region` column of
+     step 3.3); `--region <Region>` stays the StackSet's administration Region.
+     `create-stack-instances` with the same `--deployment-targets`,
+     `--regions <InstanceRegion>` and `--region <Region>` re-creates it (`INTERSECTION` limits both to that one account,
      [DeploymentTargets](https://docs.aws.amazon.com/AWSCloudFormation/latest/APIReference/API_DeploymentTargets.html),
      checked 2026-12-21).
 

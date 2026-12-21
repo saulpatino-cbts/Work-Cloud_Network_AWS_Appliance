@@ -1072,6 +1072,19 @@ class AssessmentRoleLeastPrivilegeTests(unittest.TestCase):
                 problems = stackset_call_problems(targeted)
                 self.assertTrue(any("update-stack-set" in p for p in problems), problems)
 
+    def test_instance_check_prints_nothing_when_clean(self):
+        # The hint says "this must print nothing"; the default JSON output prints [].
+        line = next((ln for ln in self.text.splitlines() if "$pending = " in ln), "")
+        self.assertIn("list-stack-instances", line)
+        self.assertIn("--output text", line)
+
+    def test_withdrawal_rerun_keeps_every_original_argument(self):
+        begin = self.text.find("guard:withdrawn-switches-begin")
+        message = self.text[begin : self.text.find("guard:withdrawn-switches-end", begin)]
+        for name in ("-RoleName", "-AssumeRoleAccountIds", "-ExternalId", "-SkipAccessKey",
+                     "-Region", "-AwsProfile", "-OrganizationalUnitIds"):
+            with self.subTest(argument=name):
+                self.assertIn(name, message)
 
 class WithdrawnSecurityCollectionTests(unittest.TestCase):
     """AWS #151: the security-findings grant is gone and cannot quietly return.

@@ -148,8 +148,10 @@ ids only — never the external ID or a key.
 ./scripts/New-CnaAwsAssessmentRole.ps1 -CreateScannerUser -OrganizationWide
 
 .EXAMPLE
-# Extend to new OUs later without rotating the key:
-./scripts/New-CnaAwsAssessmentRole.ps1 -CreateScannerUser -SkipAccessKey -OrganizationWide -OrganizationalUnitIds ou-abcd-11111111
+# Initial organization-wide deployment limited to one OU (OUs apply only when
+# this run creates the StackSet; to add OUs to an existing one, use
+# aws cloudformation create-stack-instances):
+./scripts/New-CnaAwsAssessmentRole.ps1 -CreateScannerUser -OrganizationWide -OrganizationalUnitIds ou-abcd-11111111
 
 .EXAMPLE
 # Two named accounts only, with the optional cost collector enabled:
@@ -219,11 +221,13 @@ if ($IncludeSecurityCollection) {
     throw ("-IncludeSecurityCollection was withdrawn (AWS #151). It granted Security Hub, " +
         "GuardDuty and AWS Config finding reads that no CNA collector calls, i.e. a standing " +
         "read of your security findings with nothing to justify it. Nothing has been changed " +
-        "in your account. To drop a grant an earlier run left, re-run without it in the same " +
-        "mode: the original -ExternalId (omitting it generates a new one and breaks saved " +
-        "connections), -SkipAccessKey when reusing the scanner user, the same -Region and " +
-        "-AwsProfile, and -OrganizationWide with its -OrganizationalUnitIds only if the role " +
-        "was deployed that way. Then verify as the README section on AWS #151 lists: the " +
+        "in your account. To drop a grant an earlier run left, re-run with every original " +
+        "argument except this switch (-RoleName, -ScannerPrincipalArn or -CreateScannerUser " +
+        "and -ScannerUserName, -AssumeRoleAccountIds, -IncludeFlowLogSummary and " +
+        "-FlowLogGroupNamePrefix, -IncludeCostCollection, -Region, -AwsProfile), plus: the " +
+        "original -ExternalId (omitting it generates a new one and breaks saved connections), " +
+        "-SkipAccessKey when reusing the scanner user, and -OrganizationWide with its " +
+        "-OrganizationalUnitIds only if the role was deployed that way. Then verify as the README section on AWS #151 lists: the " +
         "role's inline policy cna-assessment-discovery names no securityhub, guardduty or " +
         "config action; organisation-wide, also the StackSet update SUCCEEDED, its template " +
         "names none of them, and every instance is CURRENT.")
@@ -838,7 +842,7 @@ Resources:
             } while ($state -in @("RUNNING", "QUEUED", "STOPPING"))
             Write-Host ""
             $cliScope = "--region $Region" + $(if ([string]::IsNullOrWhiteSpace($AwsProfile)) { "" } else { " --profile $AwsProfile" })
-            $pending = "aws cloudformation list-stack-instances --stack-set-name $stackSetName $cliScope --query ""Summaries[?Status!='CURRENT'].[Account,Region,Status,StatusReason]"""
+            $pending = "aws cloudformation list-stack-instances --stack-set-name $stackSetName $cliScope --query ""Summaries[?Status!='CURRENT'].[Account,Region,Status,StatusReason]"" --output text"
             if ($state -ne "SUCCEEDED") {
                 Write-Warn "StackSet operation finished with status $state. Inspect: aws cloudformation list-stack-set-operation-results --stack-set-name $stackSetName --operation-id $operationId $cliScope"
                 Write-Warn "Fix the cause and re-run until the operation SUCCEEDS and every instance is CURRENT (this must print nothing): $pending"
