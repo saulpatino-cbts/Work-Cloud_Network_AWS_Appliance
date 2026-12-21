@@ -227,7 +227,11 @@ if ($IncludeSecurityCollection) {
         "-FlowLogGroupNamePrefix, -IncludeCostCollection, -Region, -AwsProfile), plus: the " +
         "original -ExternalId (omitting it generates a new one and breaks saved connections), " +
         "-SkipAccessKey when reusing the scanner user, and -OrganizationWide with its " +
-        "-OrganizationalUnitIds only if the role was deployed that way. Then verify as the README section on AWS #151 lists: the " +
+        "-OrganizationalUnitIds only if the role was deployed that way. With " +
+        "-CreateScannerUser, pass -AssumeRoleAccountIds with the account ids already in the " +
+        "user's inline policy cna-assessment-scanner (aws iam get-user-policy; the README " +
+        "has the command): without it an organisation-wide re-run lets the user assume the " +
+        "role in every account now ACTIVE. Then verify as the README section on AWS #151 lists: the " +
         "role's inline policy cna-assessment-discovery names no securityhub, guardduty or " +
         "config action; organisation-wide, also the StackSet update SUCCEEDED, its template " +
         "names none of them, and every instance is CURRENT.")
@@ -778,10 +782,20 @@ Resources:
         [ordered]@{ ParameterKey = "ExternalId"; ParameterValue = $ExternalId }
     )
     $parameters = @("--parameters", "file://$parameterFile")
+    $cliScope = "--region $Region" + $(if ([string]::IsNullOrWhiteSpace($AwsProfile)) { "" } else { " --profile $AwsProfile" })
     try {
         $existing = Invoke-Aws -Arguments @("cloudformation", "describe-stack-set", "--stack-set-name", $stackSetName, "--call-as", "SELF") -AllowFailure
         $operationId = $null
         if ($existing) {
+            # An update only reaches instances that already exist. If an earlier
+            # run created the StackSet but failed before create-stack-instances,
+            # there are none, the update succeeds vacuously and "no instance is
+            # non-CURRENT" proves nothing. Say so, with the command that fixes it.
+            $instanceList = Invoke-Aws -Arguments @("cloudformation", "list-stack-instances", "--stack-set-name", $stackSetName) -AllowFailure
+            $instanceSummaries = @(if ($instanceList -and $instanceList.PSObject.Properties["Summaries"]) { $instanceList.Summaries })
+            if ($instanceSummaries.Count -eq 0) {
+                Write-Warn "StackSet $stackSetName has no stack instances, so no member account has the role and an update changes none. Create them with the intended targets: aws cloudformation create-stack-instances --stack-set-name $stackSetName --deployment-targets OrganizationalUnitIds=$($OrganizationalUnitIds -join ',') --regions $Region --operation-preferences FailureTolerancePercentage=100,MaxConcurrentPercentage=100 $cliScope"
+            }
             if ($PSCmdlet.ShouldProcess($stackSetName, "update StackSet")) {
                 # No --deployment-targets / --regions: UpdateStackSet rejects them
                 # alongside AutoDeployment ("If you specify AutoDeployment, don't
@@ -841,13 +855,12 @@ Resources:
                 Write-Host "." -NoNewline
             } while ($state -in @("RUNNING", "QUEUED", "STOPPING"))
             Write-Host ""
-            $cliScope = "--region $Region" + $(if ([string]::IsNullOrWhiteSpace($AwsProfile)) { "" } else { " --profile $AwsProfile" })
             $pending = "aws cloudformation list-stack-instances --stack-set-name $stackSetName $cliScope --query ""Summaries[?Status!='CURRENT'].[Account,Region,Status,StatusReason]"" --output text"
             if ($state -ne "SUCCEEDED") {
                 Write-Warn "StackSet operation finished with status $state. Inspect: aws cloudformation list-stack-set-operation-results --stack-set-name $stackSetName --operation-id $operationId $cliScope"
                 Write-Warn "Fix the cause and re-run until the operation SUCCEEDS and every instance is CURRENT (this must print nothing): $pending"
             } else {
-                Write-Ok "StackSet operation succeeded. Every instance must now be CURRENT (this must print nothing; an INOPERABLE one needs the manual recovery in the README): $pending"
+                Write-Ok "StackSet operation succeeded. Every instance must now be CURRENT (this must print nothing; an INOPERABLE one needs the manual recovery in the README, and an empty StackSet proves nothing): $pending"
             }
         }
     } finally {

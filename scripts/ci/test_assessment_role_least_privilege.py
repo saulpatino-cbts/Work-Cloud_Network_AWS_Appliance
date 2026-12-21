@@ -1086,6 +1086,19 @@ class AssessmentRoleLeastPrivilegeTests(unittest.TestCase):
             with self.subTest(argument=name):
                 self.assertIn(name, message)
 
+    def test_withdrawal_rerun_pins_the_scanner_user_account_list(self):
+        begin = self.text.find("guard:withdrawn-switches-begin")
+        message = self.text[begin : self.text.find("guard:withdrawn-switches-end", begin)]
+        self.assertIn("get-user-policy", message)
+        self.assertIn("cna-assessment-scanner", message)
+
+    def test_update_of_an_empty_stackset_warns_with_the_create_command(self):
+        at = self.text.find('"update-stack-set"')
+        branch = self.text[self.text.rfind("if ($existing)", 0, at) : at]
+        self.assertIn('"list-stack-instances"', branch)
+        self.assertIn(".Count -eq 0", branch)
+        self.assertIn("aws cloudformation create-stack-instances --stack-set-name $stackSetName", branch)
+
 class WithdrawnSecurityCollectionTests(unittest.TestCase):
     """AWS #151: the security-findings grant is gone and cannot quietly return.
 

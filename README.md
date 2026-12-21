@@ -1294,6 +1294,19 @@ below, `<Region>` is the script's `-Region` (default `us-east-1`), add
      Without it the script generates a new ID and rewrites the role's trust
      condition, and existing CNA connections can no longer assume the role.
    - `-SkipAccessKey` when reusing the scanner user, so no new key is minted.
+   - With `-CreateScannerUser`, `-AssumeRoleAccountIds` set to the accounts the
+     user can already assume the role in. Without it an organisation-wide
+     re-run grants every account that is ACTIVE now, including ones added
+     since. Read them from the user's inline policy (prints e.g.
+     `111111111111,222222222222`; add `--profile` as above):
+
+     ```bash
+     aws iam get-user-policy --user-name cna-assessment-scanner --policy-name cna-assessment-scanner \
+       --query "PolicyDocument.Statement[?Sid=='AssumeScannerRoleInScopedAccounts'].Resource" \
+       --output text | tr -s '\t' '\n' | cut -d: -f5 | paste -sd, -
+     ```
+
+     Use your `-ScannerUserName` if it was not the default.
    - The same `-Region` and `-AwsProfile`.
    - `-OrganizationWide` (with its `-OrganizationalUnitIds`) **only** if the role
      was deployed that way; a local-only role stays local-only. On an existing
@@ -1338,6 +1351,13 @@ below, `<Region>` is the script's `-Region` (default `us-east-1`), add
    An `OUTDATED` instance failed or was not reached; `aws cloudformation
    list-stack-set-operation-results --stack-set-name cna-assessment-scanner-role
    --operation-id <id> --region <Region>` says why. Fix that and repeat step 1.
+
+   An empty list proves nothing if the StackSet has no instances at all (an
+   earlier run created it but failed before `create-stack-instances`; an update
+   adds none, and the script warns). `aws cloudformation list-stack-instances
+   --stack-set-name cna-assessment-scanner-role --region <Region> --query
+   "length(Summaries)"` must be above 0; if it is 0, run the
+   `create-stack-instances` command the script printed, with your intended OUs.
 4. **An `INOPERABLE` instance needs manual recovery.** AWS excludes it from
    further `UpdateStackSet` operations, so a re-run cannot repair it
    ([StackInstanceSummary](https://docs.aws.amazon.com/AWSCloudFormation/latest/APIReference/API_StackInstanceSummary.html),
