@@ -1015,8 +1015,9 @@ AWS Config finding reads (`securityhub:GetFindings`, `guardduty:ListDetectors`,
 collector ever called those APIs, so the switch was withdrawn (AWS #151).
 Passing it now stops the script with an explanation before any AWS call. A role
 created with it keeps that statement until you re-run the script without the
-switch: the re-run rewrites the inline policy (and the StackSet template) and
-drops it. `scripts/ci/test_assessment_role_least_privilege.py` fails if any of
+switch: the re-run rewrites the inline policy and drops it. To clear it from
+member accounts, re-run with the same `-OrganizationWide` arguments as before
+(minus the switch) — only that updates the StackSet. `scripts/ci/test_assessment_role_least_privilege.py` fails if any of
 those actions, or any other Security Hub, GuardDuty or Config action, comes back.
 
 > **`-IncludeFlowLogSummary` is the one switch that grants a read of log

@@ -654,6 +654,7 @@ KEY_ARN_ONLY = re.compile(r"^\s*aws_kms_key\.\w+\.arn\s*,?\s*$")
 # The Region must be interpolated: a literal Region would pass in one
 # deployment and silently deny in every other.
 LOGS_VIA_SERVICE = re.compile(r"^logs\.\$\{[^}]+\}\.amazonaws\.com$")
+NEGATED_FIELD = re.compile(r"^\s*not_(?:actions|resources)\s*=", re.MULTILINE)
 
 
 def _statement_conditions(statement):
@@ -682,6 +683,12 @@ def execution_role_log_kms_problems(text):
     problems, scoped = [], []
     extra = EXECUTION_LOGS_ACTIONS - {"kms:Decrypt"}
     for _, statement in blocks(body, STATEMENT):
+        if NEGATED_FIELD.search(statement):
+            problems.append(
+                f"{prefix}: a statement uses `not_actions` or `not_resources`; this "
+                "document is pinned by positive lists only, so the guard refuses it"
+            )
+            continue
         effect = literal_scalar(statement, "effect") or "Allow"
         actions = literal_string_list(statement, "actions")
         if effect is NON_LITERAL or actions is NON_LITERAL:
@@ -1499,6 +1506,17 @@ class ExecutionRoleLogsGrantGuardTests(unittest.TestCase):
         problems = execution_role_log_kms_problems(logs_grant_document(extra=extra))
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("without the kms:ViaService", problems[0])
+
+    def test_refuses_a_negated_statement(self):
+        extra = (
+            "  statement {\n"
+            '    not_actions = ["kms:ScheduleKeyDeletion"]\n'
+            "    resources   = [aws_kms_key.this.arn]\n"
+            "  }\n"
+        )
+        problems = execution_role_log_kms_problems(logs_grant_document(extra=extra))
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("not_actions", problems[0])
 
     def test_a_deny_statement_is_not_read_as_the_grant(self):
         source = logs_grant_document().replace(
