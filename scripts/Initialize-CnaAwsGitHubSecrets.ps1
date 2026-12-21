@@ -55,7 +55,9 @@ Required DynamoDB lock table for the other environment. Dev and prod must use
 distinct lock tables; the value is registered as a repository variable.
 
 .PARAMETER ProjectName
-Terraform var.project_name; first segment of every resource name.
+Terraform var.project_name; first segment of every resource name. Keep the default:
+no workflow passes another project_name to Terraform, and the deploy role's
+Project-tag Deny statements refuse to touch resources tagged with any other value.
 
 .PARAMETER Region
 AWS region for the state backend and the environment (Terraform var.region).

@@ -757,7 +757,8 @@ create call also authorizes the tagging action on the new, still untagged resour
 residual risk: the role can tag an untagged resource it did not create and then act on it. The
 bootstrap script carries both statements in its inline policy, so re-run it on an existing
 environment. Because the Deny keys on the tag value, `project_name` cannot change while the stack
-exists: the next plan would re-tag, and then fail to delete, every resolver and ACM resource. The
+exists: the Deny would refuse the re-tag itself, because each resolver and ACM resource still
+carries the old value, and so every later update or delete of them. The
 script's `-ProjectName` default, every root's `project_name` default and the `Project=cna` filter
 in `330` agree, and `test_dns_firewall_egress.py` checks it.
 
