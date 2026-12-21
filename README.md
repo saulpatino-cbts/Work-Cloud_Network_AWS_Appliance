@@ -677,7 +677,18 @@ An environment that has never been deployed is never touched by `230`.
   `ai_mode` from the catalog and warn on differences. A check that *fails* — or finds that the
   environment no longer exists — opens (or updates) one issue assigned to the repository owner.
 - **Teardown:** `330` — type `DESTROY`; optionally also destroy the state backend.
-- **Client portal:** `320` publishes an engagement's deliverables to Amazon S3.
+- **Client portal:** `320` publishes an engagement's deliverables to Amazon S3. The 30-day link a
+  client receives is the web tier's `/api/portal/<token>` route (core #260), which answers with a
+  302 to a 300-second presigned URL and marks it `no-store`. CloudFront must therefore send that
+  route to the ALB origin under CachingDisabled, and the ALB to the web service; a cached 302 would
+  hand one client another client's URL and outlive revocation.
+  `scripts/ci/test_cloudfront_portal_route.py` reads the Terraform in this repository and fails
+  the build if a cache behaviour, response headers policy or edge function that can match any
+  portal path (`*.png` included) would cache or reroute it, or if an ALB listener rule that can
+  match one does anything but forward to the web service (#167). It cannot see the deployed
+  distribution or model listener rule priority. The token is in the URL
+  path, so it reaches CloudFront standard logs when `enable_edge_logging` is on; whether to
+  redact, shorten retention or accept that is an open decision on #167.
 
 ---
 

@@ -97,7 +97,15 @@ The mechanism is ported unchanged from the Azure appliance (AZURE #126, its PR
 #128), which hit the identical defect and notified this repository. The two
 copies of this file are still not byte-identical -- each docstring argues from
 its own appliance's inputs -- so neither repository should pretend they are,
-and neither lists this file in `scripts/ci/sibling_shared_files.py`.
+and neither lists this file in `scripts/ci/sibling_shared_files.py`, which
+works on whole files and deliberately holds eleven. Changing the algorithm in
+one is a cross-repo notification, not a local edit. What detects drift is
+behavioural rather than textual (AWS #171, AZURE #132):
+`PlanFingerprintVectorTests` in `test_workflow_regressions.py` requires the
+digests recorded in `plan_fingerprint_vectors.json`, which both copies
+produced when they were recorded; the vector file is byte-identical in both
+repositories. It proves this copy still agrees with them; only the same file
+and test in the sibling can prove that copy does.
 
 Usage:
   terraform show -json tfplan | python3 plan_fingerprint.py
@@ -200,8 +208,10 @@ class SentinelCollision(ValueError):
     with one digest, which is a way past the approval gate. Nothing in this
     appliance plans such a value today -- `github_token` configures the
     `github` provider and reaches no attribute -- so refusing is free, and it
-    stays free for anyone who later adds a `github_*` resource. This is a
-    hardening the Azure sibling does not yet carry (AWS #169 notifies it).
+    stays free for anyone who later adds a `github_*` resource. Both
+    appliances now carry this refusal: the shared vector corpus
+    (`plan_fingerprint_vectors.json`) records it as an expected outcome, and
+    both copies produced it (AWS #171, AZURE #132).
     """
 
 

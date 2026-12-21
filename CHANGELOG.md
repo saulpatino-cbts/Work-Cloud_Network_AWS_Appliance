@@ -11,6 +11,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **The approval-gate fingerprint is pinned by golden vectors shared with the
+  Azure appliance
+  ([#171](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/171),
+  mirroring [Azure #132](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/132)).**
+  `scripts/ci/plan_fingerprint.py` duplicates an algorithm the Azure appliance
+  also carries, and the two files cannot be whole-file identical, so
+  `sibling_shared_files.py` cannot hold them. `PlanFingerprintVectorTests` in
+  `test_workflow_regressions.py` now runs the twenty synthetic, cloud-neutral
+  plans in `scripts/ci/plan_fingerprint_vectors.json` — byte-identical to the
+  Azure appliance's file (blob `3d25e99`) — and requires the recorded digest
+  (or the `SentinelCollision` refusal) for each; this copy at `56a4f8f`
+  produced every recorded value. A second test applies fourteen source
+  mutations to a copy of the script and fails unless the corpus notices each
+  one without relying on a crash. Two of those mutation anchors are spelled for
+  this copy's `_is_noop()` helper; the mutations are the same. It proves this
+  copy agrees with the corpus, not that the Azure copy still does. The vector
+  file is not yet a `sibling_shared_files.py` row — adding it is a coordinated
+  change in both repositories — so the shared count stays eleven. The
+  `SentinelCollision` docstring no longer says the Azure copy lacks the
+  refusal; the corpus records it as an outcome both copies produce. No
+  behaviour change.
+- **An offline guard that the delivery-portal route reaches the web tier uncached
+  ([#167](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/167),
+  notified from [core #260](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/260)).**
+  Core #260 moved the 30-day portal link into the web tier: `/api/portal/<token>`
+  answers with a 302 to a 300-second presigned URL, marked `no-store`. The core
+  found no Terraform change was needed here — CloudFront's default behaviour
+  already sends everything to the ALB under CachingDisabled, and the ALB's only
+  forward is to the web service — but nothing pinned that, and a single cached
+  `/api/*` behaviour would hand one client another client's presigned URL and keep
+  serving it after revocation. `scripts/ci/test_cloudfront_portal_route.py`
+  judges every cache behaviour and ALB listener rule against the whole family
+  of portal paths, not a sample — a pattern whose literal prefix leaves room
+  for one counts, so `*.png` and `/api/portal/a*` do. Each CloudFront
+  behaviour that can match a portal path, and the default unless a safe
+  behaviour already matches them all, must be CachingDisabled with no legacy
+  TTLs, target the ALB origin, allow GET, and carry no edge function or
+  response headers policy that overrides `Cache-Control`. An `aws_lb_*` or
+  `aws_alb_*` listener rule that can match a portal path may only forward to
+  the web target group (a forward elsewhere, `fixed-response`, `redirect` or
+  `authenticate-*` is a finding), and some rule must still forward every
+  portal path to web. What it cannot read (a `dynamic` block, a non-literal
+  `path_pattern`) is reported as CANNOT VERIFY. It is in `300-validate` and in
+  the guard-mutation matrix, where a cached `/api/*` behaviour turns it — and
+  only it — red. Not covered: the deployed distribution, listener rule
+  priority, and the token reaching CloudFront access logs, which remains a
+  decision on #167.
+
 ### Fixed
 - **The production approval gate could never pass, because `github_token` is
   minted per job
