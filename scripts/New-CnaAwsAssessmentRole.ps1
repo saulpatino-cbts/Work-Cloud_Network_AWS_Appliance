@@ -830,10 +830,11 @@ Resources:
                 Write-Host "." -NoNewline
             } while ($state -in @("RUNNING", "QUEUED", "STOPPING"))
             Write-Host ""
+            $cliScope = "--region $Region" + $(if ([string]::IsNullOrWhiteSpace($AwsProfile)) { "" } else { " --profile $AwsProfile" })
             if ($state -ne "SUCCEEDED") {
-                Write-Warn "StackSet operation finished with status $state. Inspect: aws cloudformation list-stack-set-operation-results --stack-set-name $stackSetName --operation-id $operationId"
+                Write-Warn "StackSet operation finished with status $state. Inspect: aws cloudformation list-stack-set-operation-results --stack-set-name $stackSetName --operation-id $operationId $cliScope"
             } else {
-                Write-Ok "StackSet operation succeeded"
+                Write-Ok "StackSet operation succeeded. Instances in OUs this run did not target are not updated; confirm none is left OUTDATED: aws cloudformation list-stack-instances --stack-set-name $stackSetName $cliScope"
             }
         }
     } finally {
