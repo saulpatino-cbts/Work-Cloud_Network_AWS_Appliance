@@ -163,6 +163,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   places `test_sibling_shared_files.py` checks, and the same edit lands in
   both appliances: `sibling_shared_files.py --sibling` reports 13 of 13
   matching in each direction once both merge.
+- **Opt-in in-container TLS on the ALB → web hop
+  ([#180](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/180),
+  core CORE #251).** New variable `web_tls_mode` (`"off"` | `"self-signed"`,
+  default `"off"`, validated) in `modules/compute` and both workload roots. The
+  module injects it as `CNA_WEB_TLS_MODE` into the web container only, and
+  derives the web target group's protocol and health-check protocol
+  (`HTTPS`/`HTTP`, always `protocol_version = "HTTP1"`), its name
+  (`<prefix>-web-tls`/`<prefix>-web`) and the ECS container health check from
+  it. The target group now has `create_before_destroy`, so a mode change moves
+  the listener rule and the ECS service (both in place) before the old group is
+  deleted; expect a short 503 window while new tasks register. With the default
+  an existing deployment plans no change to the target group, listener or
+  service, only a new web task definition revision carrying
+  `CNA_WEB_TLS_MODE=off`. New guard `scripts/ci/test_web_tls_mode.py`;
+  `test_service_connect_tls.py` now requires the target group's protocols to be
+  `local.web_target_protocol` instead of the literal `"HTTP"`. Opt-in, rollback
+  and the live-only checks are in README → "Encryption in transit inside the
+  VPC". Closes the code side of the AWS #75 accepted risk; not yet verified
+  against a live account. The container health probe keeps its pass rule
+  (status < 500, so a 503 fails); the comment that says otherwise is AWS #189.
 - **A fresh customer clone now has one ordered, fail-closed path to its first
   `dev` deploy
   ([#54](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/54),

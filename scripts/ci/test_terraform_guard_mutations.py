@@ -71,6 +71,7 @@ TERRAFORM_GUARDS = (
     "test_service_connect_tls_live.py",
     "test_terraform_source_integrity.py",
     "test_waf_managed_rule_groups.py",
+    "test_web_tls_mode.py",
 )
 
 #: Guards under scripts/ci/ that do not read Terraform, and so are out of
@@ -130,6 +131,7 @@ REFUSE_UNREADABLE_TREE = frozenset(
         "test_service_connect_tls.py",
         "test_service_connect_tls_live.py",
         "test_terraform_source_integrity.py",
+        "test_web_tls_mode.py",
     }
 )
 
@@ -412,6 +414,26 @@ def _mutation_containers_are_encoded_as_strings(base):
     )
 
 
+def _mutation_the_web_target_group_is_hardened_to_a_literal(base):
+    """AWS #180. A literal HTTPS target group is correct only while the web
+    container runs in `self-signed`; in the default `off` every health check
+    fails. Both guards that own the web target group must go red."""
+    _sub(
+        base / "infra/terraform/modules/compute/main.tf",
+        "  protocol         = local.web_target_protocol\n",
+        '  protocol         = "HTTPS"\n',
+    )
+
+
+def _mutation_the_api_container_gets_the_web_tls_mode(base):
+    """AWS #180. CNA_WEB_TLS_MODE belongs to the web container only."""
+    _sub(
+        base / "infra/terraform/modules/compute/locals.tf",
+        "for k, v in var.api_environment :",
+        "for k, v in merge(var.api_environment, { CNA_WEB_TLS_MODE = var.web_tls_mode }) :",
+    )
+
+
 _REFUSE = REFUSE_UNREADABLE_TREE
 _DEPLOY_ROLE = {"test_deploy_role_least_privilege.py"}
 
@@ -495,6 +517,16 @@ MUTATIONS = (
         "a task definition encodes its containers as JSON strings",
         _mutation_containers_are_encoded_as_strings,
         {"test_container_definitions_shape.py"},
+    ),
+    (
+        "the web target group's protocol is hardcoded to HTTPS",
+        _mutation_the_web_target_group_is_hardened_to_a_literal,
+        {"test_service_connect_tls.py", "test_web_tls_mode.py"},
+    ),
+    (
+        "the api container is given CNA_WEB_TLS_MODE",
+        _mutation_the_api_container_gets_the_web_tls_mode,
+        {"test_web_tls_mode.py"},
     ),
     (
         'a variable\'s default is the string "/*"',

@@ -14,12 +14,15 @@ different direction and each regression is silent.
   price, the `tls` block deleted while the CA stays and bills, or a root
   default flipped back to `false` so the token goes back on the wire in clear.
 
-  ALB -> web. NOT fixable in this repository. The ALB would have to speak
-  HTTPS to the web target, which means the core `cna:web-*` image terminating
-  TLS; that is a core change and reaches both appliances. The regression to
-  stop is the opposite one: somebody "hardening" the target group to HTTPS
-  here, against a container that serves only HTTP, producing an ALB whose
-  health checks never pass and whose Terraform reads as fixed.
+  ALB -> web. Needed the core `cna:web-*` image to terminate TLS, which it
+  does since core CORE #251 when CNA_WEB_TLS_MODE = self-signed; the opt-in
+  here is `var.web_tls_mode` (AWS #180, guarded in full by
+  `test_web_tls_mode.py`). The regression this guard still stops is the one it
+  always stopped: a target group "hardened" to a LITERAL protocol that can
+  disagree with what the container serves — HTTPS against a container in mode
+  `off`, or HTTP against one in `self-signed` — producing an ALB whose health
+  checks never pass and whose Terraform reads as fixed. So the target group
+  and its health check must name the one local derived from the mode.
 
 This is the same lesson `test_cloudfront_viewer_tls.py` records for the viewer
 TLS floor: a setting that reads as hardened and is not is worse than the
@@ -68,8 +71,9 @@ WHAT THIS GUARD ASSERTS, exactly:
  7. THE HOPS THAT MUST STAY PLAIN, STAY PLAIN. `api_internal_url` begins
     `http://` (the Service Connect proxy terminates TLS; the application talks
     to its own sidecar, so `https://` there would break the call and harden
-    nothing), and the web target group and its health check stay `"HTTP"`
-    (changing them needs the core image, in another repository).
+    nothing), and the web target group and its health check name
+    `local.web_target_protocol` — never a literal — so their protocol is the
+    one `var.web_tls_mode` gives the container (AWS #180).
  8. THE STATEMENT SURVIVES. README.md still carries the operator-facing
     section: the price, the pricing URL, the extra grants an apply needs, and
     the cross-repo reason the ALB hop is still plain.
@@ -645,9 +649,12 @@ def api_internal_url_findings(text, where):
     return [f"{where}: `api_internal_url` is not defined"]
 
 
+WEB_TARGET_PROTOCOL = "local.web_target_protocol"
+
+
 def web_target_group_findings(text, where):
-    """The web target group and its health check stay HTTP until the core image
-    terminates TLS."""
+    """The web target group and its health check take their protocol from the
+    one local derived from `var.web_tls_mode` — never from a literal."""
     findings = []
     parsed = 0
     for match, body in blocks(text, RESOURCE_HEADER):
@@ -662,15 +669,16 @@ def web_target_group_findings(text, where):
         health = [i for _h, i in blocks(body, _block_header("health_check"))]
         values = [protocol] + [attribute_expression(h, "protocol") for h in health]
         for value in values:
-            if unquote(value) != "HTTP":
+            if collapse(value or "") != WEB_TARGET_PROTOCOL:
                 findings.append(
                     f"{where}: the web target group sets `protocol = {value}`, "
-                    'expected "HTTP". The web container serves plain HTTP: '
-                    "terminating TLS there is a change to the core `cna:web-*` "
-                    "image, which reaches both appliances and cannot land in "
-                    "this repository alone (AWS ARCH-06 / #75). Setting HTTPS "
-                    "here against an HTTP container gives an ALB whose health "
-                    "checks never pass, and Terraform that reads as fixed."
+                    f"expected `{WEB_TARGET_PROTOCOL}`. The core `cna:web-*` "
+                    "image serves HTTPS only when CNA_WEB_TLS_MODE is "
+                    "`self-signed` and plain HTTP otherwise (core CORE #251), "
+                    "and this module sets that variable from var.web_tls_mode "
+                    "(AWS #180). A literal protocol can disagree with the "
+                    "container, which gives an ALB whose health checks never "
+                    "pass, and Terraform that reads as fixed."
                 )
     if parsed != 1:
         findings.append(
@@ -797,7 +805,7 @@ class RepositoryTests(unittest.TestCase):
         )
         self.assertEqual(findings, [], "\n".join(findings))
 
-    def test_the_web_target_group_stays_http(self):
+    def test_the_web_target_group_follows_the_mode(self):
         findings = web_target_group_findings(
             self.compute_main, "modules/compute/main.tf"
         )
@@ -872,12 +880,12 @@ SERVICE = """resource "aws_ecs_service" "api" {
 """
 
 TARGET_GROUP = """resource "aws_lb_target_group" "web" {
-  name     = "${var.name_prefix}-web"
-  protocol = "HTTP"
+  name     = local.web_target_group_name
+  protocol = local.web_target_protocol
 
   health_check {
     path     = "/api/health"
-    protocol = "HTTP"
+    protocol = local.web_target_protocol
   }
 }
 """
@@ -1153,17 +1161,33 @@ class GuardCatchesTheDefectTests(unittest.TestCase):
     def test_the_real_target_group_passes(self):
         self.assertEqual(web_target_group_findings(TARGET_GROUP, "fixture"), [])
 
-    def test_an_https_target_group_is_a_finding(self):
+    def test_a_literal_https_target_group_is_a_finding(self):
         findings = web_target_group_findings(
-            TARGET_GROUP.replace('  protocol = "HTTP"\n\n', '  protocol = "HTTPS"\n\n'),
+            TARGET_GROUP.replace(
+                "  protocol = local.web_target_protocol\n\n", '  protocol = "HTTPS"\n\n'
+            ),
             "fixture",
         )
         self.assertEqual(len(findings), 1, findings)
-        self.assertIn("core `cna:web-*` image", findings[0])
+        self.assertIn("core `cna:web-*`", findings[0])
 
-    def test_an_https_health_check_is_a_finding(self):
+    def test_a_literal_http_target_group_is_a_finding(self):
+        # The pre-#180 shape: correct only while the mode is `off`, and silently
+        # wrong the moment an operator opts in.
         findings = web_target_group_findings(
-            TARGET_GROUP.replace('    protocol = "HTTP"', '    protocol = "HTTPS"'),
+            TARGET_GROUP.replace(
+                "  protocol = local.web_target_protocol\n\n", '  protocol = "HTTP"\n\n'
+            ),
+            "fixture",
+        )
+        self.assertEqual(len(findings), 1, findings)
+        self.assertIn("var.web_tls_mode", findings[0])
+
+    def test_a_literal_https_health_check_is_a_finding(self):
+        findings = web_target_group_findings(
+            TARGET_GROUP.replace(
+                "    protocol = local.web_target_protocol", '    protocol = "HTTPS"'
+            ),
             "fixture",
         )
         self.assertEqual(len(findings), 1, findings)

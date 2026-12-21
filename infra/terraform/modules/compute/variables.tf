@@ -370,3 +370,35 @@ variable "permissions_boundary_arn" {
   type        = string
   default     = null
 }
+
+# ─── ALB -> web encryption in transit (AWS #180, core CORE #251) ──────────────
+variable "web_tls_mode" {
+  description = <<-EOT
+    Encrypt the ALB -> web hop. Injected into the web container as
+    CNA_WEB_TLS_MODE (core runtime contract) and drives the web target group.
+
+    "off" (the default): the web container serves plain HTTP on
+    web_target_port and the target group and its health check are HTTP — the
+    behaviour every deployment had before AWS #180.
+
+    "self-signed": the core web image generates an in-memory ECDSA P-256,
+    30-day self-signed certificate at every container start and serves HTTPS on
+    the same port, /api/health included. The target group becomes HTTPS with
+    protocol_version HTTP1 and an HTTPS health check; the ALB does not validate
+    target certificates, so no ACM certificate, CA or secret is involved and it
+    costs nothing. Requires a web image built from the core at or after
+    CORE #251; an older image ignores the variable, keeps serving HTTP, and
+    every HTTPS health check fails.
+
+    Changing the value REPLACES the web target group (create before destroy).
+    See "Encryption in transit inside the VPC" in README.md.
+  EOT
+  type        = string
+  default     = "off"
+  nullable    = false
+
+  validation {
+    condition     = contains(["off", "self-signed"], var.web_tls_mode)
+    error_message = "web_tls_mode must be exactly \"off\" or \"self-signed\" (the values the core web image accepts for CNA_WEB_TLS_MODE; any other value makes the container exit 1)."
+  }
+}

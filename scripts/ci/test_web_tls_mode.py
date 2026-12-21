@@ -1,0 +1,616 @@
+"""Guard: the opt-in ALB -> web TLS mode is wired end to end (AWS #180).
+
+Background. The ALB -> web hop was the one plaintext hop left inside the VPC
+(AWS ARCH-06 / #75, accepted risk): closing it needed the core `cna:web-*`
+image to terminate TLS. Core CORE #251 (Work-Cloud_Network_Core#303) added
+CNA_WEB_TLS_MODE: `off` (default, unset or blank) keeps plain HTTP;
+`self-signed` generates an in-memory ECDSA P-256, 30-day self-signed
+certificate at every container start and serves HTTPS on the same PORT,
+/api/health included; any other value makes the container exit 1. The ALB does
+not validate target certificates — "The load balancer does not validate these
+certificates. Therefore, you can use self-signed certificates or certificates
+that have expired."
+https://docs.aws.amazon.com/elasticloadbalancing/latest/application/load-balancer-target-groups.html
+(retrieved 2026-12-21).
+
+This repository's half is `var.web_tls_mode`. Four things must agree with the
+one variable or the web tier goes dark (the container serves one protocol and
+the ALB or ECS probes it with the other) or the variable becomes a lie:
+
+1. The variable is declared in `modules/compute` and in both workload roots
+   with `type = string`, `default = "off"`, `nullable = false` and the
+   validation `contains(["off", "self-signed"], var.web_tls_mode)` — exactly
+   the values the image accepts, so a typo fails at plan rather than as a
+   crash-looping container. The default is `off` everywhere: an existing
+   install plans no change to its target group or listener.
+2. Both workload roots pass `web_tls_mode = var.web_tls_mode` to the module.
+3. `modules/compute/locals.tf` derives everything from it: `web_tls_enabled`,
+   `web_target_protocol` (HTTPS / HTTP), `web_target_protocol_version`
+   (`"HTTP1"` — the container's forwarder offers no ALPN / HTTP/2),
+   `web_target_group_name` (differs per mode), and
+   `web_container_health_command` (an HTTPS probe with
+   `rejectUnauthorized:false` when self-signed, the pre-#180 command when off).
+4. `aws_lb_target_group.web` takes name, protocol, protocol_version and the
+   health-check protocol from those locals and carries
+   `create_before_destroy = true`, so flipping the mode creates the new target
+   group and moves the listener rule onto it before the old one is deleted
+   (AWS refuses to delete a target group an action still references). The web
+   task definition's container health check uses the local command.
+5. CNA_WEB_TLS_MODE is set in exactly one place: the compute module's
+   `web_environment`, last in the merge (so a caller's `web_environment` can
+   not override it), from `var.web_tls_mode`. Never in the api environment —
+   the api is reached over Service Connect, never through this target group —
+   and never as a literal anywhere else in the tree.
+6. README.md documents the opt-in and CLAUDE.md lists the env var in the
+   runtime contract.
+
+What this does NOT prove: that a real plan or apply succeeds, that the image in
+ECR was built at or after CORE #251, that targets turn healthy, or that the
+container logs its single `[cna-web] TLS` line. Those are live-only and are
+listed in README.md. `test_service_connect_tls.py` independently asserts that
+the target group's protocols are the local and never a literal.
+"""
+
+import re
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import tf_source  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[2]
+TERRAFORM = ROOT / "infra" / "terraform"
+MODULE = TERRAFORM / "modules" / "compute"
+ROOTS = (
+    TERRAFORM / "environments" / "dev" / "workload",
+    TERRAFORM / "environments" / "prod" / "workload",
+)
+README = ROOT / "README.md"
+CLAUDE = ROOT / "CLAUDE.md"
+
+VARIABLE = "web_tls_mode"
+ENV_NAME = "CNA_WEB_TLS_MODE"
+CONDITION = 'contains(["off", "self-signed"], var.web_tls_mode)'
+
+VARIABLE_HEADER = re.compile(r'(?m)^[ \t]*variable[ \t]+"(?P<name>[^"]+)"[ \t]*\{')
+MODULE_HEADER = re.compile(r'(?m)^[ \t]*module[ \t]+"(?P<name>[^"]+)"[ \t]*\{')
+RESOURCE_HEADER = re.compile(
+    r'(?m)^[ \t]*resource[ \t]+"(?P<type>[^"]+)"[ \t]+"(?P<name>[^"]+)"[ \t]*\{'
+)
+LOCALS_HEADER = re.compile(r"(?m)^[ \t]*locals[ \t]*\{")
+BLOCK_HEADER = re.compile(r"(?m)^[ \t]*(?P<name>[A-Za-z_][A-Za-z0-9_]*)[ \t]*\{")
+
+#: The locals, whitespace-collapsed, that tie the mode to everything else.
+REQUIRED_LOCALS = (
+    'web_tls_enabled = var.web_tls_mode == "self-signed"',
+    'web_target_protocol = local.web_tls_enabled ? "HTTPS" : "HTTP"',
+    'web_target_protocol_version = "HTTP1"',
+    'web_target_group_name = local.web_tls_enabled ? "${var.name_prefix}-web-tls" '
+    ': "${var.name_prefix}-web"',
+    "web_container_health_command = local.web_tls_enabled ? (",
+)
+
+#: The self-signed health probe must speak HTTPS and must not verify the
+#: per-start certificate (there is no trust anchor to verify it against).
+HTTPS_PROBE_TOKENS = ("require('https')", "rejectUnauthorized:false", "/api/health")
+
+WEB_ENVIRONMENT = (
+    "web_environment = [ for k, v in merge(var.web_environment, { "
+    "CNA_API_INTERNAL_URL = local.api_internal_url "
+    "CNA_WEB_TLS_MODE = var.web_tls_mode "
+    "}) : { name = k, value = v } ]"
+)
+API_ENVIRONMENT = "api_environment = [for k, v in var.api_environment : { name = k, value = v }]"
+
+TARGET_GROUP_ATTRIBUTES = {
+    "name": "local.web_target_group_name",
+    "protocol": "local.web_target_protocol",
+    "protocol_version": "local.web_target_protocol_version",
+}
+
+README_REQUIRED = (
+    "web_tls_mode",
+    "CNA_WEB_TLS_MODE",
+    "self-signed",
+    "create_before_destroy",
+    "[cna-web] TLS",
+    "scripts/ci/test_web_tls_mode.py",
+    "load-balancer-target-groups.html",
+)
+
+
+# ─── helpers ─────────────────────────────────────────────────────────────────
+
+
+def collapse(text):
+    return re.sub(r"\s+", " ", text or "").strip()
+
+
+def code(text):
+    """Comments blanked, line endings normalised."""
+    return tf_source.strip_comments(tf_source.normalise_newlines(text))
+
+
+def top_level_attributes(body):
+    """`{name: collapsed expression}` for every depth-0 `name = expr` line.
+
+    An expression that opens a bracket runs until the brackets balance, so a
+    multi-line ternary or merge is read whole. Nested blocks are skipped.
+    """
+    mask = tf_source.code_mask(body)
+    attributes = {}
+    depth = 0
+    i = 0
+    n = len(body)
+    line_start = True
+    while i < n:
+        if mask[i] and body[i] in "{[(":
+            depth += 1
+        elif mask[i] and body[i] in "}])":
+            depth -= 1
+        if line_start and depth == 0:
+            match = re.compile(r"[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]*=(?!=)").match(body, i)
+            if match:
+                start = match.end()
+                j, inner = start, 0
+                heredoc = re.compile(r"[ \t]*<<-?([A-Za-z_][A-Za-z0-9_]*)[ \t]*\n").match(body, start)
+                if heredoc:
+                    # The scanner masks the closing line's newline too, so a
+                    # heredoc value ends at its terminator, not at a newline.
+                    closer = re.compile(
+                        r"\n[ \t]*" + re.escape(heredoc.group(1)) + r"[ \t]*(?=\n|$)"
+                    ).search(body, heredoc.end() - 1)
+                    j = closer.end() if closer else n
+                    n_end = j
+                    attributes.setdefault(match.group(1), collapse(body[start:n_end]))
+                    i = j
+                    line_start = False
+                    continue
+                while j < n:
+                    if mask[j] and body[j] in "{[(":
+                        inner += 1
+                    elif mask[j] and body[j] in "}])":
+                        inner -= 1
+                    elif body[j] == "\n" and inner <= 0 and mask[j]:
+                        break
+                    j += 1
+                attributes.setdefault(match.group(1), collapse(body[start:j]))
+                i = j
+                line_start = True
+                continue
+        line_start = body[i] == "\n"
+        i += 1
+    return attributes
+
+
+def nested_blocks(body, name):
+    return [inner for match, inner in tf_source.blocks(body, BLOCK_HEADER)
+            if match.group("name") == name]
+
+
+# ─── 1. the variable ─────────────────────────────────────────────────────────
+
+
+def variable_findings(text, where):
+    text = code(text)
+    found = [body for match, body in tf_source.blocks(text, VARIABLE_HEADER)
+             if match.group("name") == VARIABLE]
+    if len(found) != 1:
+        return [f"{where}: expected exactly one `variable \"{VARIABLE}\"`, found {len(found)}."]
+    body = found[0]
+    findings = []
+    attributes = top_level_attributes(body)
+    expected = {"type": "string", "default": '"off"', "nullable": "false"}
+    for attribute, value in expected.items():
+        if attributes.get(attribute) != value:
+            findings.append(
+                f"{where}: `{VARIABLE}` has `{attribute} = {attributes.get(attribute)}`, "
+                f"expected `{value}`. The default must be `off` so an existing "
+                "install plans no change, and null must not be accepted."
+            )
+    conditions = [top_level_attributes(v).get("condition") for v in nested_blocks(body, "validation")]
+    if conditions != [CONDITION]:
+        findings.append(
+            f"{where}: `{VARIABLE}` validation is {conditions}, expected exactly "
+            f"[`{CONDITION}`] — the only values the core web image accepts for "
+            f"{ENV_NAME}; any other value makes the container exit 1."
+        )
+    return findings
+
+
+# ─── 2. the roots pass it ────────────────────────────────────────────────────
+
+
+def root_wiring_findings(text, where):
+    text = code(text)
+    modules = [body for match, body in tf_source.blocks(text, MODULE_HEADER)
+               if match.group("name") == "compute"]
+    if len(modules) != 1:
+        return [f"{where}: expected exactly one `module \"compute\"`, found {len(modules)}."]
+    value = top_level_attributes(modules[0]).get(VARIABLE)
+    if value != f"var.{VARIABLE}":
+        return [
+            f"{where}: `module \"compute\"` sets `{VARIABLE} = {value}`, expected "
+            f"`var.{VARIABLE}`. A root that drops or hardcodes it silently "
+            "ignores the operator's choice."
+        ]
+    return []
+
+
+# ─── 3. the locals ───────────────────────────────────────────────────────────
+
+
+def locals_findings(text, where):
+    stripped = code(text)
+    bodies = [body for _match, body in tf_source.blocks(stripped, LOCALS_HEADER)]
+    joined = collapse("\n".join(bodies))
+    findings = []
+    for required in REQUIRED_LOCALS:
+        if required not in joined:
+            findings.append(f"{where}: missing the local `{required}` (AWS #180).")
+    health = next(
+        (top_level_attributes(b).get("web_container_health_command") for b in bodies
+         if "web_container_health_command" in top_level_attributes(b)),
+        None,
+    )
+    if health is None:
+        findings.append(f"{where}: no `web_container_health_command` local.")
+    else:
+        https_branch = health.split(" : ", 1)[0]
+        for token in HTTPS_PROBE_TOKENS:
+            if token not in https_branch:
+                findings.append(
+                    f"{where}: the self-signed branch of `web_container_health_command` "
+                    f"lacks `{token}`. The container serves HTTPS with a per-start "
+                    "self-signed certificate, so an HTTP or verifying probe fails "
+                    "and ECS replaces healthy tasks forever."
+                )
+    for required in (WEB_ENVIRONMENT, API_ENVIRONMENT):
+        if required not in joined:
+            findings.append(
+                f"{where}: expected `{required}`. {ENV_NAME} goes to the web "
+                "container only, set by the module last in the merge so a "
+                "caller cannot override it."
+            )
+    return findings
+
+
+# ─── 4. the target group and the container health check ─────────────────────
+
+
+def target_group_findings(text, where):
+    text = code(text)
+    groups = [body for match, body in tf_source.blocks(text, RESOURCE_HEADER)
+              if (match.group("type"), match.group("name")) == ("aws_lb_target_group", "web")]
+    if len(groups) != 1:
+        return [f"{where}: expected exactly one `aws_lb_target_group.web`, found {len(groups)}."]
+    body = groups[0]
+    findings = []
+    attributes = top_level_attributes(body)
+    for attribute, value in TARGET_GROUP_ATTRIBUTES.items():
+        if attributes.get(attribute) != value:
+            findings.append(
+                f"{where}: `aws_lb_target_group.web` sets `{attribute} = "
+                f"{attributes.get(attribute)}`, expected `{value}` (derived from "
+                "var.web_tls_mode, AWS #180)."
+            )
+    checks = [top_level_attributes(b).get("protocol") for b in nested_blocks(body, "health_check")]
+    if checks != ["local.web_target_protocol"]:
+        findings.append(
+            f"{where}: the web target group's health_check protocol is {checks}, "
+            "expected [`local.web_target_protocol`]: an HTTP probe against an "
+            "HTTPS container never passes."
+        )
+    lifecycles = [top_level_attributes(b).get("create_before_destroy")
+                  for b in nested_blocks(body, "lifecycle")]
+    if lifecycles != ["true"]:
+        findings.append(
+            f"{where}: `aws_lb_target_group.web` needs `lifecycle "
+            "{ create_before_destroy = true }`. A mode change replaces the target "
+            "group; without it Terraform deletes the old group first, which AWS "
+            "refuses while the listener rule still forwards to it."
+        )
+    return findings
+
+
+def container_health_findings(text, where):
+    text = code(text)
+    tasks = [body for match, body in tf_source.blocks(text, RESOURCE_HEADER)
+             if (match.group("type"), match.group("name")) == ("aws_ecs_task_definition", "web")]
+    if len(tasks) != 1:
+        return [f"{where}: expected exactly one `aws_ecs_task_definition.web`, found {len(tasks)}."]
+    if '["CMD-SHELL", local.web_container_health_command]' not in collapse(tasks[0]):
+        return [
+            f"{where}: the web container healthCheck must be "
+            '`["CMD-SHELL", local.web_container_health_command]`, so it speaks '
+            "the protocol var.web_tls_mode gives the container."
+        ]
+    return []
+
+
+# ─── 5. the env var lives in one place ───────────────────────────────────────
+
+
+def env_var_findings(sources):
+    """`sources` is `{relative path: text}` for the whole Terraform tree."""
+    findings = []
+    homes = []
+    for path, text in sorted(sources.items()):
+        stripped = code(text)
+        mask = tf_source.code_mask(stripped)
+        for match in re.finditer(r'"?\b' + ENV_NAME + r'\b"?', stripped):
+            token = match.group(0)
+            if token == f'"{ENV_NAME}"':
+                # A quoted literal is how a second container would get it:
+                # `{ name = "CNA_WEB_TLS_MODE", value = ... }`.
+                findings.append(
+                    f"{path}: `{token}` appears as a string literal. {ENV_NAME} is "
+                    "set only by the compute module's web_environment local."
+                )
+            elif mask[match.start()]:
+                homes.append(path)
+    if homes != ["modules/compute/locals.tf"]:
+        findings.append(
+            f"{ENV_NAME} is assigned in code in {homes}, expected exactly once, in "
+            "modules/compute/locals.tf (the web_environment merge)."
+        )
+    return findings
+
+
+# ─── 6. docs ─────────────────────────────────────────────────────────────────
+
+
+def doc_findings(readme, claude):
+    findings = [
+        f"README.md does not mention `{phrase}`." for phrase in README_REQUIRED
+        if phrase not in readme
+    ]
+    if ENV_NAME not in claude:
+        findings.append(f"CLAUDE.md's runtime contract does not list {ENV_NAME}.")
+    return findings
+
+
+# ─── tests ───────────────────────────────────────────────────────────────────
+
+
+class RepositoryTests(unittest.TestCase):
+    def test_the_variable_is_declared_with_a_safe_default_everywhere(self):
+        findings = []
+        for directory in (MODULE, *ROOTS):
+            path = directory / "variables.tf"
+            findings += variable_findings(tf_source.read(path), path.relative_to(ROOT).as_posix())
+        self.assertEqual(findings, [])
+
+    def test_both_roots_pass_it_to_the_module(self):
+        findings = []
+        for directory in ROOTS:
+            path = directory / "main.tf"
+            findings += root_wiring_findings(tf_source.read(path), path.relative_to(ROOT).as_posix())
+        self.assertEqual(findings, [])
+
+    def test_the_locals_derive_everything_from_it(self):
+        path = MODULE / "locals.tf"
+        self.assertEqual(locals_findings(tf_source.read(path), "modules/compute/locals.tf"), [])
+
+    def test_the_target_group_and_container_health_check_follow_it(self):
+        text = tf_source.read(MODULE / "main.tf")
+        self.assertEqual(target_group_findings(text, "modules/compute/main.tf"), [])
+        self.assertEqual(container_health_findings(text, "modules/compute/main.tf"), [])
+
+    def test_the_env_var_is_set_once_for_the_web_container_only(self):
+        self.assertEqual(env_var_findings(tf_source.terraform_sources(TERRAFORM)), [])
+
+    def test_the_docs_describe_it(self):
+        self.assertEqual(
+            doc_findings(README.read_text(encoding="utf-8"), CLAUDE.read_text(encoding="utf-8")),
+            [],
+        )
+
+
+VARIABLE_FIXTURE = """variable "web_tls_mode" {
+  description = "mode"
+  type        = string
+  default     = "off"
+  nullable    = false
+
+  validation {
+    condition     = contains(["off", "self-signed"], var.web_tls_mode)
+    error_message = "nope"
+  }
+}
+"""
+
+MODULE_FIXTURE = """module "compute" {
+  source       = "../../../modules/compute"
+  web_tls_mode = var.web_tls_mode
+}
+"""
+
+TARGET_GROUP_FIXTURE = """resource "aws_lb_target_group" "web" {
+  name             = local.web_target_group_name
+  port             = var.web_target_port
+  protocol         = local.web_target_protocol
+  protocol_version = local.web_target_protocol_version
+
+  health_check {
+    path     = "/api/health"
+    protocol = local.web_target_protocol
+  }
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+resource "aws_ecs_task_definition" "web" {
+  container_definitions = jsonencode([{
+    healthCheck = {
+      command = ["CMD-SHELL", local.web_container_health_command]
+    }
+  }])
+}
+"""
+
+LOCALS_FIXTURE = """locals {
+  web_tls_enabled     = var.web_tls_mode == "self-signed"
+  web_target_protocol = local.web_tls_enabled ? "HTTPS" : "HTTP"
+
+  web_target_protocol_version = "HTTP1"
+  web_target_group_name = local.web_tls_enabled ? "${var.name_prefix}-web-tls" : "${var.name_prefix}-web"
+
+  web_container_health_command = local.web_tls_enabled ? (
+    "node -e \\"require('https').get({host:'127.0.0.1',path:'/api/health',rejectUnauthorized:false})\\""
+    ) : (
+    "node -e \\"fetch('http://127.0.0.1/api/health')\\""
+  )
+
+  api_environment = [for k, v in var.api_environment : { name = k, value = v }]
+  web_environment = [
+    for k, v in merge(var.web_environment, {
+      CNA_API_INTERNAL_URL = local.api_internal_url
+      CNA_WEB_TLS_MODE     = var.web_tls_mode
+    }) : { name = k, value = v }
+  ]
+}
+"""
+
+
+class FixtureTests(unittest.TestCase):
+    def test_the_fixtures_are_clean(self):
+        self.assertEqual(variable_findings(VARIABLE_FIXTURE, "f"), [])
+        self.assertEqual(root_wiring_findings(MODULE_FIXTURE, "f"), [])
+        self.assertEqual(target_group_findings(TARGET_GROUP_FIXTURE, "f"), [])
+        self.assertEqual(container_health_findings(TARGET_GROUP_FIXTURE, "f"), [])
+        self.assertEqual(locals_findings(LOCALS_FIXTURE, "f"), [])
+        self.assertEqual(env_var_findings({"modules/compute/locals.tf": LOCALS_FIXTURE}), [])
+
+    def test_crlf_fixtures_are_clean(self):
+        crlf = lambda s: s.replace("\n", "\r\n")  # noqa: E731
+        self.assertEqual(variable_findings(crlf(VARIABLE_FIXTURE), "f"), [])
+        self.assertEqual(target_group_findings(crlf(TARGET_GROUP_FIXTURE), "f"), [])
+        self.assertEqual(locals_findings(crlf(LOCALS_FIXTURE), "f"), [])
+
+    def test_a_heredoc_description_does_not_hide_the_attributes_after_it(self):
+        text = VARIABLE_FIXTURE.replace(
+            '  description = "mode"\n', "  description = <<-EOT\n    mode = x\n  EOT\n"
+        )
+        self.assertEqual(variable_findings(text, "f"), [])
+        self.assertEqual(variable_findings(text.replace("\n", "\r\n"), "f"), [])
+
+    def test_a_widened_validation_is_a_finding(self):
+        text = VARIABLE_FIXTURE.replace('"self-signed"]', '"self-signed", "on"]')
+        self.assertEqual(len(variable_findings(text, "f")), 1)
+
+    def test_a_missing_validation_is_a_finding(self):
+        text = re.sub(r"(?s)\n  validation \{.*?\n  \}\n", "\n", VARIABLE_FIXTURE)
+        self.assertEqual(len(variable_findings(text, "f")), 1)
+
+    def test_a_default_other_than_off_is_a_finding(self):
+        text = VARIABLE_FIXTURE.replace('default     = "off"', 'default     = "self-signed"')
+        self.assertIn("default", variable_findings(text, "f")[0])
+
+    def test_a_nullable_variable_is_a_finding(self):
+        text = VARIABLE_FIXTURE.replace("  nullable    = false\n", "")
+        self.assertEqual(len(variable_findings(text, "f")), 1)
+
+    def test_a_commented_out_variable_is_a_finding(self):
+        text = "/*\n" + VARIABLE_FIXTURE + "*/\n"
+        self.assertEqual(len(variable_findings(text, "f")), 1)
+
+    def test_a_hardcoded_root_value_is_a_finding(self):
+        text = MODULE_FIXTURE.replace("= var.web_tls_mode", '= "self-signed"')
+        self.assertEqual(len(root_wiring_findings(text, "f")), 1)
+
+    def test_a_dropped_root_value_is_a_finding(self):
+        text = MODULE_FIXTURE.replace("  web_tls_mode = var.web_tls_mode\n", "")
+        self.assertEqual(len(root_wiring_findings(text, "f")), 1)
+
+    def test_a_literal_https_target_group_is_a_finding(self):
+        text = TARGET_GROUP_FIXTURE.replace(
+            "protocol         = local.web_target_protocol", 'protocol         = "HTTPS"'
+        )
+        self.assertEqual(len(target_group_findings(text, "f")), 1)
+
+    def test_a_literal_health_check_protocol_is_a_finding(self):
+        text = TARGET_GROUP_FIXTURE.replace(
+            "    protocol = local.web_target_protocol", '    protocol = "HTTP"'
+        )
+        self.assertEqual(len(target_group_findings(text, "f")), 1)
+
+    def test_a_dropped_protocol_version_is_a_finding(self):
+        text = TARGET_GROUP_FIXTURE.replace(
+            "  protocol_version = local.web_target_protocol_version\n", ""
+        )
+        self.assertEqual(len(target_group_findings(text, "f")), 1)
+
+    def test_a_fixed_name_is_a_finding(self):
+        text = TARGET_GROUP_FIXTURE.replace(
+            "local.web_target_group_name", '"${var.name_prefix}-web"'
+        )
+        self.assertEqual(len(target_group_findings(text, "f")), 1)
+
+    def test_a_missing_create_before_destroy_is_a_finding(self):
+        text = TARGET_GROUP_FIXTURE.replace("create_before_destroy = true", "prevent_destroy = false")
+        self.assertIn("create_before_destroy", target_group_findings(text, "f")[0])
+
+    def test_a_literal_container_health_command_is_a_finding(self):
+        text = TARGET_GROUP_FIXTURE.replace(
+            "local.web_container_health_command", '"node -e \\"fetch(\'http://x\')\\""'
+        )
+        self.assertEqual(len(container_health_findings(text, "f")), 1)
+
+    def test_a_verifying_https_probe_is_a_finding(self):
+        text = LOCALS_FIXTURE.replace("rejectUnauthorized:false", "rejectUnauthorized:true")
+        self.assertEqual(len(locals_findings(text, "f")), 1)
+
+    def test_an_http_probe_in_the_tls_branch_is_a_finding(self):
+        text = LOCALS_FIXTURE.replace("require('https')", "require('http')")
+        self.assertEqual(len(locals_findings(text, "f")), 1)
+
+    def test_a_caller_overridable_env_var_is_a_finding(self):
+        # Merged FIRST, a caller's web_environment would win.
+        text = LOCALS_FIXTURE.replace(
+            "merge(var.web_environment, {\n"
+            "      CNA_API_INTERNAL_URL = local.api_internal_url\n"
+            "      CNA_WEB_TLS_MODE     = var.web_tls_mode\n"
+            "    })",
+            "merge({\n"
+            "      CNA_API_INTERNAL_URL = local.api_internal_url\n"
+            "      CNA_WEB_TLS_MODE     = var.web_tls_mode\n"
+            "    }, var.web_environment)",
+        )
+        self.assertEqual(len(locals_findings(text, "f")), 1)
+
+    def test_the_env_var_on_the_api_is_a_finding(self):
+        text = LOCALS_FIXTURE.replace(
+            "for k, v in var.api_environment :",
+            "for k, v in merge(var.api_environment, { CNA_WEB_TLS_MODE = var.web_tls_mode }) :",
+        )
+        self.assertEqual(len(locals_findings(text, "f")), 1)
+        self.assertEqual(len(env_var_findings({"modules/compute/locals.tf": text})), 1)
+
+    def test_a_quoted_env_var_elsewhere_is_a_finding(self):
+        sources = {
+            "modules/compute/locals.tf": LOCALS_FIXTURE,
+            "modules/compute/extra.tf": 'locals {\n  x = [{ name = "CNA_WEB_TLS_MODE", value = "off" }]\n}\n',
+        }
+        self.assertEqual(len(env_var_findings(sources)), 1)
+
+    def test_the_env_var_in_a_comment_or_description_is_not_a_finding(self):
+        sources = {
+            "modules/compute/locals.tf": LOCALS_FIXTURE,
+            "modules/compute/variables.tf": (
+                "# CNA_WEB_TLS_MODE is set in locals.tf\n"
+                'variable "x" {\n  description = "Injected as CNA_WEB_TLS_MODE."\n}\n'
+            ),
+        }
+        self.assertEqual(env_var_findings(sources), [])
+
+    def test_missing_docs_are_findings(self):
+        self.assertEqual(len(doc_findings("", "")), len(README_REQUIRED) + 1)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
