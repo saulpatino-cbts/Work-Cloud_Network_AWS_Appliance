@@ -40,7 +40,8 @@ and the reason neither is wired into CI here:
     repository and on that repository being reachable. Fail-closed means an
     expired token or a GitHub incident blocks merges in this repository over a
     property that changes a few times a year. That trade is a human decision,
-    not an agent's; it is recorded on the board rather than taken here.
+    not an agent's; the owner has now taken it, and the answer is no (AWS
+    #164, closed). It is recorded there rather than built here.
 
 Until then the sibling comparison is a one-command local step for whoever
 holds both checkouts -- which `CLAUDE.md` already describes as the normal way
@@ -106,11 +107,15 @@ CHANGING A SHARED FILE
 This file is itself shared with the sibling, and it is the one copy the
 mechanism cannot check, for two separate reasons. It cannot record its own
 digest -- a file cannot contain its own hash. And it is MIRRORED rather than
-byte-identical: `SIBLING_REPOSITORY` and `SIBLING_REPOSITORY_NAME` below name
-the *other* repository, so the sibling's copy necessarily differs on those two
-lines and must never become a row above. Everything else in it is meant to be
-the same text on both sides, compared by eye at mirror time like any other
-shared file. That is stated here and asserted by
+byte-identical: it names the sibling throughout, so the two copies are mirror
+images of each other and never the same bytes. `SIBLING_REPOSITORY` and
+`SIBLING_REPOSITORY_NAME` below are the two the code reads -- this copy names
+`Work-Cloud_Network_Azure_Appliance` and the sibling's copy names
+`Work-Cloud_Network_AWS_Appliance` -- and the prose differs wherever it says
+which repository is which, or which issue number opened the work here. It must
+never become a row above. Everything that is not a mention of the sibling is
+meant to be the same text on both sides, compared by eye at mirror time like
+any other shared file. That is stated here and asserted by
 `test_sibling_shared_files.py` so the statement cannot be quietly dropped.
 """
 

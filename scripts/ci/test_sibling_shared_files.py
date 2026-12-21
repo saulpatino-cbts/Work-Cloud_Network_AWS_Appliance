@@ -30,6 +30,7 @@ copies still match. `sibling_shared_files.py` carries that reasoning and the
 from pathlib import Path
 import re
 import sys
+import tempfile
 import unittest
 
 
@@ -191,15 +192,37 @@ class SharedFileManifestTests(unittest.TestCase):
 
     def test_the_sibling_comparison_refuses_a_tree_it_cannot_identify(self):
         # A directory that is not the Azure appliance is not a sibling, and an
-        # unidentified tree must not be compared against at all. Covers the
-        # not-a-git-repository case too: the scratch directory below is one.
+        # unidentified tree must not be compared against at all. `scripts/ci`
+        # IS a git repository as far as `git -C` is concerned -- it resolves
+        # upward to this checkout -- so what this case covers is a readable
+        # repository that is the WRONG repository, caught by the remote-name
+        # check rather than by the not-a-repository branch.
         problems = shared.compare_with_sibling(Path(__file__).resolve().parent)
         self.assertTrue(problems, "an unidentifiable sibling was accepted")
+        self.assertTrue(
+            any(shared.SIBLING_REPOSITORY_NAME in problem for problem in problems),
+            "a tree that is not the sibling was not refused by the remote-name "
+            "check: %r" % problems,
+        )
         self.assertFalse(
             any("DIVERGED" in problem for problem in problems),
             "the comparison ran against a tree it could not identify as the "
             "sibling, instead of refusing before reading anything: %r" % problems,
         )
+
+    def test_the_sibling_comparison_refuses_a_directory_that_is_not_a_repository(self):
+        # The branch this copy believed `scripts/ci` exercised and which
+        # nothing actually reached: a real directory, outside any checkout,
+        # that git cannot read as a repository. Found by an adversarial review
+        # of the Azure mirror (AZURE #124) and mirrored back here (AWS #52).
+        with tempfile.TemporaryDirectory() as outside:
+            resolved, commit, problems = shared.identify_sibling(outside)
+            self.assertIsNone(commit)
+            self.assertTrue(
+                any("not a readable git repository" in problem for problem in problems),
+                "a directory that is not a git repository was not refused by "
+                "the not-a-repository branch: %r" % problems,
+            )
 
     def test_the_sibling_comparison_refuses_a_revision_it_cannot_read(self):
         # The identification steps run in order and each failure is a refusal,
