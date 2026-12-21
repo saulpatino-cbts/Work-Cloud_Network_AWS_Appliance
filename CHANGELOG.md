@@ -11,6 +11,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **The shared-file tooling takes back the Azure mirror's fixes
+  ([#52](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/52),
+  from [Azure #124](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/124)).**
+  `test_sibling_shared_files.py` gains the Azure appliance's
+  `test_the_sibling_comparison_refuses_a_directory_that_is_not_a_repository`.
+  It covers the not-a-repository branch that the `scripts/ci` case never
+  reached, because `git -C` resolves `scripts/ci` up to this checkout. The
+  wrong-repository case now also asserts that the remote-name check is what
+  refused it. In `sibling_shared_files.py`, the docstring now says this file is
+  mirrored throughout, not only on the two `SIBLING_*` lines, and it records
+  that AWS #164 closed with "no CI parity gate". The eleven rows and their
+  digests are unchanged. `python scripts/ci/sibling_shared_files.py --sibling`
+  against Azure `main` `6ba5fcb` still reports all eleven files byte-identical.
 ### Added
 - **The approval-gate fingerprint is pinned by golden vectors shared with the
   Azure appliance
