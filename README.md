@@ -1361,27 +1361,45 @@ below, `<Region>` is the script's `-Region` (default `us-east-1`), add
 4. **An `INOPERABLE` instance needs manual recovery.** AWS excludes it from
    further `UpdateStackSet` operations, so a re-run cannot repair it
    ([StackInstanceSummary](https://docs.aws.amazon.com/AWSCloudFormation/latest/APIReference/API_StackInstanceSummary.html),
-   checked 2026-12-21). Either:
-   - in that account (assume a role there, or use its console), run step 2's
-     check against `<RoleName>` and remove any findings action from
-     `cna-assessment-discovery`. This removes the grant; the instance stays
-     `INOPERABLE`. Or
-   - do what AWS documents: delete the instance with the stack retained, then
-     delete the retained stack in that account (this deletes the scanner role
-     there) and re-create the instance:
+   checked 2026-12-21). Read the instance's own OU and Region first (add
+   `--profile` as above):
+
+   ```bash
+   aws cloudformation list-stack-instances --stack-set-name cna-assessment-scanner-role \
+     --region <Region> --query "Summaries[?Status=='INOPERABLE'].[Account,Region,OrganizationalUnitId]" --output text
+   ```
+
+   `<InstanceRegion>` and `<InstanceOU>` below are that row's Region and
+   `OrganizationalUnitId` (the OU the instance was deployed through,
+   [StackInstanceSummary](https://docs.aws.amazon.com/AWSCloudFormation/latest/APIReference/API_StackInstanceSummary.html));
+   `--region <Region>` stays the StackSet's administration Region. Then either:
+   - **Remove the grant in that account directly (the default).** Assume a role
+     there or use its console and run
+     `aws iam delete-role-policy --role-name <RoleName> --policy-name cna-assessment-discovery`
+     (step 2's check must then print nothing). This also drops the scanner's
+     discovery read in that account; the instance stays `INOPERABLE`. Or
+   - **Re-create the instance, only through `<InstanceOU>`**, an OU the StackSet
+     already targets, and only if the account is still in it. Delete the
+     instance with the stack retained, delete the retained stack in that account
+     (this deletes the scanner role there), then re-create it:
 
      ```bash
      aws cloudformation delete-stack-instances --stack-set-name cna-assessment-scanner-role \
-       --deployment-targets OrganizationalUnitIds=<ou>,Accounts=<account>,AccountFilterType=INTERSECTION \
+       --deployment-targets OrganizationalUnitIds=<InstanceOU>,Accounts=<account>,AccountFilterType=INTERSECTION \
        --regions <InstanceRegion> --retain-stacks --region <Region>
+     aws cloudformation create-stack-instances --stack-set-name cna-assessment-scanner-role \
+       --deployment-targets OrganizationalUnitIds=<InstanceOU>,Accounts=<account>,AccountFilterType=INTERSECTION \
+       --regions <InstanceRegion> --region <Region>
      ```
 
-     `<InstanceRegion>` is the instance's own Region (the `Region` column of
-     step 3.3); `--region <Region>` stays the StackSet's administration Region.
-     `create-stack-instances` with the same `--deployment-targets`,
-     `--regions <InstanceRegion>` and `--region <Region>` re-creates it (`INTERSECTION` limits both to that one account,
-     [DeploymentTargets](https://docs.aws.amazon.com/AWSCloudFormation/latest/APIReference/API_DeploymentTargets.html),
-     checked 2026-12-21).
+     `INTERSECTION` limits these two requests to that one account
+     ([DeploymentTargets](https://docs.aws.amazon.com/AWSCloudFormation/latest/APIReference/API_DeploymentTargets.html)),
+     but not automatic deployment, which "do[es] not consider account level
+     targeting filters"
+     ([automatic deployments](https://docs.aws.amazon.com/AWSCloudFormation/latest/UserGuide/stacksets-orgs-manage-auto-deployment.html)),
+     both checked 2026-12-21. Creating through any other OU makes it a target,
+     and every account later added to it gets the role. Do that only with
+     approval to widen coverage.
 
 `scripts/ci/test_assessment_role_least_privilege.py` fails if any of those
 actions, or any other Security Hub, GuardDuty or Config action, comes back.

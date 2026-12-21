@@ -1099,6 +1099,16 @@ class AssessmentRoleLeastPrivilegeTests(unittest.TestCase):
         self.assertIn(".Count -eq 0", branch)
         self.assertIn("aws cloudformation create-stack-instances --stack-set-name $stackSetName", branch)
 
+    def test_root_default_applies_only_on_creation_and_report_is_truthful(self):
+        roots = self.text.find('"list-roots"')
+        update = self.text.find('"update-stack-set"')
+        create = self.text.find('"create-stack-set"')
+        self.assertEqual(self.text.count('"list-roots"'), 1, "the root default is resolved in one place")
+        self.assertTrue(update < roots < create, "the organization-root default must be resolved only on creation")
+        self.assertIn("organizational_units  = $reportOrganizationalUnits", self.text)
+        self.assertNotIn("organizational_units  = $OrganizationalUnitIds", self.text)
+        self.assertIn('"OrganizationalUnitId"', self.text[: update])
+
 class WithdrawnSecurityCollectionTests(unittest.TestCase):
     """AWS #151: the security-findings grant is gone and cannot quietly return.
 

@@ -127,7 +127,8 @@ account (or a delegated administrator) with trusted access for StackSets.
 .PARAMETER OrganizationalUnitIds
 OU ids the StackSet's instances are created in, when this run creates the
 StackSet. Defaults to the organization root, i.e. every account. An update of an
-existing StackSet reaches every instance it already has and adds none.
+existing StackSet reaches every instance it already has and adds none; the run
+then reports the OUs those instances were deployed to, not this parameter.
 
 .PARAMETER AwsProfile
 Named AWS CLI profile to use instead of the default credential chain.
@@ -717,11 +718,10 @@ if ($OrganizationWide) {
         Invoke-Aws -Arguments @("organizations", "enable-aws-service-access", "--service-principal", "member.org.stacksets.cloudformation.amazonaws.com") -NoOutput -AllowFailure | Out-Null
     }
 
-    if ($OrganizationalUnitIds.Count -eq 0) {
-        $roots = Invoke-Aws -Arguments @("organizations", "list-roots")
-        $OrganizationalUnitIds = @($roots.Roots | ForEach-Object { [string]$_.Id })
-        Write-Ok "Targeting the organization root: $($OrganizationalUnitIds -join ', ')"
-    }
+    # OU targets are resolved in the StackSet section: the organization-root
+    # default applies only when this run creates the StackSet; an update
+    # reports the OUs its existing instances were deployed to.
+    $stackSetTargets = $null
 
     # Same role, same trust, same single least-privilege policy — the document
     # is serialised from New-ScannerPolicyDocument so the member accounts can
@@ -793,8 +793,22 @@ Resources:
             # non-CURRENT" proves nothing. Say so, with the command that fixes it.
             $instanceList = Invoke-Aws -Arguments @("cloudformation", "list-stack-instances", "--stack-set-name", $stackSetName) -AllowFailure
             $instanceSummaries = @(if ($instanceList -and $instanceList.PSObject.Properties["Summaries"]) { $instanceList.Summaries })
-            if ($instanceSummaries.Count -eq 0) {
-                Write-Warn "StackSet $stackSetName has no stack instances, so no member account has the role and an update changes none. Create them with the intended targets: aws cloudformation create-stack-instances --stack-set-name $stackSetName --deployment-targets OrganizationalUnitIds=$($OrganizationalUnitIds -join ',') --regions $Region --operation-preferences FailureTolerancePercentage=100,MaxConcurrentPercentage=100 $cliScope"
+            # Report the OUs the existing instances were actually deployed to,
+            # never a default this run would not apply; "unknown" if unlisted.
+            $stackSetTargets = "unknown"
+            if ($instanceList) {
+                $stackSetTargets = @($instanceSummaries | ForEach-Object {
+                    $ouProperty = $_.PSObject.Properties["OrganizationalUnitId"]
+                    if ($ouProperty -and $ouProperty.Value) { [string]$ouProperty.Value }
+                } | Sort-Object -Unique)
+            }
+            Write-Ok "Existing StackSet targets: $(if ($stackSetTargets -is [string]) { $stackSetTargets } elseif (@($stackSetTargets).Count) { $stackSetTargets -join ', ' } else { 'none (no instances)' })"
+            if ($OrganizationalUnitIds.Count -gt 0) {
+                Write-Warn "-OrganizationalUnitIds ($($OrganizationalUnitIds -join ', ')) is ignored: the StackSet exists, and an update adds no instances. Add OUs with aws cloudformation create-stack-instances."
+            }
+            if ($instanceList -and $instanceSummaries.Count -eq 0) {
+                $intendedOus = if ($OrganizationalUnitIds.Count -gt 0) { $OrganizationalUnitIds -join ',' } else { "<ou-ids>" }
+                Write-Warn "StackSet $stackSetName has no stack instances, so no member account has the role and an update changes none. Create them with the intended targets: aws cloudformation create-stack-instances --stack-set-name $stackSetName --deployment-targets OrganizationalUnitIds=$intendedOus --regions $Region --operation-preferences FailureTolerancePercentage=100,MaxConcurrentPercentage=100 $cliScope"
             }
             if ($PSCmdlet.ShouldProcess($stackSetName, "update StackSet")) {
                 # No --deployment-targets / --regions: UpdateStackSet rejects them
@@ -820,6 +834,13 @@ Resources:
                 Write-Ok "StackSet exists; would submit an update; nothing was written."
             }
         } else {
+            # The organization-root default applies only here, on creation.
+            if ($OrganizationalUnitIds.Count -eq 0) {
+                $roots = Invoke-Aws -Arguments @("organizations", "list-roots")
+                $OrganizationalUnitIds = @($roots.Roots | ForEach-Object { [string]$_.Id })
+                Write-Ok "Targeting the organization root: $($OrganizationalUnitIds -join ', ')"
+            }
+            $stackSetTargets = @($OrganizationalUnitIds)
             if ($PSCmdlet.ShouldProcess($stackSetName, "create StackSet")) {
                 Invoke-Aws -Arguments (@(
                     "cloudformation", "create-stack-set",
@@ -913,6 +934,11 @@ Write-Host "  scanner user's account list is not — re-run this script with -Sk
 New-Item -ItemType Directory -Path $ReportDirectory -Force | Out-Null
 $reportPath = Join-Path $ReportDirectory "$((Get-Date).ToString('yyyyMMdd-HHmmss'))-aws-scanner.json"
 $reportStackSet = if ($OrganizationWide) { $stackSetName } else { $null }
+# Assigned, not returned from an if/subexpression, so a one-OU or empty list
+# stays a JSON array: the OUs this run created instances in, the OUs the
+# existing instances report, or "unknown" when they could not be listed.
+$reportOrganizationalUnits = $null
+if ($OrganizationWide) { $reportOrganizationalUnits = $stackSetTargets }
 [ordered]@{
     generated_at          = (Get-Date).ToUniversalTime().ToString("o")
     management_account_id = $accountId
@@ -929,7 +955,7 @@ $reportStackSet = if ($OrganizationWide) { $stackSetName } else { $null }
     access_key_id         = $accessKeyId
     organization_wide     = [bool]$OrganizationWide
     stack_set             = $reportStackSet
-    organizational_units  = $OrganizationalUnitIds
+    organizational_units  = $reportOrganizationalUnits
     accounts              = $coveredAccounts
 } | ConvertTo-Json -Depth 5 | Set-Content -Path $reportPath -Encoding UTF8
 Write-Ok "Report written: $reportPath (no external ID, no secret key)"
