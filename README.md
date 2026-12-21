@@ -396,8 +396,9 @@ or files.
        `previous_web_image`, `deploy_mode` and `ai_mode` — and in dev it goes from plan to
        `terraform apply -auto-approve` without stopping. The plan-only path is **350 · Drift
        Detection · dev** (Run workflow): it plans the dev workload with the catalog's images and
-       `ai_mode`, the `dev` variables (this one included), and never applies. Its log shows the
-       step 6 changes as "drift". Review that before running 210. For prod, 360 is the same
+       `ai_mode`, the `dev` variables (this one and `CNA_BEDROCK_MODEL_ID` included, passed
+       exactly as 210 passes them, so a `saas` environment's plan validates), and never applies.
+       Its log shows the step 6 changes as "drift". Review that before running 210. For prod, 360 is the same
        preview, and 210 itself pauses there: its `apply` job waits for its own `hub` approval
        after `apply_platform` has published the final workload plan's address/action table.
      - *Inputs.* Open `.deployment-catalog/<env>/latest.json` (the latest release for that
@@ -408,6 +409,15 @@ or files.
        on an environment recorded with another mode would switch its AI mode, and other images
        would turn the TLS change into an image release too. This change should move only the web
        tier's TLS.
+     - *Build provenance is not carried over.* 210 records `source_repo` and
+       `source_manifest_run_id` only from `workflow_call` inputs, which the dispatch dialog does
+       not have; a manual run writes `source_repo` = this repository and an empty
+       `source_manifest_run_id` into the new `<run id>.json` and `latest.json`. A release that
+       came from 230 therefore loses its core build reference in `latest.json`. 230 cannot
+       re-release instead: it never deploys images the catalog already has. Before running 210, note
+       `latest.json`'s `workflow_run_id`, `source_repo` and `source_manifest_run_id` in the change
+       record. The earlier `<workflow_run_id>.json` in the same directory keeps them, and the
+       pinned digests are unchanged. Nothing in the pipeline reads these two fields back.
 
      Every workload plan — 210, the drift checks 350/360 and teardown 330 —
      passes the raw variable to its step and resolves `TF_VAR_web_tls_mode` in bash with an exact

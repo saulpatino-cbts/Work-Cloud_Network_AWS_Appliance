@@ -35,7 +35,10 @@ the ALB or ECS probes it with the other) or the variable becomes a lie:
    `create_before_destroy = true`, so flipping the mode creates the new target
    group and moves the listener rule onto it before the old one is deleted
    (AWS refuses to delete a target group an action still references). The web
-   task definition's container health check uses the local command.
+   task definition's container health check uses the local command. A lifecycle
+   precondition refuses `self-signed` with port 3001 (as `web_target_port` or
+   as PORT in `web_environment`): the core reserves 127.0.0.1:3001 for its
+   loopback Next.js server in that mode and exits on start.
 5. CNA_WEB_TLS_MODE is set in exactly one place: the compute module's
    `web_environment`, last in the merge (so a caller's `web_environment` can
    not override it), from `var.web_tls_mode`. Never in the api environment —
@@ -131,6 +134,16 @@ TARGET_GROUP_ATTRIBUTES = {
     "protocol": "local.web_target_protocol",
     "protocol_version": "local.web_target_protocol_version",
 }
+
+# Core apps/cna-web/runtime/tls.mjs TLS_UPSTREAM_PORT; start.mjs throws when
+# parseInt(PORT) equals it in a TLS mode (core main 767c520, read 2026-12-21).
+RESERVED_PORT = 3001
+# The HCL string literal, `\\` escapes and all, exactly as top_level_attributes reads it.
+RESERVED_PORT_PATTERN_HCL = r'"^\\s*\\+?0*3001(\\D|$)"'
+RESERVED_PORT_CONDITION = (
+    'var.web_tls_mode != "self-signed" || ( var.web_target_port != 3001 && '
+    f'!can(regex({RESERVED_PORT_PATTERN_HCL}, lookup(var.web_environment, "PORT", ""))) )'
+)
 
 README_REQUIRED = (
     "web_tls_mode",
@@ -339,6 +352,19 @@ def target_group_findings(text, where):
             "{ create_before_destroy = true }`. A mode change replaces the target "
             "group; without it Terraform deletes the old group first, which AWS "
             "refuses while the listener rule still forwards to it."
+        )
+    conditions = [
+        top_level_attributes(p).get("condition")
+        for lifecycle in nested_blocks(body, "lifecycle")
+        for p in nested_blocks(lifecycle, "precondition")
+    ]
+    if conditions.count(RESERVED_PORT_CONDITION) != 1:
+        findings.append(
+            f"{where}: `aws_lb_target_group.web` needs exactly one lifecycle "
+            f"precondition `{RESERVED_PORT_CONDITION}`. In self-signed mode the "
+            f"core web image reserves 127.0.0.1:{RESERVED_PORT} for Next.js and "
+            "exits when PORT (or the target port) is 3001, so every web task "
+            "would crash-loop; the plan must refuse it (Copilot review on #191)."
         )
     return findings
 
@@ -586,6 +612,14 @@ TARGET_GROUP_FIXTURE = """resource "aws_lb_target_group" "web" {
 
   lifecycle {
     create_before_destroy = true
+
+    precondition {
+      condition = var.web_tls_mode != "self-signed" || (
+        var.web_target_port != 3001 &&
+        !can(regex("^\\\\s*\\\\+?0*3001(\\\\D|$)", lookup(var.web_environment, "PORT", "")))
+      )
+      error_message = "3001 is reserved."
+    }
   }
 }
 
@@ -732,6 +766,34 @@ class FixtureTests(unittest.TestCase):
     def test_a_missing_create_before_destroy_is_a_finding(self):
         text = TARGET_GROUP_FIXTURE.replace("create_before_destroy = true", "prevent_destroy = false")
         self.assertIn("create_before_destroy", target_group_findings(text, "f")[0])
+
+    def test_a_missing_reserved_port_precondition_is_a_finding(self):
+        text = re.sub(r"(?s)\n    precondition \{.*?\n    \}\n", "\n", TARGET_GROUP_FIXTURE)
+        self.assertNotEqual(text, TARGET_GROUP_FIXTURE)
+        findings = target_group_findings(text, "f")
+        self.assertEqual(len(findings), 1)
+        self.assertIn("3001", findings[0])
+
+    def test_a_reserved_port_check_that_ignores_port_in_the_environment_is_a_finding(self):
+        text = re.sub(
+            r'(?s) &&\n        !can\(regex\(.*?""\)\)\)\n', "\n", TARGET_GROUP_FIXTURE
+        )
+        self.assertNotEqual(text, TARGET_GROUP_FIXTURE)
+        self.assertEqual(len(target_group_findings(text, "f")), 1)
+
+    def test_a_reserved_port_check_in_off_mode_too_is_a_finding(self):
+        text = TARGET_GROUP_FIXTURE.replace('var.web_tls_mode != "self-signed" || ', "")
+        self.assertEqual(len(target_group_findings(text, "f")), 1)
+
+    def test_the_reserved_port_pattern_matches_what_parseInt_reads_as_3001(self):
+        # Terraform's regex is RE2; \\s, \\+, \\D and $ mean the same in Python's re.
+        pattern = re.compile(RESERVED_PORT_PATTERN_HCL[1:-1].replace("\\\\", "\\"))
+        for value in ("3001", " 3001", "\t3001", "+3001", "03001", "+003001", "3001x", "3001.5", "3001 "):
+            with self.subTest(value=value):
+                self.assertTrue(pattern.search(value))
+        for value in ("", "3000", "13001", "30010", "-3001", "30 01", "x3001", "8080"):
+            with self.subTest(value=value):
+                self.assertIsNone(pattern.search(value))
 
     def test_a_literal_container_health_command_is_a_finding(self):
         text = TARGET_GROUP_FIXTURE.replace(

@@ -179,7 +179,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   web service once. 210's target-health gate now reads the group's ARN from
   `terraform output web_target_group_arn` instead of its name (which differs by
   mode) and refuses if it is missing; a plan-time precondition rejects a name
-  over 32 characters in either mode (`-web` and `-tls` are the same length). The mode travels as the GitHub variable
+  over 32 characters in either mode (`-web` and `-tls` are the same length), and
+  another rejects `self-signed` with port 3001 (`web_target_port` or `PORT` in
+  `web_environment`), which the core reserves for its loopback Next.js server
+  in that mode. The mode travels as the GitHub variable
   `CNA_WEB_TLS_MODE` (set per environment: `dev`, then `hub`) into every
   workload plan in 210, 330, 350 and 360; each plan step passes the raw value
   and resolves it in bash with an exact `=`, because an expression's `==`
@@ -188,7 +191,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   same 28-character prefix as the ALB. Enforcing CORE #251+ web images while the
   mode is on is AWS #194. New guard `scripts/ci/test_web_tls_mode.py`;
   `test_service_connect_tls.py` now requires the target group's protocols to be
-  `local.web_target_protocol` instead of the literal `"HTTP"`. Opt-in (preview
+  `local.web_target_protocol` instead of the literal `"HTTP"`. 330, 350 and
+  360 now pass `CNA_BEDROCK_MODEL_ID` to their workload plans as 210 does, so a
+  `saas` environment's drift or teardown plan no longer fails the
+  `bedrock_model_id` validation; `test_workflow_regressions.py` checks all six
+  plans. Opt-in (preview
   with 350 in dev, run 210 with the catalog's `ai_mode` and pinned images),
   rollback and the live-only checks are in README → "Encryption in transit
   inside the VPC". Closes the code side of the AWS #75 accepted risk; not yet verified

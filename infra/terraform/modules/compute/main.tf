@@ -224,6 +224,21 @@ resource "aws_lb_target_group" "web" {
       condition     = length(local.web_target_group_name) <= 32
       error_message = "The web target group name ${local.web_target_group_name} exceeds 32 characters (in either web_tls_mode); shorten name_prefix, which the workload root builds as project_name-environment-region_short."
     }
+
+    # In a TLS mode the core web image moves Next.js to 127.0.0.1:3001 and
+    # serves TLS on PORT, and refuses to start when PORT is 3001 — core
+    # apps/cna-web/runtime/tls.mjs `TLS_UPSTREAM_PORT = 3001` and start.mjs
+    # "PORT ... is reserved for the loopback Next.js server" (core main at
+    # 767c520, read 2026-12-21). PORT is read with parseInt, so the regex
+    # matches what parseInt turns into 3001 (" 3001", "+03001", "3001x").
+    # Either source of 3001 would crash-loop every web task; refuse at plan.
+    precondition {
+      condition = var.web_tls_mode != "self-signed" || (
+        var.web_target_port != 3001 &&
+        !can(regex("^\\s*\\+?0*3001(\\D|$)", lookup(var.web_environment, "PORT", "")))
+      )
+      error_message = "web_tls_mode = \"self-signed\" cannot use port 3001: the core web image reserves 127.0.0.1:3001 for its loopback Next.js server in that mode and exits on start. Choose another web_target_port (and PORT in web_environment, if set), or keep web_tls_mode = \"off\"."
+    }
   }
 }
 

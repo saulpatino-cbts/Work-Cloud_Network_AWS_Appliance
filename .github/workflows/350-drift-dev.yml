@@ -208,6 +208,7 @@ jobs:
           ALARM_NOTIFICATION_EMAIL: ${{ vars.CNA_ALARM_NOTIFICATION_EMAIL }}
           CLOUDFRONT_CERTIFICATE_ARN: ${{ vars.CNA_CLOUDFRONT_CERTIFICATE_ARN }}
           ROUTE53_ZONE_ID: ${{ vars.CNA_ROUTE53_ZONE_ID }}
+          BEDROCK_MODEL_ID: ${{ vars.CNA_BEDROCK_MODEL_ID }}
           VAR_AI_ENGINE_DEFAULT: ${{ vars.CNA_AI_ENGINE_DEFAULT }}
           VAR_BYO_AI_PROVIDERS: ${{ vars.CNA_BYO_AI_PROVIDERS }}
           VAR_AZURE_MCP_ENDPOINT: ${{ vars.CNA_AZURE_MCP_ENDPOINT }}
@@ -312,6 +313,7 @@ jobs:
             -var="nextauth_url=${NEXTAUTH_URL}" \
             -var="dockerhub_username=${DOCKERHUB_NAMESPACE}" \
             -var="ai_mode=${AI_MODE}" \
+            -var="bedrock_model_id=${BEDROCK_MODEL_ID}" \
             -var="ai_engine_default=${AI_ENGINE_DEFAULT}" \
             -var="byo_ai_providers=${BYO_AI_PROVIDERS_JSON}" \
             -var="azure_mcp_endpoint=${AZURE_MCP_ENDPOINT}" \
