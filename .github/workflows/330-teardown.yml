@@ -335,6 +335,10 @@ jobs:
           TF_VAR_dockerhub_token: ${{ secrets.DOCKERHUB_TOKEN }}
           TF_VAR_credential_encryption_key: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
           TF_VAR_github_token: ${{ steps.app-token.outputs.token }}
+          # AWS #180: the raw variable; `run` resolves it case-sensitively, because an
+          # expression's `==` ignores case and would let SELF-SIGNED opt in.
+          VAR_WEB_TLS_MODE: ${{ vars.CNA_WEB_TLS_MODE }}
+          BEDROCK_MODEL_ID: ${{ vars.CNA_BEDROCK_MODEL_ID }}
           VAR_AI_ENGINE_DEFAULT: ${{ vars.CNA_AI_ENGINE_DEFAULT }}
           VAR_BYO_AI_PROVIDERS: ${{ vars.CNA_BYO_AI_PROVIDERS }}
           ENTRA_TENANT_ID: ${{ vars.CNA_ENTRA_TENANT_ID }}
@@ -343,6 +347,8 @@ jobs:
           GITHUB_OWNER: ${{ github.repository_owner }}
         id: plan_workload
         run: |
+          # Only the exact literal opts in; anything else, unset included, is off.
+          if [ "$VAR_WEB_TLS_MODE" = "self-signed" ]; then export TF_VAR_web_tls_mode=self-signed; else export TF_VAR_web_tls_mode=off; fi
           if [ "$(terraform state list 2>/dev/null | wc -l | tr -d ' ')" = "0" ]; then
             echo "Workload state is empty — nothing to destroy."
             echo "planned=false" >> "$GITHUB_OUTPUT"
@@ -393,6 +399,7 @@ jobs:
             -var="nextauth_url=${NEXTAUTH_URL}" \
             -var="dockerhub_username=${DOCKERHUB_NAMESPACE}" \
             -var="ai_mode=${AI_MODE}" \
+            -var="bedrock_model_id=${BEDROCK_MODEL_ID}" \
             -var="ai_engine_default=${AI_ENGINE_DEFAULT}" \
             -var="byo_ai_providers=${BYO_AI_PROVIDERS_JSON}" \
             -var="github_owner=${GITHUB_OWNER}" \

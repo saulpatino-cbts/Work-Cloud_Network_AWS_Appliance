@@ -122,8 +122,12 @@ resource "aws_ecs_task_definition" "web" {
         # Liveness via node (the runtime image has no curl); `/api/health`
         # returns 503 while the database is unreachable, so pass on any status
         # below 500 to keep a database blip from restarting the web tier.
+        # HTTP or HTTPS follows var.web_tls_mode (locals.tf, AWS #180).
+        # Known mismatch, tracked as AWS #189 and deliberately not changed
+        # here: the probe passes only on status < 500, so a 503 FAILS it,
+        # contrary to the sentence above.
         healthCheck = {
-          command     = ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:${var.web_target_port}/api/health').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))\""]
+          command     = ["CMD-SHELL", local.web_container_health_command]
           interval    = 30
           timeout     = 5
           retries     = 3
@@ -173,16 +177,37 @@ resource "aws_lb" "this" {
   tags = merge(var.tags, { Name = "${var.name_prefix}-alb" })
 }
 
+# Protocol, health-check protocol and name all follow var.web_tls_mode
+# (locals.tf, AWS #180). Flipping the mode REPLACES this target group: the
+# protocol is not updatable in place. create_before_destroy, together with a
+# name that changes with every replacing argument (mode, port, protocol
+# version, target type, VPC; locals.tf `web_target_group_name`), makes
+# Terraform create the new group, move
+# aws_lb_listener_rule.origin_verify and aws_ecs_service.web onto it (both are
+# in-place updates), and only then destroy the old one. Without it the apply
+# would try to delete a target group the listener rule still forwards to, which
+# AWS refuses — "You can delete a target group if it is not referenced by any
+# actions" (ResourceInUse),
+# https://docs.aws.amazon.com/elasticloadbalancing/latest/APIReference/API_DeleteTargetGroup.html
+# (retrieved 2026-12-21) — and stop half-way. The ECS service's
+# load_balancer change is an in-place UpdateService — "For services using the
+# rolling update (ECS) you can update ... load balancers" —
+# https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_UpdateService.html
+# (retrieved 2026-12-21); the provider (hashicorp/aws 5.100.0, the locked
+# version) does not mark `load_balancer` ForceNew, so the service is never
+# replaced. See README.md → "Encryption in transit inside the VPC" for the
+# short window of 503s while the new tasks register.
 resource "aws_lb_target_group" "web" {
-  name        = "${var.name_prefix}-web"
-  port        = var.web_target_port
-  protocol    = "HTTP"
-  vpc_id      = var.vpc_id
-  target_type = "ip"
+  name             = local.web_target_group_name
+  port             = var.web_target_port
+  protocol         = local.web_target_protocol
+  protocol_version = local.web_target_protocol_version
+  vpc_id           = var.vpc_id
+  target_type      = local.web_target_type
 
   health_check {
     path                = "/api/health"
-    protocol            = "HTTP"
+    protocol            = local.web_target_protocol
     healthy_threshold   = 2
     unhealthy_threshold = 3
     timeout             = 5
@@ -190,6 +215,35 @@ resource "aws_lb_target_group" "web" {
   }
 
   tags = merge(var.tags, { Name = "${var.name_prefix}-tg-web" })
+
+  lifecycle {
+    create_before_destroy = true
+
+    # A target group name is at most 32 characters. In the default shape the
+    # suffix is `-web` or `-tls` (four in either web_tls_mode), so name_prefix
+    # may be 28, the same 28 the ALB's `-alb` allows; any other shape uses an
+    # eight-character `-<hash>` suffix and needs name_prefix <= 24. This
+    # states it at plan time (AWS #180).
+    precondition {
+      condition     = length(local.web_target_group_name) <= 32
+      error_message = "The web target group name ${local.web_target_group_name} exceeds 32 characters; shorten name_prefix (at most 28 characters with web_target_port 3000, at most 24 otherwise), which the workload root builds as project_name-environment-region_short."
+    }
+
+    # In a TLS mode the core web image moves Next.js to 127.0.0.1:3001 and
+    # serves TLS on PORT, and refuses to start when PORT is 3001 — core
+    # apps/cna-web/runtime/tls.mjs `TLS_UPSTREAM_PORT = 3001` and start.mjs
+    # "PORT ... is reserved for the loopback Next.js server" (core main at
+    # 767c520, read 2026-12-21). PORT is read with parseInt, so the regex
+    # matches what parseInt turns into 3001 (" 3001", "+03001", "3001x").
+    # Either source of 3001 would crash-loop every web task; refuse at plan.
+    precondition {
+      condition = var.web_tls_mode != "self-signed" || (
+        var.web_target_port != 3001 &&
+        !can(regex("^\\s*\\+?0*3001(\\D|$)", lookup(var.web_environment, "PORT", "")))
+      )
+      error_message = "web_tls_mode = \"self-signed\" cannot use port 3001: the core web image reserves 127.0.0.1:3001 for its loopback Next.js server in that mode and exits on start. Choose another web_target_port (and PORT in web_environment, if set), or keep web_tls_mode = \"off\"."
+    }
+  }
 }
 
 # ─── Listeners ────────────────────────────────────────────────────────────────

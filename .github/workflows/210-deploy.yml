@@ -937,6 +937,9 @@ jobs:
           TF_VAR_dockerhub_token: ${{ secrets.DOCKERHUB_TOKEN }}
           TF_VAR_credential_encryption_key: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
           TF_VAR_github_token: ${{ steps.app-token.outputs.token }}
+          # AWS #180: the raw variable; `run` resolves it case-sensitively, because an
+          # expression's `==` ignores case and would let SELF-SIGNED opt in.
+          VAR_WEB_TLS_MODE: ${{ vars.CNA_WEB_TLS_MODE }}
           AI_MODE: ${{ inputs.ai_mode }}
           BEDROCK_MODEL_ID: ${{ vars.CNA_BEDROCK_MODEL_ID }}
           VAR_AI_ENGINE_DEFAULT: ${{ vars.CNA_AI_ENGINE_DEFAULT }}
@@ -958,6 +961,8 @@ jobs:
           NEXTAUTH_URL: ${{ vars.CNA_NEXTAUTH_URL }}
           GITHUB_OWNER: ${{ github.repository_owner }}
         run: |
+          # Only the exact literal opts in; anything else, unset included, is off.
+          if [ "$VAR_WEB_TLS_MODE" = "self-signed" ]; then export TF_VAR_web_tls_mode=self-signed; else export TF_VAR_web_tls_mode=off; fi
           optional_var() {
             local VALUE="$1"
             if [[ -z "$VALUE" || "$VALUE" == "none" ]]; then
@@ -1302,6 +1307,9 @@ jobs:
           TF_VAR_dockerhub_token: ${{ secrets.DOCKERHUB_TOKEN }}
           TF_VAR_credential_encryption_key: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
           TF_VAR_github_token: ${{ steps.app-token.outputs.token }}
+          # AWS #180: the raw variable; `run` resolves it case-sensitively, because an
+          # expression's `==` ignores case and would let SELF-SIGNED opt in.
+          VAR_WEB_TLS_MODE: ${{ vars.CNA_WEB_TLS_MODE }}
           AI_MODE: ${{ inputs.ai_mode }}
           BEDROCK_MODEL_ID: ${{ vars.CNA_BEDROCK_MODEL_ID }}
           VAR_AI_ENGINE_DEFAULT: ${{ vars.CNA_AI_ENGINE_DEFAULT }}
@@ -1321,6 +1329,8 @@ jobs:
           NEXTAUTH_URL: ${{ vars.CNA_NEXTAUTH_URL }}
           GITHUB_OWNER: ${{ github.repository_owner }}
         run: |
+          # Only the exact literal opts in; anything else, unset included, is off.
+          if [ "$VAR_WEB_TLS_MODE" = "self-signed" ]; then export TF_VAR_web_tls_mode=self-signed; else export TF_VAR_web_tls_mode=off; fi
           optional_var() {
             local VALUE="$1"
             if [[ -z "$VALUE" || "$VALUE" == "none" ]]; then
@@ -1486,6 +1496,7 @@ jobs:
     outputs:
       edge_host_name: ${{ steps.export.outputs.edge_host_name }}
       nextauth_url: ${{ steps.export.outputs.nextauth_url }}
+      web_target_group_arn: ${{ steps.export_ids.outputs.web_target_group_arn }}
     steps:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
@@ -1582,6 +1593,9 @@ jobs:
           TF_VAR_dockerhub_token: ${{ secrets.DOCKERHUB_TOKEN }}
           TF_VAR_credential_encryption_key: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
           TF_VAR_github_token: ${{ steps.app-token.outputs.token }}
+          # AWS #180: the raw variable; `run` resolves it case-sensitively, because an
+          # expression's `==` ignores case and would let SELF-SIGNED opt in.
+          VAR_WEB_TLS_MODE: ${{ vars.CNA_WEB_TLS_MODE }}
           AI_MODE: ${{ inputs.ai_mode }}
           BEDROCK_MODEL_ID: ${{ vars.CNA_BEDROCK_MODEL_ID }}
           VAR_AI_ENGINE_DEFAULT: ${{ vars.CNA_AI_ENGINE_DEFAULT }}
@@ -1601,6 +1615,8 @@ jobs:
           NEXTAUTH_URL: ${{ vars.CNA_NEXTAUTH_URL }}
           GITHUB_OWNER: ${{ github.repository_owner }}
         run: |
+          # Only the exact literal opts in; anything else, unset included, is off.
+          if [ "$VAR_WEB_TLS_MODE" = "self-signed" ]; then export TF_VAR_web_tls_mode=self-signed; else export TF_VAR_web_tls_mode=off; fi
           optional_var() {
             local VALUE="$1"
             if [[ -z "$VALUE" || "$VALUE" == "none" ]]; then
@@ -1738,6 +1754,7 @@ jobs:
           echo "db_address=$(terraform output -raw db_address)" >> "$GITHUB_OUTPUT"
           echo "task_role_arn=$(terraform output -raw task_role_arn)" >> "$GITHUB_OUTPUT"
           echo "artifacts_bucket=$(terraform output -raw artifacts_bucket)" >> "$GITHUB_OUTPUT"
+          echo "web_target_group_arn=$(terraform output -raw web_target_group_arn)" >> "$GITHUB_OUTPUT"
 
       - name: Resolve migrator image from deployment manifest
         id: resolve_migrator
@@ -2251,7 +2268,15 @@ jobs:
       # the Azure Monitor metric shape so evaluate_deployment_evidence.py reads
       # it unchanged.
       - name: Query ALB target health directly
+        env:
+          # AWS #180: the target group's name depends on web_tls_mode, so the ARN
+          # comes from Terraform's output, never a name rebuilt here.
+          WEB_TARGET_GROUP_ARN: ${{ needs.apply.outputs.web_target_group_arn }}
         run: |
+          if [ -z "$WEB_TARGET_GROUP_ARN" ]; then
+            echo "::error::The apply job published no web_target_group_arn; target health cannot be read, so the gate refuses rather than recording 0%."
+            exit 1
+          fi
           mkdir -p ".verification/${ENVIRONMENT}"
           THRESHOLD="${AZURE_MONITOR_HEALTH_THRESHOLD:-95}"
           VDIR=".verification/${ENVIRONMENT}"
@@ -2261,9 +2286,7 @@ jobs:
             ATTEMPT=$((ATTEMPT + 1))
             TOTAL=0
             HEALTHY=0
-            for TG in "${NAME_PREFIX}-web"; do
-              TG_ARN=$(aws elbv2 describe-target-groups --names "$TG" --query 'TargetGroups[0].TargetGroupArn' --output text 2>/dev/null || echo "")
-              if [ -z "$TG_ARN" ] || [ "$TG_ARN" = "None" ]; then continue; fi
+            for TG_ARN in "$WEB_TARGET_GROUP_ARN"; do
               STATES=$(aws elbv2 describe-target-health --target-group-arn "$TG_ARN" --query 'TargetHealthDescriptions[].TargetHealth.State' --output text 2>/dev/null || echo "")
               for S in $STATES; do
                 TOTAL=$((TOTAL + 1))

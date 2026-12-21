@@ -449,6 +449,20 @@ variable "enable_service_connect_tls" {
   nullable    = false
 }
 
+# ALB -> web encryption in transit (AWS #180, core CORE #251). Off by default,
+# so an existing deployment plans no change to its target group or listener.
+variable "web_tls_mode" {
+  description = "Encrypt the ALB -> web hop. \"off\" (default): the web container serves plain HTTP and the target group is HTTP, as before. \"self-signed\": the core web image (CORE #251 or later) generates an in-memory ECDSA P-256 30-day self-signed certificate at every start and serves HTTPS on the same port; the target group and its health check become HTTPS with protocol_version HTTP1. The ALB does not validate target certificates, so nothing is bought or stored. Injected as CNA_WEB_TLS_MODE into the web container only. Changing it replaces the web target group (create before destroy). See \"Encryption in transit inside the VPC\" in README.md."
+  type        = string
+  default     = "off"
+  nullable    = false
+
+  validation {
+    condition     = contains(["off", "self-signed"], var.web_tls_mode)
+    error_message = "web_tls_mode must be exactly \"off\" or \"self-signed\"."
+  }
+}
+
 # ─── X-Ray / Observability ────────────────────────────────────────────────────
 variable "enable_xray" {
   description = "Enable X-Ray distributed tracing. Mirrors Azure Application Insights."

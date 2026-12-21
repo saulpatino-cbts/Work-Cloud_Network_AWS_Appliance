@@ -1096,7 +1096,83 @@ class ServiceConnectOrderingTests(unittest.TestCase):
         self.assertIn("aws_ecs_service.api", depends_on.group(1))
 
 
+#: Every workflow that plans the workload root, and how many plan steps it has:
+#: 210's plan job, its prod re-plan and its apply-job re-plan; 330's destroy
+#: plan; the 350/360 drift plans. The count is part of the contract, so a new
+#: plan step (or a removed one) cannot pass this guard vacuously.
+WORKLOAD_PLAN_WORKFLOWS = {
+    "210-deploy.yml": 3,
+    "330-teardown.yml": 1,
+    "350-drift-dev.yml": 1,
+    "360-drift-prod.yml": 1,
+}
+BEDROCK_MODEL_ENV = "${{ vars.CNA_BEDROCK_MODEL_ID }}"
+BEDROCK_MODEL_ARGUMENT = '-var="bedrock_model_id=${BEDROCK_MODEL_ID}"'
+WORKLOAD_AI_MODE_ARGUMENT = '-var="ai_mode=${AI_MODE}"'
+
+
+def bedrock_model_wiring_findings(texts):
+    """Workload plans that would plan `saas` without the configured model.
+
+    `bedrock_model_id` has no usable default: for `ai_mode = "saas"` the
+    workload root's validation rejects an empty value, so a plan step that
+    passes `ai_mode` but not the model fails every saas environment. 210 has
+    always passed it; 330 and the 350/360 drift plans did not (PR #191 review),
+    so a drift preview or a teardown of a saas environment never got past
+    validation.
+    """
+    findings = []
+    for name, expected in WORKLOAD_PLAN_WORKFLOWS.items():
+        workflow = yaml.safe_load(texts[name])
+        plans = []
+        for job in (workflow.get("jobs") or {}).values():
+            for step in job.get("steps") or []:
+                script = step.get("run") or ""
+                if "terraform plan" in script and WORKLOAD_AI_MODE_ARGUMENT in script:
+                    plans.append(step)
+        if len(plans) != expected:
+            findings.append(
+                f"{name}: expected {expected} workload plan step(s) passing ai_mode, "
+                f"found {len(plans)}"
+            )
+        for step in plans:
+            label = f"{name}: {step.get('name', '?')}"
+            if (step.get("env") or {}).get("BEDROCK_MODEL_ID") != BEDROCK_MODEL_ENV:
+                findings.append(f"{label}: env BEDROCK_MODEL_ID is not {BEDROCK_MODEL_ENV}")
+            if BEDROCK_MODEL_ARGUMENT not in step["run"]:
+                findings.append(f"{label}: the plan does not pass {BEDROCK_MODEL_ARGUMENT}")
+    return findings
+
+
 class BedrockRuntimeContractTests(unittest.TestCase):
+    def _texts(self):
+        return {
+            name: (WORKFLOWS / name).read_text(encoding="utf-8")
+            for name in WORKLOAD_PLAN_WORKFLOWS
+        }
+
+    def test_every_workload_plan_passes_the_configured_model_as_210_does(self):
+        findings = bedrock_model_wiring_findings(self._texts())
+        self.assertEqual(findings, [], "\n".join(findings))
+
+    def test_a_drift_plan_without_the_model_argument_is_caught(self):
+        texts = self._texts()
+        texts["350-drift-dev.yml"] = texts["350-drift-dev.yml"].replace(
+            BEDROCK_MODEL_ARGUMENT + " \\\n", ""
+        )
+        findings = bedrock_model_wiring_findings(texts)
+        self.assertEqual(len(findings), 1, findings)
+        self.assertIn("350-drift-dev.yml", findings[0])
+
+    def test_a_drift_plan_without_the_model_variable_is_caught(self):
+        texts = self._texts()
+        texts["360-drift-prod.yml"] = texts["360-drift-prod.yml"].replace(
+            "          BEDROCK_MODEL_ID: " + BEDROCK_MODEL_ENV + "\n", ""
+        )
+        findings = bedrock_model_wiring_findings(texts)
+        self.assertEqual(len(findings), 1, findings)
+        self.assertIn("360-drift-prod.yml", findings[0])
+
     def test_workload_uses_application_profile_as_primary_bedrock_model_id(self):
         for environment in ("dev", "prod"):
             with self.subTest(environment=environment):

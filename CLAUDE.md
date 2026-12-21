@@ -76,8 +76,11 @@ core and is mirrored into both appliances by the core's own `CLAUDE.md` rule:
   payload — what `230-image-update` listens for.
 - The runtime environment contract Terraform injects into the images:
   `CNA_AI_MODE` (`saas` | `byo-api`), `CNA_APPLIANCE_CLOUD` (`aws`),
-  `CNA_AI_ENGINE_DEFAULT`, the SaaS engine variables (`CNA_BEDROCK_MODEL_ID`, `CNA_BEDROCK_INFERENCE_PROFILE_ARN`), and
-  `CREDENTIAL_ENCRYPTION_KEY`.
+  `CNA_AI_ENGINE_DEFAULT`, the SaaS engine variables (`CNA_BEDROCK_MODEL_ID`, `CNA_BEDROCK_INFERENCE_PROFILE_ARN`),
+  `CREDENTIAL_ENCRYPTION_KEY`, and — web container only — `CNA_WEB_TLS_MODE`
+  (`off` | `self-signed`, core CORE #251; from `var.web_tls_mode`, default `off`;
+  `self-signed` makes the ALB target group HTTPS, AWS #180; the Azure appliance
+  keeps it `off`, Azure #115).
   The core also reads a Microsoft Foundry pair (`FOUNDRY_PROJECT_ENDPOINT` and
   the recommendation agent) for its Azure-only enrichment path. **This appliance
   injects neither, and must not start injecting them by the old spelling.**
