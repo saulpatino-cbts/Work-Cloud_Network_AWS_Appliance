@@ -237,6 +237,64 @@ or files.
   The CA must also keep its `AmazonECSManaged = "true"` tag: every `acm-pca` action in the ECS
   managed policy is conditioned on it, so an untagged CA deploys and then issues no certificate.
 
+  **Drift: Terraform does read TLS back, and every deploy reads it live as well (AWS #156).**
+  Azure found (Azure #114) that its mutual-TLS flag writes two properties and reads back only one,
+  so the one that encrypts can be switched off with `terraform plan` showing nothing. **That
+  write-only gap does not exist here.** In `hashicorp/aws` 5.100.0, the version every
+  `.terraform.lock.hcl` pins, all three `tls` fields are read back. Sources (read 2026-12-21):
+  - The write path `expandTLS` is at
+    [service.go L2747-2767](https://github.com/hashicorp/terraform-provider-aws/blob/v5.100.0/internal/service/ecs/service.go#L2747-L2767).
+  - The read `resourceServiceRead` takes `serviceConnectConfiguration` from the **PRIMARY**
+    deployment
+    ([L1415-1421](https://github.com/hashicorp/terraform-provider-aws/blob/v5.100.0/internal/service/ecs/service.go#L1415-L1421)).
+    `flattenServiceConnectServices` writes `tls` only when the API returns it
+    ([L2705-2707](https://github.com/hashicorp/terraform-provider-aws/blob/v5.100.0/internal/service/ecs/service.go#L2705-L2707)),
+    and `flattenServiceConnectTLSConfiguration` reads the issuer CA ARN, `kms_key` and `role_arn`
+    ([L2769-2810](https://github.com/hashicorp/terraform-provider-aws/blob/v5.100.0/internal/service/ecs/service.go#L2769-L2810)).
+
+  So removing TLS, or pointing it at another CA, shows up as a diff. ECS returns the value on the
+  deployment
+  ([`Deployment.serviceConnectConfiguration`](https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_Deployment.html),
+  [`ServiceConnectTlsConfiguration`](https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_ServiceConnectTlsConfiguration.html)).
+
+  Two gaps remain:
+  - **The read is skipped in one case.** When the PRIMARY deployment carries no Service Connect
+    configuration at all, the read is skipped (the `!= nil` guard at L1417), so state keeps the
+    old TLS block and plan shows nothing.
+  - **Drift is seen only when someone runs a plan.**
+
+  The apply job in `210-deploy.yml` therefore runs **Verify Service Connect TLS on the live
+  services** after every apply:
+  - It calls `aws ecs describe-services` with the session that applied. `ecs:Describe*` is
+    already in the deploy role's `ECSRead` statement, so no IAM change was needed.
+  - It checks that the PRIMARY deployment of every service in the `service_connect_tls` Terraform
+    output has a `tls` block issued by that output's CA ARN.
+  - It records the verdict as `validation_checks.service_connect_tls` in the deployment manifest.
+
+  The verdict has four possible values:
+  - **`passed`:** every endpoint has TLS from the expected CA.
+  - **`failed`:** a `tls` block is missing, the CA is different, or Service Connect is gone from
+    the PRIMARY deployment.
+  - **`unreadable`:** the API call or the Terraform output failed, or came back empty or in a
+    shape the check does not know.
+  - **`not_applicable`:** recorded only when `enable_service_connect_tls` is false.
+
+  The step never fails the apply. However, the verify job's evaluator does not report `healthy`
+  unless the verdict is `passed` or `not_applicable`, so a check that could not read the value is
+  never counted as a pass. `scripts/ci/record_service_connect_tls_evidence.py` holds the logic,
+  and `test_service_connect_tls_live.py` tests it.
+
+  What the check does **not** cover:
+  - **It is not a handshake test.** The dev go/no-go checks above, especially step 3 for the
+    `http://` inference, **still have to be run by hand on dev** before prod.
+  - **It does not read the CA's status.** The provider reads the CA as `enabled` for any status
+    other than `DISABLED`, so a CA in `EXPIRED` or `FAILED` status is not drift to Terraform
+    either
+    ([certificate_authority.go L395](https://github.com/hashicorp/terraform-provider-aws/blob/v5.100.0/internal/service/acmpca/certificate_authority.go#L395)).
+    Step 1 above is the check for that.
+  - **It does not replace the bootstrap re-run.** An environment bootstrapped before 2026-12-13
+    must still re-run `scripts/Initialize-CnaAwsGitHubSecrets.ps1` first.
+
   **ALB → web — not fixable in this repository.** For the ALB to speak HTTPS to the web tasks,
   the core web image would have to terminate TLS. That is a change to the core `cna:web-*` image,
   which both appliances consume, so it lands in the core and reaches Azure too; it cannot land

@@ -356,6 +356,16 @@ resource "aws_ecs_service" "api" {
       # what that provisions and what it costs. The client side needs nothing:
       # the web service is client-only and `tls` exists only on a service that
       # publishes a port.
+      #
+      # Drift (AWS #156): unlike Azure's peer-encryption flag (AZURE #114) this
+      # block is NOT write-only. hashicorp/aws 5.100.0 reads issuer_cert_authority,
+      # kms_key and role_arn back from the PRIMARY deployment on every refresh
+      # (internal/service/ecs/service.go, flattenServiceConnectTLSConfiguration),
+      # so removing TLS out of band shows as a plan diff. The one blind spot is a
+      # PRIMARY deployment with no Service Connect configuration at all, which
+      # the provider leaves unrefreshed; 210 reads the live value after every
+      # apply (scripts/ci/record_service_connect_tls_evidence.py) and withholds
+      # "healthy" unless it matches the `service_connect_tls` output.
       dynamic "tls" {
         for_each = aws_acmpca_certificate_authority.service_connect
 

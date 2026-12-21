@@ -1060,6 +1060,7 @@ jobs:
                 external_health_validation: "pending",
                 bedrock_model_access: $bedrock_check,
                 bedrock_task_role_inference: $bedrock_check,
+                service_connect_tls: "pending",
                 certificate_monitoring: "pending",
                 canary_telemetry: "pending",
                 staged_promotion: "pending",
@@ -2031,6 +2032,55 @@ jobs:
           DB_ADDRESS: ${{ steps.export_ids.outputs.db_address }}
           ARTIFACTS_BUCKET: ${{ steps.export_ids.outputs.artifacts_bucket }}
         run: python3 ${{ github.workspace }}/scripts/ci/update_apply_evidence.py
+
+      # AWS #156, the AWS half of AZURE #114. The hashicorp/aws provider (5.100.0)
+      # DOES read Service Connect `tls` back from the PRIMARY deployment, so this is
+      # not Azure's write-only blind spot — but it skips the refresh entirely when the
+      # PRIMARY deployment carries no Service Connect configuration, and plan only
+      # sees drift when somebody runs one. This is the one place the live value is
+      # read on every deploy: after the roll above, so PRIMARY is the deployment the
+      # tasks run, and with the session that applied it (ecs:DescribeServices is in
+      # the deploy role's ECSRead statement). Like the Bedrock check it never fails
+      # the apply: the verdict is the evidence, and the verify job's evaluator
+      # refuses `healthy` unless it is `passed` — or `not_applicable`, recorded only
+      # when the root's enable_service_connect_tls is false. Everything expected
+      # (flag, CA ARN, service names) comes from the `service_connect_tls` output.
+      # A read that fails or returns nothing is `unreadable`, never a pass.
+      - name: Verify Service Connect TLS on the live services
+        id: service_connect_tls
+        working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
+        env:
+          MANIFEST_PATH: ${{ github.workspace }}/.deployment-catalog/${{ inputs.environment }}/deployment-manifest.json
+          CLUSTER: ${{ steps.export_ids.outputs.ecs_cluster_name }}
+        run: |
+          RECORDER="$GITHUB_WORKSPACE/scripts/ci/record_service_connect_tls_evidence.py"
+          EXPECTED=""
+          EXPECTED_EXIT=0
+          EXPECTED=$(terraform output -json service_connect_tls) || EXPECTED_EXIT=$?
+          export SC_TLS_EXPECTED="$EXPECTED" SC_TLS_EXPECTED_EXIT="$EXPECTED_EXIT"
+          RAW=""
+          DESCRIBE_EXIT=0
+          # Names to read, one per line — empty when TLS is off or the output is
+          # unreadable; the recorder then decides not_applicable / unreadable itself.
+          SERVICES=$(python3 "$RECORDER" --services-to-read) || SERVICES=""
+          if [ -n "$SERVICES" ]; then
+            if [ -z "$CLUSTER" ]; then
+              # No cluster to read. A non-zero read status, so the verdict is
+              # `unreadable` rather than a silent pass.
+              DESCRIBE_EXIT=2
+              echo "::warning::No ECS cluster name was exported; the live Service Connect TLS configuration cannot be read."
+            else
+              # The CLI version is logged because an older CLI model would drop
+              # `tls` from the response, which reads as a missing block.
+              aws --version || true
+              mapfile -t SERVICE_LIST <<< "$SERVICES"
+              # stderr is not silenced: an AccessDenied must stay visible.
+              RAW=$(aws ecs describe-services --cluster "$CLUSTER" \
+                --services "${SERVICE_LIST[@]}" --output json) || DESCRIBE_EXIT=$?
+            fi
+          fi
+          SC_TLS_DESCRIBE_RAW="$RAW" SC_TLS_DESCRIBE_EXIT="$DESCRIBE_EXIT" \
+            python3 "$RECORDER"
 
       - name: Upload staged manifest
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1

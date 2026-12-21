@@ -52,3 +52,18 @@ output "web_service_name" {
   description = "Web ECS service name."
   value       = aws_ecs_service.web.name
 }
+
+# AWS #156. What 210's post-apply check must find on the live services: whether
+# Service Connect TLS is meant to be on, the CA every published endpoint must
+# be issued by, and the services that publish one (only the api; the web
+# service is client-only and has no `tls` to carry). Read by
+# scripts/ci/record_service_connect_tls_evidence.py, so the workflow never
+# reconstructs a name or an ARN itself.
+output "service_connect_tls" {
+  description = "Expected live Service Connect TLS: enabled flag, issuer CA ARN (null when disabled) and the ECS services whose endpoints must carry TLS."
+  value = {
+    enabled       = var.enable_service_connect_tls
+    ca_arn        = one(aws_acmpca_certificate_authority.service_connect[*].arn)
+    service_names = var.enable_service_connect_tls ? [aws_ecs_service.api.name] : []
+  }
+}

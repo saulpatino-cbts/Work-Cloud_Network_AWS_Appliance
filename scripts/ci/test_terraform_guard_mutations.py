@@ -64,6 +64,7 @@ TERRAFORM_GUARDS = (
     "test_refuse_destructive_plan.py",
     "test_secret_origin_header.py",
     "test_service_connect_tls.py",
+    "test_service_connect_tls_live.py",
     "test_terraform_source_integrity.py",
     "test_waf_managed_rule_groups.py",
 )
@@ -119,6 +120,7 @@ REFUSE_UNREADABLE_TREE = frozenset(
         "test_refuse_destructive_plan.py",
         "test_secret_origin_header.py",
         "test_service_connect_tls.py",
+        "test_service_connect_tls_live.py",
         "test_terraform_source_integrity.py",
     }
 )
