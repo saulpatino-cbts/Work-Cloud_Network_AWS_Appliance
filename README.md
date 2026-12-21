@@ -716,6 +716,16 @@ An environment that has never been deployed is never touched by `230`.
   distribution or model listener rule priority. The token is in the URL
   path, so it reaches CloudFront standard logs when `enable_edge_logging` is on; whether to
   redact, shorten retention or accept that is an open decision on #167.
+- **Artifact storage (AWS #65, REVIEW.md R-012):** the 1.0 release ships object storage, so this
+  is not a findings-and-dashboards-only release. Core #70 is closed: with
+  `CNA_APPLIANCE_CLOUD=aws` the web tier reads and writes S3 through `CNA_STORAGE_BUCKET`, and
+  the api's portal publisher writes `portal-<engagement>/` to the same bucket. Both tiers
+  therefore get `CNA_STORAGE_BUCKET` and `AWS_REGION`. The task role gets exactly
+  `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` and `s3:ListBucket` on
+  `<name_prefix>-artifacts-*`, and `kms:Decrypt` and `kms:GenerateDataKey` on the CMK that
+  encrypts it. It gets no bucket-configuration action. The bucket is SSE-KMS and blocks every
+  public path. `scripts/ci/test_artifact_storage_scope.py` pins all of this. An end-to-end
+  upload and portal publish against a deployed bucket has not been run.
 
 ---
 

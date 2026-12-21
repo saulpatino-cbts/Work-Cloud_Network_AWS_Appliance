@@ -12,7 +12,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- **The approval-gate fingerprint is pinned by golden vectors shared with the
+- **AWS 1.0 ships the artifacts bucket, and a guard pins its grant
+  ([#65](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/65),
+  REVIEW.md R-012).** Decision: keep the S3 artifacts bucket, the `CNA_STORAGE_BUCKET` and
+  `AWS_REGION` injection into both tiers, and the task-role grant, because the core now reads
+  and writes the bucket. [Core #70](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/70)
+  is closed (the web tier's S3 path in `lib/storage.ts` and `lib/blob.ts`), and core PR #256's
+  portal publisher writes `portal-<engagement>/`. The findings-and-dashboards-only limitation
+  this issue proposed no longer applies. New guard `scripts/ci/test_artifact_storage_scope.py`:
+  - The grant is exactly `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` and `s3:ListBucket`
+    on `<name_prefix>-artifacts-*`.
+  - The prefix matches the storage module's bucket name.
+  - KMS is `kms:Decrypt` and `kms:GenerateDataKey` on the CMK only, with no `s3:*` and no
+    bucket-configuration action.
+  - The bucket is SSE-KMS and blocks public access.
+  - Both tiers in both roots receive the bucket and Region.
+
+  No Terraform behaviour change. The live upload and publish smoke is not run.- **The approval-gate fingerprint is pinned by golden vectors shared with the
   Azure appliance
   ([#171](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/171),
   mirroring [Azure #132](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/132)).**
