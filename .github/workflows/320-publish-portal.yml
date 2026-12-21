@@ -363,8 +363,9 @@ jobs:
       # (https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRoleWithWebIdentity.html).
       # A value above the role's maximum is refused by STS at the next step,
       # which fails the run before anything is published; see the
-      # explanation step after it. The 30-day client link is the web tier's
-      # /api/portal/<token> route (core #260), not this one.
+      # explanation step after it. This workflow publishes a direct-S3
+      # portal and issues no /api/portal/ token: the 30-day client link
+      # (core #260) comes from the appliance UI's own publishing flow.
       - name: Resolve portal link lifetime
         id: link_ttl
         env:
@@ -500,9 +501,19 @@ jobs:
             "$CLI_IMAGE" \
             "${ARGS[@]}"
 
-          echo "::notice::The portal link printed above stops working no later than ${LINK_EXPIRES_BY} (${TTL_HOURS} hour(s), the life of the role session that signed it). The 30-day client link is the web tier's /api/portal/<token> route."
+          # `cna publish run` prints, and writes into the portal page, an
+          # "Expires" time of publish time plus --ttl-hours; the CLI has no
+          # option to take the session's real end instead. The time below is
+          # the bound: the link dies with the session, before that "Expires".
+          # This run publishes a direct-S3 portal and issues no /api/portal/
+          # token, so it produces no 30-day link.
+          echo "::notice::The portal link printed above stops working no later than ${LINK_EXPIRES_BY} (${TTL_HOURS} hour(s), the life of the role session that signed it). The 'Expires' time the CLI prints and shows on the portal page is publish time plus ${TTL_HOURS} hour(s), so it is later than the real end; trust ${LINK_EXPIRES_BY}. This run issues no /api/portal/ token; the 30-day client link comes from the appliance UI's own publishing flow."
           {
             echo "### Portal link lifetime"
             echo ""
-            echo "The direct link printed by \`cna publish run\` expires no later than **${LINK_EXPIRES_BY}** (${TTL_HOURS} hour(s)). It is signed with this run's role session and dies with it. Give clients the web tier's 30-day \`/api/portal/<token>\` link instead."
+            echo "The direct link printed by \`cna publish run\` expires no later than **${LINK_EXPIRES_BY}** (${TTL_HOURS} hour(s)). It is signed with this run's role session and dies with it."
+            echo ""
+            echo "The \`Expires\` time the CLI prints, and shows on the portal page, is publish time plus ${TTL_HOURS} hour(s). It is later than the real end by the time between the session's issue and the publish; trust the time above."
+            echo ""
+            echo "This run publishes a direct-S3 portal and issues no \`/api/portal/\` token, so it produces no 30-day link. The 30-day \`/api/portal/<token>\` client link comes from the appliance UI's own publishing flow."
           } >> "$GITHUB_STEP_SUMMARY"

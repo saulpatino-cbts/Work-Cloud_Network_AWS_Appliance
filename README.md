@@ -719,7 +719,11 @@ compressed). Nothing here is sized close to that:
 - The service sets no health-check grace period.
 
 `scripts/ci/test_no_third_party_diagram_egress.py` fails the build if any Terraform, workflow or
-script in this repository names `diagrams.net`.
+script in this repository names a `diagrams.net` host (`*.diagrams.net` included), a `draw.io` URL
+(`https://*.draw.io` included), a draw.io subdomain host as a CSP source lists it
+(`embed.draw.io`), the bare `draw.io` or `diagrams.net` in a CSP source list
+(`frame-src 'self' draw.io;`) or `"draw.io"` as a quoted allow-list entry. The product name
+"draw.io" in prose is not flagged.
 
 ### First deploy of an environment
 
@@ -961,9 +965,11 @@ An environment that has never been deployed is never touched by `230`.
   `ai_mode` from the catalog and warn on differences. A check that *fails* — or finds that the
   environment no longer exists — opens (or updates) one issue assigned to the repository owner.
 - **Teardown:** `330` — type `DESTROY`; optionally also destroy the state backend.
-- **Client portal:** `320` publishes an engagement's deliverables to Amazon S3. The 30-day link a
-  client receives is the web tier's `/api/portal/<token>` route (core #260), which answers with a
-  302 to a 300-second presigned URL and marks it `no-store`. The direct link `320` itself prints is
+- **Client portal:** `320` publishes an engagement's deliverables to Amazon S3 as a direct-S3
+  portal. It issues no `/api/portal/` token, so a `320` run produces no 30-day link. The 30-day
+  link a client receives comes from the appliance UI's own publishing flow: it is the web tier's
+  `/api/portal/<token>` route (core #260), which answers with a 302 to a 300-second presigned URL
+  and marks it `no-store`. The direct link `320` prints is
   **short-lived** (#165): it is signed with the run's OIDC role session, and "the presigned URL
   expires when the role session expires, even if you specify a longer expiration time"
   ([Amazon S3: using presigned URLs](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html),
@@ -972,8 +978,12 @@ An environment that has never been deployed is never touched by `230`.
   above the publishing role's `MaxSessionDuration` (1 hour unless the client raised it; STS
   never allows more than 12,
   [AssumeRoleWithWebIdentity](https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRoleWithWebIdentity.html))
-  fails the run before anything is published. Use that link to check a publish, and give clients
-  the `/api/portal/<token>` link. Because each `/api/portal/` 302 is per client, CloudFront must send that
+  fails the run before anything is published. The `Expires` time that `cna publish run` prints, and
+  writes into the portal page, is publish time plus `--ttl-hours`. The core CLI has no option to
+  take the session's real end, so that time is later than the real end by the time between the
+  session's issue and the publish. Trust the "no later than" time in `320`'s notice and step
+  summary instead. Use that link to check a publish. Give clients the `/api/portal/<token>` link
+  from the appliance UI. Because each `/api/portal/` 302 is per client, CloudFront must send that
   route to the ALB origin under CachingDisabled, and the ALB to the web service; a cached 302 would
   hand one client another client's URL and outlive revocation.
   `scripts/ci/test_cloudfront_portal_route.py` reads the Terraform in this repository and fails
@@ -982,13 +992,29 @@ An environment that has never been deployed is never touched by `230`.
   match one does anything but forward to the web service (#167). It cannot see the deployed
   distribution or model listener rule priority. The token is in the URL path, so every
   access log that records the path can hold it (#167). What this repository does about it:
-  - **WAF logs:** a priority-0 `Count` rule labels every request whose decoded, normalised,
-    lower-cased path contains `/api/portal/`, and the web ACL's logging filter **drops** every
-    record with that label, whatever the request's final action. Blocked portal requests are
-    dropped too: WAF can redact a field only in all records, not in one, and a blocked request
-    can still carry a valid token. The rule changes no allow/block decision. Its CloudWatch metric
-    still counts portal requests, and other requests are logged as before. Sources (read
-    2026-12-21):
+  - **WAF logs:** a priority-0 `Count` rule labels every request whose path has an `api`
+    segment followed later by a `portal` segment, separated by `/` or `\`, after URL-decoding
+    and lower-casing and with no path normalisation (a regex match). It also labels every
+    request whose path contains `/api/portal/` after decoding, `NORMALIZE_PATH_WIN` and
+    lower-casing (a string match). Path normalisation removes dot-segment back-references, so
+    `/api//portal/<token>/%2e%2e/%2e%2e/health` normalises to `/api/health`. Matching the
+    unnormalised path on segments instead of the literal `/api/portal/` catches that too: any
+    path that resolves to `/api/portal/...` contains those segments in that order. AWS WAF has
+    no transformation that only collapses slashes, and its regexes support no back-references
+    or capturing groups. `NORMALIZE_PATH_WIN` turns `\` into `/` before normalising. The rule
+    costs 63 WCU. A path such as `/api/x/portal/y` is also labelled; it carries no token, and
+    losing its log record is the accepted cost. Sources (read 2026-12-21):
+    [regex match](https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-type-regex-match.html),
+    [regex support](https://docs.aws.amazon.com/waf/latest/developerguide/waf-regex-pattern-support.html),
+    [string match](https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-type-string-match.html),
+    [text transformations](https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-transformation.html).
+
+    The web ACL's logging filter **drops** every record with that label, whatever the
+    request's final action. It has one filter and one condition, so it drops nothing else.
+    Blocked portal requests are dropped too: WAF can redact a field only in all records, not
+    in one, and a blocked request can still carry a valid token. The rule changes no
+    allow/block decision. Its CloudWatch metric still counts portal requests, and other
+    requests are logged as before. Sources (read 2026-12-21):
     [logging filters](https://docs.aws.amazon.com/waf/latest/developerguide/logging-management-configure.html),
     [Count and labels](https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-action.html),
     [LoggingFilter](https://docs.aws.amazon.com/waf/latest/APIReference/API_LoggingFilter.html).
@@ -999,13 +1025,44 @@ An environment that has never been deployed is never touched by `230`.
     removes the path from every request and needs a new delivery path that cannot be verified
     offline
     ([standard logging v2](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/standard-logging.html)).
+
+    `edge_access_log_retention_days` is the earliest a log can go, not a deletion deadline:
+    - The bucket is versioned, so expiration only adds a delete marker. The log becomes a
+      noncurrent version that noncurrent-version expiration removes 1 day later
+      (`noncurrent_days = 1`, pinned by the guard).
+    - S3 rounds both dates up to the next midnight UTC, so a log can outlive the retention
+      period by up to **about 2 days**.
+    - Lifecycle also runs asynchronously: Amazon S3 "might not actually delete these objects
+      until days or even weeks later" and "doesn't guarantee a completion time".
+
+    Until then any principal with `s3:GetObject` on the logs bucket can read a current log,
+    and any with `s3:GetObjectVersion` can read a noncurrent one by version ID. Sources (read
+    2026-12-21):
+    [lifecycle rules](https://docs.aws.amazon.com/AmazonS3/latest/userguide/intro-lifecycle-rules.html),
+    [expiring objects](https://docs.aws.amazon.com/AmazonS3/latest/userguide/lifecycle-expire-general-considerations.html),
+    [lifecycle delays](https://docs.aws.amazon.com/AmazonS3/latest/userguide/how-to-set-lifecycle-configuration-intro.html#lifecycle-action-delay).
   - **ALB:** no access or connection logs are configured. The web container's own request
     logging belongs to the core.
   - **What is left:**
-    - The edge logs hold portal tokens for up to the retention period.
+    - The edge logs hold portal tokens for the retention period plus up to about 2 days, and
+      possibly longer while S3 lifecycle catches up.
     - The web ACL's request samples can show a portal path for up to 3 hours to anyone with
       `wafv2:GetSampledRequests`. Redaction and logging filters do not apply to samples.
-
+    - **X-Ray (unverified):** `enable_xray` defaults to `true`, and the sampling rule matches
+      every path (`url_path = "*"`). If the core instruments its HTTP requests, a sampled
+      trace's `http.request.url` holds the full URL, token included. X-Ray keeps trace data for
+      30 days. Whether the core records that field is not verified here
+      ([X-Ray concepts](https://docs.aws.amazon.com/xray/latest/devguide/xray-concepts.html),
+      [segment documents](https://docs.aws.amazon.com/xray/latest/devguide/xray-api-segmentdocuments.html),
+      read 2026-12-21).
+    - **Container logs (core-owned, unverified):** if the web container logs request paths,
+      `awslogs` sends them to CloudWatch Logs with that log group's retention.
+    - **Referer (unverified):** a browser may send the portal page's URL, token included, in
+      the `Referer` header of the requests that page makes for its own resources. Those
+      requests carry no portal path, so they are not labelled: WAF logs record their headers,
+      and CloudFront standard logs record `cs(Referer)`. Preventing that needs
+      `Referrer-Policy: no-referrer` from the core; whether the core sets it is not verified
+      here.
     If a token may have leaked, **revoke it** in the application. The web tier checks
     revocation on every exchange, so a logged token stops working at once.
     `scripts/ci/test_portal_token_log_protection.py` fails the build if any of these
@@ -1167,7 +1224,7 @@ Configuration comes from three places, in this order of authority:
 | Variable | `CNA_ALB_CERTIFICATE_ARN` | Required ACM certificate in the target account and deployment region; without it the HTTPS-only origin cannot serve requests |
 | Variable | `CNA_CUSTOM_DOMAIN_NAME`, `CNA_CLOUDFRONT_CERTIFICATE_ARN` | Optional together; certificate must be in the same target account and `us-east-1` |
 | Variable | `CNA_ALARM_NOTIFICATION_EMAIL` | Optional: the address CloudWatch alarms are emailed to. Unset, the alarm SNS topic is still created and every alarm still points at it — the alarms fire and are visible in CloudWatch, nobody is emailed. Set, `210` and the drift workflows pass it as `-var="alarm_notification_email=..."` and Terraform subscribes it; AWS then emails the address a confirmation link that a human must accept before the first alarm is delivered. Prefer a monitored distribution list over an individual |
-| Variable | `CNA_PORTAL_LINK_TTL_HOURS` | Optional: lifetime of the direct link `320` prints, in whole hours from 1 to 12; unset means 1. `320` requests a role session of the same length, so the client's publishing role needs a `MaxSessionDuration` at least that long, or the run fails before publishing. The 30-day client link is the web tier's `/api/portal/<token>` route, not this one |
+| Variable | `CNA_PORTAL_LINK_TTL_HOURS` | Optional: lifetime of the direct link `320` prints, in whole hours from 1 to 12; unset means 1. `320` requests a role session of the same length, so the client's publishing role needs a `MaxSessionDuration` at least that long, or the run fails before publishing. `320` issues no `/api/portal/` token; the 30-day client link comes from the appliance UI's own publishing flow |
 | Variable | `CNA_AZURE_MCP_ENDPOINT`, `CNA_AZURE_MCP_TRANSPORT`, `CNA_AWS_MCP_ENDPOINT`, `CNA_AWS_MCP_TRANSPORT`, `CNA_DRAWIO_MCP_URL` | Optional MCP integrations (transports default to `streamable-http`) |
 | Environment variables | `CNA_AI_ENGINE_DEFAULT`, `CNA_BYO_AI_PROVIDERS` | Set in `dev` and `hub` when using BYO; the default engine must be in the non-empty JSON allowlist (e.g. `["anthropic"]`). Empty `[]` is the fail-closed placeholder and is rejected for a BYO plan |
 | Environment variable | `CNA_BEDROCK_MODEL_ID` | Required for `ai_mode: saas` in each environment; choose a current Region-supported on-demand model ID or exact system-defined inference-profile ARN. No product/model default is assumed; Terraform validates the input shape and the deployment probe checks live invocation |

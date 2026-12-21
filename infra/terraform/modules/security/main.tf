@@ -73,14 +73,36 @@ resource "aws_wafv2_web_acl" "platform" {
   # evaluation, so the label must be attached before any rule can decide. As a
   # Count it changes no allow/block outcome.
   #
-  # CONTAINS (not STARTS_WITH) after URL_DECODE, NORMALIZE_PATH and LOWERCASE:
-  # NORMALIZE_PATH leaves leading duplicate slashes alone, so `//api/portal/..`
-  # or `%2Fapi%2Fportal%2F..` would slip a STARTS_WITH match and log the token.
-  # Over-matching only drops a few more log records. 10 WCU for CONTAINS plus
-  # 10 per transformation = 40 WCU, well inside the 1,500 WCU web ACL base
-  # price tier. Sources, read 2026-12-21:
+  # Two statements, OR'd; either one labels:
+  #   * REGEX on the URL-decoded, lower-cased, NOT normalised path: a path
+  #     segment `api` followed, anywhere later, by a path segment `portal`,
+  #     with `/` or `\` as separators. Normalisation only ever REMOVES
+  #     segments, so every path the web tier resolves to /api/portal/<token>
+  #     holds both segments literally, in that order, whatever dot segments,
+  #     doubled slashes or backslashes surround them. This branch sees
+  #     `/api//portal/<token>/%2e%2e/%2e%2e/health` and
+  #     `/api/portal/<token>/%2e%2e/%2e%2e/health`, which normalise to
+  #     /api/health (reviews of #186 and #195). WAF has no transformation
+  #     that collapses slashes without also resolving back-references, so a
+  #     regex is the way to accept a noncanonical prefix without trusting the
+  #     suffix. Non-capturing groups only: AWS WAF does not support capturing
+  #     subexpressions.
+  #   * CONTAINS "/api/portal/" after URL_DECODE, NORMALIZE_PATH_WIN,
+  #     LOWERCASE. NORMALIZE_PATH_WIN turns `\` into `/` and then applies
+  #     NORMALIZE_PATH, so `\api\portal\<token>` and `/api%5cportal%5c<token>`
+  #     are caught as well (security review of #195). Kept as a second,
+  #     independent form of the same test.
+  # CONTAINS, not STARTS_WITH: NORMALIZE_PATH leaves leading duplicate slashes
+  # alone, so `//api/portal/..` would slip a STARTS_WITH match. Over-matching
+  # (e.g. /api/<x>/portal/<y>) only drops a few more log records.
+  # WCU: regex 3 + 2 transformations x 10 = 23; CONTAINS 10 + 3 x 10 = 40;
+  # an OR costs the sum of its statements: 63 WCU, well inside the 1,500 WCU
+  # web ACL base price tier. Sources, read 2026-12-21:
+  #   https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-type-regex-match.html
+  #   https://docs.aws.amazon.com/waf/latest/developerguide/waf-regex-pattern-support.html
   #   https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-type-string-match.html
   #   https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-transformation.html
+  #   https://docs.aws.amazon.com/waf/latest/developerguide/aws-waf-capacity-units.html
   #
   # Sampling is OFF for this rule: redaction and logging filters do not apply
   # to sampled requests ("has no impact on request sampling"), and a rule's own
@@ -102,23 +124,43 @@ resource "aws_wafv2_web_acl" "platform" {
     }
 
     statement {
-      byte_match_statement {
-        search_string         = "/api/portal/"
-        positional_constraint = "CONTAINS"
-        field_to_match {
-          uri_path {}
+      or_statement {
+        statement {
+          regex_match_statement {
+            regex_string = "(?:^|[/\\\\])api(?:[/\\\\].*)?[/\\\\]portal(?:[/\\\\]|$)"
+            field_to_match {
+              uri_path {}
+            }
+            text_transformation {
+              priority = 0
+              type     = "URL_DECODE"
+            }
+            text_transformation {
+              priority = 1
+              type     = "LOWERCASE"
+            }
+          }
         }
-        text_transformation {
-          priority = 0
-          type     = "URL_DECODE"
-        }
-        text_transformation {
-          priority = 1
-          type     = "NORMALIZE_PATH"
-        }
-        text_transformation {
-          priority = 2
-          type     = "LOWERCASE"
+        statement {
+          byte_match_statement {
+            search_string         = "/api/portal/"
+            positional_constraint = "CONTAINS"
+            field_to_match {
+              uri_path {}
+            }
+            text_transformation {
+              priority = 0
+              type     = "URL_DECODE"
+            }
+            text_transformation {
+              priority = 1
+              type     = "NORMALIZE_PATH_WIN"
+            }
+            text_transformation {
+              priority = 2
+              type     = "LOWERCASE"
+            }
+          }
         }
       }
     }

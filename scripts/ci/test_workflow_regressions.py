@@ -3247,6 +3247,28 @@ class PublishLinkLifetimeTests(unittest.TestCase):
         self.assertIn("no later than", body)
         self.assertIn("LINK_EXPIRES_BY", body.split("docker run", 1)[1])
 
+    def test_the_notice_is_truthful_about_what_this_run_produces(self):
+        """Review of #186: 320 publishes a direct-S3 portal and issues no
+        /api/portal/ token, so it must not present the 30-day link as its
+        own. The core CLI's "Expires" is publish time plus the TTL, later
+        than the session's end; the notice must say which time to trust."""
+        after = PublishDigestReassertionTests.run_step()["run"].split("docker run", 1)[1]
+        notice = next(line for line in after.splitlines() if "::notice::" in line)
+        # The summary starts at its own heading, so neither the notice nor the
+        # shell comments above it can satisfy the summary's assertions.
+        heading = "### Portal link lifetime"
+        self.assertIn(heading, after)
+        summary = after[after.index(heading) :].split("GITHUB_STEP_SUMMARY", 1)[0]
+        self.assertNotIn("::notice::", summary)
+        self.assertNotIn(heading, notice)
+        for text in (notice, summary):
+            with self.subTest(text=text[:40]):
+                self.assertIn("no /api/portal/ token" if text is notice else "no \\`/api/portal/\\` token", text)
+                self.assertIn("appliance UI's own publishing flow", text)
+                self.assertIn("publish time plus", text)
+                self.assertNotIn("web tier's /api/portal/<token> route", text)
+                self.assertNotIn("Give clients the web tier", text)
+
     @unittest.skipUnless(BASH, "no bash that can execute a script")
     def test_the_printed_expiry_is_the_issue_time_plus_the_session(self):
         body = PublishDigestReassertionTests.run_step()["run"]
