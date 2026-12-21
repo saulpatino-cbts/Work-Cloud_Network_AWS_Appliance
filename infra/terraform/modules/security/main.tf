@@ -182,6 +182,37 @@ resource "aws_wafv2_web_acl" "platform" {
   # false-positive sources, using scope-down statements to limit the exemption.
   # This mirrors Azure's approach of field-specific exclusions rather than a
   # blanket path-based Allow.
+  #
+  # AWS #198: an Allow ends evaluation, so the managed groups below never see a
+  # request one of these rules allows. The path test is a LOWERCASE-only
+  # STARTS_WITH, so `/auth/../api/x` used to qualify while the origin resolves
+  # it to /api/x. Every rule therefore also requires, as two not_statements in
+  # its and_statement, that the URL_DECODE-d path contains neither ".." nor "%":
+  #   * ".." after one decode covers `..`, `%2e%2e`, `.%2e`, `..%2f` and the
+  #     backslash forms (`\auth\..\api` already fails the prefix test, and
+  #     `/auth/..\api` still contains "..");
+  #   * "%" after one decode covers every deeper encoding (`%252e`, `%u002e`):
+  #     anything still percent-encoded after one decode is refused, at any depth.
+  # Auth.js paths are plain ASCII and never contain either, so a legitimate
+  # request is unaffected; a refused one loses only the Allow and is then
+  # inspected by the managed groups (fail closed, at worst a false positive).
+  # Not chosen: URL_DECODE + NORMALIZE_PATH_WIN + LOWERCASE on the prefix. It
+  # makes the WAF resolve the path its own way, which opens the reverse case:
+  # `/api/x/..%2f..%2fauth/x` normalises to `/auth/x` and is Allowed while an
+  # origin that does not decode %2f routes it under /api. It also adds 60 WCU
+  # across the six prefix tests and would push the ACL past 1,500.
+  # scripts/ci/test_waf_allow_scope_down.py pins the exclusion on every Allow
+  # rule and simulates the bypass paths.
+  # WCU per rule: + 2 x (CONTAINS 10 + URL_DECODE 10) = 40, so +120 in all. The
+  # web ACL total is 1,409 if a NONE transformation is free and 1,459 if it
+  # costs 10 like the others (portal 63; rules 27-57, 74-84, 25-35 before; the
+  # managed groups 700 + 200 + 200), under the 1,500 WCU base price tier.
+  # Sources, read 2026-12-21:
+  #   https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-type-string-match.html
+  #   https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-type-not.html
+  #   https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-type-size-constraint-match.html
+  #   https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-transformation.html
+  #   https://docs.aws.amazon.com/waf/latest/developerguide/aws-waf-capacity-units.html
 
   # Rule 1: Allow OAuth callback query params (code, state, session_state) on auth paths
   rule {
@@ -219,6 +250,40 @@ resource "aws_wafv2_web_acl" "platform" {
                 text_transformation {
                   priority = 0
                   type     = "LOWERCASE"
+                }
+              }
+            }
+          }
+        }
+        statement {
+          not_statement {
+            statement {
+              byte_match_statement {
+                search_string         = ".."
+                positional_constraint = "CONTAINS"
+                field_to_match {
+                  uri_path {}
+                }
+                text_transformation {
+                  priority = 0
+                  type     = "URL_DECODE"
+                }
+              }
+            }
+          }
+        }
+        statement {
+          not_statement {
+            statement {
+              byte_match_statement {
+                search_string         = "%"
+                positional_constraint = "CONTAINS"
+                field_to_match {
+                  uri_path {}
+                }
+                text_transformation {
+                  priority = 0
+                  type     = "URL_DECODE"
                 }
               }
             }
@@ -325,6 +390,40 @@ resource "aws_wafv2_web_acl" "platform" {
           }
         }
         statement {
+          not_statement {
+            statement {
+              byte_match_statement {
+                search_string         = ".."
+                positional_constraint = "CONTAINS"
+                field_to_match {
+                  uri_path {}
+                }
+                text_transformation {
+                  priority = 0
+                  type     = "URL_DECODE"
+                }
+              }
+            }
+          }
+        }
+        statement {
+          not_statement {
+            statement {
+              byte_match_statement {
+                search_string         = "%"
+                positional_constraint = "CONTAINS"
+                field_to_match {
+                  uri_path {}
+                }
+                text_transformation {
+                  priority = 0
+                  type     = "URL_DECODE"
+                }
+              }
+            }
+          }
+        }
+        statement {
           or_statement {
             statement {
               byte_match_statement {
@@ -419,6 +518,40 @@ resource "aws_wafv2_web_acl" "platform" {
                 text_transformation {
                   priority = 0
                   type     = "LOWERCASE"
+                }
+              }
+            }
+          }
+        }
+        statement {
+          not_statement {
+            statement {
+              byte_match_statement {
+                search_string         = ".."
+                positional_constraint = "CONTAINS"
+                field_to_match {
+                  uri_path {}
+                }
+                text_transformation {
+                  priority = 0
+                  type     = "URL_DECODE"
+                }
+              }
+            }
+          }
+        }
+        statement {
+          not_statement {
+            statement {
+              byte_match_statement {
+                search_string         = "%"
+                positional_constraint = "CONTAINS"
+                field_to_match {
+                  uri_path {}
+                }
+                text_transformation {
+                  priority = 0
+                  type     = "URL_DECODE"
                 }
               }
             }
