@@ -1277,38 +1277,85 @@ AWS Config finding reads (`securityhub:GetFindings`, `guardduty:ListDetectors`,
 `-OrganizationWide` the StackSet pushed them to every member account. No CNA
 collector ever called those APIs, so the switch was withdrawn (AWS #151).
 Passing it now stops the script with an explanation before any AWS call. A role
-created with it keeps that statement until you re-run the script without the
-switch; the re-run rewrites the inline policy and drops it. Re-run it exactly as
-before, minus the switch:
+created with it keeps that statement until the script is re-run without the
+switch, which rewrites the role's inline policy `cna-assessment-discovery` and,
+organisation-wide, the StackSet `cna-assessment-scanner-role`. In the commands
+below, `<Region>` is the script's `-Region` (default `us-east-1`), add
+`--profile <AwsProfile>` only if you passed `-AwsProfile`, and `<RoleName>` is
+`-RoleName` (default `CNA-Assessment-Scanner`).
 
-- Pass the original `-ExternalId` (the one saved in the app's AWS connection).
-  Without it the script generates a new ID and rewrites the role's trust
-  condition, and existing CNA connections can no longer assume the role.
-- Pass `-SkipAccessKey` when reusing the scanner user, so no new key is minted.
-- Pass `-OrganizationWide` with **every** OU any earlier run targeted, in one
-  run: `-OrganizationalUnitIds` lists them all. The update reaches only the
-  stack instances in the OUs it names; an instance created by an earlier run
-  against another OU keeps the old grant and is marked `OUTDATED`.
-- Pass the same `-Region` and, if you used one, `-AwsProfile`.
+1. **Re-run in the same mode, minus the switch.**
+   - The original `-ExternalId` (the one saved in the app's AWS connection).
+     Without it the script generates a new ID and rewrites the role's trust
+     condition, and existing CNA connections can no longer assume the role.
+   - `-SkipAccessKey` when reusing the scanner user, so no new key is minted.
+   - The same `-Region` and `-AwsProfile`.
+   - `-OrganizationWide` (with its `-OrganizationalUnitIds`) **only** if the role
+     was deployed that way; a local-only role stays local-only. On an existing
+     StackSet the update reaches every instance in every OU and Region, because
+     the script names no targets: AWS updates all instances when
+     `DeploymentTargets` and `Regions` are omitted, and rejects them alongside
+     `AutoDeployment`
+     ([UpdateStackSet](https://docs.aws.amazon.com/AWSCloudFormation/latest/APIReference/API_UpdateStackSet.html),
+     checked 2026-12-21).
+2. **Verify the local role (every mode; it is the one in this account).** This
+   must print nothing:
 
-The StackSet update tolerates every account failing, the script reports only
-the overall operation status, and an operation's results cover only the
-accounts it targeted. So check the StackSet itself, with the same region and
-profile the script used (`--region` is the script's `-Region`, default
-`us-east-1`; add `--profile` only if you passed `-AwsProfile`):
+   ```bash
+   aws iam get-role-policy --role-name <RoleName> --policy-name cna-assessment-discovery \
+     --query "PolicyDocument.Statement[].Action" --output text \
+     | grep -Ei '(securityhub|guardduty|config):'
+   ```
 
-```bash
-aws cloudformation list-stack-instances \
-  --stack-set-name cna-assessment-scanner-role \
-  --region <Region> [--profile <AwsProfile>] \
-  --query "Summaries[?Status!='CURRENT'].[Account,Region,Status,StatusReason]"
-```
+3. **Organisation-wide only: verify the StackSet, in this order.** `CURRENT`
+   means "matches the StackSet's template", so it proves removal only after
+   3.1 and 3.2. A `-WhatIf` run submits nothing.
+   1. The update succeeded: the script ends with "StackSet operation
+      succeeded", or `aws cloudformation describe-stack-set-operation
+      --stack-set-name cna-assessment-scanner-role --operation-id <id> --region
+      <Region> --query StackSetOperation.Status` is `SUCCEEDED`.
+   2. The template is clean; this must print nothing:
 
-The grant is gone only when that returns no rows: no instance `OUTDATED` (not
-updated, or its update failed) or `INOPERABLE`. To see why one account failed,
-`aws cloudformation list-stack-set-operation-results --stack-set-name
-cna-assessment-scanner-role --operation-id <id> --region <Region> [--profile
-<AwsProfile>]`. Re-run the script, with every OU, until the list is empty.
+      ```bash
+      aws cloudformation describe-stack-set --stack-set-name cna-assessment-scanner-role \
+        --region <Region> --query StackSet.TemplateBody --output text \
+        | grep -Ei '(securityhub|guardduty|config):'
+      ```
+
+   3. Every instance is `CURRENT`; this must print nothing:
+
+      ```bash
+      aws cloudformation list-stack-instances --stack-set-name cna-assessment-scanner-role \
+        --region <Region> \
+        --query "Summaries[?Status!='CURRENT'].[Account,Region,Status,StatusReason]" --output text
+      ```
+
+   An `OUTDATED` instance failed or was not reached; `aws cloudformation
+   list-stack-set-operation-results --stack-set-name cna-assessment-scanner-role
+   --operation-id <id> --region <Region>` says why. Fix that and repeat step 1.
+4. **An `INOPERABLE` instance needs manual recovery.** AWS excludes it from
+   further `UpdateStackSet` operations, so a re-run cannot repair it
+   ([StackInstanceSummary](https://docs.aws.amazon.com/AWSCloudFormation/latest/APIReference/API_StackInstanceSummary.html),
+   checked 2026-12-21). Either:
+   - in that account (assume a role there, or use its console), run step 2's
+     check against `<RoleName>` and remove any findings action from
+     `cna-assessment-discovery`. This removes the grant; the instance stays
+     `INOPERABLE`. Or
+   - do what AWS documents: delete the instance with the stack retained, then
+     delete the retained stack in that account (this deletes the scanner role
+     there) and re-create the instance:
+
+     ```bash
+     aws cloudformation delete-stack-instances --stack-set-name cna-assessment-scanner-role \
+       --deployment-targets OrganizationalUnitIds=<ou>,Accounts=<account>,AccountFilterType=INTERSECTION \
+       --regions <Region> --retain-stacks --region <Region>
+     ```
+
+     `create-stack-instances` with the same `--deployment-targets` and
+     `--regions` re-creates it (`INTERSECTION` limits both to that one account,
+     [DeploymentTargets](https://docs.aws.amazon.com/AWSCloudFormation/latest/APIReference/API_DeploymentTargets.html),
+     checked 2026-12-21).
+
 `scripts/ci/test_assessment_role_least_privilege.py` fails if any of those
 actions, or any other Security Hub, GuardDuty or Config action, comes back.
 

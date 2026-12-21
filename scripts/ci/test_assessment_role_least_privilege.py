@@ -404,6 +404,47 @@ PRE_GATE_ALLOWED = (
 HERE_STRING_OPEN = re.compile(r"@(['\"])[ \t]*\r?\n")
 
 
+def stackset_calls(text):
+    """{subcommand: argument-list text} for every StackSet `Invoke-Aws` call."""
+    calls = {}
+    for match in re.finditer(r'"((?:create|update)-stack-(?:set|instances))"', text):
+        at = text.rfind("-Arguments", 0, match.start())
+        if at < 0:
+            raise AssertionError(f"{SCRIPT.name}: {match.group(1)} is not an Invoke-Aws call")
+        start, stop = balanced_span(text, at, "(", ")")
+        if stop < match.end():
+            raise AssertionError(f"{SCRIPT.name}: {match.group(1)} is outside its Invoke-Aws call")
+        calls[match.group(1)] = text[start:stop]
+    return calls
+
+
+def stackset_call_problems(text):
+    """Why a StackSet call would be rejected by AWS or miss existing instances.
+
+    API_UpdateStackSet (checked 2026-12-21): "If you specify AutoDeployment,
+    don't specify DeploymentTargets or Regions", and "To update all the stack
+    instances associated with this StackSet, do not specify DeploymentTargets
+    or Regions". A targeted update with a new template marks every other
+    instance OUTDATED and leaves it on the old one.
+    """
+    calls = stackset_calls(text)
+    problems = [
+        f"no {name} call found" for name in ("create-stack-set", "update-stack-set") if name not in calls
+    ]
+    for name, args in calls.items():
+        targeted = [flag for flag in ("--deployment-targets", "--regions") if f'"{flag}"' in args]
+        if '"--auto-deployment"' in args and targeted:
+            problems.append(
+                f"{name} passes --auto-deployment with {', '.join(targeted)}, which AWS rejects"
+            )
+        elif name == "update-stack-set" and targeted:
+            problems.append(
+                f"update-stack-set names {', '.join(targeted)}, so it updates only those "
+                "instances and leaves the rest OUTDATED on the old grant"
+            )
+    return problems
+
+
 def lex_powershell(code, keep_line_comments=False):
     """(`code` with comments blanked, what is still open at its end).
 
@@ -1016,6 +1057,20 @@ class AssessmentRoleLeastPrivilegeTests(unittest.TestCase):
             "StackSet parameters must be passed through a temp file, like the "
             "policy and trust documents.",
         )
+
+    def test_stackset_calls_are_ones_aws_accepts(self):
+        self.assertEqual(stackset_call_problems(self.text), [])
+
+    def test_a_targeted_update_is_refused(self):
+        anchor = '"--auto-deployment", "Enabled=true,RetainStacksOnAccountRemoval=false",\n'
+        at = self.text.find('"update-stack-set"')
+        stop = self.text.find(anchor, at) + len(anchor)
+        self.assertGreater(stop, at)
+        for targets in ('"--regions", $Region,', '"--deployment-targets", "OrganizationalUnitIds=r-ab12",'):
+            with self.subTest(targets=targets):
+                targeted = self.text[:stop] + "                    " + targets + "\n" + self.text[stop:]
+                problems = stackset_call_problems(targeted)
+                self.assertTrue(any("update-stack-set" in p for p in problems), problems)
 
 
 class WithdrawnSecurityCollectionTests(unittest.TestCase):

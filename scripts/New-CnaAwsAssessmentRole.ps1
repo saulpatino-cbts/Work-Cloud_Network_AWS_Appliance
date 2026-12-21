@@ -125,8 +125,9 @@ CloudFormation StackSet. Requires running from the organization's management
 account (or a delegated administrator) with trusted access for StackSets.
 
 .PARAMETER OrganizationalUnitIds
-OU ids the StackSet targets. Defaults to the organization root, i.e. every
-account.
+OU ids the StackSet's instances are created in, when this run creates the
+StackSet. Defaults to the organization root, i.e. every account. An update of an
+existing StackSet reaches every instance it already has and adds none.
 
 .PARAMETER AwsProfile
 Named AWS CLI profile to use instead of the default credential chain.
@@ -218,13 +219,14 @@ if ($IncludeSecurityCollection) {
     throw ("-IncludeSecurityCollection was withdrawn (AWS #151). It granted Security Hub, " +
         "GuardDuty and AWS Config finding reads that no CNA collector calls, i.e. a standing " +
         "read of your security findings with nothing to justify it. Nothing has been changed " +
-        "in your account. Re-run without it, as before: pass the role's original -ExternalId " +
-        "(omitting it generates a new one and breaks saved connections), add -SkipAccessKey " +
-        "when reusing the scanner user, and with -OrganizationWide pass in one run every " +
-        "-OrganizationalUnitIds value any earlier run targeted. A findings grant from an " +
-        "earlier run stays until 'aws cloudformation list-stack-instances --stack-set-name " +
-        "cna-assessment-scanner-role' shows no instance OUTDATED (same --region and --profile " +
-        "as -Region and -AwsProfile).")
+        "in your account. To drop a grant an earlier run left, re-run without it in the same " +
+        "mode: the original -ExternalId (omitting it generates a new one and breaks saved " +
+        "connections), -SkipAccessKey when reusing the scanner user, the same -Region and " +
+        "-AwsProfile, and -OrganizationWide with its -OrganizationalUnitIds only if the role " +
+        "was deployed that way. Then verify as the README section on AWS #151 lists: the " +
+        "role's inline policy cna-assessment-discovery names no securityhub, guardduty or " +
+        "config action; organisation-wide, also the StackSet update SUCCEEDED, its template " +
+        "names none of them, and every instance is CURRENT.")
 }
 # --- guard:withdrawn-switches-end ---
 
@@ -777,6 +779,13 @@ Resources:
         $operationId = $null
         if ($existing) {
             if ($PSCmdlet.ShouldProcess($stackSetName, "update StackSet")) {
+                # No --deployment-targets / --regions: UpdateStackSet rejects them
+                # alongside AutoDeployment ("If you specify AutoDeployment, don't
+                # specify DeploymentTargets or Regions"), and omitting them is how
+                # AWS updates *all* of the StackSet's instances, in every OU and
+                # Region. A targeted update would mark every other instance
+                # OUTDATED and leave it on the old template (API_UpdateStackSet,
+                # checked 2026-12-21).
                 $op = Invoke-Aws -Arguments (@(
                     "cloudformation", "update-stack-set",
                     "--stack-set-name", $stackSetName,
@@ -785,12 +794,10 @@ Resources:
                     "--capabilities", "CAPABILITY_NAMED_IAM",
                     "--permission-model", "SERVICE_MANAGED",
                     "--auto-deployment", "Enabled=true,RetainStacksOnAccountRemoval=false",
-                    "--deployment-targets", "OrganizationalUnitIds=$($OrganizationalUnitIds -join ',')",
-                    "--regions", $Region,
                     "--operation-preferences", "FailureTolerancePercentage=100,MaxConcurrentPercentage=100"
                 ))
                 $operationId = [string]$op.OperationId
-                Write-Ok "StackSet exists; update submitted"
+                Write-Ok "StackSet exists; update of every existing instance submitted (-OrganizationalUnitIds adds no instances to an existing StackSet)"
             } else {
                 Write-Ok "StackSet exists; would submit an update; nothing was written."
             }
@@ -831,10 +838,12 @@ Resources:
             } while ($state -in @("RUNNING", "QUEUED", "STOPPING"))
             Write-Host ""
             $cliScope = "--region $Region" + $(if ([string]::IsNullOrWhiteSpace($AwsProfile)) { "" } else { " --profile $AwsProfile" })
+            $pending = "aws cloudformation list-stack-instances --stack-set-name $stackSetName $cliScope --query ""Summaries[?Status!='CURRENT'].[Account,Region,Status,StatusReason]"""
             if ($state -ne "SUCCEEDED") {
                 Write-Warn "StackSet operation finished with status $state. Inspect: aws cloudformation list-stack-set-operation-results --stack-set-name $stackSetName --operation-id $operationId $cliScope"
+                Write-Warn "Fix the cause and re-run until the operation SUCCEEDS and every instance is CURRENT (this must print nothing): $pending"
             } else {
-                Write-Ok "StackSet operation succeeded. Instances in OUs this run did not target are not updated; confirm none is left OUTDATED: aws cloudformation list-stack-instances --stack-set-name $stackSetName $cliScope"
+                Write-Ok "StackSet operation succeeded. Every instance must now be CURRENT (this must print nothing; an INOPERABLE one needs the manual recovery in the README): $pending"
             }
         }
     } finally {
