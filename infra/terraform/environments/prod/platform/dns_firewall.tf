@@ -1,0 +1,172 @@
+# =============================================================================
+# Route 53 Resolver DNS Firewall — egress domain allowlist (AWS #59, REVIEW.md
+# R-006). Byte-identical in the dev and prod platform roots.
+#
+# Why DNS Firewall and not AWS Network Firewall. The app tier reaches the
+# internet through the NAT gateway with an allow-all security-group egress rule
+# (aws_vpc_security_group_egress_rule.app_all), so a compromised task could
+# send data anywhere. Network Firewall would inspect the traffic itself (TLS
+# SNI, IPs) but costs an hourly endpoint charge per AZ plus a per-GB processing
+# charge and needs its own subnets and route-table rework. DNS Firewall works
+# on the VPC Resolver, needs no routing change, and for this appliance's query
+# volume costs cents a month ($0.60 per million queries inspected plus $0.0005
+# per stored domain per month, Route 53 pricing read 2026-12-21:
+# https://aws.amazon.com/route53/pricing/). For a customer-cloned,
+# non-production deployment that is the proportionate control.
+#
+# What it does NOT stop, stated so nobody reads more into it: a connection to a
+# literal IP address, a DNS query sent to a resolver other than the VPC
+# Resolver, or DNS over HTTPS to an allowed host never reaches this rule group.
+# It narrows name-based egress; it is not a packet filter.
+#
+# Mode (var.dns_firewall_mode):
+#   alert (default) — every query that is not on the allowlist is let through
+#     and logged with firewall_rule_action ALERT in the query log below. Nothing
+#     can break, and the log shows exactly what the deployment resolves. AWS's
+#     own guidance is to run a new blocking rule as Alert first:
+#     https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/resolver-dns-firewall-rule-actions.html
+#     The VPC is set to fail OPEN in this mode: a rule group that blocks
+#     nothing must not turn a DNS Firewall impairment into a SERVFAIL outage.
+#   block — the same queries are answered NXDOMAIN, and the VPC fails CLOSED
+#     (AWS's default: queries DNS Firewall cannot answer get SERVFAIL):
+#     https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/resolver-dns-firewall-vpc-configuration.html
+#   off — no rule group, no association, no query log.
+#
+# The allowlist is derived from what the appliance actually resolves (README,
+# "Egress DNS allowlist"):
+#   AWS APIs            amazonaws.com, *.amazonaws.com (Bedrock, S3, Secrets
+#                       Manager, Logs, STS, X-Ray, RDS endpoints, ECR)
+#   Docker Hub          docker.io, *.docker.io, production.cloudflare.docker.com
+#                       (image pulls and cna-web's image-update check against
+#                       registry-1.docker.io / auth.docker.io)
+#   ECR Public          public.ecr.aws (the pinned X-Ray daemon image)
+#   Entra ID sign-in    login.microsoftonline.com, graph.microsoft.com
+#   Azure discovery     management.azure.com, api.loganalytics.io (the cna
+#                       scanner's azure-mgmt-* and LogsQueryClient defaults)
+#   BYO AI providers    api.anthropic.com, api.openai.com — the two IDs
+#                       core's CNA_BYO_AI_PROVIDERS accepts (anthropic, openai),
+#                       reached with the default SDK base URLs. Keys arrive only
+#                       through the cna-web AI Engine page, never through a
+#                       Terraform or workflow input; nothing here changes that.
+#   VPC-internal names  *.internal
+# plus var.dns_firewall_additional_domains for hosts only the customer knows
+# (MCP endpoints, a CDN a registry redirects to). Review the ALERT entries in
+# the query log, add what is legitimate, then switch to block.
+# =============================================================================
+
+locals {
+  dns_firewall_enabled = var.dns_firewall_mode != "off"
+
+  dns_firewall_allowed_domains = distinct(concat(
+    [
+      "amazonaws.com",
+      "*.amazonaws.com",
+      "docker.io",
+      "*.docker.io",
+      "production.cloudflare.docker.com",
+      "public.ecr.aws",
+      "login.microsoftonline.com",
+      "graph.microsoft.com",
+      "management.azure.com",
+      "api.loganalytics.io",
+      "api.anthropic.com",
+      "api.openai.com",
+      "*.internal",
+    ],
+    var.dns_firewall_additional_domains,
+  ))
+}
+
+resource "aws_route53_resolver_firewall_domain_list" "allowed" {
+  count   = local.dns_firewall_enabled ? 1 : 0
+  name    = "${local.name_prefix}-egress-allowed"
+  domains = local.dns_firewall_allowed_domains
+
+  tags = { Name = "${local.name_prefix}-egress-allowed" }
+}
+
+# "*" matches every domain; it sits behind the allow rule so only what the
+# allowlist did not match reaches it.
+resource "aws_route53_resolver_firewall_domain_list" "everything_else" {
+  count   = local.dns_firewall_enabled ? 1 : 0
+  name    = "${local.name_prefix}-egress-everything-else"
+  domains = ["*"]
+
+  tags = { Name = "${local.name_prefix}-egress-everything-else" }
+}
+
+resource "aws_route53_resolver_firewall_rule_group" "egress" {
+  count = local.dns_firewall_enabled ? 1 : 0
+  name  = "${local.name_prefix}-egress"
+
+  tags = { Name = "${local.name_prefix}-egress" }
+}
+
+resource "aws_route53_resolver_firewall_rule" "allow_listed" {
+  count                   = local.dns_firewall_enabled ? 1 : 0
+  name                    = "${local.name_prefix}-allow-listed"
+  action                  = "ALLOW"
+  firewall_domain_list_id = aws_route53_resolver_firewall_domain_list.allowed[0].id
+  firewall_rule_group_id  = aws_route53_resolver_firewall_rule_group.egress[0].id
+  priority                = 100
+}
+
+resource "aws_route53_resolver_firewall_rule" "everything_else" {
+  count                   = local.dns_firewall_enabled ? 1 : 0
+  name                    = "${local.name_prefix}-everything-else"
+  action                  = var.dns_firewall_mode == "block" ? "BLOCK" : "ALERT"
+  block_response          = var.dns_firewall_mode == "block" ? "NXDOMAIN" : null
+  firewall_domain_list_id = aws_route53_resolver_firewall_domain_list.everything_else[0].id
+  firewall_rule_group_id  = aws_route53_resolver_firewall_rule_group.egress[0].id
+  priority                = 200
+}
+
+resource "aws_route53_resolver_firewall_rule_group_association" "egress" {
+  count                  = local.dns_firewall_enabled ? 1 : 0
+  name                   = "${local.name_prefix}-egress"
+  firewall_rule_group_id = aws_route53_resolver_firewall_rule_group.egress[0].id
+  vpc_id                 = aws_vpc.this.id
+  priority               = 1000
+  # Left off so 330-teardown can disassociate the group and destroy the VPC.
+  mutation_protection = "DISABLED"
+
+  tags = { Name = "${local.name_prefix}-egress" }
+
+  depends_on = [
+    aws_route53_resolver_firewall_rule.allow_listed,
+    aws_route53_resolver_firewall_rule.everything_else,
+  ]
+}
+
+resource "aws_route53_resolver_firewall_config" "this" {
+  count              = local.dns_firewall_enabled ? 1 : 0
+  resource_id        = aws_vpc.this.id
+  firewall_fail_open = var.dns_firewall_mode == "block" ? "DISABLED" : "ENABLED"
+}
+
+# ─── Resolver query log ───────────────────────────────────────────────────────
+# DNS Firewall writes ALERT and BLOCK decisions only into the Resolver query
+# log (firewall_rule_action, firewall_domain_list_id); without this there is no
+# record of what alert mode saw. Same retention as the flow logs.
+# https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/firewall-resolver-query-logs-configuring.html
+resource "aws_cloudwatch_log_group" "dns_query" {
+  count             = local.dns_firewall_enabled ? 1 : 0
+  name              = "/vpc/resolver-query-logs/${local.name_prefix}"
+  retention_in_days = var.flow_log_retention_days
+
+  tags = { Name = "${local.name_prefix}-resolver-query-logs" }
+}
+
+resource "aws_route53_resolver_query_log_config" "this" {
+  count           = local.dns_firewall_enabled ? 1 : 0
+  name            = "${local.name_prefix}-resolver-query-logs"
+  destination_arn = aws_cloudwatch_log_group.dns_query[0].arn
+
+  tags = { Name = "${local.name_prefix}-resolver-query-logs" }
+}
+
+resource "aws_route53_resolver_query_log_config_association" "this" {
+  count                        = local.dns_firewall_enabled ? 1 : 0
+  resolver_query_log_config_id = aws_route53_resolver_query_log_config.this[0].id
+  resource_id                  = aws_vpc.this.id
+}

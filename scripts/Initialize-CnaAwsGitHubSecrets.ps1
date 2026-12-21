@@ -600,7 +600,30 @@ $boundaryPolicyDocument = [ordered]@{
                 "acm-pca:RevokeCertificate",
                 "acm-pca:ListTags",
                 "acm-pca:TagCertificateAuthority",
-                "acm-pca:UntagCertificateAuthority"
+                "acm-pca:UntagCertificateAuthority",
+                # DNS Firewall (AWS #59) and the optional viewer certificate
+                # (AWS #51): the deploy role's exact names, for the same reason
+                # acm-pca is listed - `route53resolver:*` would carry the RAM
+                # sharing actions into the ceiling.
+                "route53resolver:*FirewallDomain*",
+                "route53resolver:*FirewallRule",
+                "route53resolver:*FirewallRules",
+                "route53resolver:*FirewallRuleGroup",
+                "route53resolver:*FirewallRuleGroupAssociation",
+                "route53resolver:*FirewallConfig*",
+                "route53resolver:*ResolverQueryLogConfig",
+                "route53resolver:*ResolverQueryLogConfigAssociation",
+                "route53resolver:*Tag*",
+                "acm:RequestCertificate",
+                "acm:DescribeCertificate",
+                "acm:DeleteCertificate",
+                "acm:ListTagsForCertificate",
+                "acm:AddTagsToCertificate",
+                "acm:RemoveTagsFromCertificate",
+                "route53:GetHostedZone",
+                "route53:GetChange",
+                "route53:ListResourceRecordSets",
+                "route53:ChangeResourceRecordSets"
             )
             Resource = @("*")
         }
@@ -858,9 +881,45 @@ $bootstrapPolicy = [ordered]@{
                 "acm-pca:ListTags",
                 "acm-pca:TagCertificateAuthority",
                 "acm-pca:UntagCertificateAuthority",
+                # Route 53 Resolver DNS Firewall + query log (AWS #59) and the
+                # ACM / Route 53 reads for the optional CloudFront certificate
+                # (AWS #51). Action allow-lists, not service wildcards; the
+                # per-resource derivation is in the InfraManagement statement of
+                # infra/terraform/modules/identity/main.tf, which this list must
+                # stay equivalent to.
+                "route53resolver:*FirewallDomain*",
+                "route53resolver:*FirewallRule",
+                "route53resolver:*FirewallRules",
+                "route53resolver:*FirewallRuleGroup",
+                "route53resolver:*FirewallRuleGroupAssociation",
+                "route53resolver:*FirewallConfig*",
+                "route53resolver:*ResolverQueryLogConfig",
+                "route53resolver:*ResolverQueryLogConfigAssociation",
+                "route53resolver:*Tag*",
+                "acm:RequestCertificate",
+                "acm:DescribeCertificate",
+                "acm:DeleteCertificate",
+                "acm:ListTagsForCertificate",
+                "acm:AddTagsToCertificate",
+                "acm:RemoveTagsFromCertificate",
+                "route53:GetHostedZone",
+                "route53:GetChange",
+                "route53:ListResourceRecordSets",
                 "bedrock:*", "sns:*", "xray:*", "tag:GetResources"
             )
             Resource = @("*")
+        },
+        [ordered]@{
+            # The only Route 53 write (AWS #51): ACM validation CNAMEs, whose
+            # names start with an underscore. See the Terraform copy.
+            Sid       = "Route53CertificateValidationRecords"
+            Effect    = "Allow"
+            Action    = @("route53:ChangeResourceRecordSets")
+            Resource  = @("*")
+            Condition = @{
+                "ForAllValues:StringEquals" = @{ "route53:ChangeResourceRecordSetsRecordTypes" = @("CNAME") }
+                "ForAllValues:StringLike"   = @{ "route53:ChangeResourceRecordSetsNormalizedRecordNames" = @("_*") }
+            }
         },
         [ordered]@{
             Sid      = "DeploymentBuckets"

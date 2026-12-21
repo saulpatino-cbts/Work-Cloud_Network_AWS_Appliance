@@ -596,20 +596,64 @@ previously encrypted database credentials and BYO-AI keys unreadable. Obtain and
 owner's supported re-encryption/rotation procedure before changing it; do not rotate it as a
 routine response to another secret's rotation.
 
-`byo-api` remains blocked on the security decision in board issue AWS R-006 ([#59](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/59)). When approved, configure
+`byo-api` waits on the owner's confirmation of the egress decision in board issue AWS R-006 ([#59](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/59)); the
+default that decision proposes is the DNS allowlist below. When confirmed, configure
 `CNA_BYO_AI_PROVIDERS` as a non-empty JSON allowlist such as `["anthropic"]` or
 `["anthropic","openai"]`, and set `CNA_AI_ENGINE_DEFAULT` to one of the listed providers. Missing,
 malformed, unsupported, duplicate, or inconsistent settings fail Terraform/workflow preflight;
 the Terraform default is the empty placeholder `[]`. Existing AWS BYO deployments fail closed in
 the app until this variable is configured and the deployment applies it to both `web` and `api`.
-This application allowlist does **not** constrain SDK network egress: AWS NAT does not enforce
-provider-specific FQDN destinations, so do not claim firewall protection. Enter API keys only on
-the application's AI Engine page, never GitHub or Terraform.
+This application allowlist does **not** constrain SDK network egress by itself; that is the job of
+the DNS allowlist below, which limits names, not IP addresses. Enter API keys only on the
+application's AI Engine page, never GitHub or Terraform; no workflow input or Terraform variable
+accepts one.
 The ALB can open outbound connections only to the app security group on TCP 3000, including its
 health checks. Interface endpoint security groups allow replies to app traffic but initiate no
 connections. The ECS task group's NAT egress is unchanged: Docker Hub, public ECR, external
 identity and configured integrations still require outbound access. Changing the web target port
 requires a coordinated platform/workload change; verify target health after updating the rules.
+
+#### Egress DNS allowlist (AWS R-006)
+
+Each platform root (`environments/{dev,prod}/platform/dns_firewall.tf`, identical in both)
+attaches a Route 53 Resolver DNS Firewall rule group to the VPC: an ALLOW rule for an allowlist,
+then a catch-all `*` rule. Every lookup is written to the CloudWatch log group
+`/vpc/resolver-query-logs/<name prefix>`, kept for `flow_log_retention_days`. DNS Firewall was
+chosen over AWS Network Firewall because it needs no routing change and is billed per query and
+per domain rather than per endpoint-hour, which is proportionate for a non-production clone
+([Route 53 pricing](https://aws.amazon.com/route53/pricing/),
+[Network Firewall pricing](https://aws.amazon.com/network-firewall/pricing/)).
+
+`dns_firewall_mode` in each platform root's `variables.tf` sets the behaviour:
+
+| Mode | Catch-all rule | If the firewall is unreachable | Use |
+|---|---|---|---|
+| `alert` (default) | ALERT: resolves and logs | fails open | first deployments, to see what the tasks really resolve |
+| `block` | BLOCK, answers NXDOMAIN | fails closed | after the alert logs show nothing legitimate outside the list |
+| `off` | no firewall, no query log | n/a | only with a recorded reason |
+
+AWS recommends testing new rules with ALERT before blocking
+([rule actions](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/resolver-dns-firewall-rule-actions.html),
+[fail-open setting](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/resolver-dns-firewall-vpc-configuration.html)).
+The allowlist was derived from this repository and the core: AWS service APIs
+(`amazonaws.com`), Docker Hub (`docker.io`, its blob CDN), `public.ecr.aws`, Entra ID and Azure
+discovery hosts, the two `CNA_BYO_AI_PROVIDERS` endpoints (`api.anthropic.com`,
+`api.openai.com`) and VPC-private `*.internal` names. To review what alert mode saw, run this in
+CloudWatch Logs Insights against the query log group:
+
+```
+fields query_name, firewall_rule_action
+| filter firewall_rule_action = "ALERT"
+| stats count() by query_name
+| sort count() desc
+```
+
+Add each legitimate host (customer MCP servers, an alternative registry CDN) to
+`dns_firewall_additional_domains` in **both** platform roots, then change `dns_firewall_mode` to
+`block` in both by a reviewed change; the workflows do not take either as an input, so dev, prod
+and the drift checks always agree with the code. Residual risk: a task can still connect to a raw
+IP address, use another resolver, or tunnel DNS over HTTPS; the security groups, not this rule
+group, are the network boundary.
 
 ### First deploy of an environment
 
@@ -633,12 +677,13 @@ requires a coordinated platform/workload change; verify target health after upda
      and [inference-profile invocation requirements](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-use.html)
      before configuring. First-use model access (Marketplace subscription, Anthropic First Time
      Use form) is still an owner step; see [Bedrock model access and the task role's grant](#bedrock-model-access-and-the-task-roles-grant).
-   - **`byo-api`** — only after Security resolves board issue AWS R-006 ([#59](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/59)) and the required non-empty
+   - **`byo-api`** — only after the owner confirms board issue AWS R-006 ([#59](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/59)) and the required non-empty
      `CNA_BYO_AI_PROVIDERS` allowlist includes `CNA_AI_ENGINE_DEFAULT`. **No cloud AI resources
      are provisioned.** After the deploy, an admin opens **AI Engine** in the app and enters keys
      only for the allowlisted Anthropic/OpenAI providers; the core stores them encrypted in the
      database. Existing AWS BYO deployments fail closed until the allowlist is configured and
-     applied to both web and api. The allowlist does not restrict outbound SDK traffic through NAT.
+     applied to both web and api. Outbound lookups are limited by the
+     [egress DNS allowlist](#egress-dns-allowlist-aws-r-006), not by this setting.
 
    The three image inputs (`api_image`, `web_image`, `migrator_image`) are pinned
    references — `docker.io/<ns>/cna:<role>-sha-<7>@sha256:<digest>` — supplied by `230 · Image

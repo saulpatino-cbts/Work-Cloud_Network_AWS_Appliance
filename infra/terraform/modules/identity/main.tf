@@ -522,12 +522,78 @@ resource "aws_iam_policy" "deploy_write" {
           "acm-pca:ListTags",
           "acm-pca:TagCertificateAuthority",
           "acm-pca:UntagCertificateAuthority",
+          # ─── Route 53 Resolver DNS Firewall + query log (AWS #59) ───
+          # NOT `route53resolver:*`: that would carry Put/GetFirewallRuleGroupPolicy
+          # and Put/GetResolverQueryLogConfigPolicy, which share a rule group
+          # or log config cross-account through AWS RAM, and the resolver
+          # endpoint / forwarding-rule actions, which can redirect the VPC's
+          # DNS. The nine suffix patterns below are written as patterns only
+          # to keep deploy_write under the 6144-character managed-policy
+          # limit; against the Service Authorization Reference (read
+          # 2026-12-21,
+          # https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazonroute53resolver.html)
+          # they expand to exactly the 27 actions hashicorp/aws v5.100.0 calls
+          # for environments/*/platform/dns_firewall.tf
+          # (internal/service/route53resolver/firewall_*.go,
+          # query_log_config*.go, tags_gen.go) plus three reads/imports on
+          # the same objects (GetFirewallConfig, ListFirewallDomainLists,
+          # ImportFirewallDomains) and nothing else. No *Policy, *Endpoint*,
+          # *ResolverRule* or *ResolverConfig* action matches. Re-check the
+          # expansion if AWS adds an action whose name ends the same way.
+          # The CloudWatch Logs delivery calls CreateResolverQueryLogConfig
+          # makes as the caller are covered by `logs:*` above.
+          "route53resolver:*FirewallDomain*",
+          "route53resolver:*FirewallRule",
+          "route53resolver:*FirewallRules",
+          "route53resolver:*FirewallRuleGroup",
+          "route53resolver:*FirewallRuleGroupAssociation",
+          "route53resolver:*FirewallConfig*",
+          "route53resolver:*ResolverQueryLogConfig",
+          "route53resolver:*ResolverQueryLogConfigAssociation",
+          "route53resolver:*Tag*",
+          # ─── ACM + Route 53 reads for the optional viewer certificate (AWS #51) ───
+          # modules/security mints the CloudFront certificate only when
+          # route53_zone_id is set (default null): aws_acm_certificate calls
+          # RequestCertificate / DescribeCertificate / DeleteCertificate and the
+          # three tag actions; aws_acm_certificate_validation polls
+          # DescribeCertificate; aws_route53_record reads GetHostedZone,
+          # ListResourceRecordSets and GetChange. The one Route 53 WRITE is in
+          # Route53CertificateValidationRecords below, conditioned to
+          # underscore-prefixed CNAMEs. Names read from the Service
+          # Authorization Reference (list_awscertificatemanager.html,
+          # list_amazonroute53.html), 2026-12-21.
+          "acm:RequestCertificate",
+          "acm:DescribeCertificate",
+          "acm:DeleteCertificate",
+          "acm:ListTagsForCertificate",
+          "acm:AddTagsToCertificate",
+          "acm:RemoveTagsFromCertificate",
+          "route53:GetHostedZone",
+          "route53:GetChange",
+          "route53:ListResourceRecordSets",
           "bedrock:*",
           "sns:*",
           "xray:*",
           "tag:GetResources",
         ]
         Resource = ["*"]
+      },
+      {
+        # The only Route 53 write the deploy role holds (AWS #51). ACM's DNS
+        # validation records are CNAMEs whose names start with an underscore,
+        # so the condition keys confine ChangeResourceRecordSets to exactly
+        # that shape in whatever zone the customer names: no A/AAAA/NS/MX
+        # change, and no record a browser would resolve. Condition keys and their
+        # normalisation (lowercase, no trailing dot) read 2026-12-21:
+        # https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/specifying-conditions-route53.html
+        Sid      = "Route53CertificateValidationRecords"
+        Effect   = "Allow"
+        Action   = ["route53:ChangeResourceRecordSets"]
+        Resource = ["*"]
+        Condition = {
+          "ForAllValues:StringEquals" = { "route53:ChangeResourceRecordSetsRecordTypes" = ["CNAME"] }
+          "ForAllValues:StringLike"   = { "route53:ChangeResourceRecordSetsNormalizedRecordNames" = ["_*"] }
+        }
       },
 
       {

@@ -12,6 +12,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Egress DNS allowlist for the app tier
+  ([#59](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/59),
+  REVIEW.md R-006).** Decision, for owner confirmation: a Route 53 Resolver DNS Firewall rule
+  group on each platform VPC rather than AWS Network Firewall, because it needs no routing change
+  and costs per query instead of per endpoint-hour.
+  - New `dns_firewall.tf`, identical in the dev and prod platform roots. It holds an ALLOW rule for
+    an allowlist derived from this repository and the core, then a catch-all `*` rule, plus a
+    Resolver query log.
+  - New variable `dns_firewall_mode` (`off`, `alert` or `block`; default `alert`). In `alert` the
+    catch-all logs and the firewall fails open. In `block` it answers NXDOMAIN and fails closed.
+  - New variable `dns_firewall_additional_domains` for customer hosts such as MCP servers.
+  - The deploy role gains the Route 53 Resolver firewall and query-log actions, written as nine
+    suffix patterns so `deploy_write` stays under the managed-policy size limit. Neither
+    `route53resolver:*` nor a RAM-sharing `*Policy` action is granted. The same actions are added
+    to the bootstrap policy and the boundary in `Initialize-CnaAwsGitHubSecrets.ps1`.
+  - The same change grants the ACM and Route 53 actions for the optional certificate validation
+    in [#51](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/51). Record
+    changes are limited to `CNAME` names that start with `_`.
+  - New guard `scripts/ci/test_dns_firewall_egress.py`.
+
+  The API-key path is unchanged: keys are entered only on the AI Engine page. Not run: an apply,
+  and a review of the alert-mode log.
 - **AWS 1.0 ships the artifacts bucket, and a guard pins its grant
   ([#65](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/65),
   REVIEW.md R-012).** Decision: keep the S3 artifacts bucket, the `CNA_STORAGE_BUCKET` and
@@ -28,7 +50,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The bucket is SSE-KMS and blocks public access.
   - Both tiers in both roots receive the bucket and Region.
 
-  No Terraform behaviour change. The live upload and publish smoke is not run.- **The approval-gate fingerprint is pinned by golden vectors shared with the
+  No Terraform behaviour change. The live upload and publish smoke is not run.
+- **The approval-gate fingerprint is pinned by golden vectors shared with the
   Azure appliance
   ([#171](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/171),
   mirroring [Azure #132](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/132)).**
