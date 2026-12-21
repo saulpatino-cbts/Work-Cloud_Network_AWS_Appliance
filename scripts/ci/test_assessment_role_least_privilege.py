@@ -1109,6 +1109,26 @@ class AssessmentRoleLeastPrivilegeTests(unittest.TestCase):
         self.assertNotIn("organizational_units  = $OrganizationalUnitIds", self.text)
         self.assertIn('"OrganizationalUnitId"', self.text[: update])
 
+    def test_create_instances_hint_waits_for_a_successful_update(self):
+        update = self.text.find('"update-stack-set"')
+        before = self.text[self.text.rfind("if ($existing)", 0, update) : update]
+        # A failed lookup is not a confirmed zero.
+        self.assertIn("$confirmedNoInstances = $instanceLookupOk -and", before)
+        self.assertIn("if ($confirmedNoInstances)", before)
+        # Built before the update, never printed there.
+        for line in before.splitlines():
+            if "Write-" in line:
+                self.assertNotIn("create-stack-instances --stack-set-name", line)
+                self.assertNotIn("$createInstancesHint", line)
+        succeeded = self.text.find("StackSet operation succeeded.")
+        printed = self.text.find("$createInstancesHint", succeeded)
+        self.assertGreater(succeeded, update)
+        self.assertGreater(printed, succeeded, "the create hint must be printed only after SUCCEEDED")
+        self.assertEqual(
+            [ln.strip() for ln in self.text.splitlines() if "Write-" in ln and "$createInstancesHint" in ln],
+            [ln.strip() for ln in self.text[succeeded:].splitlines() if "Write-" in ln and "$createInstancesHint" in ln],
+        )
+
 class WithdrawnSecurityCollectionTests(unittest.TestCase):
     """AWS #151: the security-findings grant is gone and cannot quietly return.
 

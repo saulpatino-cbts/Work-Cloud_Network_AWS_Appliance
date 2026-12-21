@@ -786,29 +786,39 @@ Resources:
     try {
         $existing = Invoke-Aws -Arguments @("cloudformation", "describe-stack-set", "--stack-set-name", $stackSetName, "--call-as", "SELF") -AllowFailure
         $operationId = $null
+        $createInstancesHint = $null
         if ($existing) {
             # An update only reaches instances that already exist. If an earlier
             # run created the StackSet but failed before create-stack-instances,
             # there are none, the update succeeds vacuously and "no instance is
-            # non-CURRENT" proves nothing. Say so, with the command that fixes it.
+            # non-CURRENT" proves nothing. A failed lookup (AccessDenied, ...)
+            # is "unknown", never a confirmed zero, and gets no create advice.
+            # The create command is printed only after the update SUCCEEDS:
+            # before that the StackSet may still hold the old template.
             $instanceList = Invoke-Aws -Arguments @("cloudformation", "list-stack-instances", "--stack-set-name", $stackSetName) -AllowFailure
-            $instanceSummaries = @(if ($instanceList -and $instanceList.PSObject.Properties["Summaries"]) { $instanceList.Summaries })
+            $instanceLookupOk = [bool]($instanceList -and $instanceList.PSObject.Properties["Summaries"])
+            $instanceSummaries = @(if ($instanceLookupOk) { $instanceList.Summaries })
+            $confirmedNoInstances = $instanceLookupOk -and $instanceSummaries.Count -eq 0
             # Report the OUs the existing instances were actually deployed to,
             # never a default this run would not apply; "unknown" if unlisted.
             $stackSetTargets = "unknown"
-            if ($instanceList) {
+            if ($instanceLookupOk) {
                 $stackSetTargets = @($instanceSummaries | ForEach-Object {
                     $ouProperty = $_.PSObject.Properties["OrganizationalUnitId"]
                     if ($ouProperty -and $ouProperty.Value) { [string]$ouProperty.Value }
                 } | Sort-Object -Unique)
+            } else {
+                Write-Warn "Could not list the StackSet's instances, so its targets are unknown (check cloudformation:ListStackInstances access). Verify them afterwards as the README section on AWS #151 lists."
             }
             Write-Ok "Existing StackSet targets: $(if ($stackSetTargets -is [string]) { $stackSetTargets } elseif (@($stackSetTargets).Count) { $stackSetTargets -join ', ' } else { 'none (no instances)' })"
             if ($OrganizationalUnitIds.Count -gt 0) {
                 Write-Warn "-OrganizationalUnitIds ($($OrganizationalUnitIds -join ', ')) is ignored: the StackSet exists, and an update adds no instances. Add OUs with aws cloudformation create-stack-instances."
             }
-            if ($instanceList -and $instanceSummaries.Count -eq 0) {
+            $createInstancesHint = $null
+            if ($confirmedNoInstances) {
                 $intendedOus = if ($OrganizationalUnitIds.Count -gt 0) { $OrganizationalUnitIds -join ',' } else { "<ou-ids>" }
-                Write-Warn "StackSet $stackSetName has no stack instances, so no member account has the role and an update changes none. Create them with the intended targets: aws cloudformation create-stack-instances --stack-set-name $stackSetName --deployment-targets OrganizationalUnitIds=$intendedOus --regions $Region --operation-preferences FailureTolerancePercentage=100,MaxConcurrentPercentage=100 $cliScope"
+                $createInstancesHint = "aws cloudformation create-stack-instances --stack-set-name $stackSetName --deployment-targets OrganizationalUnitIds=$intendedOus --regions $Region --operation-preferences FailureTolerancePercentage=100,MaxConcurrentPercentage=100 $cliScope"
+                Write-Warn "StackSet $stackSetName has no stack instances, so no member account has the role. Do not create any until the update below SUCCEEDS; the command is printed then."
             }
             if ($PSCmdlet.ShouldProcess($stackSetName, "update StackSet")) {
                 # No --deployment-targets / --regions: UpdateStackSet rejects them
@@ -880,8 +890,14 @@ Resources:
             if ($state -ne "SUCCEEDED") {
                 Write-Warn "StackSet operation finished with status $state. Inspect: aws cloudformation list-stack-set-operation-results --stack-set-name $stackSetName --operation-id $operationId $cliScope"
                 Write-Warn "Fix the cause and re-run until the operation SUCCEEDS and every instance is CURRENT (this must print nothing): $pending"
+                if ($createInstancesHint) {
+                    Write-Warn "Do not create stack instances yet: until an update SUCCEEDS the StackSet may still hold the template with the findings grant."
+                }
             } else {
                 Write-Ok "StackSet operation succeeded. Every instance must now be CURRENT (this must print nothing; an INOPERABLE one needs the manual recovery in the README, and an empty StackSet proves nothing): $pending"
+                if ($createInstancesHint) {
+                    Write-Warn "The StackSet still has no instances. Its template is now this run's; confirm it names no findings action (README AWS #151, step 3.2), then create them with the intended OUs: $createInstancesHint"
+                }
             }
         }
     } finally {
