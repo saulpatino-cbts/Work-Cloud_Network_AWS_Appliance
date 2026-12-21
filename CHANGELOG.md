@@ -61,7 +61,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   decision on #167.
 
 ### Fixed
-- **The production approval gate could never pass, because `github_token` is
+- **The Bedrock task-role grant now matches the ARNs Bedrock checks
+  ([#58](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/58),
+  REVIEW.md R-005).** The application inference profile was granted as
+  `inference-profile/<name_prefix>-*`, but its real ARN is
+  `application-inference-profile/<generated-id>`. So every call through the profile ARN the app
+  is given was denied; it is now granted by `aws_bedrock_inference_profile.chat[0].arn`. A call
+  routed through a cross-Region or global profile also needs the foundation model in each
+  destination Region. That is now granted on `bedrock:*::foundation-model/<id>` and the
+  Region-less global ARN, only under a `bedrock:InferenceProfileArn` condition naming this
+  deployment's profiles
+  ([inference-profile prerequisites](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-prereq.html),
+  read 2026-12-21). A bare system-defined profile ID (`us.`, `eu.`, `apac.`, `jp.`, `au.`, `ca.`,
+  `us-gov.`, `global.`) is now turned into an inference-profile ARN instead of a non-existent
+  foundation-model ARN. Provisioned throughput on a profile source is refused at plan time. The
+  identity module counts the attachment on a new plan-time `attach_task_bedrock_policy`
+  (`local.ai_saas` in both workload roots), because the policy JSON is unknown until the profile
+  exists. The task role still gets no `aws-marketplace:*`: first-use model access stays a
+  one-time owner step, and `210`'s Converse probe is the live acceptance. New guard
+  `scripts/ci/test_bedrock_invoke_policy.py`. No model default was added; `CNA_BEDROCK_MODEL_ID`
+  still fails closed for `saas`. Not verified against a live account.- **The production approval gate could never pass, because `github_token` is
   minted per job
   ([#169](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/169),
   notified from [Azure #126](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/126)).**

@@ -116,12 +116,14 @@ or files.
   identity; the client repository owner is not a substitute.
 - For `ai_mode: saas`, select `CNA_BEDROCK_MODEL_ID` for each environment from the current AWS
   Bedrock model/Region documentation. Supply a model ID only when it supports on-demand inference
-  in the selected Region; for a profile-only model supply its exact system-defined inference
-  profile ARN. The deployment creates an application inference profile from that source by
-  default and injects its ARN as `CNA_BEDROCK_MODEL_ID`; the source ARN remains the fallback when
-  profile creation is disabled. No model ID is hard-coded as a client default. Confirm model
-  access and cross-Region implications with the account owner before deployment; `210`'s
-  in-environment probe is the live acceptance check.
+  in the selected Region; for a profile-only model supply its system-defined inference profile,
+  as the ARN or as the bare profile ID (for example `us.<provider>.<model>`), which Terraform
+  turns into this account and Region's profile ARN. The deployment creates an application
+  inference profile from that source by default and injects its ARN as `CNA_BEDROCK_MODEL_ID`;
+  the source ARN remains the fallback when profile creation is disabled. No model ID is
+  hard-coded as a client default. Confirm model access and cross-Region implications with the
+  account owner before deployment; `210`'s in-environment probe is the live acceptance check.
+  See [Bedrock model access and the task role's grant](#bedrock-model-access-and-the-task-roles-grant).
 - An ACM certificate in the deployment account and Region for the ALB. The optional custom domain
   requires a hostname and a matching issued CloudFront certificate in `us-east-1`. Mixed-case
   hostnames pass preflight; Terraform lowercases only the CloudFront alias.
@@ -396,6 +398,30 @@ least-privilege policy still needs account-backed verification; its remaining br
 actions are listed in board issue AWS R-011 ([#64](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/64)). Do not treat the initializer's bootstrap policy as a
 production approval.
 
+#### Bedrock model access and the task role's grant
+
+AWS #58 (REVIEW.md R-005). The task role can call `bedrock:InvokeModel` and
+`bedrock:InvokeModelWithResponseStream` (what Converse and ConverseStream need). It can call
+them on the configured source, on the application inference profile by its real ARN, and on
+the underlying foundation model in any destination Region. That last grant includes the
+Region-less ARN that global profiles use, and it applies only with a
+`bedrock:InferenceProfileArn` condition naming this deployment's profiles. So a cross-Region or
+global profile works, and the model can't be called directly in another Region
+([inference-profile prerequisites](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-prereq.html)).
+Provisioned throughput is refused at plan time for a profile source, because AWS does not
+support it through an inference profile.
+
+[Serverless models are available without a console opt-in](https://docs.aws.amazon.com/bedrock/latest/userguide/model-access.html)
+in commercial Regions, but two first-use steps remain an owner task. A Marketplace-sold model
+starts its subscription on the first call, which needs `aws-marketplace:Subscribe`. Anthropic
+models older than Claude Opus 4.7 also need the one-time First Time Use form. The task role is
+deliberately not given `aws-marketplace:*`. A customer administrator makes the first call once
+in the Bedrock console playground for the chosen model in the deployment Region, and `210`'s
+probe then confirms the deployed path. A geographic profile (`us.`, `eu.`, `apac.`, …) keeps
+processing inside that geography. A `global.` profile can route to any commercial Region and
+needs any SCP that restricts `aws:RequestedRegion` to allow it
+([cross-Region inference](https://docs.aws.amazon.com/bedrock/latest/userguide/cross-region-inference.html)).
+
 #### The deploy role's permissions boundary (AWS ARCH-10)
 
 The initializer creates one extra IAM object before the deploy role: a
@@ -599,13 +625,14 @@ requires a coordinated platform/workload change; verify target health after upda
    the deploy needs is in place. Fix what it reports before going on.
 3. **`210 · Deploy`** — `environment: dev` (or `prod`), `deploy_mode: release`, and **`ai_mode`**:
    - **`saas`** — also set the environment variable `CNA_BEDROCK_MODEL_ID` to a customer-selected
-     Bedrock model ID that supports on-demand inference in the target Region, or to the exact ARN
-     of a system-defined inference profile if the model is profile-only. Terraform creates an
+     Bedrock model ID that supports on-demand inference in the target Region, or to a
+     system-defined inference profile (ARN or bare profile ID) if the model is profile-only. Terraform creates an
      application inference profile from that source by default and passes its ARN to the app as
      `CNA_BEDROCK_MODEL_ID`. The source ARN is used only when profile creation is disabled. No
      model is assumed by this repository. Review current [model and inference-profile Region support](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-support.html)
      and [inference-profile invocation requirements](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-use.html)
-     before configuring. Account model access is still an owner prerequisite.
+     before configuring. First-use model access (Marketplace subscription, Anthropic First Time
+     Use form) is still an owner step; see [Bedrock model access and the task role's grant](#bedrock-model-access-and-the-task-roles-grant).
    - **`byo-api`** — only after Security resolves board issue AWS R-006 ([#59](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/59)) and the required non-empty
      `CNA_BYO_AI_PROVIDERS` allowlist includes `CNA_AI_ENGINE_DEFAULT`. **No cloud AI resources
      are provisioned.** After the deploy, an admin opens **AI Engine** in the app and enters keys
@@ -846,7 +873,7 @@ Configuration comes from three places, in this order of authority:
 | Variable | `CNA_ALARM_NOTIFICATION_EMAIL` | Optional: the address CloudWatch alarms are emailed to. Unset, the alarm SNS topic is still created and every alarm still points at it — the alarms fire and are visible in CloudWatch, nobody is emailed. Set, `210` and the drift workflows pass it as `-var="alarm_notification_email=..."` and Terraform subscribes it; AWS then emails the address a confirmation link that a human must accept before the first alarm is delivered. Prefer a monitored distribution list over an individual |
 | Variable | `CNA_AZURE_MCP_ENDPOINT`, `CNA_AZURE_MCP_TRANSPORT`, `CNA_AWS_MCP_ENDPOINT`, `CNA_AWS_MCP_TRANSPORT`, `CNA_DRAWIO_MCP_URL` | Optional MCP integrations (transports default to `streamable-http`) |
 | Environment variables | `CNA_AI_ENGINE_DEFAULT`, `CNA_BYO_AI_PROVIDERS` | Set in `dev` and `hub` when using BYO; the default engine must be in the non-empty JSON allowlist (e.g. `["anthropic"]`). Empty `[]` is the fail-closed placeholder and is rejected for a BYO plan |
-| Environment variable | `CNA_BEDROCK_MODEL_ID` | Required for `ai_mode: saas` in each environment; choose a current Region-supported on-demand model ID or exact system-defined inference-profile ARN. No product/model default is assumed; Terraform validates the input shape and the deployment probe checks live invocation |
+| Environment variable | `CNA_BEDROCK_MODEL_ID` | Required for `ai_mode: saas` in each environment; choose a current Region-supported on-demand model ID, or a system-defined inference profile as its ARN or bare ID. No product/model default is assumed; Terraform validates the input shape and the deployment probe checks live invocation |
 | Secret | `PROJECT_BOARD_TOKEN` | Optional: token `380` adds issues and PRs to the shared project board with — board issue CORE R-012 ([#162](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/162)) decides which kind; until then `380` is inert |
 | Variable | `PROJECT_BOARD_URL` | Optional: the shared GitHub Project, `https://github.com/users/<owner>/projects/<n>`; unset skips `380` entirely |
 | Environments | `dev`, `hub` (the script also creates `prod`) | Prod workflows use the protected `hub` environment for its variables, OIDC subject, and required-reviewer gate |

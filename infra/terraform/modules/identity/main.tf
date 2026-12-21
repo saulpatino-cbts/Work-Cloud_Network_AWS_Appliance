@@ -246,7 +246,7 @@ resource "aws_iam_role_policy" "ecs_task_app" {
 # Bedrock invoke permissions are produced by the ai module and attached here so
 # the task role stays the single application identity (avoids a second role).
 resource "aws_iam_role_policy" "ecs_task_bedrock" {
-  count  = var.task_bedrock_policy_json != null ? 1 : 0
+  count  = var.attach_task_bedrock_policy ? 1 : 0
   name   = "${var.name_prefix}-ecs-task-bedrock"
   role   = aws_iam_role.ecs_task.id
   policy = var.task_bedrock_policy_json

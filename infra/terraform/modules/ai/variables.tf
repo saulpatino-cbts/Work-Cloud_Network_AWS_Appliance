@@ -17,7 +17,7 @@ variable "environment" {
 }
 
 variable "model_ids" {
-  description = "Customer-selected Bedrock foundation model ID or source ARN. A foundation-model ARN or system-defined inference-profile ARN is accepted; the first entry is used as the inference-profile source. Confirm model/profile availability and access for the target Region and account before deployment."
+  description = "Customer-selected Bedrock source: a foundation-model ID, a system-defined inference-profile ID (geography prefix us., eu., apac., jp., au., ca., us-gov. or global.), or a foundation-model or system-defined inference-profile ARN. The first entry is used as the application-inference-profile source. No model is assumed; confirm Region support and first-use access before deployment."
   type        = list(string)
   nullable    = false
 

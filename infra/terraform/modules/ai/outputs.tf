@@ -1,5 +1,5 @@
 output "task_bedrock_policy_json" {
-  description = "IAM policy JSON granting bedrock:InvokeModel on the configured model/profile source, application inference profile, and provisioned throughput. Consumed by the identity module and attached to the ECS task role."
+  description = "IAM policy JSON granting bedrock:InvokeModel and InvokeModelWithResponseStream on the configured model or system profile, the application inference profile by its real ARN, provisioned throughput, and the foundation model in destination Regions only when reached through one of those profiles. Consumed by the identity module and attached to the ECS task role."
   value       = data.aws_iam_policy_document.bedrock_invoke.json
 }
 

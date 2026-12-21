@@ -49,6 +49,7 @@ CI_DIR = Path(__file__).resolve().parent
 TERRAFORM_GUARDS = (
     "test_alarm_delivery.py",
     "test_alb_ingress_restricted.py",
+    "test_bedrock_invoke_policy.py",
     "test_cloudfront_managed_policies.py",
     "test_cloudfront_origin_wiring.py",
     "test_cloudfront_portal_route.py",
@@ -96,6 +97,7 @@ REFUSE_UNREADABLE_TREE = frozenset(
     {
         "test_alarm_delivery.py",
         "test_alb_ingress_restricted.py",
+        "test_bedrock_invoke_policy.py",
         "test_cloudfront_origin_wiring.py",
         "test_cloudfront_portal_route.py",
         "test_cloudfront_viewer_tls.py",

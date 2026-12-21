@@ -57,9 +57,25 @@ variable "tfstate_lock_table_name" {
 }
 
 variable "task_bedrock_policy_json" {
-  description = "Optional IAM policy JSON (produced by the ai module) granting the ECS task role Bedrock InvokeModel access. When null, no Bedrock policy is attached to the task role."
+  description = "Optional IAM policy JSON (produced by the ai module) granting the ECS task role Bedrock InvokeModel access. Required when attach_task_bedrock_policy is true."
   type        = string
   default     = null
+
+  validation {
+    condition     = !var.attach_task_bedrock_policy || var.task_bedrock_policy_json != null
+    error_message = "task_bedrock_policy_json must be set when attach_task_bedrock_policy is true."
+  }
+}
+
+# AWS #58. The attachment is counted on this plan-time boolean, not on the
+# policy JSON being non-null: the JSON names the application inference
+# profile's generated ARN, which is unknown until apply, and an unknown count
+# fails the plan.
+variable "attach_task_bedrock_policy" {
+  description = "Attach task_bedrock_policy_json to the ECS task role. The workload root sets this from ai_mode (true only for saas)."
+  type        = bool
+  default     = false
+  nullable    = false
 }
 
 variable "enable_xray" {
