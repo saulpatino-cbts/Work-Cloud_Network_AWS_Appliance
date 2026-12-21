@@ -9,9 +9,11 @@ would also make the data-handling statement in README.md untrue.
 
 This guard reads every Terraform, workflow and script file in this
 repository (`infra/`, `.github/`, `scripts/`) and fails if any of them names
-a `diagrams.net` host or a `draw.io` URL. Prose such as the optional
-`CNA_DRAWIO_MCP_URL` ("draw.io MCP endpoint") does not match: it names
-neither the hosted domain nor a URL. README.md and CHANGELOG.md are not
+a `diagrams.net` host (wildcards such as `*.diagrams.net` included), a
+`draw.io` URL (`https://*.draw.io` included) or a bare draw.io subdomain host
+as a CSP source lists it (`embed.draw.io`, `*.draw.io`). Prose such as the optional
+`CNA_DRAWIO_MCP_URL` ("draw.io MCP endpoint") does not match: the bare
+product name "draw.io" names neither a subdomain host nor a URL. README.md and CHANGELOG.md are not
 scanned; they document the decision and so must be able to name the domain.
 Neither are the guards under scripts/ci/test_*.py, whose fixtures carry
 the very strings a reintroduction would.
@@ -54,11 +56,15 @@ SCANNED_SUFFIXES = frozenset(
 )
 SKIPPED_DIRECTORIES = frozenset({".terraform", "__pycache__", ".git", "worktrees"})
 
-#: Any host under diagrams.net (app., embed., viewer., www., or the apex),
-#: and any URL whose host is draw.io or a subdomain of it.
+#: Any host under diagrams.net (app., embed., viewer., www., the apex, or a
+#: `*.` wildcard). For draw.io: any URL whose host is draw.io, a subdomain or a
+#: `*.` wildcard, and any bare subdomain host as a CSP source lists it
+#: (`embed.draw.io`, `*.draw.io`). The bare apex "draw.io" is the product's
+#: name in prose and is not matched.
+_LABELS = r"(?:(?:[a-z0-9-]+|\*)\.)"
 HOSTED_EDITOR = re.compile(
-    r"(?i)(?<![\w-])(?:[a-z0-9-]+\.)*diagrams\.net(?![\w-])"
-    r"|(?:https?:)?//(?:[a-z0-9-]+\.)*draw\.io(?![\w-])"
+    rf"(?i)(?<![\w-]){_LABELS}*diagrams\.net(?![\w-])"
+    rf"|(?:(?:https?:)?//{_LABELS}*|(?<![\w.*-]){_LABELS}+)draw\.io(?![\w-])"
 )
 
 
@@ -132,6 +138,12 @@ class SelfTests(unittest.TestCase):
         "allow https://DIAGRAMS.NET\n",
         "frame-src https://www.draw.io\n",
         "connect-src //draw.io\n",
+        "frame-src https://*.draw.io\n",
+        "connect-src *.diagrams.net\n",
+        "frame-src 'self' embed.draw.io;\n",
+        "frame-src embed.diagrams.net\n",
+        "connect-src *.draw.io\n",
+        'allowed = ["app.draw.io"]\n',
     )
     ALLOWED = (
         'description = "draw.io MCP endpoint surfaced in cna-web."\n',
@@ -140,6 +152,10 @@ class SelfTests(unittest.TestCase):
         "the self-hosted draw.io editor at /drawio\n",
         "notdiagrams.network\n",
         "mydiagrams.net-like\n",
+        "Diagrams open in the draw.io editor.\n",
+        "(draw.io)\n",
+        "draw.io's own format\n",
+        "a draw.io-compatible file\n",
     )
 
     def test_each_reintroduction_is_caught(self):

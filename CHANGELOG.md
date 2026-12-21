@@ -239,6 +239,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of a run that started before the check existed does not run it, and that
   "Re-run failed jobs" keeps an earlier `policy-gates` result. Operators
   start a fresh `210` or `220` run from current `main` instead.
+- **Review follow-ups to PR #186 (AWS #167, #165, #154).**
+  - **WAF portal label rule (#167).** `NORMALIZE_PATH` removes dot-segment
+    back-references, so `/api/portal/<token>/%2e%2e/%2e%2e/health` normalised
+    to `/api/health`. That request was not labelled, and its token-bearing URI
+    was logged. The rule now ORs two `uri_path` `CONTAINS "/api/portal/"`
+    matches: `URL_DECODE` then `LOWERCASE` without normalisation, and the
+    previous `URL_DECODE`, `NORMALIZE_PATH`, `LOWERCASE`. The cost is 70 WCU.
+  - **Portal guard (#167).**
+    - `test_portal_token_log_protection.py` now checks each branch's exact
+      transformation sequence in priority order, and runs an offline model
+      over portal URIs that include the review case.
+    - The DROP label's account must be the `aws_caller_identity` on the web
+      ACL's own `aws.us_east_1` provider, and both roots' alias must be
+      `us-east-1`.
+    - The 1–7 day default is checked in both workload roots, not only the
+      module.
+    - `record_fields` is read as a full multi-line literal list. Unresolved
+      references such as `local.x` are refused.
+    - New self-tests cover reordered priorities, repeated priorities,
+      `and_statement`, a wrong account, a wrong region, a long root default,
+      and both `record_fields` forms. Two mutation-matrix cases were added:
+      dot-segment back-references and the wrong account.
+  - **Edge log retention docs (#167).** README no longer presents
+    `edge_access_log_retention_days` as a deletion deadline. The bucket is
+    versioned, so an expired log stays readable as a noncurrent version for
+    about 1 more day, and S3 lifecycle runs asynchronously.
+  - **320 notice and step summary (#165).** They now say that `320` publishes
+    a direct-S3 portal and issues no `/api/portal/` token, so the run produces
+    no 30-day link. That link comes from the appliance UI's own publishing
+    flow.
+  - **CLI expiry over-statement (#165).** The core CLI's `Expires` (on the
+    page and in its output) is publish time plus `--ttl-hours`, later than the
+    session's real end, and the CLI has no option to take an explicit expiry.
+    The notice, step summary and README now say so and name the time to trust.
+  - **Hosted-editor guard (#154).** The guard now also catches wildcard hosts
+    (`https://*.draw.io`, `*.diagrams.net`) and bare subdomain hosts as CSP
+    lists them (`embed.draw.io`, `embed.diagrams.net`). Prose "draw.io" is
+    still not flagged.
 - **Both ECS task definitions encoded their containers as JSON strings, which
   would have failed the first plan of every workload root.** The compute
   module wrote `container_definitions = jsonencode(compact([jsonencode(...),

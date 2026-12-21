@@ -310,6 +310,50 @@ def _mutation_the_waf_log_filter_keeps_portal_records(base):
     )
 
 
+def _mutation_every_portal_branch_is_normalised(base):
+    """Review of #186. The unnormalised branch gains NORMALIZE_PATH, so a
+    dot-segment back-reference (`/api/portal/<token>/%2e%2e/%2e%2e/health`
+    normalises to `/api/health`) is no longer labelled and its token is
+    logged. Only the portal-token log guard may go red."""
+    _sub(
+        base / "infra/terraform/modules/security/main.tf",
+        "            text_transformation {\n"
+        "              priority = 1\n"
+        '              type     = "LOWERCASE"\n'
+        "            }\n"
+        "          }\n"
+        "        }\n"
+        "        statement {\n",
+        "            text_transformation {\n"
+        "              priority = 1\n"
+        '              type     = "NORMALIZE_PATH"\n'
+        "            }\n"
+        "            text_transformation {\n"
+        "              priority = 2\n"
+        '              type     = "LOWERCASE"\n'
+        "            }\n"
+        "          }\n"
+        "        }\n"
+        "        statement {\n",
+    )
+
+
+def _mutation_the_portal_label_names_another_account(base):
+    """Review of #186. The DROP label is qualified with the default
+    provider's caller identity instead of the web ACL's us-east-1 one, so
+    in a split-account setup it matches nothing. The new data source lives
+    in a file of its own. Only the portal-token log guard may go red."""
+    _write(
+        base / "infra/terraform/modules/security/zz_identity.tf",
+        'data "aws_caller_identity" "current" {}\n',
+    )
+    _sub(
+        base / "infra/terraform/modules/security/main.tf",
+        "awswaf:${data.aws_caller_identity.edge.account_id}:webacl:",
+        "awswaf:${data.aws_caller_identity.current.account_id}:webacl:",
+    )
+
+
 def _mutation_a_csp_names_the_hosted_draw_io(base):
     """AWS #154. A response-headers CSP that frames the hosted editor, in a
     file of its own so no other guard reads a changed resource. Only the
@@ -385,6 +429,16 @@ MUTATIONS = (
     (
         "the WAF logging filter keeps portal-labelled records",
         _mutation_the_waf_log_filter_keeps_portal_records,
+        {"test_portal_token_log_protection.py"},
+    ),
+    (
+        "every portal branch is normalised (dot-segment back-references)",
+        _mutation_every_portal_branch_is_normalised,
+        {"test_portal_token_log_protection.py"},
+    ),
+    (
+        "the portal DROP label names another account",
+        _mutation_the_portal_label_names_another_account,
         {"test_portal_token_log_protection.py"},
     ),
     (

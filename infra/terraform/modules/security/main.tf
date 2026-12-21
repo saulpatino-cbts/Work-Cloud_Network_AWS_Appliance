@@ -73,14 +73,24 @@ resource "aws_wafv2_web_acl" "platform" {
   # evaluation, so the label must be attached before any rule can decide. As a
   # Count it changes no allow/block outcome.
   #
-  # CONTAINS (not STARTS_WITH) after URL_DECODE, NORMALIZE_PATH and LOWERCASE:
-  # NORMALIZE_PATH leaves leading duplicate slashes alone, so `//api/portal/..`
-  # or `%2Fapi%2Fportal%2F..` would slip a STARTS_WITH match and log the token.
-  # Over-matching only drops a few more log records. 10 WCU for CONTAINS plus
-  # 10 per transformation = 40 WCU, well inside the 1,500 WCU web ACL base
-  # price tier. Sources, read 2026-12-21:
+  # CONTAINS (not STARTS_WITH), on two forms of the path, either one labels:
+  #   * URL_DECODE then LOWERCASE, NOT normalised. NORMALIZE_PATH removes
+  #     "directory back-references that are not at the beginning of the
+  #     input", so `/api/portal/<token>/%2e%2e/%2e%2e/health` normalises to
+  #     `/api/health`: the prefix is gone but the logged URI still holds the
+  #     token. This branch still sees `/api/portal/` (review of #186).
+  #   * URL_DECODE, NORMALIZE_PATH, LOWERCASE. Catches the prefix that only
+  #     appears after normalisation, e.g. `/api//portal/<token>` or
+  #     `/api/x/../portal/<token>`.
+  # CONTAINS because NORMALIZE_PATH leaves leading duplicate slashes alone, so
+  # `//api/portal/..` or `%2Fapi%2Fportal%2F..` would slip a STARTS_WITH match.
+  # Over-matching only drops a few more log records. An OR costs the sum of
+  # its statements: 10 per CONTAINS plus 10 per transformation, so 30 + 40 =
+  # 70 WCU, well inside the 1,500 WCU web ACL base price tier. Sources, read
+  # 2026-12-21:
   #   https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-type-string-match.html
   #   https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-transformation.html
+  #   https://docs.aws.amazon.com/waf/latest/developerguide/aws-waf-capacity-units.html
   #
   # Sampling is OFF for this rule: redaction and logging filters do not apply
   # to sampled requests ("has no impact on request sampling"), and a rule's own
@@ -102,23 +112,44 @@ resource "aws_wafv2_web_acl" "platform" {
     }
 
     statement {
-      byte_match_statement {
-        search_string         = "/api/portal/"
-        positional_constraint = "CONTAINS"
-        field_to_match {
-          uri_path {}
+      or_statement {
+        statement {
+          byte_match_statement {
+            search_string         = "/api/portal/"
+            positional_constraint = "CONTAINS"
+            field_to_match {
+              uri_path {}
+            }
+            text_transformation {
+              priority = 0
+              type     = "URL_DECODE"
+            }
+            text_transformation {
+              priority = 1
+              type     = "LOWERCASE"
+            }
+          }
         }
-        text_transformation {
-          priority = 0
-          type     = "URL_DECODE"
-        }
-        text_transformation {
-          priority = 1
-          type     = "NORMALIZE_PATH"
-        }
-        text_transformation {
-          priority = 2
-          type     = "LOWERCASE"
+        statement {
+          byte_match_statement {
+            search_string         = "/api/portal/"
+            positional_constraint = "CONTAINS"
+            field_to_match {
+              uri_path {}
+            }
+            text_transformation {
+              priority = 0
+              type     = "URL_DECODE"
+            }
+            text_transformation {
+              priority = 1
+              type     = "NORMALIZE_PATH"
+            }
+            text_transformation {
+              priority = 2
+              type     = "LOWERCASE"
+            }
+          }
         }
       }
     }
