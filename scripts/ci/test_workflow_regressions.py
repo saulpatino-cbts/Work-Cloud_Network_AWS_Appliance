@@ -2938,6 +2938,113 @@ class PublishSessionPolicyTests(unittest.TestCase):
             self.assertNotIn(f"-e {name}=", body)
 
 
+#: The dispatch inputs 320 shares with the Azure sibling's 320. The link
+#: lifetime is a repository variable precisely so this contract does not move.
+PUBLISH_DISPATCH_INPUTS = {"environment", "engagement_id", "image_tag", "engagement_artifact"}
+#: STS never grants a role session longer than this
+#: (AssumeRoleWithWebIdentity, DurationSeconds).
+STS_MAX_SESSION_HOURS = 12
+
+
+class PublishLinkLifetimeTests(unittest.TestCase):
+    """The printed portal link cannot outlive the session that signs it (AWS #165).
+
+    "The presigned URL expires when the role session expires, even if you
+    specify a longer expiration time" (Amazon S3 User Guide, Using presigned
+    URLs). 320 used to pass `--ttl-hours 168` under the action's default
+    one-hour session, so it printed a 7-day link that died within the hour.
+    """
+
+    @staticmethod
+    def ttl_step():
+        return publish_step(
+            lambda step: step.get("id") == "link_ttl",
+            "that resolves the portal link lifetime",
+        )
+
+    def resolve(self, requested):
+        env = {} if requested is None else {"REQUESTED_TTL_HOURS": requested}
+        # An inherited value would decide the outcome instead of the fixture.
+        env.setdefault("REQUESTED_TTL_HOURS", "")
+        return run_shell(self.ttl_step()["run"], env)
+
+    def test_no_lifetime_is_written_at_the_call_site(self):
+        body = PublishDigestReassertionTests.run_step()["run"]
+        self.assertNotIn("168", body)
+        self.assertIsNone(
+            re.search(r"--ttl-hours\s+[0-9]", body),
+            "the CLI is given a literal link lifetime again",
+        )
+        self.assertIn('--ttl-hours "$TTL_HOURS"', body)
+        env = PublishDigestReassertionTests.run_step()["env"]
+        self.assertEqual(env["TTL_HOURS"], "${{ steps.link_ttl.outputs.ttl_hours }}")
+
+    def test_the_lifetime_comes_from_the_repository_variable(self):
+        self.assertEqual(
+            self.ttl_step()["env"]["REQUESTED_TTL_HOURS"],
+            "${{ vars.CNA_PORTAL_LINK_TTL_HOURS }}",
+        )
+        self.assertNotIn("${{", self.ttl_step()["run"])
+
+    def test_the_session_is_requested_for_as_long_as_the_link(self):
+        login = PublishSessionPolicyTests.login_step()
+        self.assertEqual(
+            login["with"].get("role-duration-seconds"),
+            "${{ steps.link_ttl.outputs.session_seconds }}",
+            "the role session is not requested for the link's lifetime",
+        )
+        self.assertEqual(login.get("id"), "aws")
+        steps = publish_steps()
+        self.assertLess(steps.index(self.ttl_step()), steps.index(login))
+
+    def test_the_dispatch_contract_shared_with_azure_is_unchanged(self):
+        self.assertEqual(set(dispatch_inputs(PUBLISH_WORKFLOW)), PUBLISH_DISPATCH_INPUTS)
+
+    def test_a_refused_session_length_is_explained(self):
+        step = publish_step(
+            lambda step: "steps.aws.outcome" in str(step.get("if", "")),
+            "that explains a refused session length",
+        )
+        self.assertIn("failure()", step["if"])
+        self.assertIn("MaxSessionDuration", step["run"])
+
+    def test_the_real_expiry_is_printed(self):
+        body = PublishDigestReassertionTests.run_step()["run"]
+        self.assertIn("SESSION_SECONDS", body)
+        self.assertIn("::notice::", body)
+        self.assertIn("LINK_EXPIRES_BY", body.split("docker run", 1)[1])
+
+    @unittest.skipUnless(BASH, "no bash that can execute a script")
+    def test_unset_means_one_hour(self):
+        completed, output = self.resolve(None)
+        self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+        values = github_output(output)
+        self.assertEqual(values["ttl_hours"], "1")
+        self.assertEqual(values["session_seconds"], "3600")
+
+    @unittest.skipUnless(BASH, "no bash that can execute a script")
+    def test_every_accepted_lifetime_gets_a_session_at_least_as_long(self):
+        for hours in ("1", "2", "8", str(STS_MAX_SESSION_HOURS)):
+            with self.subTest(hours=hours):
+                completed, output = self.resolve(hours)
+                self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+                values = github_output(output)
+                self.assertEqual(values["ttl_hours"], hours)
+                self.assertGreaterEqual(int(values["session_seconds"]), int(hours) * 3600)
+                self.assertLessEqual(
+                    int(values["session_seconds"]), STS_MAX_SESSION_HOURS * 3600
+                )
+
+    @unittest.skipUnless(BASH, "no bash that can execute a script")
+    def test_a_lifetime_no_session_can_honour_is_refused(self):
+        for value in ("0", "13", "168", "1.5", "01", "-1", "one", "1 ", "24h", "1\n2"):
+            with self.subTest(value=value):
+                completed, output = self.resolve(value)
+                self.assertNotEqual(completed.returncode, 0, f"{value!r} was accepted")
+                self.assertIn("::error::", completed.stdout)
+                self.assertNotIn("session_seconds", output)
+
+
 # ---------------------------------------------------------------------------
 # 320's target environment is chosen, not written at a call site (board AWS
 # ARCH-18, #89).

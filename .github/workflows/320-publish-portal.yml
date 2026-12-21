@@ -14,6 +14,11 @@
 #   CNA_AWS_TARGET_ACCOUNT_ID_DEV, CNA_AWS_TARGET_ACCOUNT_ID_PROD,
 #   CORE_OWNER, CORE_REPO, IMAGE_SIGNING_IDENTITY
 #
+# Optional repository variable:
+#   CNA_PORTAL_LINK_TTL_HOURS — lifetime of the printed direct link, 1-12
+#   hours, default 1. The role session is requested for the same length, so
+#   the client's publishing role needs a MaxSessionDuration at least that
+#   long (AWS #165).
 # Design:
 #   - Uses OIDC (no long-lived AWS keys stored as secrets)
 #   - Engagement data is never checked into the repo
@@ -339,10 +344,47 @@ jobs:
             "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Sid\":\"PortalObjects\",\"Effect\":\"Allow\",\"Action\":[\"s3:PutObject\",\"s3:GetObject\",\"s3:AbortMultipartUpload\",\"s3:ListMultipartUploadParts\"],\"Resource\":\"${B}/${ENGAGEMENT_ID}/*\"},{\"Sid\":\"PortalCors\",\"Effect\":\"Allow\",\"Action\":\"s3:PutBucketCORS\",\"Resource\":\"${B}\"}]}" \
             >> "$GITHUB_OUTPUT"
 
+      # How long the printed portal link lives (AWS #165). The CLI signs the
+      # link with this job's OIDC role session, and "the presigned URL
+      # expires when the role session expires, even if you specify a longer
+      # expiration time" (Amazon S3 User Guide, "Using presigned URLs",
+      # https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html,
+      # read 2026-12-21). The old hard-coded `--ttl-hours 168` therefore
+      # printed a 7-day link that died with the default one-hour session.
+      #
+      # The lifetime is the repository variable CNA_PORTAL_LINK_TTL_HOURS,
+      # not a dispatch input: the inputs are shared with the Azure sibling.
+      # Unset means 1 hour, the session length STS grants by default.
+      # The session is requested for the same number of hours, so the link
+      # and the session end together. AssumeRoleWithWebIdentity accepts
+      # DurationSeconds up to the role's MaxSessionDuration and never more
+      # than 12 hours
+      # (https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRoleWithWebIdentity.html).
+      # A value above the role's maximum is refused by STS at the next step,
+      # which fails the run before anything is published; see the
+      # explanation step after it. The 30-day client link is the web tier's
+      # /api/portal/<token> route (core #260), not this one.
+      - name: Resolve portal link lifetime
+        id: link_ttl
+        env:
+          REQUESTED_TTL_HOURS: ${{ vars.CNA_PORTAL_LINK_TTL_HOURS }}
+        run: |
+          set -euo pipefail
+          # 12 is the STS ceiling on any role session, not a deployment value.
+          STS_MAX_SESSION_HOURS=12
+          TTL_HOURS="${REQUESTED_TTL_HOURS:-1}"
+          if ! [[ "$TTL_HOURS" =~ ^[1-9][0-9]?$ ]] || (( TTL_HOURS > STS_MAX_SESSION_HOURS )); then
+            echo "::error::CNA_PORTAL_LINK_TTL_HOURS must be a whole number of hours from 1 to ${STS_MAX_SESSION_HOURS}; got '${TTL_HOURS}'. A presigned link cannot outlive the role session that signs it."
+            exit 1
+          fi
+          printf 'ttl_hours=%s\nsession_seconds=%s\n' "$TTL_HOURS" "$(( TTL_HOURS * 3600 ))" >> "$GITHUB_OUTPUT"
+          echo "Portal link lifetime: ${TTL_HOURS} hour(s); requesting a role session of the same length."
+
       # AWS OIDC — no long-lived keys; the client publishing role is scoped to
       # the selected environment and the same configured target account, and the
       # session is narrowed further by the policy built above.
       - name: Configure AWS credentials (OIDC)
+        id: aws
         uses: aws-actions/configure-aws-credentials@517a711dbcd0e402f90c77e7e2f81e849156e31d # v6
         with:
           role-to-assume: ${{ secrets.CNA_AWS_ROLE_ARN }}
@@ -350,6 +392,15 @@ jobs:
           role-session-name: cna-publish-${{ github.run_id }}
           # The container never receives a session wider than this.
           inline-session-policy: ${{ steps.scope.outputs.session_policy }}
+          # As long as the link it signs (AWS #165); the action's default is one hour.
+          role-duration-seconds: ${{ steps.link_ttl.outputs.session_seconds }}
+
+      - name: Explain a refused session length
+        if: failure() && steps.aws.outcome == 'failure' && steps.link_ttl.outputs.ttl_hours != '1'
+        env:
+          TTL_HOURS: ${{ steps.link_ttl.outputs.ttl_hours }}
+        run: |
+          echo "::error::The publishing role session could not be assumed for ${TTL_HOURS} hour(s). If STS refused the duration, either lower CNA_PORTAL_LINK_TTL_HOURS or have the client raise the role's MaxSessionDuration to at least ${TTL_HOURS} hour(s). The role's default maximum is 1 hour."
 
       - name: Verify target account
         env:
@@ -405,6 +456,8 @@ jobs:
           ENGAGEMENT_ID: ${{ inputs.engagement_id }}
           CLOUD: aws
           PUBLISH_BUCKET: ${{ secrets.CNA_PUBLISH_BUCKET }}
+          TTL_HOURS: ${{ steps.link_ttl.outputs.ttl_hours }}
+          SESSION_SECONDS: ${{ steps.link_ttl.outputs.session_seconds }}
         run: |
           set -euo pipefail
 
@@ -417,11 +470,22 @@ jobs:
             exit 1
           fi
 
-          ARGS=(publish run --engagement-id "$ENGAGEMENT_ID" --cloud "$CLOUD" --ttl-hours 168)
+          ARGS=(publish run --engagement-id "$ENGAGEMENT_ID" --cloud "$CLOUD" --ttl-hours "$TTL_HOURS")
           ARGS+=(--bucket "$PUBLISH_BUCKET")
+
+          # The session was assumed before this step, so it ends no later than
+          # now + its duration; the link dies with it (AWS #165).
+          LINK_EXPIRES_BY=$(date -u -d "@$(( $(date -u +%s) + SESSION_SECONDS ))" '+%Y-%m-%dT%H:%M:%SZ')
 
           docker run --rm \
             -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN \
             -v "${{ github.workspace }}/engagements:/app/engagements:ro" \
             "$CLI_IMAGE" \
             "${ARGS[@]}"
+
+          echo "::notice::The portal link printed above stops working no later than ${LINK_EXPIRES_BY} (${TTL_HOURS} hour(s), the life of the role session that signed it). The 30-day client link is the web tier's /api/portal/<token> route."
+          {
+            echo "### Portal link lifetime"
+            echo ""
+            echo "The direct link printed by \`cna publish run\` expires no later than **${LINK_EXPIRES_BY}** (${TTL_HOURS} hour(s)). It is signed with this run's role session and dies with it. Give clients the web tier's 30-day \`/api/portal/<token>\` link instead."
+          } >> "$GITHUB_STEP_SUMMARY"

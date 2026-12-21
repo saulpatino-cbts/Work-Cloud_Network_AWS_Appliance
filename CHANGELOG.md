@@ -155,6 +155,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Fixing such a value later diverges from the live value, as described above.
   No environment had been deployed when this landed, because the release
   catalog was empty.
+- **`320`'s printed portal link no longer claims a lifetime its signing session cannot give
+  ([#165](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/165)).**
+  `320` ran `cna publish run --ttl-hours 168` under the default one-hour OIDC role session.
+  A presigned URL dies with the role session that signed it, so the "7-day" link stopped
+  working within the hour.
+  - The lifetime is now the optional repository variable `CNA_PORTAL_LINK_TTL_HOURS`: whole
+    hours from 1 to 12 (the STS session ceiling), default 1. A new `Resolve portal link
+    lifetime` step validates it and fails closed on anything else.
+  - `configure-aws-credentials` now sets `role-duration-seconds` to the same length. If the
+    publishing role's `MaxSessionDuration` is shorter, STS refuses and the run fails before
+    publishing; a follow-up step names the variable and the role setting.
+  - The publish step prints a `::notice::` and a step summary giving the latest time the link
+    can still work.
+  - The `workflow_dispatch` inputs (shared with the Azure sibling), the image-signature step
+    and the `COSIGN_VERSION` pin are unchanged.
+  - `PublishLinkLifetimeTests` in `test_workflow_regressions.py` pins all of this.
+
+  The 30-day client link remains the web tier's `/api/portal/<token>` route (core #260); the
+  README says which link to give clients. The Azure sibling's `320` needs the same variable
+  name and contract (its user-delegation SAS can last up to 7 days, so its bound may differ).
 - **The client portal token is kept out of WAF logs, and edge access logs expire sooner
   ([#167](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/167)).**
   The 30-day portal link `GET /api/portal/<token>` (core #260) carries a bearer token in

@@ -850,7 +850,17 @@ An environment that has never been deployed is never touched by `230`.
 - **Teardown:** `330` — type `DESTROY`; optionally also destroy the state backend.
 - **Client portal:** `320` publishes an engagement's deliverables to Amazon S3. The 30-day link a
   client receives is the web tier's `/api/portal/<token>` route (core #260), which answers with a
-  302 to a 300-second presigned URL and marks it `no-store`. CloudFront must therefore send that
+  302 to a 300-second presigned URL and marks it `no-store`. The direct link `320` itself prints is
+  **short-lived** (#165): it is signed with the run's OIDC role session, and "the presigned URL
+  expires when the role session expires, even if you specify a longer expiration time"
+  ([Amazon S3: using presigned URLs](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html),
+  read 2026-12-21). Its lifetime is `CNA_PORTAL_LINK_TTL_HOURS` (1–12 hours, default 1). `320`
+  requests a role session of the same length and prints when the link stops working. A value
+  above the publishing role's `MaxSessionDuration` (1 hour unless the client raised it; STS
+  never allows more than 12,
+  [AssumeRoleWithWebIdentity](https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRoleWithWebIdentity.html))
+  fails the run before anything is published. Use that link to check a publish, and give clients
+  the `/api/portal/<token>` link. Because each `/api/portal/` 302 is per client, CloudFront must send that
   route to the ALB origin under CachingDisabled, and the ALB to the web service; a cached 302 would
   hand one client another client's URL and outlive revocation.
   `scripts/ci/test_cloudfront_portal_route.py` reads the Terraform in this repository and fails
@@ -1044,6 +1054,7 @@ Configuration comes from three places, in this order of authority:
 | Variable | `CNA_ALB_CERTIFICATE_ARN` | Required ACM certificate in the target account and deployment region; without it the HTTPS-only origin cannot serve requests |
 | Variable | `CNA_CUSTOM_DOMAIN_NAME`, `CNA_CLOUDFRONT_CERTIFICATE_ARN` | Optional together; certificate must be in the same target account and `us-east-1` |
 | Variable | `CNA_ALARM_NOTIFICATION_EMAIL` | Optional: the address CloudWatch alarms are emailed to. Unset, the alarm SNS topic is still created and every alarm still points at it — the alarms fire and are visible in CloudWatch, nobody is emailed. Set, `210` and the drift workflows pass it as `-var="alarm_notification_email=..."` and Terraform subscribes it; AWS then emails the address a confirmation link that a human must accept before the first alarm is delivered. Prefer a monitored distribution list over an individual |
+| Variable | `CNA_PORTAL_LINK_TTL_HOURS` | Optional: lifetime of the direct link `320` prints, in whole hours from 1 to 12; unset means 1. `320` requests a role session of the same length, so the client's publishing role needs a `MaxSessionDuration` at least that long, or the run fails before publishing. The 30-day client link is the web tier's `/api/portal/<token>` route, not this one |
 | Variable | `CNA_AZURE_MCP_ENDPOINT`, `CNA_AZURE_MCP_TRANSPORT`, `CNA_AWS_MCP_ENDPOINT`, `CNA_AWS_MCP_TRANSPORT`, `CNA_DRAWIO_MCP_URL` | Optional MCP integrations (transports default to `streamable-http`) |
 | Environment variables | `CNA_AI_ENGINE_DEFAULT`, `CNA_BYO_AI_PROVIDERS` | Set in `dev` and `hub` when using BYO; the default engine must be in the non-empty JSON allowlist (e.g. `["anthropic"]`). Empty `[]` is the fail-closed placeholder and is rejected for a BYO plan |
 | Environment variable | `CNA_BEDROCK_MODEL_ID` | Required for `ai_mode: saas` in each environment; choose a current Region-supported on-demand model ID or exact system-defined inference-profile ARN. No product/model default is assumed; Terraform validates the input shape and the deployment probe checks live invocation |
