@@ -46,6 +46,10 @@ module "identity" {
   task_bedrock_policy_json   = one(module.ai[*].task_bedrock_policy_json)
   attach_task_bedrock_policy = local.ai_saas
   enable_xray                = var.enable_xray
+  # The deploy role's only Route 53 write, scoped to this zone and to
+  # _*.<custom_domain_name> CNAMEs; absent while route53_zone_id is null (AWS #51).
+  route53_zone_id    = var.route53_zone_id
+  custom_domain_name = var.custom_domain_name
 }
 
 # ─── Storage (S3 artifacts + edge access logs) ────────────────────────────────

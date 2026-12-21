@@ -71,6 +71,18 @@ S3 bucket for Terraform state. Globally unique; defaults to
 DynamoDB table for state locking. Defaults to the same project/environment/
 account/region/repository-specific name as the state bucket.
 
+.PARAMETER Route53ZoneId
+Optional (AWS #51). The Route 53 hosted zone the workload's route53_zone_id
+names. Only when it is supplied do the inline bootstrap policy and the
+permissions boundary carry route53:ChangeResourceRecordSets, and then only on
+that zone and only for _*.<CustomDomainName> CNAMEs. Requires
+-CustomDomainName. Re-run with it before enabling the zone path on an
+environment whose boundary was created without it.
+
+.PARAMETER CustomDomainName
+The CloudFront custom domain (the CNA_CUSTOM_DOMAIN_NAME repository variable's value). Required with
+-Route53ZoneId and ignored without it.
+
 .PARAMETER AwsProfile
 Named AWS CLI profile to use instead of the default credential chain.
 
@@ -128,6 +140,12 @@ param(
     [string]$TfstateBucket = "",
 
     [string]$TfstateLockTable = "",
+
+    # Both optional (AWS #51): only with them does the role get the one scoped
+    # Route 53 write; no defaults, because the customer owns the zone.
+    [string]$Route53ZoneId = "",
+
+    [string]$CustomDomainName = "",
 
     [string]$AwsProfile = "",
 
@@ -296,6 +314,20 @@ if ($RegionShort -notmatch '^[a-z0-9]{2,8}$') {
     throw "-RegionShort must be 2-8 lowercase letters or digits, for example use1."
 }
 Write-Ok "Region: $Region (short code: $RegionShort)"
+
+# Same shapes as the workflow preflights and the Terraform validations. Route 53
+# compares record names in lower case, so the condition value is lowered here.
+$Route53ZoneId = $Route53ZoneId.Trim()
+$CustomDomainName = $CustomDomainName.Trim().ToLowerInvariant()
+if ($Route53ZoneId) {
+    if ($Route53ZoneId -cnotmatch '^[A-Z0-9]{1,32}$') {
+        throw "-Route53ZoneId must be a bare hosted zone ID such as Z0123456789ABCDEFGHIJ, without the /hostedzone/ prefix."
+    }
+    if ($CustomDomainName -notmatch '^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$') {
+        throw "-Route53ZoneId requires -CustomDomainName, a DNS hostname without a scheme, wildcard, port, path or trailing dot."
+    }
+    Write-Ok "Route 53 validation grant: zone $Route53ZoneId, records _*.$CustomDomainName"
+}
 
 $identity = Invoke-Aws -Arguments @("sts", "get-caller-identity")
 $accountId = [string]$identity.Account
@@ -551,6 +583,27 @@ $iamScopedStatements = @(
     }
 )
 
+# The only Route 53 write (AWS #51), spliced into the inline bootstrap policy
+# and the boundary, and empty unless -Route53ZoneId is supplied: one hosted
+# zone, CNAME records only, names of the form _<anything>.<CustomDomainName>
+# (ACM's validation record). Must stay equivalent to the conditional
+# Route53CertificateValidationRecords statement in
+# infra/terraform/modules/identity/main.tf; the guard compares them.
+$certificateValidationStatements = @(
+    if ($Route53ZoneId) {
+        [ordered]@{
+            Sid       = "Route53CertificateValidationRecords"
+            Effect    = "Allow"
+            Action    = @("route53:ChangeResourceRecordSets")
+            Resource  = @("arn:${partition}:route53:::hostedzone/${Route53ZoneId}")
+            Condition = @{
+                "ForAllValues:StringEquals" = @{ "route53:ChangeResourceRecordSetsRecordTypes" = @("CNAME") }
+                "ForAllValues:StringLike"   = @{ "route53:ChangeResourceRecordSetsNormalizedRecordNames" = @("_*.$CustomDomainName") }
+            }
+        }
+    }
+)
+
 # The ceiling every role in this stack is capped by. A role the deploy role
 # creates gets permissions = its own policy INTERSECTED with this document, so
 # attaching AdministratorAccess to a new role yields no more than this - and
@@ -623,12 +676,11 @@ $boundaryPolicyDocument = [ordered]@{
                 "acm:RemoveTagsFromCertificate",
                 "route53:GetHostedZone",
                 "route53:GetChange",
-                "route53:ListResourceRecordSets",
-                "route53:ChangeResourceRecordSets"
+                "route53:ListResourceRecordSets"
             )
             Resource = @("*")
         }
-    ) + $iamScopedStatements
+    ) + $iamScopedStatements + $certificateValidationStatements
 }
 if ([string]::IsNullOrWhiteSpace($TfstateBucket)) {
     $TfstateBucket = "$ProjectName-$Environment-tfstate-$accountId-$RegionShort-$repoHash"
@@ -911,18 +963,6 @@ $bootstrapPolicy = [ordered]@{
             Resource = @("*")
         },
         [ordered]@{
-            # The only Route 53 write (AWS #51): ACM validation CNAMEs, whose
-            # names start with an underscore. See the Terraform copy.
-            Sid       = "Route53CertificateValidationRecords"
-            Effect    = "Allow"
-            Action    = @("route53:ChangeResourceRecordSets")
-            Resource  = @("*")
-            Condition = @{
-                "ForAllValues:StringEquals" = @{ "route53:ChangeResourceRecordSetsRecordTypes" = @("CNAME") }
-                "ForAllValues:StringLike"   = @{ "route53:ChangeResourceRecordSetsNormalizedRecordNames" = @("_*") }
-            }
-        },
-        [ordered]@{
             Sid      = "DeploymentBuckets"
             Effect   = "Allow"
             Action   = @("s3:*")
@@ -984,7 +1024,7 @@ $bootstrapPolicy = [ordered]@{
             )
             Condition = @{ StringEquals = @{ "aws:PrincipalTag/Environment" = $environmentTagValues } }
         }
-    ) + $iamScopedStatements
+    ) + $iamScopedStatements + $certificateValidationStatements
 }
 $policyFile = Write-TempJson -Document $bootstrapPolicy
 try {

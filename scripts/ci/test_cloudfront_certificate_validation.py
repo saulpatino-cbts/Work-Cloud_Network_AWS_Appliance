@@ -16,9 +16,11 @@ guard pins the shape of the second path:
    a certificate that is still pending.
 5. The only record written is ACM's validation record. No other
    `aws_route53_record` exists in the tree (no alias for the custom domain:
-   that stays with the DNS owner), and the deploy role may change only CNAME
-   records whose name starts with "_", in Terraform and in both PowerShell
-   copies.
+   that stays with the DNS owner).
+6. The deploy role's only Route 53 write exists only when a zone is named, in
+   Terraform and in the bootstrap script alike, and is scoped to that one
+   hosted zone and to `_*.<custom_domain_name>` CNAMEs; the script splices the
+   same statement into the inline policy and the boundary.
 
 Static only. That ACM issues the certificate and CloudFront accepts it is the
 live step after a customer supplies a zone.
@@ -134,29 +136,50 @@ class CloudFrontCertificateValidationTests(unittest.TestCase):
                     records.append("%s:%s" % (relative, match.group("second")))
         self.assertEqual(records, ["%s/main.tf:cloudfront_certificate_validation" % SECURITY])
 
-    def test_deploy_role_may_only_write_underscore_cnames(self):
+    def test_deploy_role_route53_write_is_conditional_and_zone_scoped(self):
         identity = SOURCES["modules/identity/main.tf"]
-        self.assertRegex(
+        self.assertEqual(len(re.findall(r'"route53:ChangeResourceRecordSets"', identity)), 1)
+        self.assertNotIn('"route53:*"', identity)
+        branch = re.search(
+            r"var\.route53_zone_id == null \? \[\] : \[\s*\{([\s\S]*?)\n      \},\s*\]\)",
             identity,
-            r'Sid\s*=\s*"Route53CertificateValidationRecords"[\s\S]*?"route53:ChangeResourceRecordSets"'
-            r'[\s\S]*?"ForAllValues:StringEquals"[\s\S]*?"route53:ChangeResourceRecordSetsRecordTypes"'
-            r'[\s\S]*?\["CNAME"\][\s\S]*?"ForAllValues:StringLike"'
-            r'[\s\S]*?"route53:ChangeResourceRecordSetsNormalizedRecordNames"[\s\S]*?\["_\*"\]',
         )
-        script = tf_source.normalise_newlines(SCRIPT.read_text(encoding="utf-8"))
+        self.assertIsNotNone(branch, "the Route 53 write is no longer emitted only when route53_zone_id is set")
+        body = branch.group(1)
+        self.assertRegex(body, r'Sid\s*=\s*"Route53CertificateValidationRecords"')
+        self.assertIn('"route53:ChangeResourceRecordSets"', body)
+        self.assertEqual(
+            attribute(body, "Resource"),
+            '["arn:${data.aws_partition.current.partition}:route53:::hostedzone/${var.route53_zone_id}"]',
+        )
+        self.assertRegex(body, r'"route53:ChangeResourceRecordSetsRecordTypes"\s*=\s*\["CNAME"\]')
         self.assertRegex(
-            script,
-            r'Sid\s*=\s*"Route53CertificateValidationRecords"[\s\S]*?"route53:ChangeResourceRecordSets"'
-            r'[\s\S]*?"ForAllValues:StringEquals"[\s\S]*?"route53:ChangeResourceRecordSetsRecordTypes"'
-            r'[\s\S]*?"CNAME"[\s\S]*?"ForAllValues:StringLike"'
-            r'[\s\S]*?"route53:ChangeResourceRecordSetsNormalizedRecordNames"[\s\S]*?"_\*"',
+            body,
+            r'"route53:ChangeResourceRecordSetsNormalizedRecordNames"\s*=\s*'
+            r'\["_\*\.\$\{lower\(var\.custom_domain_name\)\}"\]',
         )
-        for label, text in (("identity", identity), ("script", script)):
-            self.assertNotIn('"route53:*"', text, label)
-            unconditioned = re.findall(r'"route53:ChangeResourceRecordSets"', text)
-            # Once in the conditioned bootstrap/deploy statement; the script
-            # also lists it once in the boundary ceiling.
-            self.assertLessEqual(len(unconditioned), 2 if label == "script" else 1, label)
+        for root in WORKLOAD_ROOTS:
+            module = only(code(root), MODULE_HEADER, "identity")
+            self.assertEqual(attribute(module, "route53_zone_id"), "var.route53_zone_id", root)
+            self.assertEqual(attribute(module, "custom_domain_name"), "var.custom_domain_name", root)
+
+    def test_bootstrap_route53_write_is_conditional_and_zone_scoped(self):
+        script = tf_source.normalise_newlines(SCRIPT.read_text(encoding="utf-8"))
+        self.assertEqual(len(re.findall(r'"route53:ChangeResourceRecordSets"', script)), 1)
+        self.assertNotIn('"route53:*"', script)
+        block = re.search(r"(?m)^\$certificateValidationStatements = @\(\n([\s\S]*?)\n\)$", script)
+        self.assertIsNotNone(block, "$certificateValidationStatements is gone")
+        body = block.group(1)
+        self.assertRegex(body, r"^\s*if \(\$Route53ZoneId\) \{")
+        self.assertIn('"route53:ChangeResourceRecordSets"', body)
+        self.assertIn('@("arn:${partition}:route53:::hostedzone/${Route53ZoneId}")', body)
+        self.assertRegex(body, r'"route53:ChangeResourceRecordSetsRecordTypes"\s*=\s*@\("CNAME"\)')
+        self.assertIn('"route53:ChangeResourceRecordSetsNormalizedRecordNames" = @("_*.$CustomDomainName")', body)
+        # Spliced into the inline bootstrap policy AND the boundary: a grant
+        # the boundary does not also allow is denied.
+        self.assertEqual(script.count(") + $iamScopedStatements + $certificateValidationStatements\n"), 2)
+        self.assertRegex(script, r"\$CustomDomainName = \$CustomDomainName\.Trim\(\)\.ToLowerInvariant\(\)")
+        self.assertRegex(script, r"(?m)^\s*\[string\]\$Route53ZoneId = \"\",?$")
 
 
 if __name__ == "__main__":

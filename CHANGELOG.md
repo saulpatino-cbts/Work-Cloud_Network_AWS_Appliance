@@ -47,6 +47,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `scripts/ci/test_cloudfront_certificate_validation.py`. The deploy-role grants were added with
   #59.
 
+  Review follow-ups on the same branch:
+  - The deploy role's `route53:ChangeResourceRecordSets` grant is now emitted only when
+    `route53_zone_id` is set. It is scoped to `arn:<partition>:route53:::hostedzone/<zone>` and
+    to `_*.<lower(custom_domain_name)>` CNAMEs; it used to cover every zone in the account. The
+    identity module gains `route53_zone_id` and `custom_domain_name`, threaded from both workload
+    roots.
+  - `Initialize-CnaAwsGitHubSecrets.ps1` takes optional `-Route53ZoneId` and `-CustomDomainName`.
+    It splices the same scoped statement into the inline bootstrap policy and the boundary, and
+    without them grants no Route 53 write at all; the write has left the boundary's service
+    ceiling. On an existing environment, re-run the script before naming a zone.
+  - The ACM resources move above the CloudFront policy lookups in `modules/security/main.tf`.
+  - The README notes the 75-minute validation wait when the zone is not authoritative.
+
   The workflow preflights still pair the domain with `CNA_CLOUDFRONT_CERTIFICATE_ARN` only; a
   repository variable for the zone is a follow-up. Not run: issuance against a live zone.
 - **Egress DNS allowlist for the app tier

@@ -351,7 +351,7 @@ resource "aws_iam_policy" "deploy_write" {
 
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [
+    Statement = concat([
       {
         Sid    = "ECSCreateTagged"
         Effect = "Allow"
@@ -555,8 +555,9 @@ resource "aws_iam_policy" "deploy_write" {
           # three tag actions; aws_acm_certificate_validation polls
           # DescribeCertificate; aws_route53_record reads GetHostedZone,
           # ListResourceRecordSets and GetChange. The one Route 53 WRITE is in
-          # Route53CertificateValidationRecords below, conditioned to
-          # underscore-prefixed CNAMEs. Names read from the Service
+          # Route53CertificateValidationRecords at the end of this policy,
+          # emitted only when route53_zone_id is set and scoped to that zone
+          # and to _*.<custom_domain_name> CNAMEs. Names read from the Service
           # Authorization Reference (list_awscertificatemanager.html,
           # list_amazonroute53.html), 2026-12-21.
           "acm:RequestCertificate",
@@ -575,24 +576,6 @@ resource "aws_iam_policy" "deploy_write" {
         ]
         Resource = ["*"]
       },
-      {
-        # The only Route 53 write the deploy role holds (AWS #51). ACM's DNS
-        # validation records are CNAMEs whose names start with an underscore,
-        # so the condition keys confine ChangeResourceRecordSets to exactly
-        # that shape in whatever zone the customer names: no A/AAAA/NS/MX
-        # change, and no record a browser would resolve. Condition keys and their
-        # normalisation (lowercase, no trailing dot) read 2026-12-21:
-        # https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/specifying-conditions-route53.html
-        Sid      = "Route53CertificateValidationRecords"
-        Effect   = "Allow"
-        Action   = ["route53:ChangeResourceRecordSets"]
-        Resource = ["*"]
-        Condition = {
-          "ForAllValues:StringEquals" = { "route53:ChangeResourceRecordSetsRecordTypes" = ["CNAME"] }
-          "ForAllValues:StringLike"   = { "route53:ChangeResourceRecordSetsNormalizedRecordNames" = ["_*"] }
-        }
-      },
-
       {
         Sid    = "DeploymentBuckets"
         Effect = "Allow"
@@ -656,7 +639,27 @@ resource "aws_iam_policy" "deploy_write" {
           }
         }
       },
-    ]
+      ], var.route53_zone_id == null ? [] : [
+      {
+        # The only Route 53 write the deploy role holds (AWS #51), and only
+        # when the customer names a zone. Scoped three ways: the one hosted
+        # zone (not every zone in the account), CNAME records only, and names
+        # of the form _<anything>.<custom_domain_name>, which is the shape of
+        # ACM's DNS validation record. No A/AAAA/NS/MX change and no record a
+        # browser would resolve. Route 53 lowercases the names it compares
+        # and drops the trailing dot, hence lower(). Condition keys read
+        # 2026-12-21:
+        # https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/specifying-conditions-route53.html
+        Sid      = "Route53CertificateValidationRecords"
+        Effect   = "Allow"
+        Action   = ["route53:ChangeResourceRecordSets"]
+        Resource = ["arn:${data.aws_partition.current.partition}:route53:::hostedzone/${var.route53_zone_id}"]
+        Condition = {
+          "ForAllValues:StringEquals" = { "route53:ChangeResourceRecordSetsRecordTypes" = ["CNAME"] }
+          "ForAllValues:StringLike"   = { "route53:ChangeResourceRecordSetsNormalizedRecordNames" = ["_*.${lower(var.custom_domain_name)}"] }
+        }
+      },
+    ])
   })
 }
 

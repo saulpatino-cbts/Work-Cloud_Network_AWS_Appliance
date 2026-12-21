@@ -156,7 +156,18 @@ or files.
   ([CloudFront certificate requirements](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/cnames-and-https-requirements.html),
   [ACM DNS validation](https://docs.aws.amazon.com/acm/latest/userguide/dns-validation.html)).
   The zone ID and the certificate ARN are mutually exclusive. No alias record is created; pointing
-  the name at the distribution stays with the DNS owner. The workflows do not yet take a
+  the name at the distribution stays with the DNS owner. The deploy role holds
+  `route53:ChangeResourceRecordSets` only while a zone is named, and then only on that hosted zone
+  and only for `_*.<custom domain>` CNAMEs. Enabling the zone path on an environment that already
+  exists is therefore two steps: first widen the role, by re-running
+  `Initialize-CnaAwsGitHubSecrets.ps1` with `-Route53ZoneId` and `-CustomDomainName` (it updates the
+  inline bootstrap policy and the permissions boundary, which caps the managed policy), then set
+  the zone. The apply that adds the grant to the managed policy and writes the record runs both
+  at once with no ordering between them, so if the boundary does not yet allow the write, that
+  first apply fails on the record and a re-run succeeds. `aws_acm_certificate_validation` waits up
+  to its 75-minute default for issuance: if the zone is not the one the domain's registrar
+  delegates to, ACM never sees the record and the apply hangs for that long before failing
+  ([ACM DNS validation](https://docs.aws.amazon.com/acm/latest/userguide/dns-validation.html)). The workflows do not yet take a
   repository variable for the zone: they still require the domain and ARN together, so this path
   is a reviewed change to the root variable default until that plumbing lands. The Terraform deliberately keeps the literal `TLSv1` on the default-certificate arm
   rather than writing a stronger value AWS would ignore, and

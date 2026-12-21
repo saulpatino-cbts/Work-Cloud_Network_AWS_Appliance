@@ -526,6 +526,8 @@ PS_LEAF_VARIABLES = frozenset(
         "namePrefix",
         "TfstateBucket",
         "TfstateLockTable",
+        "Route53ZoneId",
+        "CustomDomainName",
     }
 )
 
@@ -535,6 +537,12 @@ PS_LEAF_VARIABLES = frozenset(
 CANONICAL_REWRITES = (
     (r"\$\{?ProjectName\}?-\$\{?Environment\}?-\$\{?RegionShort\}?", "<prefix>"),
     (r"\$\{var\.name_prefix\}", "<prefix>"),
+    # The optional certificate-validation grant (AWS #51): the customer's zone
+    # and domain, lowered on both sides before they reach the condition.
+    (r"\$\{var\.route53_zone_id\}", "<zone>"),
+    (r"\$\{?Route53ZoneId\}?", "<zone>"),
+    (r"\$\{lower\(var\.custom_domain_name\)\}", "<domain>"),
+    (r"\$\{?CustomDomainName\}?", "<domain>"),
     (r"\$\{?namePrefix\}?", "<prefix>"),
     (r"\$\{data\.aws_partition\.current\.partition\}", "<partition>"),
     (r"\$\{?partition\}?", "<partition>"),
@@ -569,6 +577,8 @@ PLACEHOLDER_WIDTHS = {
     "<env>": len("prod"),
     "<statebucket>": len("project-prod-tfstate-123456789012-apse4-a1b2c3d4"),
     "<locktable>": len("project-prod-tfstate-123456789012-apse4-a1b2c3d4"),
+    "<zone>": 32,
+    "<domain>": len("customer-portal.engagement.example.com"),
 }
 
 
@@ -696,6 +706,27 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
                 "receives grants no IAM at all and the first apply would fail."
             )
         cls.ps_statements += statements("powershell", cls.ps_bootstrap_region)
+
+        # The optional Route 53 validation grant (AWS #51) is one array spliced
+        # into both the bootstrap policy and the boundary, empty unless
+        # -Route53ZoneId is passed. Read it statically, as if it were passed:
+        # the Terraform copy is a conditional statement too, and the pair is
+        # compared in its enabled shape.
+        marker = "$certificateValidationStatements = "
+        at = cls.script.find(marker)
+        if at < 0:
+            raise AssertionError(
+                f"{SCRIPT.name} no longer assigns $certificateValidationStatements; "
+                "the scoped Route 53 grant is gone or was renamed."
+            )
+        start, stop = balanced(cls.script, at + len(marker), "(", ")")
+        cls.ps_certificate_region = cls.script[start + 1 : stop - 1]
+        if "$certificateValidationStatements" not in cls.ps_bootstrap_region:
+            raise AssertionError(
+                f"{SCRIPT.name}: $bootstrapPolicy no longer splices in "
+                "$certificateValidationStatements."
+            )
+        cls.ps_statements += statements("powershell", cls.ps_certificate_region)
 
         # The grant is split across two managed policies because one document
         # holding both halves renders past AWS's 6144-character limit (see
@@ -1389,7 +1420,10 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
         https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_iam-quotas.html).
         Both splice in `$iamScopedStatements`, so both grow with it.
         """
-        scoped = statements("powershell", self.ps_region)
+        # Worst case: the optional certificate grant is present in both.
+        scoped = statements("powershell", self.ps_region) + statements(
+            "powershell", self.ps_certificate_region
+        )
         cases = (
             (
                 "the inline bootstrap policy ($bootstrapPolicy)",
