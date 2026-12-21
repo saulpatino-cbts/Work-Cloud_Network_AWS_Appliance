@@ -27,8 +27,8 @@ first bootstrap run needs.
 Read-only by construction: AWS calls go through Invoke-ReadOnlyAws, which
 refuses any operation outside a fixed allow-list of describe/get calls, and
 GitHub calls are GET requests or list commands. It writes no file.
-scripts/ci/test_clone_preflight_read_only.py fails the build if a write
-verb appears.
+PreflightIsReadOnlyTests in scripts/ci/test_clone_path_readiness.py fails the
+build if a write verb appears.
 
 .PARAMETER Repo
 GitHub deployment repository in owner/name form (the customer's clone).
@@ -50,7 +50,10 @@ AWS Region for the environment, for example the one your organization uses.
 2-8 lowercase letters or digits used in resource names (Terraform var.region_short).
 
 .PARAMETER ProjectName
-Terraform var.project_name; the first segment of every resource name.
+Terraform var.project_name; the first segment of every resource name. Only the
+default "cna" is supported: 210-deploy.yml does not pass project_name to
+Terraform, so the workload root's imports.tf would look for cna-... names and
+the first apply would fail. Any other value fails this preflight.
 
 .PARAMETER AiMode
 saas (default) or byo-api. saas requires CNA_BEDROCK_MODEL_ID.
@@ -60,6 +63,9 @@ Named AWS CLI profile for -Environment's account.
 
 .PARAMETER SkipGitHub
 Skip the GitHub checks (for example when only the AWS side is being prepared).
+This also skips the ACM check of CNA_ALB_CERTIFICATE_ARN, because the
+certificate ARN is read from the GitHub variable; run without -SkipGitHub
+before the first 210 to have the certificate checked.
 
 .EXAMPLE
 ./scripts/Test-CnaAwsClonePreflight.ps1 -Repo <owner>/<deployment-repo> -Environment dev -DevAccountId <dev-12-digit-account-id> -ProdAccountId <prod-12-digit-account-id> -Region <aws-region> -RegionShort <region-short> -AwsProfile <dev-profile>
@@ -110,7 +116,7 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 # ─── Read-only command wrappers ───────────────────────────────────────────────
 # The only AWS operations this script may call. Anything else is refused before
 # the CLI runs, so a later edit cannot add a write without failing here and in
-# scripts/ci/test_clone_preflight_read_only.py.
+# PreflightIsReadOnlyTests (scripts/ci/test_clone_path_readiness.py).
 $script:AllowedAwsOperations = @(
     "sts get-caller-identity",
     "ec2 describe-regions",
@@ -183,6 +189,13 @@ Test-Input "Region" $Region '^[a-z0-9]+(-[a-z0-9]+)+-[0-9]+$' "AWS Region code"
 Test-Input "RegionShort" $RegionShort '^[a-z0-9]{2,8}$' "2-8 lowercase letters or digits, the Terraform region_short contract"
 Test-Input "ProjectName" $ProjectName '^[a-z0-9][a-z0-9-]{0,14}[a-z0-9]$' "2-16 lowercase letters, digits or inner hyphens; the first segment of every resource name"
 Test-Input "AiMode" $AiMode '^(saas|byo-api)$' "saas or byo-api"
+# 210-deploy.yml never sets TF_VAR_project_name, so Terraform always uses its
+# default "cna"; a bootstrap under another name would create an OIDC role the
+# workload root's imports.tf cannot find (review L1). Fail closed.
+if ($ProjectName -ne "cna") {
+    Add-Failure "ProjectName '$ProjectName' is not supported: 210-deploy.yml does not pass project_name to Terraform, which always uses 'cna'. Omit -ProjectName (README 'First deploy of an environment')."
+    $inputsValid = $false
+}
 if ($DevAccountId -match '^[0-9]{12}$' -and $DevAccountId -eq $ProdAccountId) {
     Add-Failure "Dev and prod must be distinct AWS accounts; both are $DevAccountId."
     $inputsValid = $false
@@ -271,7 +284,7 @@ if ($AiMode -eq "saas") { $requiredVariables += "CNA_BEDROCK_MODEL_ID" }
 $deployEnvironment = if ($Environment -eq "prod") { "hub" } else { "dev" }
 
 if ($SkipGitHub) {
-    Write-Step "GitHub (skipped with -SkipGitHub)"
+    Write-Step "GitHub (skipped with -SkipGitHub; the CNA_ALB_CERTIFICATE_ARN ACM check is skipped too)"
 } else {
     Write-Step "GitHub repository $Repo"
     if (-not $ghAvailable) {
@@ -349,8 +362,8 @@ if ($inputsValid) {
     $devTable = "$ProjectName-dev-tfstate-$DevAccountId-$RegionShort-$repoHash"
     $prodTable = "$ProjectName-prod-tfstate-$ProdAccountId-$RegionShort-$repoHash"
     Write-Step "Bootstrap commands for these inputs (run each with that account's AWS profile)"
-    Write-Host "    ./scripts/Initialize-CnaAwsGitHubSecrets.ps1 -Repo $Repo -Environment dev -ExpectedAccountId $DevAccountId -OtherEnvironmentAccountId $ProdAccountId -OtherEnvironmentLockTable $prodTable -ProjectName $ProjectName -Region $Region -RegionShort $RegionShort -AwsProfile <dev-profile>"
-    Write-Host "    ./scripts/Initialize-CnaAwsGitHubSecrets.ps1 -Repo $Repo -Environment prod -ExpectedAccountId $ProdAccountId -OtherEnvironmentAccountId $DevAccountId -OtherEnvironmentLockTable $devTable -ProjectName $ProjectName -Region $Region -RegionShort $RegionShort -AwsProfile <prod-profile>"
+    Write-Host "    ./scripts/Initialize-CnaAwsGitHubSecrets.ps1 -Repo $Repo -Environment dev -ExpectedAccountId $DevAccountId -OtherEnvironmentAccountId $ProdAccountId -OtherEnvironmentLockTable $prodTable -Region $Region -RegionShort $RegionShort -AwsProfile <dev-profile>"
+    Write-Host "    ./scripts/Initialize-CnaAwsGitHubSecrets.ps1 -Repo $Repo -Environment prod -ExpectedAccountId $ProdAccountId -OtherEnvironmentAccountId $DevAccountId -OtherEnvironmentLockTable $devTable -Region $Region -RegionShort $RegionShort -AwsProfile <prod-profile>"
 }
 
 # ─── Result ───────────────────────────────────────────────────────────────────

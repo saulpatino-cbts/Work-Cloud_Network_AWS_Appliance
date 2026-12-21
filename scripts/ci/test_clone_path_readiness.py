@@ -21,8 +21,14 @@ asserted over the real tree and then shown to fail on a mutated copy:
 No Terraform, no cloud, Python standard library only: it reads the tree as text.
 """
 
+import base64
+import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -154,6 +160,62 @@ def _hcl_code(text):
     return "\n".join(line.split("#", 1)[0] for line in text.splitlines())
 
 
+def _resolve_bash():
+    """A bash that runs a script and returns its exit code, or None. On
+    Windows prefer Git Bash: a bare `bash` may be the WSL launcher."""
+    candidates = [r"C:\Program Files\Git\bin\bash.exe", shutil.which("bash"), "/bin/bash"]
+    for candidate in candidates:
+        if not candidate or not Path(candidate).exists():
+            continue
+        try:
+            probe = subprocess.run([candidate, "-c", "exit 7"], capture_output=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if probe.returncode == 7:
+            return candidate
+    return None
+
+
+BASH = _resolve_bash()
+
+# The placeholder shapes 100, 210 and the Terraform validations all reject.
+PLACEHOLDERS = ("placeholder", "PLACEHOLDER-value-0123456789abcdef0123", "change-me", "Change_Me",
+                "replace-me", "replace_me", "your-secret")
+
+
+def _run_script(step_text):
+    """The `run: |` body of one workflow step, dedented."""
+    lines = step_text.splitlines()
+    start = next(i for i, line in enumerate(lines) if line.strip() == "run: |") + 1
+    return textwrap.dedent("\n".join(lines[start:])) + "\n"
+
+
+def audit_override_validations(variables_tf):
+    """Every overridable secret is validated in Terraform: empty passes,
+    anything supplied must meet a floor and must not be a placeholder."""
+    findings = []
+    floors = {
+        "db_admin_password": r"length\(var\.db_admin_password\)\s*>=\s*8\b",
+        "nextauth_secret": r"length\(var\.nextauth_secret\)\s*>=\s*32\b",
+        "credential_encryption_key": r"\{43\}=\$",
+    }
+    code = _hcl_code(variables_tf)
+    for variable, floor in floors.items():
+        block = _block(code, rf'variable\s+"{variable}"')
+        condition = re.search(r"condition\s*=\s*(.*)", block or "")
+        if condition is None:
+            findings.append(f"variable {variable} has no validation")
+            continue
+        condition = condition.group(1)
+        if not re.match(rf'var\.{variable}\s*==\s*""\s*\|\|', condition):
+            findings.append(f"variable {variable} validation does not accept empty first")
+        if not re.search(floor, condition):
+            findings.append(f"variable {variable} validation lost its floor")
+        if "placeholder|change[-_]me|replace[-_]me|^your-secret$" not in condition:
+            findings.append(f"variable {variable} validation does not reject placeholders")
+    return findings
+
+
 def audit_generated_secrets(root_files):
     """Findings about one workload root. root_files maps file name to text."""
     findings = []
@@ -233,13 +295,29 @@ def audit_workflow_secret_requirements(prereqs, deploy, bootstrap):
     for secret in EXTERNALLY_ISSUED_SECRETS:
         if secret not in scopes or scopes[secret]:
             findings.append(f"100 no longer requires the externally issued {secret}")
-    step = _step(deploy, r".*PostgreSQL password")
+    step = _step(deploy, r"Check the optional generated-secret overrides")
     if step is None:
-        findings.append("210 has no PostgreSQL password override check")
+        findings.append("210 has no generated-secret override check")
     else:
-        empty_branch = re.search(r'if \[ -z "\$PG_PASSWORD" \]; then(.*?)fi', step, flags=re.S)
-        if not empty_branch or "exit 0" not in empty_branch.group(1) or "exit 1" in empty_branch.group(1):
-            findings.append("210 fails when the optional PostgreSQL override is absent")
+        for secret, *_ in GENERATED_SECRETS:
+            if not re.search(rf"\$\{{\{{\s*secrets\.{secret}\s*\}}\}}", step):
+                findings.append(f"210 override check does not read {secret}")
+        empty_branch = re.search(r'if \[\[ -z "\$value" \]\]; then(.*?)\n\s*fi\b', step, flags=re.S)
+        if not empty_branch or "return 0" not in empty_branch.group(1) or "FAILED=1" in empty_branch.group(1):
+            findings.append("210 fails when an optional override is absent")
+        if "is_placeholder" not in step:
+            findings.append("210 does not reject a placeholder override")
+    # A placeholder must fail check_secret in every scope (review M1): the
+    # placeholder branch is decided before, and independently of, the scope.
+    function = re.search(r"(?s)check_secret\(\) \{(.*?)\n          \}", prereqs)
+    if function is None:
+        findings.append("100 has no check_secret function")
+    else:
+        body = function.group(1)
+        placeholder = body.find("*placeholder*")
+        scope = body.find('"$scope" == "all workflows"')
+        if placeholder < 0 or scope < 0 or placeholder > scope or "-n \"$value\"" not in body[:scope]:
+            findings.append("100 lets an optional override pass with a placeholder value")
     if "CNA_POSTGRES_ADMIN_PASSWORD" in bootstrap:
         findings.append("000 still requires CNA_POSTGRES_ADMIN_PASSWORD, which the backend bootstrap never uses")
     return findings
@@ -377,11 +455,35 @@ class WorkflowSecretRequirementTests(unittest.TestCase):
 
     def test_a_deploy_that_fails_without_the_override_is_caught(self):
         deploy = self.deploy.replace(
-            'Terraform generates the master password and stores it in Secrets Manager."\n            exit 0',
-            'Terraform generates the master password and stores it in Secrets Manager."\n            exit 1',
+            'stores it in Secrets Manager. Adding this override after the first apply is ignored; do not."\n              return 0',
+            'stores it in Secrets Manager. Adding this override after the first apply is ignored; do not."\n              return 1',
         )
-        self.assertIn("210 fails when the optional PostgreSQL override is absent",
+        self.assertNotEqual(deploy, self.deploy)
+        self.assertIn("210 fails when an optional override is absent",
                       audit_workflow_secret_requirements(self.prereqs, deploy, self.bootstrap))
+
+    def test_a_deploy_that_stops_rejecting_placeholders_is_caught(self):
+        deploy = self.deploy.replace("is_placeholder", "is_whatever")
+        self.assertIn("210 does not reject a placeholder override",
+                      audit_workflow_secret_requirements(self.prereqs, deploy, self.bootstrap))
+
+    def test_a_deploy_that_ignores_an_override_is_caught(self):
+        deploy = re.sub(r"(?m)^\s*NEXTAUTH_SECRET_OVERRIDE: .*\n", "", self.deploy)
+        self.assertIn("210 override check does not read CNA_NEXTAUTH_SECRET",
+                      audit_workflow_secret_requirements(self.prereqs, deploy, self.bootstrap))
+
+    def test_scoping_the_placeholder_check_again_is_caught(self):
+        # The 75a796e shape: one condition for empty-or-placeholder, then the
+        # scope decides, so an optional placeholder only warned (review M1).
+        prereqs = re.sub(
+            r'if \[\[ -n "\$value" && \( (.*?) \) \]\]; then',
+            r'if [[ -z "$value" || \1 ]]; then',
+            self.prereqs,
+        )
+        prereqs = prereqs.replace('            elif [[ -z "$value" ]]; then\n', "", 1)
+        self.assertNotEqual(prereqs, self.prereqs)
+        self.assertIn("100 lets an optional override pass with a placeholder value",
+                      audit_workflow_secret_requirements(prereqs, self.deploy, self.bootstrap))
 
 
 class IdentityImportTests(unittest.TestCase):
@@ -407,6 +509,163 @@ class IdentityImportTests(unittest.TestCase):
         text = _read(WORKLOAD_ROOTS[0] / "imports.tf")
         teardown = self.teardown.replace("module.identity.aws_iam_role.github_deploy", "module.identity.removed")
         self.assertTrue(any("330 does not keep" in f for f in audit_identity_imports(text, teardown)))
+
+
+class OverrideValidationTests(unittest.TestCase):
+    def test_each_root_validates_every_override(self):
+        for root in WORKLOAD_ROOTS:
+            with self.subTest(root=root.relative_to(ROOT).as_posix()):
+                self.assertEqual(audit_override_validations(_read(root / "variables.tf")), [])
+
+    def test_the_roots_validate_identically(self):
+        for variable in ("db_admin_password", "nextauth_secret", "credential_encryption_key"):
+            with self.subTest(variable=variable):
+                dev, prod = (_block(_read(root / "variables.tf"), rf'variable\s+"{variable}"') for root in WORKLOAD_ROOTS)
+                self.assertIsNotNone(dev)
+                self.assertEqual(dev, prod)
+
+    def test_a_dropped_nextauth_validation_is_caught(self):
+        text = re.sub(
+            r'(?s)(variable "nextauth_secret" \{.*?)\n  validation \{.*?\n  \}\n\}',
+            r"\1\n}", _read(WORKLOAD_ROOTS[0] / "variables.tf"), count=1,
+        )
+        self.assertIn("variable nextauth_secret has no validation", audit_override_validations(text))
+
+    def test_a_dropped_placeholder_rejection_is_caught(self):
+        text = _read(WORKLOAD_ROOTS[0] / "variables.tf").replace("placeholder|change", "nothing|change", 1)
+        self.assertTrue(any("does not reject placeholders" in f for f in audit_override_validations(text)))
+
+
+@unittest.skipIf(BASH is None, "no bash on this host that can start a process")
+class OverrideBehaviourTests(unittest.TestCase):
+    """Run the real 100 check_secret and 210 override step under bash."""
+
+    def setUp(self):
+        self.prereqs = _read(WORKFLOWS / "100-validate-prereqs.yml")
+        self.deploy = _read(WORKFLOWS / "210-deploy.yml")
+        self.directory = tempfile.TemporaryDirectory()
+        self.summary = Path(self.directory.name) / "summary"
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def _check_secret(self, value, scope):
+        body = self.prereqs.split("          check_secret() {", 1)[1].split("\n          }", 1)[0]
+        script = "check_secret() {" + body + "\n}\nFAILED=0\ncheck_secret FIXTURE \"$FIXTURE\" \"$SCOPE\"\nexit \"$FAILED\"\n"
+        self.summary.write_text("", encoding="utf-8")
+        result = subprocess.run(
+            [BASH, "-e", "-c", script], capture_output=True, text=True, timeout=60,
+            env={**os.environ, "FIXTURE": value, "SCOPE": scope, "GITHUB_STEP_SUMMARY": str(self.summary)},
+        )
+        return result.returncode, self.summary.read_text(encoding="utf-8")
+
+    def test_100_optional_override(self):
+        scope = "override only (generated when unset)"
+        code, summary = self._check_secret("", scope)
+        self.assertEqual(code, 0)
+        self.assertIn("Not set (optional)", summary)
+        code, _ = self._check_secret("a-real-override-value", scope)
+        self.assertEqual(code, 0)
+        for value in PLACEHOLDERS:
+            with self.subTest(value=value):
+                code, summary = self._check_secret(value, scope)
+                self.assertEqual(code, 1, summary)
+                self.assertNotIn("Not set", summary)
+                self.assertIn("Placeholder", summary)
+
+    def test_100_required_secret(self):
+        code, summary = self._check_secret("", "all workflows")
+        self.assertEqual(code, 1)
+        self.assertIn("Missing", summary)
+        code, _ = self._check_secret("change-me", "all workflows")
+        self.assertEqual(code, 1)
+
+    def _overrides(self, pg="", nextauth="", key=""):
+        step = _step(self.deploy, r"Check the optional generated-secret overrides")
+        result = subprocess.run(
+            [BASH, "-e", "-c", _run_script(step)], capture_output=True, text=True, timeout=60,
+            env={**os.environ, "PG_PASSWORD": pg, "NEXTAUTH_SECRET_OVERRIDE": nextauth,
+                 "CREDENTIAL_KEY_OVERRIDE": key},
+        )
+        return result.returncode, result.stdout + result.stderr
+
+    def test_210_overrides(self):
+        good_key = base64.b64encode(bytes(range(32))).decode()
+        cases = (
+            ({}, 0),
+            ({"pg": "abcdefgh", "nextauth": "n" * 32, "key": good_key}, 0),
+            ({"pg": "p@ss:w/rd"}, 0),
+            ({"pg": "short"}, 1),
+            ({"nextauth": "n" * 31}, 1),
+            ({"key": good_key[:-2] + "=="}, 1),
+            ({"key": "not base64 at all"}, 1),
+        ) + tuple(({"pg": value if value == "your-secret" else value + "-0123456789"}, 1) for value in PLACEHOLDERS) \
+          + tuple(({"nextauth": (value + "-" * 32)[:40]}, 1) for value in PLACEHOLDERS if value != "your-secret")
+        for kwargs, expected in cases:
+            with self.subTest(case=kwargs):
+                code, output = self._overrides(**kwargs)
+                self.assertEqual(code, expected, output)
+
+
+@unittest.skipIf(BASH is None, "no bash on this host that can start a process")
+class OidcCheckBehaviourTests(unittest.TestCase):
+    """210's OIDC check tells a missing provider from an unreadable one (review L3)."""
+
+    # A shell function, not a PATH stub: a function wins over any aws on PATH,
+    # and a Windows path in PATH would break on its drive colon.
+    STUB = (
+        "aws() {\n"
+        '  if [[ "$1 $2" == "sts get-caller-identity" ]]; then echo "arn:aws:sts::111111111111:assumed-role/r/s"; return 0; fi\n'
+        '  case "$STUB_MODE" in\n'
+        "    present) echo '{}'; return 0 ;;\n"
+        "    missing) echo 'An error occurred (NoSuchEntity) when calling the GetOpenIDConnectProvider operation' >&2; return 254 ;;\n"
+        "    denied) echo 'An error occurred (AccessDenied) when calling the GetOpenIDConnectProvider operation' >&2; return 254 ;;\n"
+        "  esac\n"
+        "  return 99\n"
+        "}\n"
+    )
+
+    def _run(self, mode):
+        step = _step(_read(WORKFLOWS / "210-deploy.yml"), r"Check the bootstrap-created GitHub OIDC provider")
+        result = subprocess.run(
+            [BASH, "-e", "-c", self.STUB + _run_script(step)], capture_output=True, text=True, timeout=60,
+            env={**os.environ, "STUB_MODE": mode, "ACCOUNT_ID": "111111111111", "ENVIRONMENT": "dev"},
+        )
+        return result.returncode, result.stdout + result.stderr
+
+    def test_present(self):
+        code, output = self._run("present")
+        self.assertEqual(code, 0, output)
+
+    def test_missing_points_at_the_initializer(self):
+        code, output = self._run("missing")
+        self.assertEqual(code, 1, output)
+        self.assertIn("Initialize-CnaAwsGitHubSecrets.ps1", output)
+
+    def test_denied_reports_the_real_error(self):
+        code, output = self._run("denied")
+        self.assertEqual(code, 1, output)
+        self.assertIn("AccessDenied", output)
+        self.assertNotIn("Initialize-CnaAwsGitHubSecrets.ps1", output)
+
+
+class PreflightProjectNameTests(unittest.TestCase):
+    """210 never sets TF_VAR_project_name, so the preflight must refuse any
+    project name but Terraform's default (review L1)."""
+
+    def test_the_preflight_refuses_a_non_default_project_name(self):
+        code = _ps_code(_read(PREFLIGHT))
+        self.assertRegex(code, r'if \(\$ProjectName -ne "cna"\) \{\s*Add-Failure')
+        self.assertNotIn("-ProjectName $ProjectName", code)
+
+    def test_210_still_does_not_pass_project_name(self):
+        # If 210 starts passing it, relax the preflight and this test together.
+        self.assertNotIn("TF_VAR_project_name", _read(WORKFLOWS / "210-deploy.yml"))
+
+    def test_the_preflight_names_its_real_guard(self):
+        text = _read(PREFLIGHT)
+        self.assertNotIn("test_clone_preflight_read_only", text)
+        self.assertIn("test_clone_path_readiness.py", text)
 
 
 if __name__ == "__main__":

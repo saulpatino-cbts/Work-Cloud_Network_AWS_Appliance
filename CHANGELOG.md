@@ -89,6 +89,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   decision on #167.
 
 ### Fixed
+- **Review fixes to the clone-path change
+  ([#61](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/61),
+  [#48](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/48),
+  [#49](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/49)).**
+  A placeholder override no longer passes: `100`'s `check_secret` fails any
+  non-empty placeholder in every scope (empty optional overrides still pass,
+  because the value is generated), `210` checks all three generated-secret
+  overrides for placeholders and floors (database password 8 characters,
+  Auth.js secret 32, key exactly 32 bytes of Base64), and both workload roots
+  validate the same rules in Terraform. `210`'s OIDC provider check now tells
+  `NoSuchEntity` (run the initializer) apart from any other error, such as
+  AccessDenied or throttling, which it prints; both fail closed. The preflight
+  refuses a non-default `-ProjectName`, because `210` never passes
+  `project_name` to Terraform and `imports.tf` would look for `cna-` names; it
+  also states that `-SkipGitHub` skips the certificate check. README now says
+  an environment must keep its override decision for its lifetime: the live
+  values ignore later input, so removing or adding an override diverges
+  Terraform's value from the deployed one, and for the credential-encryption
+  key a later recreation would make stored credentials undecryptable. It no
+  longer promises an `import` row in the value-free approval summary, which
+  omits no-op entries.
 - **The production approval gate could never pass, because `github_token` is
   minted per job
   ([#169](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/169),

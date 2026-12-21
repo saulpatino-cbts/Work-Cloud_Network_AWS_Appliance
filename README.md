@@ -375,11 +375,13 @@ What the initializer does, so its output can be reviewed:
 - It creates the OIDC provider and the `<project>-<env>-<region-short>-github-deploy` role. The
   workload roots' `imports.tf` adopts both on the first `210` apply, inside the normal reviewed
   plan, so there is no local `terraform import` step and no administrator access to remote state.
-  The plan shows them as `import`, then any in-place reconciliation; the provider's audience list
-  is reconciled to `sts.amazonaws.com` only, so another tool's audience on the same provider would
-  be removed. If the plan reports `Cannot import non-existent remote object`, the bootstrap was
-  run with a different `-ProjectName` or `-RegionShort` than the workflow uses; fix the inputs,
-  do not edit the import blocks.
+  The `terraform plan` output in the job log counts them under "to import", followed by any
+  in-place reconciliation; the provider's audience list is reconciled to `sts.amazonaws.com`
+  only, so another tool's audience on the same provider would be removed. If the plan reports
+  `Cannot import non-existent remote object`, the bootstrap was run with a different
+  `-RegionShort` than the workflow uses; fix the inputs, do not edit the import blocks. Only the
+  default project name `cna` is supported: `210` does not pass `project_name` to Terraform, so
+  the preflight refuses any other `-ProjectName`.
 
 Before any production run, a repository administrator must configure required reviewers and
 deployment-branch restrictions on GitHub's `hub` environment. The workflow's `hub` OIDC subject
@@ -570,10 +572,19 @@ read every value from Secrets Manager; nothing here changes that path.
 - **The GitHub secrets `CNA_POSTGRES_ADMIN_PASSWORD`, `CNA_NEXTAUTH_SECRET` and
   `CNA_CREDENTIAL_ENCRYPTION_KEY` are optional overrides.** Leave them unset on a new install.
   An existing install that already set them keeps its values, because a non-empty override wins,
-  so this change replaces nothing on an existing environment. Every one of these Secrets Manager
-  versions, and the RDS password, ignores later input changes, so neither setting nor removing an
-  override after the first apply changes a deployed value; Terraform then simply holds an unused
-  generated value. To change a deployed secret, follow the rotation notes below.
+  so this change replaces nothing on an existing environment. A supplied override must not be a
+  placeholder; `100`, `210` and the Terraform variable validation reject one, along with a
+  database password under 8 characters, an Auth.js secret under 32 characters, or a key that is
+  not Base64 of exactly 32 bytes.
+- **Decide once, per environment, whether each override is set, and keep that decision for the
+  environment's lifetime.** The RDS password and these Secrets Manager versions ignore later
+  input changes, so toggling an override does not change the deployed value: it only makes the
+  value Terraform holds differ from the live one. Removing an override leaves the old value live
+  while Terraform switches to its generated value; adding one later is silently ignored. Either
+  way, anything that later recreates the resource (an RDS replacement or restore, a recreated
+  secret version) uses Terraform's value, not the live one. For the credential-encryption key
+  that makes every stored credential undecryptable. Rotation is not done by toggling overrides;
+  follow the rotation notes below.
 - **Generated values are in Terraform state.** The state bucket is versioned, SSE-KMS encrypted
   and reachable only by the deploy role and administrators; treat read access to it as read
   access to these secrets, exactly as for the existing origin-verify secret.
@@ -641,7 +652,6 @@ workflow input or a `-var`.
 | `<owner>/<deployment-repo>` | `-Repo` | This repository, as cloned into your organization |
 | Dev and prod AWS account IDs | `-DevAccountId`, `-ProdAccountId` | 12 digits each; they must differ |
 | AWS Region and its short code | `-Region`, `-RegionShort` | e.g. a Region code and 2-8 lowercase letters/digits; the same for both environments unless you deliberately split them |
-| Project name | `-ProjectName` | Default `cna`; 2-16 lowercase letters, digits or inner hyphens. Must match the Terraform `project_name` |
 | An AWS CLI profile per account | `-AwsProfile` | An administrator of that account, for the bootstrap only |
 | `CORE_OWNER`, `CORE_REPO`, `IMAGE_SIGNING_IDENTITY`, `DOCKERHUB_NAMESPACE` | Repository variables | From the core owner |
 | `GH_APP_ID`, `GH_APP_PRIVATE_KEY` | Repository secrets | GitHub App installed on the core and this repository |
@@ -687,16 +697,18 @@ Region and backend variables are written by the initializer in step 3.
    and the accounts differ; that the Region is enabled for the account; that the ALB certificate
    is `ISSUED`; that you are a repository administrator; that `dev` and `hub` exist and `hub` has
    required reviewers; and that every secret and variable in the table is present (by name; it
-   never reads a value). Pass `-AiMode byo-api` to skip the Bedrock model check, and add
-   `-ProjectName` if you do not use `cna`. When it passes it prints the two bootstrap commands
-   for step 3, with each environment's lock-table name already computed.
+   never reads a value). Pass `-AiMode byo-api` to skip the Bedrock model check. Do not pass
+   `-ProjectName`: only the default `cna` is supported, because `210` does not pass
+   `project_name` to Terraform. `-SkipGitHub` also skips the certificate check, because the
+   certificate ARN is read from the GitHub variable. When it passes it prints the two bootstrap
+   commands for step 3, with each environment's lock-table name already computed.
 3. **Bootstrap dev, then prod.** Run the two commands the preflight printed, dev first, each with
    that account's profile. Add `-WhatIf` first to review. In outline:
 
    ```powershell
    .\scripts\Initialize-CnaAwsGitHubSecrets.ps1 -Repo "<owner>/<deployment-repo>" -Environment dev `
      -ExpectedAccountId "<dev-account-id>" -OtherEnvironmentAccountId "<prod-account-id>" `
-     -OtherEnvironmentLockTable "<prod-lock-table-from-preflight>" -ProjectName "<project>" `
+     -OtherEnvironmentLockTable "<prod-lock-table-from-preflight>" `
      -Region "<aws-region>" -RegionShort "<region-short>" -AwsProfile "<dev-profile>"
    ```
 
@@ -733,9 +745,11 @@ Region and backend variables are written by the initializer in step 3.
      -f api_image=<api-ref> -f web_image=<web-ref> -f migrator_image=<migrator-ref>
    ```
 
-   Review the plan before the apply job runs. On the first workload plan expect `import` for the
-   OIDC provider and the deploy role (adopted from step 3), and creates for the generated runtime
-   secrets. `210` fails closed if the OIDC provider is missing. Choose **`ai_mode`**:
+   Review the plan before the apply job runs. On the first workload plan, the `terraform plan`
+   output in the job log counts the OIDC provider and the deploy role under "to import" (adopted
+   from step 3), and the generated runtime secrets as creates. The value-free approval summary
+   lists only resources that change, so an import with no other change does not appear there.
+   `210` fails closed if the OIDC provider is missing or cannot be read. Choose **`ai_mode`**:
    - **`saas`** — also set the environment variable `CNA_BEDROCK_MODEL_ID` to a customer-selected
      Bedrock model ID that supports on-demand inference in the target Region, or to the exact ARN
      of a system-defined inference profile if the model is profile-only. Terraform creates an
@@ -776,7 +790,7 @@ Region and backend variables are written by the initializer in step 3.
 
     ```powershell
     .\scripts\Initialize-CnaAwsGitHubSecrets.ps1 -Repo "<owner>/<deployment-repo>" -Environment dev `
-      -ExpectedAccountId "<dev-account-id>" -ProjectName "<project>" -Region "<aws-region>" `
+      -ExpectedAccountId "<dev-account-id>" -Region "<aws-region>" `
       -RegionShort "<region-short>" -AwsProfile "<dev-profile>" -RemoveBootstrapPolicy
     ```
 

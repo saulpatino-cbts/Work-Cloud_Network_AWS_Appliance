@@ -447,34 +447,65 @@ jobs:
         run: |
           PARTITION=$(aws sts get-caller-identity --query Arn --output text | cut -d: -f2)
           ARN="arn:${PARTITION}:iam::${ACCOUNT_ID}:oidc-provider/token.actions.githubusercontent.com"
-          if aws iam get-open-id-connect-provider --open-id-connect-provider-arn "$ARN" >/dev/null 2>&1; then
+          # Capture stderr: AccessDenied or throttling must not be reported as
+          # a missing provider (review L3). Both branches fail closed.
+          if ERR=$(aws iam get-open-id-connect-provider --open-id-connect-provider-arn "$ARN" 2>&1 >/dev/null); then
             echo "GitHub OIDC provider present in ${ACCOUNT_ID}; infra/terraform/environments/${ENVIRONMENT}/workload/imports.tf adopts it on the first apply."
-          else
+          elif [[ "$ERR" == *NoSuchEntity* ]]; then
             echo "::error::No GitHub OIDC provider ${ARN}. Run scripts/Initialize-CnaAwsGitHubSecrets.ps1 for ${ENVIRONMENT} first (README 'First deploy of an environment')."
+            exit 1
+          else
+            echo "::error::Could not read the GitHub OIDC provider ${ARN} (not a missing-provider answer, so the initializer is not the fix): ${ERR}"
             exit 1
           fi
 
-      # The PostgreSQL master password is generated inside the deployment by
-      # default (workload secrets.tf, board AWS R-008); the GitHub secret is an
-      # optional override. When it is supplied it must still satisfy the same
-      # floor Terraform's variable validation enforces, so a bad override fails
-      # here and not mid-plan.
-      - name: Check the optional PostgreSQL password override
+      # The PostgreSQL master password, the Auth.js secret and the credential-
+      # encryption key are generated inside the deployment by default
+      # (workload secrets.tf, board AWS R-008); each GitHub secret is an
+      # optional override. A supplied override must satisfy the same floor the
+      # Terraform variable validation enforces and must not be a placeholder,
+      # so a bad override fails here and not mid-plan (review M1). Whether an
+      # override is set must stay the same for the environment's lifetime:
+      # ignore_changes protects the live value, so toggling one later diverges
+      # Terraform's value from the deployed one (README 'Where runtime secrets
+      # live').
+      - name: Check the optional generated-secret overrides
         env:
           PG_PASSWORD: ${{ secrets.CNA_POSTGRES_ADMIN_PASSWORD }}
+          NEXTAUTH_SECRET_OVERRIDE: ${{ secrets.CNA_NEXTAUTH_SECRET }}
+          CREDENTIAL_KEY_OVERRIDE: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
         run: |
-          if [ -z "$PG_PASSWORD" ]; then
-            echo "CNA_POSTGRES_ADMIN_PASSWORD not set: Terraform generates the master password and stores it in Secrets Manager."
-            exit 0
-          fi
-          if [ "${#PG_PASSWORD}" -lt 8 ]; then
-            echo "::error::CNA_POSTGRES_ADMIN_PASSWORD is set but shorter than 8 characters. Fix it, or delete the secret to use the generated password."
-            exit 1
-          fi
-          if echo "$PG_PASSWORD" | grep -qP '[@:/?#%\[\]]'; then
+          FAILED=0
+          is_placeholder() {
+            local normalized="${1,,}"
+            [[ "$normalized" == *placeholder* || "$normalized" == *change-me* || "$normalized" == *change_me* || "$normalized" == *replace-me* || "$normalized" == *replace_me* || "$normalized" == "your-secret" ]]
+          }
+          check_override() {
+            local name="$1" value="$2" min="$3" pattern="$4"
+            if [[ -z "$value" ]]; then
+              echo "$name not set: Terraform generates the value and stores it in Secrets Manager. Adding this override after the first apply is ignored; do not."
+              return 0
+            fi
+            if is_placeholder "$value"; then
+              echo "::error::$name is set to a placeholder. Set the real value, or delete the secret to use the generated one (only on an environment that was first applied without it)."
+              FAILED=1
+            elif [[ "${#value}" -lt "$min" ]]; then
+              echo "::error::$name is set but shorter than $min characters. Fix it, or delete the secret to use the generated one (only on an environment that was first applied without it)."
+              FAILED=1
+            elif [[ -n "$pattern" && ! "$value" =~ $pattern ]]; then
+              echo "::error::$name is set but is not standard Base64 of exactly 32 bytes."
+              FAILED=1
+            else
+              echo "::notice::$name override: OK. Keep it set for this environment's lifetime; removing it later does not change the live value and makes Terraform's value diverge from it (README 'Where runtime secrets live')."
+            fi
+          }
+          check_override CNA_POSTGRES_ADMIN_PASSWORD "$PG_PASSWORD" 8 ""
+          check_override CNA_NEXTAUTH_SECRET "$NEXTAUTH_SECRET_OVERRIDE" 32 ""
+          check_override CNA_CREDENTIAL_ENCRYPTION_KEY "$CREDENTIAL_KEY_OVERRIDE" 44 '^[A-Za-z0-9+/]{43}=$'
+          if [[ "$PG_PASSWORD" == *[@:/?#%\[\]]* ]]; then
             echo "::notice::CNA_POSTGRES_ADMIN_PASSWORD contains URL-special characters -- they will be percent-encoded by Terraform urlencode() in the connection string."
           fi
-          echo "Password override: OK"
+          exit "$FAILED"
 
       - name: Validate Docker Hub image pull access
         env:

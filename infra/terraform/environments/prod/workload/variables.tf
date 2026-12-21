@@ -125,8 +125,8 @@ variable "db_admin_password" {
   default     = ""
 
   validation {
-    condition     = var.db_admin_password == "" || length(var.db_admin_password) >= 8
-    error_message = "db_admin_password, when supplied, must be at least 8 characters. Leave it empty to use the generated password."
+    condition     = var.db_admin_password == "" || (length(var.db_admin_password) >= 8 && !can(regex("placeholder|change[-_]me|replace[-_]me|^your-secret$", lower(var.db_admin_password))))
+    error_message = "db_admin_password, when supplied, must be at least 8 characters and not a placeholder. Leave it empty to use the generated password."
   }
 }
 
@@ -202,6 +202,11 @@ variable "nextauth_secret" {
   type        = string
   sensitive   = true
   default     = ""
+
+  validation {
+    condition     = var.nextauth_secret == "" || (length(var.nextauth_secret) >= 32 && !can(regex("placeholder|change[-_]me|replace[-_]me|^your-secret$", lower(var.nextauth_secret))))
+    error_message = "nextauth_secret, when supplied, must be at least 32 characters and not a placeholder. Leave it empty to use the generated secret."
+  }
 }
 
 variable "entra_client_secret" {
@@ -218,8 +223,8 @@ variable "credential_encryption_key" {
 
   # Standard Base64 of exactly 32 bytes is 43 characters plus one '=' pad.
   validation {
-    condition     = var.credential_encryption_key == "" || can(regex("^[A-Za-z0-9+/]{43}=$", var.credential_encryption_key))
-    error_message = "credential_encryption_key, when supplied, must be standard Base64 of exactly 32 bytes. Leave it empty to use the generated key."
+    condition     = var.credential_encryption_key == "" || (can(regex("^[A-Za-z0-9+/]{43}=$", var.credential_encryption_key)) && !can(regex("placeholder|change[-_]me|replace[-_]me|^your-secret$", lower(var.credential_encryption_key))))
+    error_message = "credential_encryption_key, when supplied, must be standard Base64 of exactly 32 bytes and not a placeholder. Leave it empty to use the generated key."
   }
 }
 
