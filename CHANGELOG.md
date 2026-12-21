@@ -1638,6 +1638,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **The customer assessment role no longer offers a read of security findings
+  ([#151](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/151),
+  option A).** `scripts/New-CnaAwsAssessmentRole.ps1 -IncludeSecurityCollection`
+  added statement `ReadSecurityFindings` — `securityhub:GetFindings`,
+  `guardduty:ListDetectors`, `guardduty:ListFindings`, `guardduty:GetFindings`,
+  `config:DescribeComplianceByConfigRule` on `Resource "*"` — and with
+  `-OrganizationWide` the StackSet carried it to every member account. It was
+  justified by the core's `cna/modules/security/discovery/aws_security.py`
+  (`AWSSecurityDiscovery`), which nothing in the core calls, so it was a
+  standing read path into customer security findings with no consumer. The
+  statement, the `-WithSecurityCollection` switch of `New-ScannerPolicyDocument`,
+  both call sites (local role and StackSet template), the `+security findings`
+  summary text and the `security_collection` report field are removed, and the
+  README no longer claims the switch exists. `-IncludeSecurityCollection` itself
+  stays as a hidden (`DontShow`) switch whose only use is a terminating `throw`,
+  run before any function is defined and so before any AWS call, that says the
+  switch was withdrawn and why: deleting the parameter would have given a
+  caller PowerShell's bare "a parameter cannot be found" with no reason.
+  `test_assessment_role_least_privilege.py` drops the five actions from the
+  optional inventory and `securityhub`, `guardduty` and `config` from the
+  service allowlist, and a new `WithdrawnSecurityCollectionTests` fails if any
+  of those actions, any other action on those services, `ReadSecurityFindings`
+  or `WithSecurityCollection` reappears anywhere in the script, or if the
+  surviving switch is visible, used anywhere but its throwing gate, or gated
+  after the functions; it accepts deleting the switch outright. A role created
+  with the switch keeps the statement until the script is re-run without it,
+  which rewrites the inline policy (`put-role-policy`) and the StackSet
+  template. `-IncludeCostCollection` (whose `AWSCostCollector` also has no core
+  caller, see above) and `-IncludeFlowLogSummary` are related but unchanged.
+  The core still has to delete or unwire `aws_security.py` so its derived
+  permissions stop naming these actions; that is a core change, not made here.
+
 - **The production approval is now bound to the plan that is applied
   ([#68](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/68),
   AWS `R-017`).** A GitHub environment gate runs before a job *starts*. The

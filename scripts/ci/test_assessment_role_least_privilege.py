@@ -34,6 +34,13 @@ What it holds:
   8. The StackSet template parses as YAML and its embedded policy parses as
      JSON, so a template defect surfaces here and not in a customer's
      management account during a StackSet operation.
+  9. The security-findings grant withdrawn in AWS #151 stays withdrawn: none of
+     securityhub:GetFindings, guardduty:ListDetectors, guardduty:ListFindings,
+     guardduty:GetFindings or config:DescribeComplianceByConfigRule (nor any
+     other action on those three services, nor the ReadSecurityFindings
+     statement or the WithSecurityCollection function switch) appears anywhere
+     in the script. `-IncludeSecurityCollection` may survive only as a hidden
+     switch whose sole use is a `throw` that runs before any AWS call.
 
 Requires PyYAML (installed by the workflow step that runs this file).
 
@@ -102,13 +109,22 @@ EXPECTED_OPTIONAL_ACTIONS = {
     "logs:GetQueryResults": "aws_network_depth.FlowLogAnalyzer._summarize_cw",
     # -IncludeCostCollection
     "ce:GetCostAndUsage": "aws_cost.AWSCostCollector",
-    # -IncludeSecurityCollection
-    "securityhub:GetFindings": "aws_security.AWSSecurityDiscovery",
-    "guardduty:ListDetectors": "aws_security.AWSSecurityDiscovery",
-    "guardduty:ListFindings": "aws_security.AWSSecurityDiscovery",
-    "guardduty:GetFindings": "aws_security.AWSSecurityDiscovery",
-    "config:DescribeComplianceByConfigRule": "aws_security.AWSSecurityDiscovery",
 }
+
+# Withdrawn (AWS #151). -IncludeSecurityCollection granted these on Resource "*"
+# for `aws_security.AWSSecurityDiscovery`, which no core code path ever called,
+# so the grant was a standing read of the customer's security findings with
+# nothing to justify it. They must not reappear anywhere in the script, in any
+# spelling, and neither may their statement, function switch or service prefix.
+WITHDRAWN_SECURITY_ACTIONS = (
+    "securityhub:GetFindings",
+    "guardduty:ListDetectors",
+    "guardduty:ListFindings",
+    "guardduty:GetFindings",
+    "config:DescribeComplianceByConfigRule",
+)
+WITHDRAWN_SECURITY_TOKENS = ("ReadSecurityFindings", "WithSecurityCollection", "AWSSecurityDiscovery")
+WITHDRAWN_SECURITY_PREFIXES = ("securityhub", "guardduty", "config")
 
 ALL_EXPECTED_ACTIONS = set(EXPECTED_BASE_ACTIONS) | set(EXPECTED_OPTIONAL_ACTIONS)
 
@@ -125,9 +141,6 @@ ALLOWED_SERVICE_PREFIXES = frozenset(
         "cloudwatch",
         "logs",
         "ce",
-        "securityhub",
-        "guardduty",
-        "config",
     }
 )
 
@@ -193,9 +206,7 @@ QUOTED = re.compile(r"""["']([^"']*)["']""")
 # The optional block's statements are each gated on their own switch. Nothing
 # else may act as the gate — `if ($true)` would make a switch-gated grant
 # unconditional while leaving it inside the optional sentinels.
-EXPECTED_OPTIONAL_GATES = frozenset(
-    {"WithFlowLogSummary", "WithCostCollection", "WithSecurityCollection"}
-)
+EXPECTED_OPTIONAL_GATES = frozenset({"WithFlowLogSummary", "WithCostCollection"})
 
 # The account field of an sts:AssumeRole resource ARN, as written in the script.
 ASSUME_ROLE_ACCOUNT_FIELD = re.compile(r"iam::([^:\"']*):role/")
@@ -289,6 +300,74 @@ def action_list_elements(fragment):
     for body in ACTION_LIST.findall(fragment):
         found.update(e for e in QUOTED.findall(body) if e)
     return found
+
+
+WITHDRAWN_PREFIX_ACTION = re.compile(
+    r"\b(?:" + "|".join(WITHDRAWN_SECURITY_PREFIXES) + r"):[A-Za-z*]", re.I
+)
+SECURITY_SWITCH_VARIABLE = "$IncludeSecurityCollection"
+
+
+def withdrawn_security_problems(text):
+    """Why `text` still grants, or could quietly re-grant, the AWS #151 reads.
+
+    The switch may be gone entirely (PowerShell then rejects it as an unknown
+    parameter) or survive in exactly one shape: a hidden switch whose only use
+    is an unconditional `throw` that runs before any function is defined, so
+    before anything can call AWS. Any other use of it is a path back to a grant.
+    """
+    problems = []
+    lowered = text.lower()
+    for action in WITHDRAWN_SECURITY_ACTIONS:
+        if action.lower() in lowered:
+            problems.append(f"the withdrawn action {action} is named in the script")
+    for token in WITHDRAWN_SECURITY_TOKENS:
+        if token.lower() in lowered:
+            problems.append(f"the withdrawn {token} is back")
+    for match in WITHDRAWN_PREFIX_ACTION.finditer(text):
+        problems.append(f"an action on a withdrawn service is named: {match.group(0)}...")
+
+    uses = text.count(SECURITY_SWITCH_VARIABLE)
+    if uses == 0:
+        return problems
+    try:
+        start, stop = span(text, "withdrawn-switches")
+    except AssertionError as exc:
+        return problems + [str(exc)]
+    body = text[start:stop]
+    declaration = re.search(
+        r"\[Parameter\(\s*DontShow\s*=\s*\$true\s*\)\]\s*\[switch\]\$IncludeSecurityCollection\b",
+        text,
+    )
+    if not declaration:
+        problems.append(
+            "-IncludeSecurityCollection survives but is not a hidden "
+            "[Parameter(DontShow = $true)] [switch]"
+        )
+    gate = re.fullmatch(
+        r"\s*if\s*\(\s*\$IncludeSecurityCollection\s*\)\s*\{\s*throw\b[^{}]*\}\s*",
+        body,
+        re.S,
+    )
+    if not gate:
+        problems.append(
+            "the guard:withdrawn-switches block must be exactly "
+            "`if ($IncludeSecurityCollection) { throw ... }` and nothing else"
+        )
+    elif "AWS #151" not in body:
+        problems.append("the withdrawal error does not cite AWS #151")
+    if uses != 2 or body.count(SECURITY_SWITCH_VARIABLE) != 1:
+        problems.append(
+            f"{SECURITY_SWITCH_VARIABLE} is used {uses} time(s); it may appear only "
+            "in its hidden declaration and in the throwing gate"
+        )
+    first_function = re.search(r"^function\s", text, re.M)
+    if first_function and first_function.start() < start:
+        problems.append(
+            "the withdrawal gate runs after a function is defined; it must stop the "
+            "script before anything can call AWS"
+        )
+    return problems
 
 
 class AssessmentRoleLeastPrivilegeTests(unittest.TestCase):
@@ -650,7 +729,6 @@ class AssessmentRoleLeastPrivilegeTests(unittest.TestCase):
         for switch in (
             "[switch]$IncludeFlowLogSummary",
             "[switch]$IncludeCostCollection",
-            "[switch]$IncludeSecurityCollection",
         ):
             with self.subTest(switch=switch):
                 self.assertTrue(
@@ -804,6 +882,98 @@ class AssessmentRoleLeastPrivilegeTests(unittest.TestCase):
             "StackSet parameters must be passed through a temp file, like the "
             "policy and trust documents.",
         )
+
+
+class WithdrawnSecurityCollectionTests(unittest.TestCase):
+    """AWS #151: the security-findings grant is gone and cannot quietly return.
+
+    `-IncludeSecurityCollection` granted Security Hub, GuardDuty and AWS Config
+    finding reads on Resource "*" for a core collector that nothing calls, and
+    the StackSet path could push that grant to every member account. The
+    negative cases below are the regressions this guard exists to refuse.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.text = read_script()
+
+    def assert_refused(self, text, fragment):
+        problems = withdrawn_security_problems(text)
+        self.assertTrue(
+            any(fragment in p for p in problems),
+            f"expected a problem mentioning {fragment!r}; got {problems}",
+        )
+
+    def test_the_script_carries_no_security_findings_grant(self):
+        self.assertEqual(
+            withdrawn_security_problems(self.text),
+            [],
+            f"{SCRIPT.name} still carries part of the withdrawn security-findings "
+            "grant (AWS #151). No core collector calls those APIs, so the grant is "
+            "a standing read of the customer's security findings.",
+        )
+
+    def test_no_withdrawn_service_is_on_the_allowlist(self):
+        self.assertFalse(set(WITHDRAWN_SECURITY_PREFIXES) & ALLOWED_SERVICE_PREFIXES)
+        self.assertFalse(set(WITHDRAWN_SECURITY_ACTIONS) & ALL_EXPECTED_ACTIONS)
+
+    def test_a_restored_statement_is_refused(self):
+        restored = self.text.replace(
+            "    # --- guard:optional-actions-end ---",
+            "    if ($WithCostCollection) {\n"
+            '        $statements += [ordered]@{ Sid = "Findings"; Effect = "Allow";'
+            ' Action = @("guardduty:GetFindings"); Resource = @("*") }\n'
+            "    }\n"
+            "    # --- guard:optional-actions-end ---",
+        )
+        self.assertNotEqual(restored, self.text)
+        self.assert_refused(restored, "guardduty:GetFindings")
+
+    def test_a_service_wildcard_is_refused(self):
+        self.assert_refused(self.text + '\n# "securityhub:*"\n', "securityhub:*")
+
+    def test_the_old_function_switch_is_refused(self):
+        self.assert_refused(
+            self.text + "\n# -WithSecurityCollection:$x\n", "WithSecurityCollection"
+        )
+
+    def test_a_gate_that_no_longer_throws_is_refused(self):
+        start, stop = span(self.text, "withdrawn-switches")
+        neutered = (
+            self.text[:start]
+            + '\nif ($IncludeSecurityCollection) {\n    Write-Warn "ignored"\n}\n'
+            + self.text[stop:]
+        )
+        self.assert_refused(neutered, "withdrawn-switches block must be exactly")
+
+    def test_a_second_use_of_the_switch_is_refused(self):
+        reused = self.text + "\n$x = [bool]$IncludeSecurityCollection\n"
+        self.assert_refused(reused, "it may appear only")
+
+    def test_a_visible_switch_is_refused(self):
+        visible = re.sub(r"\[Parameter\(\s*DontShow\s*=\s*\$true\s*\)\]\s*", "", self.text, count=1)
+        self.assertNotEqual(visible, self.text)
+        self.assert_refused(visible, "hidden")
+
+    def test_a_gate_after_the_functions_is_refused(self):
+        start, stop = span(self.text, "withdrawn-switches")
+        begin = "# --- guard:withdrawn-switches-begin ---"
+        end = "# --- guard:withdrawn-switches-end ---"
+        gate = self.text[start - len(begin) : stop + len(end)]
+        moved = self.text.replace(gate, "", 1) + "\n" + gate + "\n"
+        self.assert_refused(moved, "after a function is defined")
+
+    def test_removing_the_switch_entirely_is_accepted(self):
+        start, stop = span(self.text, "withdrawn-switches")
+        begin = "# --- guard:withdrawn-switches-begin ---"
+        end = "# --- guard:withdrawn-switches-end ---"
+        removed = self.text.replace(self.text[start - len(begin) : stop + len(end)], "", 1)
+        removed = re.sub(
+            r"\[Parameter\(\s*DontShow\s*=\s*\$true\s*\)\]\s*\[switch\]\$IncludeSecurityCollection,",
+            "",
+            removed,
+        )
+        self.assertEqual(withdrawn_security_problems(removed), [])
 
 
 if __name__ == "__main__":

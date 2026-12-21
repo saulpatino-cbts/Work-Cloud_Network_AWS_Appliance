@@ -1261,15 +1261,26 @@ delete any resource, and it reads the contents of nothing — no S3 object, no
 DynamoDB item, no secret, no parameter value, no database record, **and no log
 event**: the default grant contains no `logs:*` action at all.
 
-Three collectors are **off unless asked for**, and their permissions are not
+Two collectors are **off unless asked for**, and their permissions are not
 granted unless you pass the switch:
 
 - `-IncludeFlowLogSummary` (with `-FlowLogGroupNamePrefix`) adds
   `logs:StartQuery` and `logs:GetQueryResults` for one bounded CloudWatch Logs
   Insights query that counts source/destination pairs in VPC flow logs.
 - `-IncludeCostCollection` adds `ce:GetCostAndUsage` for network-attributable spend.
-- `-IncludeSecurityCollection` adds Security Hub, GuardDuty and AWS Config
-  finding reads.
+
+The role grants **no read of your security findings**. An earlier version had
+an `-IncludeSecurityCollection` switch that added Security Hub, GuardDuty and
+AWS Config finding reads (`securityhub:GetFindings`, `guardduty:ListDetectors`,
+`guardduty:ListFindings`, `guardduty:GetFindings`,
+`config:DescribeComplianceByConfigRule`) on `Resource "*"`, and with
+`-OrganizationWide` the StackSet pushed them to every member account. No CNA
+collector ever called those APIs, so the switch was withdrawn (AWS #151).
+Passing it now stops the script with an explanation before any AWS call. A role
+created with it keeps that statement until you re-run the script without the
+switch: the re-run rewrites the inline policy (and the StackSet template) and
+drops it. `scripts/ci/test_assessment_role_least_privilege.py` fails if any of
+those actions, or any other Security Hub, GuardDuty or Config action, comes back.
 
 > **`-IncludeFlowLogSummary` is the one switch that grants a read of log
 > *content*.** Both actions take a log-group resource
