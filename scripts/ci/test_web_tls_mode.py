@@ -94,7 +94,16 @@ REQUIRED_LOCALS = (
 
 #: The self-signed health probe must speak HTTPS and must not verify the
 #: per-start certificate (there is no trust anchor to verify it against).
-HTTPS_PROBE_TOKENS = ("require('https')", "rejectUnauthorized:false", "/api/health")
+HTTPS_PROBE_TOKENS = (
+    "require('https')",
+    "host:'127.0.0.1'",
+    "port:${var.web_target_port}",
+    "path:'/api/health'",
+    "rejectUnauthorized:false",
+    "process.exit(r.statusCode<500?0:1)",
+    ".on('timeout',()=>process.exit(1))",
+    ".on('error',()=>process.exit(1))",
+)
 # The `off` branch is the probe every existing deployment runs today; an edit to
 # it would roll the web tier on the default path, so it is pinned byte for byte.
 OFF_PROBE = (
@@ -390,7 +399,7 @@ def doc_findings(readme, claude):
 # ─── 7. the deploy's target-health gate (AWS #180 review H-1) ────────────────
 
 WORKFLOWS = ROOT / ".github" / "workflows"
-TG_NAME_LOOKUP = re.compile(r"describe-target-groups[^\n]*--names")
+TG_NAME_LOOKUP = re.compile(r"describe-target-groups(?:[^\n\\]|\\(?!\n)|\\\n)*?--names")
 TG_ARN_OUTPUT = 'web_target_group_arn=$(terraform output -raw web_target_group_arn)'
 TG_ARN_JOB_OUTPUT = "web_target_group_arn: ${{ steps.export_ids.outputs.web_target_group_arn }}"
 TG_ARN_CONSUMER = "WEB_TARGET_GROUP_ARN: ${{ needs.apply.outputs.web_target_group_arn }}"
@@ -483,6 +492,11 @@ class RepositoryTests(unittest.TestCase):
         self.assertEqual(len(findings), 1, findings)
         self.assertIn("by name", findings[0])
 
+    def test_a_continued_name_lookup_is_a_finding(self):
+        continued = 'TG_ARN=$(aws elbv2 describe-target-groups \\\n  --names "${NAME_PREFIX}-web" --output text)\n'
+        findings = workflow_findings({"x.yml": continued}, "")
+        self.assertTrue(any("x.yml" in f and "by name" in f for f in findings), findings)
+
     def test_a_workload_plan_without_the_mode_is_a_finding(self):
         workflows = {p.name: p.read_text(encoding="utf-8") for p in WORKFLOWS.glob("*.yml")}
         workflows["350-drift-dev.yml"] = workflows["350-drift-dev.yml"].replace(MODE_FROM_VARIABLE, "")
@@ -549,7 +563,7 @@ LOCALS_FIXTURE = """locals {
   web_target_group_name = local.web_tls_enabled ? "${var.name_prefix}-tls" : "${var.name_prefix}-web"
 
   web_container_health_command = local.web_tls_enabled ? (
-    "node -e \\"require('https').get({host:'127.0.0.1',path:'/api/health',rejectUnauthorized:false})\\""
+    "node -e \\"require('https').get({host:'127.0.0.1',port:${var.web_target_port},path:'/api/health',rejectUnauthorized:false,timeout:4000},r=>process.exit(r.statusCode<500?0:1)).on('timeout',()=>process.exit(1)).on('error',()=>process.exit(1))\\""
     ) : (
     "node -e \\"fetch('http://127.0.0.1:${var.web_target_port}/api/health').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))\\""
   )
@@ -649,6 +663,12 @@ class FixtureTests(unittest.TestCase):
         )
         self.assertEqual(len(container_health_findings(text, "f")), 1)
 
+    def test_an_https_probe_without_port_or_exits_is_a_finding(self):
+        for token in ("port:${var.web_target_port},", ".on('error',()=>process.exit(1))", "r.statusCode<500?0:1"):
+            with self.subTest(removed=token):
+                source = LOCALS_FIXTURE.replace(token, "")
+                self.assertNotEqual(source, LOCALS_FIXTURE)
+                self.assertTrue(locals_findings(source, "fixture"))
     def test_an_edited_off_probe_is_a_finding(self):
         source = LOCALS_FIXTURE.replace("r.status<500?0:1", "r.ok?0:1")
         findings = locals_findings(source, "fixture")
