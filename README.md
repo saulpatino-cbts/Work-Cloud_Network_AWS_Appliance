@@ -1278,8 +1278,21 @@ AWS Config finding reads (`securityhub:GetFindings`, `guardduty:ListDetectors`,
 collector ever called those APIs, so the switch was withdrawn (AWS #151).
 Passing it now stops the script with an explanation before any AWS call. A role
 created with it keeps that statement until you re-run the script without the
-switch: the re-run rewrites the inline policy (and the StackSet template) and
-drops it. `scripts/ci/test_assessment_role_least_privilege.py` fails if any of
+switch; the re-run rewrites the inline policy and drops it. Re-run it exactly as
+before, minus the switch:
+
+- Pass the original `-ExternalId` (the one saved in the app's AWS connection).
+  Without it the script generates a new ID and rewrites the role's trust
+  condition, and existing CNA connections can no longer assume the role.
+- Pass `-SkipAccessKey` when reusing the scanner user, so no new key is minted.
+- Pass the same `-OrganizationWide` / `-OrganizationalUnitIds` arguments; only
+  that updates the StackSet.
+
+The StackSet update tolerates every account failing, and the script reports
+only the overall operation status. So the grant is removed only once
+`aws cloudformation list-stack-set-operation-results --stack-set-name <name>
+--operation-id <id>` shows `SUCCEEDED` for **every** member account. Re-run the
+script until no account is left `FAILED`. `scripts/ci/test_assessment_role_least_privilege.py` fails if any of
 those actions, or any other Security Hub, GuardDuty or Config action, comes back.
 
 > **`-IncludeFlowLogSummary` is the one switch that grants a read of log
