@@ -56,15 +56,19 @@ TERRAFORM_GUARDS = (
     "test_cloudfront_origin_wiring.py",
     "test_cloudfront_portal_route.py",
     "test_cloudfront_viewer_tls.py",
+    "test_container_definitions_shape.py",
     "test_database_tier_network.py",
     "test_deploy_role_least_privilege.py",
     "test_dns_firewall_egress.py",
     "test_kms_key_policy.py",
     "test_log_group_consumers.py",
+    "test_no_third_party_diagram_egress.py",
+    "test_portal_token_log_protection.py",
     "test_prereq_role_checks.py",
     "test_refuse_destructive_plan.py",
     "test_secret_origin_header.py",
     "test_service_connect_tls.py",
+    "test_service_connect_tls_live.py",
     "test_terraform_source_integrity.py",
     "test_waf_managed_rule_groups.py",
 )
@@ -74,6 +78,8 @@ TERRAFORM_GUARDS = (
 #: has to be placed in one list or the other.
 NON_TERRAFORM_GUARDS = (
     "test_assessment_role_least_privilege.py",
+    # Reads only check_rollback_schema_floor.py and a faked GitHub API (AWS #168).
+    "test_check_rollback_schema_floor.py",
     # Reads only the two workload roots' own files, through
     # tf_source.terraform_files, so an override or .tf.json there is refused.
     # It is left out of the matrix because it also runs workflow shell under
@@ -112,14 +118,17 @@ REFUSE_UNREADABLE_TREE = frozenset(
         "test_cloudfront_origin_wiring.py",
         "test_cloudfront_portal_route.py",
         "test_cloudfront_viewer_tls.py",
+        "test_container_definitions_shape.py",
         "test_database_tier_network.py",
         "test_deploy_role_least_privilege.py",
         "test_dns_firewall_egress.py",
         "test_kms_key_policy.py",
         "test_log_group_consumers.py",
+        "test_portal_token_log_protection.py",
         "test_refuse_destructive_plan.py",
         "test_secret_origin_header.py",
         "test_service_connect_tls.py",
+        "test_service_connect_tls_live.py",
         "test_terraform_source_integrity.py",
     }
 )
@@ -300,6 +309,109 @@ def _mutation_an_ordered_behaviour_caches_the_api(base):
     )
 
 
+def _mutation_the_waf_log_filter_keeps_portal_records(base):
+    """AWS #167. The logging filter's DROP turned into a KEEP: WAF would then
+    log every portal request's URI, token included. Only the portal-token log
+    guard may go red; the log group still has its writer."""
+    _sub(
+        base / "infra/terraform/modules/security/main.tf",
+        '      behavior    = "DROP"\n',
+        '      behavior    = "KEEP"\n',
+    )
+
+
+def _mutation_every_portal_branch_is_normalised(base):
+    """Review of #186. The unnormalised (regex) branch gains NORMALIZE_PATH,
+    so a dot-segment back-reference (`/api/portal/<token>/%2e%2e/%2e%2e/health`
+    normalises to `/api/health`) is no longer labelled and its token is
+    logged. Only the portal-token log guard may go red."""
+    _sub(
+        base / "infra/terraform/modules/security/main.tf",
+        "            text_transformation {\n"
+        "              priority = 1\n"
+        '              type     = "LOWERCASE"\n'
+        "            }\n"
+        "          }\n"
+        "        }\n"
+        "        statement {\n",
+        "            text_transformation {\n"
+        "              priority = 1\n"
+        '              type     = "NORMALIZE_PATH"\n'
+        "            }\n"
+        "            text_transformation {\n"
+        "              priority = 2\n"
+        '              type     = "LOWERCASE"\n'
+        "            }\n"
+        "          }\n"
+        "        }\n"
+        "        statement {\n",
+    )
+
+
+def _mutation_the_portal_regex_needs_a_canonical_prefix(base):
+    """Review of #195. The unnormalised branch only matches the literal
+    `/api/portal/`, so `/api//portal/<token>/%2e%2e/%2e%2e/health` (a
+    noncanonical prefix plus back-references) is labelled by no branch.
+    Only the portal-token log guard may go red."""
+    _sub(
+        base / "infra/terraform/modules/security/main.tf",
+        'regex_string = "(?:^|[/\\\\\\\\])api(?:[/\\\\\\\\].*)?[/\\\\\\\\]portal(?:[/\\\\\\\\]|$)"',
+        'regex_string = "/api/portal/"',
+    )
+
+
+def _mutation_expired_edge_logs_linger_as_noncurrent_versions(base):
+    """Security review of #195. The edge log bucket is versioned: an expired
+    log becomes a noncurrent version, readable by version ID, until
+    noncurrent_version_expiration removes it. Thirty days instead of one
+    keeps portal tokens a month past edge_access_log_retention_days. Only
+    the portal-token log guard may go red."""
+    _sub(
+        base / "infra/terraform/modules/storage/main.tf",
+        "      noncurrent_days = 1\n",
+        "      noncurrent_days = 30\n",
+    )
+
+
+def _mutation_the_portal_label_names_another_account(base):
+    """Review of #186. The DROP label is qualified with the default
+    provider's caller identity instead of the web ACL's us-east-1 one, so
+    in a split-account setup it matches nothing. The new data source lives
+    in a file of its own. Only the portal-token log guard may go red."""
+    _write(
+        base / "infra/terraform/modules/security/zz_identity.tf",
+        'data "aws_caller_identity" "current" {}\n',
+    )
+    _sub(
+        base / "infra/terraform/modules/security/main.tf",
+        "awswaf:${data.aws_caller_identity.edge.account_id}:webacl:",
+        "awswaf:${data.aws_caller_identity.current.account_id}:webacl:",
+    )
+
+
+def _mutation_a_csp_names_the_hosted_draw_io(base):
+    """AWS #154. A response-headers CSP that frames the hosted editor, in a
+    file of its own so no other guard reads a changed resource. Only the
+    hosted-editor guard may go red."""
+    _write(
+        base / "infra/terraform/modules/security/zz_drawio.tf",
+        "locals {\n"
+        '  drawio_frame_src = "frame-src \'self\' https://embed.diagrams.net"\n'
+        "}\n",
+    )
+
+
+def _mutation_containers_are_encoded_as_strings(base):
+    """The shape every task definition had before this guard: each container
+    pre-encoded so `compact` would accept it, producing a JSON array of
+    strings that ECS rejects at plan time. Only the shape guard may go red."""
+    _sub(
+        base / "infra/terraform/modules/compute/main.tf",
+        "  ], local.xray_sidecar != null ? [local.xray_sidecar] : []))\n",
+        "  ], local.xray_sidecar != null ? [jsonencode(local.xray_sidecar)] : []))\n",
+    )
+
+
 _REFUSE = REFUSE_UNREADABLE_TREE
 _DEPLOY_ROLE = {"test_deploy_role_least_privilege.py"}
 
@@ -348,6 +460,41 @@ MUTATIONS = (
         "an ordered behaviour caches /api/*, and with it the portal",
         _mutation_an_ordered_behaviour_caches_the_api,
         {"test_cloudfront_portal_route.py"},
+    ),
+    (
+        "the WAF logging filter keeps portal-labelled records",
+        _mutation_the_waf_log_filter_keeps_portal_records,
+        {"test_portal_token_log_protection.py"},
+    ),
+    (
+        "every portal branch is normalised (dot-segment back-references)",
+        _mutation_every_portal_branch_is_normalised,
+        {"test_portal_token_log_protection.py"},
+    ),
+    (
+        "the portal regex needs a canonical /api/portal/ prefix",
+        _mutation_the_portal_regex_needs_a_canonical_prefix,
+        {"test_portal_token_log_protection.py"},
+    ),
+    (
+        "expired edge logs linger 30 days as noncurrent versions",
+        _mutation_expired_edge_logs_linger_as_noncurrent_versions,
+        {"test_portal_token_log_protection.py"},
+    ),
+    (
+        "the portal DROP label names another account",
+        _mutation_the_portal_label_names_another_account,
+        {"test_portal_token_log_protection.py"},
+    ),
+    (
+        "a CSP local frames the hosted draw.io editor",
+        _mutation_a_csp_names_the_hosted_draw_io,
+        {"test_no_third_party_diagram_egress.py"},
+    ),
+    (
+        "a task definition encodes its containers as JSON strings",
+        _mutation_containers_are_encoded_as_strings,
+        {"test_container_definitions_shape.py"},
     ),
     (
         'a variable\'s default is the string "/*"',

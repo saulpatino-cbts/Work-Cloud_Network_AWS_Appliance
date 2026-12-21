@@ -262,6 +262,78 @@ or files.
   The CA must also keep its `AmazonECSManaged = "true"` tag: every `acm-pca` action in the ECS
   managed policy is conditioned on it, so an untagged CA deploys and then issues no certificate.
 
+  **Drift: Terraform does read TLS back, and every deploy reads it live as well (AWS #156).**
+  Azure found (Azure #114) that its mutual-TLS flag writes two properties and reads back only one,
+  so the one that encrypts can be switched off with `terraform plan` showing nothing. **That
+  write-only gap does not exist here.** In `hashicorp/aws` 5.100.0, the version every
+  `.terraform.lock.hcl` pins, all three `tls` fields are read back. Sources (read 2026-12-21):
+  - The write path `expandTLS` is at
+    [service.go L2747-2767](https://github.com/hashicorp/terraform-provider-aws/blob/v5.100.0/internal/service/ecs/service.go#L2747-L2767).
+  - The read `resourceServiceRead` takes `serviceConnectConfiguration` from the **PRIMARY**
+    deployment
+    ([L1415-1421](https://github.com/hashicorp/terraform-provider-aws/blob/v5.100.0/internal/service/ecs/service.go#L1415-L1421)).
+    `flattenServiceConnectServices` writes `tls` only when the API returns it
+    ([L2705-2707](https://github.com/hashicorp/terraform-provider-aws/blob/v5.100.0/internal/service/ecs/service.go#L2705-L2707)),
+    and `flattenServiceConnectTLSConfiguration` reads the issuer CA ARN, `kms_key` and `role_arn`
+    ([L2769-2810](https://github.com/hashicorp/terraform-provider-aws/blob/v5.100.0/internal/service/ecs/service.go#L2769-L2810)).
+
+  So removing TLS, or pointing it at another CA, shows up as a diff. ECS returns the value on the
+  deployment
+  ([`Deployment.serviceConnectConfiguration`](https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_Deployment.html),
+  [`ServiceConnectTlsConfiguration`](https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_ServiceConnectTlsConfiguration.html)).
+
+  Two gaps remain:
+  - **The read is skipped in one case.** When the PRIMARY deployment carries no Service Connect
+    configuration at all, the read is skipped (the `!= nil` guard at L1417), so state keeps the
+    old TLS block and plan shows nothing.
+  - **Drift is seen only when someone runs a plan.**
+
+  The apply job in `210-deploy.yml` therefore runs **Verify Service Connect TLS on the live
+  services** after every apply. It closes the first gap at deploy time only: between deploys the
+  drift checks 350/360 still run `terraform plan` alone and do not read the live value. The step:
+  - It calls `aws ecs describe-services` with the session that applied. `ecs:Describe*` is
+    already in the deploy role's `ECSRead` statement, so no IAM change was needed.
+  - It checks that the PRIMARY deployment of every service in the `service_connect_tls` Terraform
+    output has a `tls` block issued by that output's CA ARN.
+  - It records the verdict as `validation_checks.service_connect_tls` in the deployment manifest.
+
+  The verdict has four possible values:
+  - **`passed`:** the PRIMARY deployment is the service's only deployment, and every endpoint on
+    it has TLS from the expected CA.
+  - **`failed`:** a `tls` block is missing, the CA is different, or Service Connect is gone from
+    the PRIMARY deployment. A wrong PRIMARY deployment is `failed` even while a rollout is still
+    in progress.
+  - **`unreadable`:** the API call or the Terraform output failed, or came back empty or in a
+    shape the check does not know. The verdict is also `unreadable` when the PRIMARY deployment
+    is correct but another deployment is still listed beside it.
+    - **Why a second deployment counts as unreadable.** The services-stable waiter earlier in the
+      job only warns when it times out, so the rollout may still be in progress. AWS defines an
+      `ACTIVE` deployment as one that "still has running tasks, but are in the process of being
+      replaced with a new PRIMARY deployment"
+      ([API_Deployment](https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_Deployment.html)).
+      Those older tasks may not use TLS.
+    - **Why the check ignores task counts.** It does not rely on `runningCount`, because that
+      count misses tasks that are still `PENDING`.
+    - **What to do.** Re-run the deploy once the service has settled to a single deployment.
+  - **`not_applicable`:** recorded only when `enable_service_connect_tls` is false.
+
+  A `failed` or `unreadable` verdict does not fail the apply itself; a crash of the recorder does,
+  and then the manifest is not uploaded, so verification still fails closed. The verify job's evaluator does not report `healthy`
+  unless the verdict is `passed` or `not_applicable`, so a check that could not read the value is
+  never counted as a pass. `scripts/ci/record_service_connect_tls_evidence.py` holds the logic,
+  and `test_service_connect_tls_live.py` tests it.
+
+  What the check does **not** cover:
+  - **It is not a handshake test.** The dev go/no-go checks above, especially step 3 for the
+    `http://` inference, **still have to be run by hand on dev** before prod.
+  - **It does not read the CA's status.** The provider reads the CA as `enabled` for any status
+    other than `DISABLED`, so a CA in `EXPIRED` or `FAILED` status is not drift to Terraform
+    either
+    ([certificate_authority.go L395](https://github.com/hashicorp/terraform-provider-aws/blob/v5.100.0/internal/service/acmpca/certificate_authority.go#L395)).
+    Step 1 above is the check for that.
+  - **It does not replace the bootstrap re-run.** An environment bootstrapped before 2026-12-13
+    must still re-run `scripts/Initialize-CnaAwsGitHubSecrets.ps1` first.
+
   **ALB → web — not fixable in this repository.** For the ALB to speak HTTPS to the web tasks,
   the core web image would have to terminate TLS. That is a change to the core `cna:web-*` image,
   which both appliances consume, so it lands in the core and reaches Azure too; it cannot land
@@ -575,7 +647,8 @@ configure the required controls, and verify the effective settings (see board is
    pinned references to target a specific release; one without the other is refused. Either way
    the three references are printed in the run summary in the policy-gates job, in time for the
    apply gate. This is an application-image rollback, not a general infrastructure rollback;
-   review the plan before applying.
+   review the plan before applying. **No deploy can cross an irreversible migration**: in either
+   mode, an image built before one is refused (see *Migration floor* under "Everything else").
 5. To tear down an environment, run `330 · Teardown`, type `DESTROY`, review the target and use
    `hub` approval for prod. Keep `destroy_tfstate_backend=false` unless the owner explicitly
    intends to irreversibly remove that environment's versioned backend after preserving any
@@ -681,6 +754,27 @@ health checks. Interface endpoint security groups allow replies to app traffic b
 connections. The ECS task group's NAT egress is unchanged: Docker Hub, public ECR, external
 identity and configured integrations still require outbound access. Changing the web target port
 requires a coordinated platform/workload change; verify target health after updating the rules.
+
+**Diagram editing is self-hosted (#154, core #183).** The web image serves the draw.io editor
+itself at `/drawio`. Editing a diagram needs no outbound access to `*.diagrams.net` or any other
+third-party editor, and diagram content is not sent to one. Do not add a network or
+content-security allow-list entry for it. `CNA_DRAWIO_MCP_URL` is a separate, optional MCP
+endpoint, not the editor. The web image is about 45 MiB larger uncompressed (about 18.6 MiB
+compressed). Nothing here is sized close to that:
+- The web task sets no `ephemeralStorage`, so Fargate gives it at least 20 GiB, which also holds
+  the pulled image
+  ([Fargate task storage](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/fargate-task-storage.html),
+  read 2026-12-21).
+- The container health check's 60-second `startPeriod` starts after the pull, so a slower pull
+  does not count against it.
+- The service sets no health-check grace period.
+
+`scripts/ci/test_no_third_party_diagram_egress.py` fails the build if any Terraform, workflow or
+script in this repository names a `diagrams.net` host (`*.diagrams.net` included), a `draw.io` URL
+(`https://*.draw.io` included), a draw.io subdomain host as a CSP source lists it
+(`embed.draw.io`), the bare `draw.io` or `diagrams.net` in a CSP source list
+(`frame-src 'self' draw.io;`) or `"draw.io"` as a quoted allow-list entry. The product name
+"draw.io" in prose is not flagged.
 
 #### Egress DNS allowlist (AWS R-006)
 
@@ -976,24 +1070,137 @@ An environment that has never been deployed is never touched by `230`.
   references and their origin appear in the run summary in the policy-gates job, in time for the
   apply gate, naming the release that was excluded; on prod that job itself sits behind the `hub`
   reviewer, so it is the apply approval the summary informs.
+- **Migration floor (AWS #168):** some core migrations cannot be undone, and an image built
+  before one runs against a schema it does not understand. The first is core `cf4d389`
+  (CORE #166, migration `20261213000017_audit_event_and_drop_oauth_tokens`), which drops three
+  `Account` columns: an older image fails **every sign-in** while existing sessions keep
+  working, so the outage is quiet. `scripts/ci/check_rollback_schema_floor.py` holds the list
+  of such floors. `210` (both release and rollback mode, so a pasted old reference, a stale
+  update-available issue or a new `230` run that names old images is caught too; in the
+  policy-gates job,
+  after the references are resolved and before Terraform or any AWS credential) and `220`
+  (every image given, before any
+  AWS credential) read each image's core commit from its `<role>-sha-<7>` tag, ask the core
+  repository through the GitHub App (read-only, the core repository only) to compare it with the
+  floor, and **refuse** the deploy unless the answer is `ahead` or `identical` with the floor
+  commit as the merge base — `behind`, `diverged`, a missing token, an API failure, an
+  unresolvable commit or a response whose merge base is not the floor is a refusal, not a pass. The `::error::` names the migration, the floor commit and the
+  consequence. There is no override; roll forward to an image built from the floor commit or
+  later. **Start a fresh run; never re-run an old one.** A GitHub Actions re-run executes the
+  workflow file as it was at the original run's commit, so re-running a `210`, `220` or
+  `230`→`210` run that started before this check existed (PR #187) never runs it. "Re-run
+  failed jobs" also keeps an earlier successful `policy-gates` result instead of checking again,
+  against whatever floors existed at the time. To roll back or redeploy, dispatch a new `210` or
+  `220` run from current `main`. When the core adds another irreversible migration, add a row to `MIGRATION_FLOORS` in
+  both appliances (the file is meant to be the same bytes as the Azure appliance's copy).
 - **Emergency image swap:** `220` — fast, but it bypasses Terraform and the catalog; follow with a
-  real `210` release.
+  real `210` release. It does not bypass the signature check or the migration floor.
 - **Drift:** `350` (dev, daily) and `360` (prod, manual) plan against the deployed images and
   `ai_mode` from the catalog and warn on differences. A check that *fails* — or finds that the
   environment no longer exists — opens (or updates) one issue assigned to the repository owner.
 - **Teardown:** `330` — type `DESTROY`; optionally also destroy the state backend.
-- **Client portal:** `320` publishes an engagement's deliverables to Amazon S3. The 30-day link a
-  client receives is the web tier's `/api/portal/<token>` route (core #260), which answers with a
-  302 to a 300-second presigned URL and marks it `no-store`. CloudFront must therefore send that
+- **Client portal:** `320` publishes an engagement's deliverables to Amazon S3 as a direct-S3
+  portal. It issues no `/api/portal/` token, so a `320` run produces no 30-day link. The 30-day
+  link a client receives comes from the appliance UI's own publishing flow: it is the web tier's
+  `/api/portal/<token>` route (core #260), which answers with a 302 to a 300-second presigned URL
+  and marks it `no-store`. The direct link `320` prints is
+  **short-lived** (#165): it is signed with the run's OIDC role session, and "the presigned URL
+  expires when the role session expires, even if you specify a longer expiration time"
+  ([Amazon S3: using presigned URLs](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html),
+  read 2026-12-21). Its lifetime is `CNA_PORTAL_LINK_TTL_HOURS` (1–12 hours, default 1). `320`
+  requests a role session of the same length and prints when the link stops working. A value
+  above the publishing role's `MaxSessionDuration` (1 hour unless the client raised it; STS
+  never allows more than 12,
+  [AssumeRoleWithWebIdentity](https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRoleWithWebIdentity.html))
+  fails the run before anything is published. The `Expires` time that `cna publish run` prints, and
+  writes into the portal page, is publish time plus `--ttl-hours`. The core CLI has no option to
+  take the session's real end, so that time is later than the real end by the time between the
+  session's issue and the publish. Trust the "no later than" time in `320`'s notice and step
+  summary instead. Use that link to check a publish. Give clients the `/api/portal/<token>` link
+  from the appliance UI. Because each `/api/portal/` 302 is per client, CloudFront must send that
   route to the ALB origin under CachingDisabled, and the ALB to the web service; a cached 302 would
   hand one client another client's URL and outlive revocation.
   `scripts/ci/test_cloudfront_portal_route.py` reads the Terraform in this repository and fails
   the build if a cache behaviour, response headers policy or edge function that can match any
   portal path (`*.png` included) would cache or reroute it, or if an ALB listener rule that can
   match one does anything but forward to the web service (#167). It cannot see the deployed
-  distribution or model listener rule priority. The token is in the URL
-  path, so it reaches CloudFront standard logs when `enable_edge_logging` is on; whether to
-  redact, shorten retention or accept that is an open decision on #167.
+  distribution or model listener rule priority. The token is in the URL path, so every
+  access log that records the path can hold it (#167). What this repository does about it:
+  - **WAF logs:** a priority-0 `Count` rule labels every request whose path has an `api`
+    segment followed later by a `portal` segment, separated by `/` or `\`, after URL-decoding
+    and lower-casing and with no path normalisation (a regex match). It also labels every
+    request whose path contains `/api/portal/` after decoding, `NORMALIZE_PATH_WIN` and
+    lower-casing (a string match). Path normalisation removes dot-segment back-references, so
+    `/api//portal/<token>/%2e%2e/%2e%2e/health` normalises to `/api/health`. Matching the
+    unnormalised path on segments instead of the literal `/api/portal/` catches that too: any
+    path that resolves to `/api/portal/...` contains those segments in that order. AWS WAF has
+    no transformation that only collapses slashes, and its regexes support no back-references
+    or capturing groups. `NORMALIZE_PATH_WIN` turns `\` into `/` before normalising. The rule
+    costs 63 WCU. A path such as `/api/x/portal/y` is also labelled; it carries no token, and
+    losing its log record is the accepted cost. Sources (read 2026-12-21):
+    [regex match](https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-type-regex-match.html),
+    [regex support](https://docs.aws.amazon.com/waf/latest/developerguide/waf-regex-pattern-support.html),
+    [string match](https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-type-string-match.html),
+    [text transformations](https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-transformation.html).
+
+    The web ACL's logging filter **drops** every record with that label, whatever the
+    request's final action. It has one filter and one condition, so it drops nothing else.
+    Blocked portal requests are dropped too: WAF can redact a field only in all records, not
+    in one, and a blocked request can still carry a valid token. The rule changes no
+    allow/block decision. Its CloudWatch metric still counts portal requests, and other
+    requests are logged as before. Sources (read 2026-12-21):
+    [logging filters](https://docs.aws.amazon.com/waf/latest/developerguide/logging-management-configure.html),
+    [Count and labels](https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-action.html),
+    [LoggingFilter](https://docs.aws.amazon.com/waf/latest/APIReference/API_LoggingFilter.html).
+  - **CloudFront standard logs:** legacy standard logging has no field selection, so the path is
+    still written. The edge log bucket now expires objects after
+    `edge_access_log_retention_days` (default **7**, 1–30, separate from `log_retention_days`).
+    Moving to standard logging v2 and leaving out `cs-uri-stem` is the recorded follow-up. It
+    removes the path from every request and needs a new delivery path that cannot be verified
+    offline
+    ([standard logging v2](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/standard-logging.html)).
+
+    `edge_access_log_retention_days` is the earliest a log can go, not a deletion deadline:
+    - The bucket is versioned, so expiration only adds a delete marker. The log becomes a
+      noncurrent version that noncurrent-version expiration removes 1 day later
+      (`noncurrent_days = 1`, pinned by the guard).
+    - S3 rounds both dates up to the next midnight UTC, so a log can outlive the retention
+      period by up to **about 2 days**.
+    - Lifecycle also runs asynchronously: Amazon S3 "might not actually delete these objects
+      until days or even weeks later" and "doesn't guarantee a completion time".
+
+    Until then any principal with `s3:GetObject` on the logs bucket can read a current log,
+    and any with `s3:GetObjectVersion` can read a noncurrent one by version ID. Sources (read
+    2026-12-21):
+    [lifecycle rules](https://docs.aws.amazon.com/AmazonS3/latest/userguide/intro-lifecycle-rules.html),
+    [expiring objects](https://docs.aws.amazon.com/AmazonS3/latest/userguide/lifecycle-expire-general-considerations.html),
+    [lifecycle delays](https://docs.aws.amazon.com/AmazonS3/latest/userguide/how-to-set-lifecycle-configuration-intro.html#lifecycle-action-delay).
+  - **ALB:** no access or connection logs are configured. The web container's own request
+    logging belongs to the core.
+  - **What is left:**
+    - The edge logs hold portal tokens for the retention period plus up to about 2 days, and
+      possibly longer while S3 lifecycle catches up.
+    - The web ACL's request samples can show a portal path for up to 3 hours to anyone with
+      `wafv2:GetSampledRequests`. Redaction and logging filters do not apply to samples.
+    - **X-Ray (unverified):** `enable_xray` defaults to `true`, and the sampling rule matches
+      every path (`url_path = "*"`). If the core instruments its HTTP requests, a sampled
+      trace's `http.request.url` holds the full URL, token included. X-Ray keeps trace data for
+      30 days. Whether the core records that field is not verified here
+      ([X-Ray concepts](https://docs.aws.amazon.com/xray/latest/devguide/xray-concepts.html),
+      [segment documents](https://docs.aws.amazon.com/xray/latest/devguide/xray-api-segmentdocuments.html),
+      read 2026-12-21).
+    - **Container logs (core-owned, unverified):** if the web container logs request paths,
+      `awslogs` sends them to CloudWatch Logs with that log group's retention.
+    - **Referer (unverified):** a browser may send the portal page's URL, token included, in
+      the `Referer` header of the requests that page makes for its own resources. Those
+      requests carry no portal path, so they are not labelled: WAF logs record their headers,
+      and CloudFront standard logs record `cs(Referer)`. Preventing that needs
+      `Referrer-Policy: no-referrer` from the core; whether the core sets it is not verified
+      here.
+    If a token may have leaked, **revoke it** in the application. The web tier checks
+    revocation on every exchange, so a logged token stops working at once.
+    `scripts/ci/test_portal_token_log_protection.py` fails the build if any of these
+    protections is removed. It cannot see the deployed web ACL.
 - **Artifact storage (AWS #65, REVIEW.md R-012):** the 1.0 release ships object storage, so this
   is not a findings-and-dashboards-only release. Core #70 is closed: with
   `CNA_APPLIANCE_CLOUD=aws` the web tier reads and writes S3 through `CNA_STORAGE_BUCKET`, and
@@ -1150,7 +1357,7 @@ Configuration comes from three places, in this order of authority:
 | Secret | `CNA_POSTGRES_ADMIN_PASSWORD`, `CNA_NEXTAUTH_SECRET`, `CNA_CREDENTIAL_ENCRYPTION_KEY` | Optional overrides only; unset, Terraform generates each value and writes it to Secrets Manager. See [Where runtime secrets live](#where-runtime-secrets-live) |
 | Variable | `CORE_OWNER`, `CORE_REPO` | Actual owner and repository of the upstream image publisher; not inferred from the client deployment repository |
 | Variable | `IMAGE_SIGNING_IDENTITY` | The upstream core signing identity, `https://github.com/<core-owner>/<core-repo>/.github/workflows/200-build-images.yml@refs/heads/main` — `210` and `220` verify against this trust anchor |
-| Variable | `REQUIRE_SIGNED_IMAGE_ROLE` | Optional, default `false` (unset). Only the literal `true` makes `scripts/ci/verify_image_signature.sh` (in `210`, `220` and `320`) also require the core's signed `role=<role>` annotation (`cosign verify -a role=<role>`, core #207, [AWS #125](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/125)); unset, empty or anything else leaves it off and the tag-prefix role check alone applies. **Do not set it to `true` until the oldest digest this appliance can still roll back to carries the annotation** — every digest signed before core #207 has none, so it would no longer verify, deploy or roll back. Record how that was determined on AWS #125 before flipping. Needs `COSIGN_VERSION` ≥ v3.0.3 |
+| Variable | `REQUIRE_SIGNED_IMAGE_ROLE` | Optional, default `false` (unset). `true` makes `scripts/ci/verify_image_signature.sh` (in `210`, `220` and `320`) also require the core's signed `role=<role>` annotation (`cosign verify -a role=<role>`, core #207, [AWS #125](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/125)); unset, empty or `false` leaves it off and the tag-prefix role check alone applies. **Any other value (`True`, `yes`, `1`) fails every verification** before cosign runs. It is not treated as off. **Do not set it to `true` until the oldest digest this appliance can still roll back to carries the annotation** — every digest signed before core #207 has none, so it would no longer verify, deploy or roll back. Record how that was determined on AWS #125 before flipping. Needs `COSIGN_VERSION` ≥ v3.0.3 |
 | Variable | `DOCKERHUB_NAMESPACE` | Docker Hub namespace of the `cna` images |
 | Variable | `AUTO_UPDATE_DEV` | `false` freezes dev; anything else lets `230` redeploy it |
 | Variable | `ALLOW_DIRECT_ALB_INGRESS` | Optional escape hatch. The literal `true` reopens 80 and 443 to `0.0.0.0/0` on the ALB; unset, empty or anything else keeps the CloudFront-only restriction. Resolved to `-var="restrict_alb_ingress_to_cloudfront=..."` on every platform plan and destroy (`210`, `330`, `350`, `360`) |
@@ -1162,6 +1369,7 @@ Configuration comes from three places, in this order of authority:
 | Variable | `CNA_CUSTOM_DOMAIN_NAME`, `CNA_CLOUDFRONT_CERTIFICATE_ARN` | Optional together; certificate must be in the same target account and `us-east-1` |
 | Variable | `CNA_ROUTE53_ZONE_ID` | Optional, in place of `CNA_CLOUDFRONT_CERTIFICATE_ARN`: the Route 53 public hosted zone for `CNA_CUSTOM_DOMAIN_NAME` in the target account. Terraform then issues and DNS-validates the us-east-1 certificate itself |
 | Variable | `CNA_ALARM_NOTIFICATION_EMAIL` | Optional: the address CloudWatch alarms are emailed to. Unset, the alarm SNS topic is still created and every alarm still points at it — the alarms fire and are visible in CloudWatch, nobody is emailed. Set, `210` and the drift workflows pass it as `-var="alarm_notification_email=..."` and Terraform subscribes it; AWS then emails the address a confirmation link that a human must accept before the first alarm is delivered. Prefer a monitored distribution list over an individual |
+| Variable | `CNA_PORTAL_LINK_TTL_HOURS` | Optional: lifetime of the direct link `320` prints, in whole hours from 1 to 12; unset means 1. `320` requests a role session of the same length, so the client's publishing role needs a `MaxSessionDuration` at least that long, or the run fails before publishing. `320` issues no `/api/portal/` token; the 30-day client link comes from the appliance UI's own publishing flow |
 | Variable | `CNA_AZURE_MCP_ENDPOINT`, `CNA_AZURE_MCP_TRANSPORT`, `CNA_AWS_MCP_ENDPOINT`, `CNA_AWS_MCP_TRANSPORT`, `CNA_DRAWIO_MCP_URL` | Optional MCP integrations (transports default to `streamable-http`) |
 | Environment variables | `CNA_AI_ENGINE_DEFAULT`, `CNA_BYO_AI_PROVIDERS` | Set in `dev` and `hub` when using BYO; the default engine must be in the non-empty JSON allowlist (e.g. `["anthropic"]`). Empty `[]` is the fail-closed placeholder and is rejected for a BYO plan |
 | Environment variable | `CNA_BEDROCK_MODEL_ID` | Required for `ai_mode: saas` in each environment; choose a current Region-supported on-demand model ID, or a system-defined inference profile as its ARN or bare ID. No product/model default is assumed; Terraform validates the input shape and the deployment probe checks live invocation |

@@ -107,7 +107,8 @@ core and is mirrored into both appliances by the core's own `CLAUDE.md` rule:
   Since core #207 each digest also carries a signed `role=<role>` annotation;
   the verifier requires it (`cosign verify -a role=<role>`) only when the
   repository variable `REQUIRE_SIGNED_IMAGE_ROLE` is the literal `true`
-  (AWS #125). It is off and must stay off until the oldest rollback target
+  (AWS #125); unset, empty or `false` is off, and any other value fails the
+  run rather than being read as off. It is off and must stay off until the oldest rollback target
   carries the annotation — a human decision recorded on #125 — and the
   tag-prefix role check runs either way. Annotations need cosign ≥ v3.0.3,
   which `CosignPinInventoryTests` enforces as a floor.
@@ -248,7 +249,7 @@ core and is mirrored into both appliances by the core's own `CLAUDE.md` rule:
   draft PR;
   humans merge. Shared files are edited once and copied byte-identically; the
   delivery step diffs the sibling's hunks.
-  `scripts/ci/sibling_shared_files.py` names the eleven such files and the
+  `scripts/ci/sibling_shared_files.py` names the thirteen such files and the
   digest each must hash to, and `300-validate` gates it (AWS #159) — so
   editing one without knowing it was shared is a red check rather than
   nothing. That guard is offline and proves only that **this** copy is

@@ -12,6 +12,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **The signed-role verifier is byte-identical with the Azure appliance again
+  ([#125](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/125),
+  converging with
+  [Azure #145](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/pull/145)).**
+  Both appliances implemented `REQUIRE_SIGNED_IMAGE_ROLE` independently (AWS
+  #179, Azure #145) and merged different bytes, so `sibling_shared_files.py
+  --sibling` reported `verify_image_signature.sh` and
+  `test_verify_image_signature.sh` as diverged. This appliance adopts Azure
+  `main` `f639ef2`'s bytes for both. The one behavioural change is stricter: a
+  value other than `true`, `false` or empty now fails the run with an
+  `::error::` before cosign runs, where it used to log a `::warning::` and
+  verify without the role. The "signed, but not as role" versus "no signature
+  from the expected identity" diagnosis is kept; it now re-runs the
+  unannotated verify only after the annotated one fails, and names a cause
+  only when that re-run succeeds. `SignedImageRoleTests` now pins the
+  fail-closed branch, and `CosignPinInventoryTests` gains Azure's
+  workflow-level `REQUIRE_SIGNED_IMAGE_ROLE` assertion. Both manifest digests
+  move to Azure's. `--sibling` against Azure `f639ef2` reports all eleven
+  shared files identical.
 - **The shared-file tooling takes back the Azure mirror's fixes
   ([#52](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/52),
   from [Azure #124](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/124)).**
@@ -136,6 +155,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Both tiers in both roots receive the bucket and Region.
 
   No Terraform behaviour change. The live upload and publish smoke is not run.
+- **The rollback schema-floor guard is now a shared-file manifest row
+  (AZURE #127 / AWS #168 follow-up).** `check_rollback_schema_floor.py` and
+  its test joined `SHARED_WITH_SIBLING` once AWS #193 (`fdaf52f`) and AZURE
+  #151 (`3797127`) had both merged with the same bytes, so the manifest now
+  names thirteen files instead of eleven. The count is updated in the four
+  places `test_sibling_shared_files.py` checks, and the same edit lands in
+  both appliances: `sibling_shared_files.py --sibling` reports 13 of 13
+  matching in each direction once both merge.
 - **A fresh customer clone now has one ordered, fail-closed path to its first
   `dev` deploy
   ([#54](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/54),
@@ -174,8 +201,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   timestamp-policy paths of `cosign verify` — never to `cosign verify-attestation`,
   which cannot carry it — and, on failure, re-runs without it so the error says
   either "no signature from the expected identity" or "signed, but not as role
-  `<role>`" instead of blaming the timestamp. Unset, empty or any other value is
-  off (a value other than `false` logs a warning). `210`, `220` and `320` pass
+  `<role>`" instead of blaming the timestamp. Unset, empty or `false` is off;
+  any other value (`True`, `yes`, `1`) fails the run before cosign is called
+  rather than being read as off. `210`, `220` and `320` pass
   `${{ vars.REQUIRE_SIGNED_IMAGE_ROLE }}` at workflow level. The tag-prefix role
   check stays unconditional. **The variable is not created and stays off**: every
   digest signed before core #207 has no annotation, so turning it on before the
@@ -189,6 +217,108 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   v3.1.6). Both shell files are shared with the Azure appliance, so their
   `sibling_shared_files.py` digests move here and must move identically there.
   Not verified: no real cosign has checked `-a role=` against the registry yet.
+- **Diagram editing is self-hosted; no rule may name the hosted draw.io
+  ([#154](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/154),
+  core #183).** The core now serves the draw.io editor from its own web image
+  at `/drawio`, so the appliance needs no egress to `*.diagrams.net` and
+  diagram content is not sent to a third-party editor. A whole-repository
+  search found no egress rule, allow-list entry, WAF rule or content security
+  policy naming the hosted editor, and no data-handling text claiming it, so
+  nothing was removed. The only draw.io references left are the optional,
+  separate `CNA_DRAWIO_MCP_URL` endpoint and an ignore pattern. README.md
+  records the data handling and network prerequisite, and the web image
+  growth (about +45 MiB uncompressed, about 18.6 MiB compressed). It also
+  records the sizing review: the task sets no `ephemeral_storage`, so Fargate
+  gives at least 20 GiB including the pulled image; the container health-check
+  `startPeriod` of 60 seconds starts after the pull; and the service sets no
+  load-balancer grace period. None of these is tight for the larger image.
+  The new guard `scripts/ci/test_no_third_party_diagram_egress.py` fails if
+  any Terraform, workflow or script file names a `diagrams.net` host or a
+  `draw.io` URL. It runs in 300 and is part of the mutation matrix. The
+  wording is cloud-neutral where it is shared with the Azure sibling (Azure
+  #116).
+- **Deploys, rollbacks and fast redeploys refuse an image built before an irreversible core migration
+  ([#168](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/168),
+  after [CORE #166](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/166) /
+  [core PR #258](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/pull/258);
+  mirrored by [Azure #127](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/127)).**
+  Core `cf4d389` added migration `20261213000017_audit_event_and_drop_oauth_tokens`,
+  which drops `refresh_token`, `access_token` and `id_token` from `Account`. Any
+  image built before it fails every sign-in against the migrated schema while
+  existing sessions keep working, and the rollback path did not know. The new
+  `scripts/ci/check_rollback_schema_floor.py` holds a data-driven list of
+  irreversible migration floors (first row: `cf4d389`, CORE #166). It reads each
+  image's core commit from its `<role>-sha-<7>` tag and asks the core repository
+  for the GitHub comparison `{floor}...{commit}`. Ancestry decides, not
+  timestamps, because the release catalog records only the appliance commit.
+  Only `ahead` or `identical` passes, and only when the response's merge base
+  is the full floor commit. `behind`, `diverged`, a 404, any API or network
+  error, a merge base other than the floor, or a tag it cannot parse exits 1
+  with an `::error::` naming the
+  migration, the floor commit and the consequence — "all sign-in stops; existing
+  sessions survive; roll forward to restore". `210` runs it in both release and
+  rollback mode, because a release can name an old image too (pasted
+  references, a stale update-available issue, a new `230` run that names old
+  images). It
+  runs in the policy-gates job, after the
+  references are resolved and before Terraform or any AWS credential. `220`
+  runs it for every image it is given, before any AWS credential. Each run first
+  passes the core source through `validate_core_source.sh` and mints a GitHub
+  App token limited to `contents: read` on the core repository. There is no
+  override. The script and its test, `test_check_rollback_schema_floor.py`, are
+  cloud-neutral and meant to be the same bytes as the Azure appliance's copies.
+  They join `sibling_shared_files.py` once both appliances have merged them;
+  the shared-file count then goes from eleven to thirteen in both repositories
+  together, and until then byte-for-byte parity is what is kept in sync.
+  `MigrationFloorWiringTests` and
+  `MigrationFloorFastRedeployShellTests` pin the call sites.
+  `resolve_rollback_target.py` is unchanged: the check judges whatever reference
+  the resolver or the operator produced. The release catalog in this repository
+  holds no deployed record yet, so no catalog entry predates the floor today.
+  Known limits: the image tag is registry metadata that the signature does not
+  cover, so a deliberately mislabelled tag would pass. And a GitHub Actions
+  re-run executes the workflow file of the original run's commit, so re-running
+  a `210`, `220` or `230`→`210` run that started before this check never runs
+  it, and "Re-run failed jobs" keeps an earlier successful `policy-gates`
+  result. Operators start a fresh `210` or `220` run from current `main`
+  instead of re-running an old one (README, *Migration floor*).
+  Known limit: the image tag is registry metadata that the signature does not
+  cover, so a deliberately mislabelled tag would pass.
+- **Every deploy now reads the live Service Connect TLS configuration back
+  ([#156](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/156),
+  the AWS counterpart of
+  [Azure #114](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/114)).**
+  - **The provider is not write-only here.** In `hashicorp/aws` 5.100.0
+    (`internal/service/ecs/service.go`, read 2026-12-21), `resourceServiceRead` (L1415-1421)
+    reads the PRIMARY deployment's `serviceConnectConfiguration`, and
+    `flattenServiceConnectTLSConfiguration` (L2769-2783) refreshes the issuer CA ARN, `kms_key`
+    and `role_arn`. Removing TLS or swapping its CA therefore shows up as a plan diff, unlike
+    Azure's `mutual_tls_enabled`.
+  - **What it misses.** The refresh is skipped when the PRIMARY deployment has no Service Connect
+    configuration (the guard at L1417), and drift is seen only when someone runs a plan. The new
+    check reads the live value at deploy time only; 350/360 still plan without it.
+  - **The new check.** `210-deploy.yml` gained the step **Verify Service Connect TLS on the live
+    services**, which runs after apply. It calls `aws ecs describe-services` and compares the
+    result with the new `service_connect_tls` workload output (enabled flag, CA ARN and service
+    names). It records `validation_checks.service_connect_tls` as one of `passed`, `failed`,
+    `unreadable` or `not_applicable`.
+    - `passed` requires the PRIMARY deployment to be the service's only deployment. When a
+      correct PRIMARY is still listed beside an older deployment (a rollout the services-stable
+      waiter did not wait out), the verdict is `unreadable`, because those older tasks may not
+      use TLS.
+    - A PRIMARY deployment that is itself wrong is `failed`.
+  - **How the verdict is used.** The plan job seeds the check as `pending`. The unchanged shared
+    evaluator then refuses to report `healthy` unless the check is `passed`, or `not_applicable`
+    when TLS is disabled by variable.
+  - **New files:** `scripts/ci/record_service_connect_tls_evidence.py` and
+    `scripts/ci/test_service_connect_tls_live.py`. The test file runs as its own step in
+    `300-validate.yml` and is registered in the Terraform guard-mutation matrix. It reads
+    Terraform through `tf_source`, so a tree holding an override file or a `.tf.json` file that
+    could redefine the output is refused.
+  - **What did not change.** No shared file and no IAM statement changed: `ecs:Describe*` was
+    already in `ECSRead`. The README go/no-go steps for the `http://` inference must still be
+    run on dev. Environments bootstrapped before 2026-12-13 must still re-run
+    `Initialize-CnaAwsGitHubSecrets.ps1`.
 - **The approval-gate fingerprint is pinned by golden vectors shared with the
   Azure appliance
   ([#171](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/171),
@@ -258,6 +388,114 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one-time owner step, and `210`'s Converse probe is the live acceptance. New guard
   `scripts/ci/test_bedrock_invoke_policy.py`. No model default was added; `CNA_BEDROCK_MODEL_ID`
   still fails closed for `saas`. Not verified against a live account.
+- **The migration floor check refuses every unreadable GitHub answer cleanly
+  (PR #187 review follow-ups, AWS #168).**
+  `check_rollback_schema_floor.py` now also treats `http.client.HTTPException`
+  as cannot-verify. That covers a truncated body (`IncompleteRead`) and a
+  malformed response, which previously escaped the handled exceptions and
+  left only a traceback. It checks that the comparison `status` is a string
+  before looking it up, so `{"status": []}` is refused instead of raising
+  `TypeError`. As a last line of defence, `main()` turns any unexpected
+  exception into the same `::error::` and step-summary refusal that names the
+  migration and its consequence, so a traceback is never the only signal.
+  New tests cover a truncated body, a protocol error, non-UTF-8 bytes, a
+  string or null top level, and list, object, number and boolean statuses,
+  plus an unexpected error with valid and with broken floor data. README,
+  this changelog and the `210` comment now state that a GitHub Actions re-run
+  of a run that started before the check existed does not run it, and that
+  "Re-run failed jobs" keeps an earlier `policy-gates` result. Operators
+  start a fresh `210` or `220` run from current `main` instead.
+- **Review follow-ups to PR #195 (AWS #167, #154, #165).**
+  - **WAF portal label rule (#167).** `/api//portal/<token>/%2e%2e/%2e%2e/health`
+    evaded both branches. The unnormalised path has no literal `/api/portal/`, and
+    normalisation collapsed the path to `/api/health`. The unnormalised branch is now a
+    regex match: a path segment `api` followed later by a segment `portal`, with `/`
+    or `\` as separators, after URL decoding and lower-casing. Any path that resolves
+    to `/api/portal/...` contains that shape, because normalisation only removes
+    segments. AWS WAF has no slash-only transformation. The normalised branch now uses
+    `NORMALIZE_PATH_WIN`, so a literal or `%5c` backslash is folded too. The rule costs
+    63 WCU.
+  - **Portal log guard (#167).**
+    - It checks the regex literal, with HCL escapes decoded.
+    - Its offline model now covers the regex and `NORMALIZE_PATH_WIN`. It adds
+      combined slash and dot-segment cases, backslash and `%5c` cases, and
+      prefixes that must not match.
+    - `record_fields` string literals are HCL-unescaped, so
+      `"\u0063s-uri-stem"` is caught. An undefined escape is refused, and so is a
+      list followed by more expression.
+    - The edge log bucket's `noncurrent_days` must be a literal 1.
+    - The WAF logging configuration must have exactly one filter: DROP, with a
+      single label condition and no action condition.
+    - Its `resource_arn` must be the same web ACL's `.arn`.
+    - The mutation matrix adds a literal-prefix regex and a 30-day noncurrent
+      expiry.
+  - **Diagram egress guard (#154).** A bare `draw.io` or `diagrams.net` in a CSP
+    source list (`frame-src 'self' draw.io;`, `connect-src DRAW.IO`) and a quoted
+    `"draw.io"` allow-list entry are now caught. Prose is not.
+  - **320 test (#165).** The step-summary check now starts at its own heading, so
+    the notice cannot satisfy it.
+  - **README (#167).**
+    - The edge-log versioning text sits under CloudFront standard logs.
+    - It gives the worst case: up to about 2 days past retention, plus lifecycle
+      lag.
+    - It names the readers: `s3:GetObject` and `s3:GetObjectVersion`.
+    - "What is left" adds three unverified items: X-Ray (`enable_xray` defaults
+      to true, `url_path = "*"`, 30-day trace retention), core container logs, and
+      the `Referer` header on a portal page's subresource requests, which needs
+      `Referrer-Policy: no-referrer` from the core.
+- **Review follow-ups to PR #186 (AWS #167, #165, #154).**
+  - **WAF portal label rule (#167).** `NORMALIZE_PATH` removes dot-segment
+    back-references, so `/api/portal/<token>/%2e%2e/%2e%2e/health` normalised
+    to `/api/health`. That request was not labelled, and its token-bearing URI
+    was logged. The rule now ORs two `uri_path` `CONTAINS "/api/portal/"`
+    matches: `URL_DECODE` then `LOWERCASE` without normalisation, and the
+    previous `URL_DECODE`, `NORMALIZE_PATH`, `LOWERCASE`. The cost is 70 WCU.
+  - **Portal guard (#167).**
+    - `test_portal_token_log_protection.py` now checks each branch's exact
+      transformation sequence in priority order, and runs an offline model
+      over portal URIs that include the review case.
+    - The DROP label's account must be the `aws_caller_identity` on the web
+      ACL's own `aws.us_east_1` provider, and both roots' alias must be
+      `us-east-1`.
+    - The 1–7 day default is checked in both workload roots, not only the
+      module.
+    - `record_fields` is read as a full multi-line literal list. Unresolved
+      references such as `local.x` are refused.
+    - New self-tests cover reordered priorities, repeated priorities,
+      `and_statement`, a wrong account, a wrong region, a long root default,
+      and both `record_fields` forms. Two mutation-matrix cases were added:
+      dot-segment back-references and the wrong account.
+  - **Edge log retention docs (#167).** README no longer presents
+    `edge_access_log_retention_days` as a deletion deadline. The bucket is
+    versioned, so an expired log stays readable as a noncurrent version for
+    about 1 more day, and S3 lifecycle runs asynchronously.
+  - **320 notice and step summary (#165).** They now say that `320` publishes
+    a direct-S3 portal and issues no `/api/portal/` token, so the run produces
+    no 30-day link. That link comes from the appliance UI's own publishing
+    flow.
+  - **CLI expiry over-statement (#165).** The core CLI's `Expires` (on the
+    page and in its output) is publish time plus `--ttl-hours`, later than the
+    session's real end, and the CLI has no option to take an explicit expiry.
+    The notice, step summary and README now say so and name the time to trust.
+  - **Hosted-editor guard (#154).** The guard now also catches wildcard hosts
+    (`https://*.draw.io`, `*.diagrams.net`) and bare subdomain hosts as CSP
+    lists them (`embed.draw.io`, `embed.diagrams.net`). Prose "draw.io" is
+    still not flagged.
+- **Both ECS task definitions encoded their containers as JSON strings, which
+  would have failed the first plan of every workload root.** The compute
+  module wrote `container_definitions = jsonencode(compact([jsonencode(...),
+  cond ? jsonencode(sidecar) : ""]))`. `compact` accepts only strings, so each
+  container was encoded first and the outer `jsonencode` produced
+  `["{\"name\":\"api\",...}"]`, an array of strings. `terraform validate` cannot
+  see it (the value is unknown until plan); the AWS provider rejects it once it
+  is known. Both are now `jsonencode(concat([merge(...)], sidecar != null ?
+  [sidecar] : []))`, a list of objects with the X-Ray sidecar appended only when
+  enabled. Proven offline by evaluating both expressions in a provider-less
+  configuration (old: array of strings; new: array of objects, with and without
+  the sidecar). New guard `scripts/ci/test_container_definitions_shape.py`,
+  wired into `300-validate` and the Terraform guard mutation matrix (re-encoding
+  the sidecar turns it, and only it, red). Found by the review of AWS #180.
+  Cloud-specific; no sibling file changed. Not verified by a plan against AWS.
 - **Review fixes to the clone-path change
   ([#61](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/61),
   [#48](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/48),
@@ -284,6 +522,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Fixing such a value later diverges from the live value, as described above.
   No environment had been deployed when this landed, because the release
   catalog was empty.
+- **`320`'s printed portal link no longer claims a lifetime its signing session cannot give
+  ([#165](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/165)).**
+  `320` ran `cna publish run --ttl-hours 168` under the default one-hour OIDC role session.
+  A presigned URL dies with the role session that signed it, so the "7-day" link stopped
+  working within the hour.
+  - The lifetime is now the optional repository variable `CNA_PORTAL_LINK_TTL_HOURS`: whole
+    hours from 1 to 12 (the STS session ceiling), default 1. A new `Resolve portal link
+    lifetime` step validates it and fails closed on anything else.
+  - `configure-aws-credentials` now sets `role-duration-seconds` to the same length. If the
+    publishing role's `MaxSessionDuration` is shorter, STS refuses and the run fails before
+    publishing; a follow-up step names the variable and the role setting.
+  - The publish step prints a `::notice::` and a step summary giving the latest time the link
+    can still work. That time is the session's issue time plus its duration. The issue time
+    is recorded by a new step directly after `configure-aws-credentials`, so the login,
+    signature-verification and pull steps in between cannot push it past the real expiry.
+  - The `workflow_dispatch` inputs (shared with the Azure sibling), the image-signature step
+    and the `COSIGN_VERSION` pin are unchanged.
+  - `PublishLinkLifetimeTests` in `test_workflow_regressions.py` pins all of this.
+
+  The 30-day client link remains the web tier's `/api/portal/<token>` route (core #260); the
+  README says which link to give clients. The Azure sibling's `320` needs the same variable
+  name and contract (its user-delegation SAS can last up to 7 days, so its bound may differ)
+  ([Azure #148](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/148)).
+- **The client portal token is kept out of WAF logs, and edge access logs expire sooner
+  ([#167](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/167)).**
+  The 30-day portal link `GET /api/portal/<token>` (core #260) carries a bearer token in
+  the URL path, and every access log that records the path stored it.
+  - **WAF:** a new priority-0 `Count` rule (`portal-token-path-label`, about 40 WCU) labels
+    any request whose URL-decoded, normalised, lower-cased path contains `/api/portal/`. The
+    WAF logging configuration gains a `logging_filter` that drops every record with that
+    fully qualified label and keeps everything else. Blocked portal requests are dropped too,
+    because redaction applies to every record, not one. The rule has request sampling off;
+    its CloudWatch metric stays on.
+  - **CloudFront:** legacy standard logs cannot leave out the path. The edge log bucket now
+    expires objects after the new `edge_access_log_retention_days` (default 7, validated to
+    1–30) instead of `log_retention_days` (30). It is declared in the storage module and
+    both workload roots. **Applying this shortens retention on existing edge logs.**
+  - **ALB:** confirmed there are no ALB access logs.
+  - **Guard:** `scripts/ci/test_portal_token_log_protection.py` pins all of this, is
+    registered in `300-validate`, and is in the Terraform guard mutation matrix with a new
+    case.
+
+  Standard logging v2 field selection is the recorded follow-up. Remaining exposure, and the
+  response to it (revoke the token), are in the README. Not applied or verified in an
+  account. Cloud-specific; no sibling file changed.
 - **The production approval gate could never pass, because `github_token` is
   minted per job
   ([#169](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/169),

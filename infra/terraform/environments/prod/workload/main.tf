@@ -56,10 +56,11 @@ module "identity" {
 module "storage" {
   source = "../../../modules/storage"
 
-  name_prefix        = local.name_prefix
-  tags               = local.tags
-  kms_key_arn        = module.identity.kms_key_arn
-  log_retention_days = var.log_retention_days
+  name_prefix = local.name_prefix
+  tags        = local.tags
+  kms_key_arn = module.identity.kms_key_arn
+
+  edge_access_log_retention_days = var.edge_access_log_retention_days
 }
 
 

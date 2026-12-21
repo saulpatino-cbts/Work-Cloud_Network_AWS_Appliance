@@ -96,7 +96,11 @@ jobs:
           python3 scripts/ci/test_refuse_destructive_plan.py
       - name: Rollback target resolver regression tests
         run: python3 scripts/ci/test_resolve_rollback_target.py
-      # AWS #159. Eleven files here are copies of the Azure appliance's, and
+      # AWS #168: the irreversible-migration floor that 210 and 220 call
+      # before deploying any image. Offline; the GitHub API is faked.
+      - name: Rollback schema floor regression tests
+        run: python3 scripts/ci/test_check_rollback_schema_floor.py
+      # AWS #159. Thirteen files here are copies of the Azure appliance's, and
       # before this step one of them said so and nothing checked it. The guard
       # is offline on purpose: it reads only this checkout, so there is no
       # "could not reach the sibling" branch to get wrong. It proves the copies
@@ -142,8 +146,16 @@ jobs:
         run: python3 scripts/ci/test_cloudfront_viewer_tls.py
       - name: Delivery-portal route reaches the web tier uncached (#167)
         run: python3 scripts/ci/test_cloudfront_portal_route.py
+      - name: Portal token kept out of WAF, CloudFront and ALB access logs (#167)
+        run: python3 scripts/ci/test_portal_token_log_protection.py
+      - name: No rule names the hosted draw.io; diagram editing is self-hosted (#154)
+        run: python3 scripts/ci/test_no_third_party_diagram_egress.py
+      - name: ECS container definitions are objects, not strings
+        run: python3 scripts/ci/test_container_definitions_shape.py
       - name: In-VPC encryption in transit guard (ARCH-06)
         run: python3 scripts/ci/test_service_connect_tls.py
+      - name: Live Service Connect TLS verdict after apply (AWS #156)
+        run: python3 scripts/ci/test_service_connect_tls_live.py
       - name: Origin protection wiring and statement guard (ARCH-24)
         run: python3 scripts/ci/test_origin_protection_contract.py
       - name: WAF managed rule-group name guard (ARCH-27)

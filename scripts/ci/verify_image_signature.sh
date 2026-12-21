@@ -17,20 +17,18 @@
 #                           the signer — the core workflow's OIDC subject,
 #                           https://github.com/<owner>/<core>/.github/workflows/200-build-images.yml@refs/heads/main
 #   SIGSTORE_OIDC_ISSUER    (required) https://token.actions.githubusercontent.com
-#   REQUIRE_SIGNED_IMAGE_ROLE (optional) the literal `true` makes check 1 also
-#                           require the core's signed `role=<role>` annotation
-#                           (core #207, AWS #125 / Azure #86); unset, empty or
-#                           anything else leaves it off. Off by default: every
-#                           digest signed before core #207 carries no
-#                           annotation, so turning it on before the oldest
-#                           rollback target carries one breaks that rollback.
+#   REQUIRE_SIGNED_IMAGE_ROLE (optional) `true` or `false`; empty means `false`.
+#                           When `true`, the signature must also carry the
+#                           cosign annotation role=<role> (core #207), so the
+#                           role is proven by the signed payload and not only
+#                           by the tag. Any other value is refused rather than
+#                           read as off. See "Signed role" below before
+#                           setting it.
 #
 # Three checks, each fatal:
 #   1. cosign verify             — a keyless signature on the digest whose
 #                                  certificate carries exactly that identity and
-#                                  issuer, recorded in the transparency log --
-#                                  and, with REQUIRE_SIGNED_IMAGE_ROLE=true, a
-#                                  signed `role=<role>` annotation (`-a`).
+#                                  issuer, recorded in the transparency log.
 #   2. cosign verify-attestation — a SLSA v0.2 provenance attestation under the
 #                                  same identity; direct statements and DSSE
 #                                  envelopes are normalized and checked equally.
@@ -96,13 +94,6 @@ fi
 # This is a consistency check on the reference, not cryptographic proof of the
 # role: a tag is metadata the registry holds, not something the core signed.
 # Proving the role needs the core to name it in the material it signs.
-#
-# Since core #207 it does: every digest 200-build-images signs carries
-# `role=<role>` in the simple-signing payload's `optional` section, and
-# REQUIRE_SIGNED_IMAGE_ROLE=true makes `cosign verify` demand it (below). This
-# tag check stays unconditional all the same: it fails a caller-side
-# transposition before cosign runs, and it is the only role check while the
-# variable is off.
 case "$ROLE" in
   cli)               EXPECTED_TAG_PREFIX="sha-" ;;
   api|web|migrator)  EXPECTED_TAG_PREFIX="${ROLE}-sha-" ;;
@@ -125,23 +116,38 @@ if [ "${REF_TAG#"$EXPECTED_TAG_PREFIX"}" = "$REF_TAG" ]; then
   exit 1
 fi
 
-WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
-
-# The signed role (core #207; AWS #125 / Azure #86). Only the literal `true`
-# turns it on -- an unset repository variable reaches here as the empty
-# string -- and any other non-empty value is reported, so a `True` or `yes`
-# that silently leaves the check off is at least visible in the log.
-ROLE_ANNOTATION_ARGS=()
+# Signed role (core #207, AZURE #86 / AWS #125).
+#
+# Since core #207 the core signs every digest with `cosign sign -a
+# role=<role>`, which puts the role in the simple-signing payload's
+# `optional` section -- material the core signed, unlike the tag. With
+# REQUIRE_SIGNED_IMAGE_ROLE=true, `cosign verify -a role=<role>` makes cosign
+# itself refuse a signature whose payload does not carry exactly that pair.
+#
+# It is opt-in, and must stay off until the oldest digest this appliance can
+# still roll back to carries the annotation: every digest published before
+# core #207 has none, so turning it on makes those digests undeployable,
+# rollback included. The tag check above stays unconditional -- it catches a
+# caller-side transposition before cosign runs, and it is the only role check
+# while this is off.
+#
+# Only `cosign verify` receives `-a`. `cosign attest` has no `-a` flag, so the
+# provenance attestation does not and cannot carry the role, and passing it to
+# `verify-attestation` would fail every image.
+#
+# cosign must be at least v3.0.3 ("Fix signing/verifying annotations for new
+# bundle"); COSIGN_VERSION in 210, 220 and 320 is the pin.
 case "${REQUIRE_SIGNED_IMAGE_ROLE:-}" in
-  true)
-    ROLE_ANNOTATION_ARGS=(-a "role=${ROLE}")
-    ;;
-  ""|false) ;;
+  true)     ROLE_ANNOTATION_ARGS=(-a "role=${ROLE}") ;;
+  ""|false) ROLE_ANNOTATION_ARGS=() ;;
   *)
-    echo "::warning::REQUIRE_SIGNED_IMAGE_ROLE='${REQUIRE_SIGNED_IMAGE_ROLE}' is not the literal 'true'; the signed role annotation is NOT required." >&2
+    echo "::error::REQUIRE_SIGNED_IMAGE_ROLE is '${REQUIRE_SIGNED_IMAGE_ROLE}': expected 'true', 'false' or unset. Refusing rather than guessing whether the signed role is required." >&2
+    exit 1
     ;;
 esac
+
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
 
 # cosign 3 accepts exactly one proof of signing time per verification: an
 # RFC 3161 signed timestamp from Sigstore's TSA (`--use-signed-timestamps`,
@@ -151,53 +157,48 @@ esac
 # signs with the signing config of the day, so try the TSA form first and fall
 # back to the integrated timestamp. Identity, issuer and transparency-log
 # inclusion are enforced identically on both paths.
-#
-# `cosign verify` additionally receives ROLE_ANNOTATION_ARGS on both paths;
-# `cosign verify-attestation` never does, because `cosign attest` has no `-a`
-# flag and the attestation does not carry the role. When the annotated verify
-# fails, it is re-run without the annotation, so the error says which of two
-# different things is wrong: no signature from the identity at all, or a
-# genuine signature that does not name this role. Without that the failure
-# reads as a timestamp problem and points an operator at Rekor.
 cosign_verify_with_either_timestamp() {
   local out="$1"; shift
-  local subcommand="$1"
-  local -a annotation=()
-  if [ "$subcommand" = "verify" ] && [ "${#ROLE_ANNOTATION_ARGS[@]}" -gt 0 ]; then
-    annotation=("${ROLE_ANNOTATION_ARGS[@]}")
-  fi
-  if cosign "$@" ${annotation[@]+"${annotation[@]}"} --use-signed-timestamps > "$out" 2> "$WORK/stderr.tsa"; then
+  if cosign "$@" --use-signed-timestamps > "$out" 2> "$WORK/stderr.tsa"; then
     echo "  (verified with a signed timestamp)"
     return 0
   fi
-  if cosign "$@" ${annotation[@]+"${annotation[@]}"} > "$out" 2> "$WORK/stderr.tlog"; then
+  if cosign "$@" > "$out" 2> "$WORK/stderr.tlog"; then
     echo "  (verified with the transparency-log integrated timestamp)"
     return 0
   fi
-  if [ "${#annotation[@]}" -gt 0 ]; then
-    if cosign "$@" --use-signed-timestamps > /dev/null 2> "$WORK/stderr.unannotated.tsa" \
-       || cosign "$@" > /dev/null 2> "$WORK/stderr.unannotated.tlog"; then
-      echo "::error::${ROLE}: ${REF} is signed, but not as role '${ROLE}': a signature from ${IDENTITY} verifies, but none carries the signed annotation role=${ROLE} that REQUIRE_SIGNED_IMAGE_ROLE=true requires. The digest was signed before core #207 or for another role; the timestamp policy is not the cause." >&2
-      echo "--- --use-signed-timestamps, with the role annotation:" >&2; cat "$WORK/stderr.tsa" >&2
-      echo "--- integrated timestamp, with the role annotation:" >&2; cat "$WORK/stderr.tlog" >&2
-      return 1
-    fi
-  fi
-  if [ "$subcommand" = "verify" ]; then
-    echo "::error::${ROLE}: no signature from the expected identity ${IDENTITY} on ${REF}: cosign verify failed with both timestamp policies." >&2
-  else
-    echo "::error::${ROLE}: cosign ${subcommand} failed for ${REF} with both timestamp policies." >&2
-  fi
+  echo "::error::${ROLE}: cosign ${1} failed for ${REF} with both timestamp policies." >&2
   echo "--- --use-signed-timestamps:" >&2; cat "$WORK/stderr.tsa" >&2
   echo "--- integrated timestamp:" >&2; cat "$WORK/stderr.tlog" >&2
   return 1
 }
 
 echo "${ROLE}: verifying signature on ${REF}"
-cosign_verify_with_either_timestamp "$WORK/signatures.json" verify \
+if [ "${#ROLE_ANNOTATION_ARGS[@]}" -gt 0 ]; then
+  echo "  (the signature must carry the annotation role=${ROLE})"
+fi
+if ! cosign_verify_with_either_timestamp "$WORK/signatures.json" verify \
+  ${ROLE_ANNOTATION_ARGS[@]+"${ROLE_ANNOTATION_ARGS[@]}"} \
   --certificate-identity "$IDENTITY" \
   --certificate-oidc-issuer "$ISSUER" \
-  --output json "$REF"
+  --output json "$REF"; then
+  # Both timestamp policies failed, so the message above blames neither in
+  # particular. When the role was required, tell the two causes apart by
+  # verifying once more without it: otherwise a missing annotation reads as a
+  # timestamp or Rekor problem and the operator goes looking in the wrong place.
+  # Only a re-run that SUCCEEDS is evidence of a cause; anything else is
+  # reported without claiming one, because the failure may be transient (Rekor,
+  # TUF, registry) rather than a missing signature.
+  if [ "${#ROLE_ANNOTATION_ARGS[@]}" -gt 0 ] && cosign_verify_with_either_timestamp "$WORK/unannotated.json" verify \
+       --certificate-identity "$IDENTITY" \
+       --certificate-oidc-issuer "$ISSUER" \
+       --output json "$REF" > /dev/null 2>&1; then
+    echo "::error::${ROLE}: ${REF} is signed by ${IDENTITY}, but not as role '${ROLE}': it verified without the role requirement and not with it, so the signature carries no role annotation or names another role. A digest published before core #207 has none; keep REQUIRE_SIGNED_IMAGE_ROLE off until every rollback-reachable digest carries it." >&2
+  else
+    echo "::error::${ROLE}: no signature from the expected identity ${IDENTITY} could be verified on ${REF}; the cosign output above gives the cause (an unsigned or foreign image, or a Rekor, TUF or registry failure)." >&2
+  fi
+  exit 1
+fi
 if ! SIGNATURE_COUNT="$(jq -er 'if type == "array" then length else error("expected an array") end' "$WORK/signatures.json")"; then
   echo "::error::${ROLE}: cosign returned malformed signature JSON for ${REF}." >&2
   exit 1

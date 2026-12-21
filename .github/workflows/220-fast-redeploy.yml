@@ -46,8 +46,9 @@ env:
   IMAGE_SIGNING_IDENTITY: ${{ vars.IMAGE_SIGNING_IDENTITY }}
   SIGSTORE_OIDC_ISSUER: https://token.actions.githubusercontent.com
   # Optional; only the literal `true` makes the verifier also require the core's
-  # signed `role=<role>` annotation (core #207, AWS #125). Unset is off. Leave it
-  # off until the oldest digest a rollback can reach carries the annotation.
+  # signed `role=<role>` annotation (core #207, AWS #125). Unset or `false`
+  # is off; any other value fails the run. Leave it off until the oldest digest
+  # a rollback can reach carries the annotation.
   REQUIRE_SIGNED_IMAGE_ROLE: ${{ vars.REQUIRE_SIGNED_IMAGE_ROLE }}
   # cosign >= v3.0.3 is the floor: earlier 3.x mishandles annotations in the
   # default (new) bundle format.
@@ -155,6 +156,53 @@ jobs:
           [ -n "$INPUT_API_IMAGE" ]    && scripts/ci/verify_image_signature.sh api    "$INPUT_API_IMAGE"
           [ -n "$INPUT_WEB_IMAGE" ]    && scripts/ci/verify_image_signature.sh web    "$INPUT_WEB_IMAGE"
           true
+
+      # Irreversible-migration floor (AWS #168, after CORE #166). 220 can
+      # roll ANY signed image, including one built before a core migration
+      # that cannot be undone -- core cf4d389 dropped three Account columns,
+      # so every image built before it fails every sign-in against the
+      # migrated schema while existing sessions keep working. A signature
+      # proves who built an image, not when, so this is a separate gate:
+      # scripts/ci/check_rollback_schema_floor.py (cloud-neutral, the same
+      # bytes as the sibling appliance's copy, AZURE #127) reads each image's core commit from its tag, asks
+      # the core repository whether that commit contains every floor, and
+      # exits 1 unless it does. "Cannot verify" (no token, API failure,
+      # unresolvable commit) is a refusal. There is no override: roll forward.
+      # It runs before any cloud credential is requested.
+      - name: Validate upstream source for the migration floor check
+        env:
+          CORE_OWNER: ${{ vars.CORE_OWNER }}
+          CORE_REPO: ${{ vars.CORE_REPO }}
+        # One shared guard — scripts/ci/validate_core_source.sh — so that no two
+        # workflows can hold patterns that drift apart (board AWS ARCH-17).
+        run: bash scripts/ci/validate_core_source.sh
+
+      # Reads commits and comparisons in the core repository, nothing else.
+      - name: Generate GitHub App token (core repository, read)
+        id: core-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1  # v3.2.0
+        with:
+          client-id: ${{ secrets.GH_APP_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          owner: ${{ vars.CORE_OWNER }}
+          repositories: ${{ vars.CORE_REPO }}
+          permission-contents: read
+
+      - name: Refuse images older than an irreversible migration floor
+        env:
+          INPUT_API_IMAGE: ${{ inputs.api_image }}
+          INPUT_WEB_IMAGE: ${{ inputs.web_image }}
+          GH_TOKEN: ${{ steps.core-token.outputs.token }}
+          CORE_OWNER: ${{ vars.CORE_OWNER }}
+          CORE_REPO: ${{ vars.CORE_REPO }}
+        run: |
+          set -euo pipefail
+          # Only the images this run will roll; an empty input leaves that
+          # service unchanged. The step above already refused a run with none.
+          REFS=()
+          [ -z "$INPUT_API_IMAGE" ] || REFS+=("$INPUT_API_IMAGE")
+          [ -z "$INPUT_WEB_IMAGE" ] || REFS+=("$INPUT_WEB_IMAGE")
+          python3 "$GITHUB_WORKSPACE/scripts/ci/check_rollback_schema_floor.py" "${REFS[@]}"
 
       - name: Validate AWS target inputs
         env:

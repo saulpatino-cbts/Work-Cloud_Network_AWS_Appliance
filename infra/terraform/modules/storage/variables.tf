@@ -27,8 +27,14 @@ variable "deliverable_retention_days" {
   default     = 90
 }
 
-variable "log_retention_days" {
-  description = "Days before objects in the edge access-log bucket expire."
+variable "edge_access_log_retention_days" {
+  description = "Days before objects in the edge access-log bucket (CloudFront standard logs) expire. Kept short and separate from log_retention_days because a CloudFront log line records the request path, and the client portal link GET /api/portal/<token> carries a bearer token in it (AWS #167). Between 1 and 30."
   type        = number
-  default     = 30
+  default     = 7
+  nullable    = false
+
+  validation {
+    condition     = var.edge_access_log_retention_days >= 1 && var.edge_access_log_retention_days <= 30 && floor(var.edge_access_log_retention_days) == var.edge_access_log_retention_days
+    error_message = "edge_access_log_retention_days must be a whole number of days between 1 and 30: the edge logs hold portal tokens in the request path (AWS #167)."
+  }
 }

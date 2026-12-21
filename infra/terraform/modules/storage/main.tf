@@ -155,8 +155,19 @@ resource "aws_s3_bucket_lifecycle_configuration" "logs" {
 
     filter {}
 
+    # AWS #167: not log_retention_days. CloudFront legacy logs carry the
+    # request path, and the portal link /api/portal/<token> carries a bearer
+    # token in it, so these objects get their own short retention. On this
+    # versioned bucket expiration adds a delete marker; the noncurrent version
+    # is then removed after noncurrent_days (1) below. Both dates round up to
+    # the next midnight UTC and lifecycle runs asynchronously, so an object can
+    # outlive edge_access_log_retention_days by about 2 days plus that lag.
+    # test_portal_token_log_protection.py pins noncurrent_days to 1.
+    # Read 2026-12-21:
+    #   https://docs.aws.amazon.com/AmazonS3/latest/userguide/lifecycle-expire-general-considerations.html
+    #   https://docs.aws.amazon.com/AmazonS3/latest/userguide/intro-lifecycle-rules.html
     expiration {
-      days = var.log_retention_days
+      days = var.edge_access_log_retention_days
     }
 
     noncurrent_version_expiration {
