@@ -48,14 +48,18 @@ neither `passed` nor `not_applicable`.
 
 DOES NOT FAIL OPEN. Four verdicts:
 
-  * `passed`         -- read, and every published endpoint has TLS from the
+  * `passed`         -- read, the PRIMARY deployment is the ONLY deployment,
+                        and every published endpoint on it has TLS from the
                         expected CA.
   * `failed`         -- read, and it is not so: TLS absent, another CA, Service
-                        Connect gone from the PRIMARY deployment.
+                        Connect gone from the PRIMARY deployment. A wrong
+                        PRIMARY is `failed` even mid-rollout.
   * `unreadable`     -- nothing trustworthy was read: the Terraform output or the
                         AWS call failed, returned nothing, or returned a shape
-                        this script does not recognise. NOT a pass, and not the
-                        same as `failed`.
+                        this script does not recognise; or a right PRIMARY is
+                        still listed beside another deployment (a rollout in
+                        flight, whose older tasks may lack TLS). NOT a pass,
+                        and not the same as `failed`.
   * `not_applicable` -- `enable_service_connect_tls = false` in that root,
                         recorded explicitly so the manifest says TLS was
                         declined rather than silently unchecked.
@@ -164,12 +168,44 @@ def _primary_deployment(service):
 
 
 def classify_service(service, expected_ca):
-    """Return (state, message) for one service object from DescribeServices."""
+    """Return (state, message) for one service object from DescribeServices.
+
+    A PRIMARY that is itself wrong is `failed` whatever else is running. A
+    PRIMARY that is right is `passed` only when it is the ONLY deployment
+    (#196 review). API_Deployment defines ACTIVE as "a service deployment that
+    still has running tasks, but are in the process of being replaced with a
+    new PRIMARY deployment", and INACTIVE as one "completely replaced". The
+    services-stable waiter earlier in 210 only warns on timeout, so a
+    rollout can still be in flight here: older tasks, which may predate TLS,
+    still serve the hop. Counting `runningCount` instead would be weaker. It
+    ignores PENDING tasks (`pendingCount`) about to run, and the field is
+    optional. So any second entry, whatever its status or counts, is
+    `unreadable`: the hop was not observed settled, which is not a pass.
+    """
     name = service.get("serviceName", "?")
     primary, why = _primary_deployment(service)
     if primary is None:
         return UNREADABLE, "%s %s." % (name, why)
+    state, message = _classify_primary(name, primary, expected_ca)
+    if state != PASSED:
+        return state, message
+    others = [d for d in service["deployments"] if d is not primary]
+    if others:
+        statuses = ", ".join(
+            str(d.get("status", "?")) if isinstance(d, dict) else "?" for d in others
+        )
+        return UNREADABLE, (
+            "%s: the PRIMARY deployment has TLS from the expected CA, but %d other "
+            "deployment(s) are still listed (%s). Tasks from a deployment being "
+            "replaced may not use TLS, so the hop was NOT observed fully encrypted. "
+            "Re-run once the rollout has settled to a single PRIMARY deployment. "
+            "This is not a pass." % (name, len(others), statuses)
+        )
+    return PASSED, message
 
+
+def _classify_primary(name, primary, expected_ca):
+    """Return (state, message) for the PRIMARY deployment alone."""
     config = primary.get("serviceConnectConfiguration")
     if config is None:
         # Provider v5.100.0 skips setting state in exactly this case (service.go

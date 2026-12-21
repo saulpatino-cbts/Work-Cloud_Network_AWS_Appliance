@@ -193,6 +193,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     result with the new `service_connect_tls` workload output (enabled flag, CA ARN and service
     names). It records `validation_checks.service_connect_tls` as one of `passed`, `failed`,
     `unreadable` or `not_applicable`.
+    - `passed` requires the PRIMARY deployment to be the service's only deployment. When a
+      correct PRIMARY is still listed beside an older deployment (a rollout the services-stable
+      waiter did not wait out), the verdict is `unreadable`, because those older tasks may not
+      use TLS.
+    - A PRIMARY deployment that is itself wrong is `failed`.
   - **How the verdict is used.** The plan job seeds the check as `pending`. The unchanged shared
     evaluator then refuses to report `healthy` unless the check is `passed`, or `not_applicable`
     when TLS is disabled by variable.

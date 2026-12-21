@@ -75,7 +75,8 @@ def endpoint(tls="default", port="api"):
     return body
 
 
-def describe(endpoints="default", sc="default", deployments=None, name=SERVICE, failures=()):
+def describe(endpoints="default", sc="default", deployments=None, name=SERVICE, failures=(),
+             older=()):
     if sc == "default":
         sc = {"enabled": True, "namespace": "arn:aws:servicediscovery:...",
               "services": [endpoint()] if endpoints == "default" else endpoints}
@@ -83,13 +84,20 @@ def describe(endpoints="default", sc="default", deployments=None, name=SERVICE, 
     if sc is not None:
         primary["serviceConnectConfiguration"] = sc
     if deployments is None:
-        # An older ACTIVE deployment that still has TLS must not mask the PRIMARY.
-        deployments = [primary, {"id": "ecs-svc/0", "status": "ACTIVE",
-                                 "serviceConnectConfiguration": {"enabled": True,
-                                                                 "services": [endpoint()]}}]
+        # A settled service: the PRIMARY is the only deployment. `older` adds
+        # deployments still being replaced, i.e. a rollout in flight.
+        deployments = [primary, *older]
     return json.dumps({"services": [{"serviceName": name, "status": "ACTIVE",
                                      "deployments": deployments}],
                        "failures": list(failures)})
+
+
+def plaintext_active(running=2, pending=0):
+    """An older deployment still being replaced, from before TLS was on."""
+    return {"id": "ecs-svc/0", "status": "ACTIVE", "taskDefinition": "td:1",
+            "runningCount": running, "pendingCount": pending,
+            "serviceConnectConfiguration": {"enabled": True,
+                                            "services": [endpoint(tls=None)]}}
 
 
 def verdict(describe_raw, describe_exit="0", expected_raw=None, expected_exit="0"):
@@ -100,6 +108,45 @@ def verdict(describe_raw, describe_exit="0", expected_raw=None, expected_exit="0
         "SC_TLS_DESCRIBE_EXIT": describe_exit,
     })
     return state
+
+
+class MixedRolloutTests(unittest.TestCase):
+    """#196 review: the services-stable waiter only warns on timeout, so a TLS
+    PRIMARY can coexist with an older deployment whose tasks have no TLS."""
+
+    def test_a_tls_primary_beside_a_plaintext_active_deployment_is_unreadable(self):
+        state, messages = rec.evaluate({
+            "SC_TLS_EXPECTED": expected(), "SC_TLS_EXPECTED_EXIT": "0",
+            "SC_TLS_DESCRIBE_RAW": describe(older=[plaintext_active()]),
+            "SC_TLS_DESCRIBE_EXIT": "0",
+        })
+        self.assertEqual(state, "unreadable")
+        self.assertIn("1 other deployment(s) are still listed (ACTIVE)", " ".join(messages))
+        self.assertIn("not a pass", " ".join(messages))
+
+    def test_any_second_deployment_is_unreadable_whatever_its_counts_or_tls(self):
+        tls_active = {"status": "ACTIVE", "runningCount": 1, "serviceConnectConfiguration": {
+            "enabled": True, "services": [endpoint()]}}
+        cases = {
+            "older deployment also has TLS": [tls_active],
+            "no task running yet, one pending": [plaintext_active(running=0, pending=1)],
+            "no task running or pending": [plaintext_active(running=0, pending=0)],
+            "counts not returned (the 210 --query drops them)": [
+                {"status": "ACTIVE", "serviceConnectConfiguration": None}],
+            "an INACTIVE entry still listed": [{"status": "INACTIVE"}],
+            "two older deployments": [plaintext_active(), plaintext_active()],
+        }
+        for label, older in cases.items():
+            with self.subTest(label):
+                self.assertEqual(verdict(describe(older=older)), "unreadable")
+
+    def test_a_wrong_primary_is_failed_even_mid_rollout(self):
+        raw = describe(endpoints=[endpoint(tls=None)], older=[plaintext_active()])
+        self.assertEqual(verdict(raw), "failed")
+        self.assertEqual(verdict(describe(sc=None, older=[plaintext_active()])), "failed")
+
+    def test_the_settled_service_passes(self):
+        self.assertEqual(verdict(describe()), "passed")
 
 
 class ClassificationTests(unittest.TestCase):
@@ -258,6 +305,8 @@ class RecorderAndEvaluatorTests(unittest.TestCase):
             ("passed", describe(), "0", None, 0, "healthy"),
             ("failed", describe(endpoints=[endpoint(tls=None)]), "0", None, 1, "unverified"),
             ("unreadable", "", "254", None, 1, "unverified"),
+            # #196 review: a rollout still in flight is not healthy.
+            ("unreadable", describe(older=[plaintext_active()]), "0", None, 1, "unverified"),
             ("not_applicable", "", "0", expected(enabled=False), 0, "healthy"),
         )
         for state, raw, code, exp, eval_exit, health in cases:
@@ -331,6 +380,14 @@ class WorkflowStructureTests(unittest.TestCase):
         for forbidden in ("arn:", "-api", "NAME_PREFIX", "acm-pca"):
             self.assertNotIn(forbidden, body, forbidden)
 
+    def test_the_query_keeps_every_deployment_not_only_primary(self):
+        # #196 review: a TLS PRIMARY beside an older deployment is `unreadable`,
+        # which the recorder can only see if the query returns every entry.
+        body = twr.strip_yaml_comments(self.step["run"])
+        self.assertIn("deployments: deployments[].{status: status, "
+                      "serviceConnectConfiguration: serviceConnectConfiguration}", body)
+        self.assertNotRegex(body, r"deployments\[\?")
+
     def test_the_plan_job_seeds_a_pending_marker(self):
         seeded = re.search(r"validation_checks:\s*\{(?P<body>[^}]*)\}",
                            WORKFLOW.read_text(encoding="utf-8"))
@@ -376,6 +433,13 @@ class ShellBehaviourTests(twr._ShellStepTestCase):
 
     def test_missing_tls_fails(self):
         self.assertEqual(self._run(expected(), describe(endpoints=[endpoint(tls=None)]))[0], "failed")
+
+    def test_a_mixed_rollout_is_unreadable_end_to_end(self):
+        # #196 review: the step's real shell, a TLS PRIMARY beside a plaintext
+        # ACTIVE deployment the services-stable waiter did not wait out.
+        state, calls = self._run(expected(), describe(older=[plaintext_active()]))
+        self.assertEqual(state, "unreadable")
+        self.assertIn("ecs describe-services", calls)
 
     def test_aws_error_is_unreadable(self):
         self.assertEqual(self._run(expected(), "", aws_exit="254")[0], "unreadable")

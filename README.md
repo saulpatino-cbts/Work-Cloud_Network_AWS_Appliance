@@ -273,11 +273,23 @@ or files.
   - It records the verdict as `validation_checks.service_connect_tls` in the deployment manifest.
 
   The verdict has four possible values:
-  - **`passed`:** every endpoint has TLS from the expected CA.
+  - **`passed`:** the PRIMARY deployment is the service's only deployment, and every endpoint on
+    it has TLS from the expected CA.
   - **`failed`:** a `tls` block is missing, the CA is different, or Service Connect is gone from
-    the PRIMARY deployment.
+    the PRIMARY deployment. A wrong PRIMARY deployment is `failed` even while a rollout is still
+    in progress.
   - **`unreadable`:** the API call or the Terraform output failed, or came back empty or in a
-    shape the check does not know.
+    shape the check does not know. The verdict is also `unreadable` when the PRIMARY deployment
+    is correct but another deployment is still listed beside it.
+    - **Why a second deployment counts as unreadable.** The services-stable waiter earlier in the
+      job only warns when it times out, so the rollout may still be in progress. AWS defines an
+      `ACTIVE` deployment as one that "still has running tasks, but are in the process of being
+      replaced with a new PRIMARY deployment"
+      ([API_Deployment](https://docs.aws.amazon.com/AmazonECS/latest/APIReference/API_Deployment.html)).
+      Those older tasks may not use TLS.
+    - **Why the check ignores task counts.** It does not rely on `runningCount`, because that
+      count misses tasks that are still `PENDING`.
+    - **What to do.** Re-run the deploy once the service has settled to a single deployment.
   - **`not_applicable`:** recorded only when `enable_service_connect_tls` is false.
 
   A `failed` or `unreadable` verdict does not fail the apply itself; a crash of the recorder does,
