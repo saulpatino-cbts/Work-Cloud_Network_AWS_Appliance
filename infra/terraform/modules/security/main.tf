@@ -588,6 +588,59 @@ data "aws_caller_identity" "edge" {
 # one day be served from S3, add the origin, the behaviour and the OAC in one
 # change; the guard is what makes "in one change" enforceable.
 
+# ─── Optional DNS-validated CloudFront certificate (AWS #51) ──────────────────
+#
+# Default off. Created only when the customer supplies route53_zone_id, a public
+# hosted zone they own that is authoritative for custom_domain_name; the usual
+# path stays a certificate they issue themselves and pass as acm_certificate_arn.
+#
+# CloudFront only accepts ACM certificates requested in us-east-1, hence the
+# aliased provider on the certificate and on the validation waiter:
+#   https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/cnames-and-https-requirements.html
+# ACM proves control of the name with one CNAME per domain and renews
+# automatically while that record stays in place, so the record is kept for the
+# life of the certificate:
+#   https://docs.aws.amazon.com/acm/latest/userguide/dns-validation.html
+# The record is the only write into the customer's zone. The deploy role may
+# change only CNAME records whose name starts with "_" (route53 condition keys,
+# modules/identity/main.tf Route53CertificateValidationRecords), and no alias
+# for custom_domain_name itself is created here.
+resource "aws_acm_certificate" "cloudfront" {
+  count             = local.managed_certificate ? 1 : 0
+  provider          = aws.us_east_1
+  domain_name       = lower(var.custom_domain_name)
+  validation_method = "DNS"
+
+  tags = merge(var.tags, { Name = "${var.name_prefix}-cdn-cert" })
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+# The certificate names exactly one domain (no subject alternative names), so
+# ACM returns exactly one validation option. `count` rather than a `for_each`
+# keyed on domain_validation_options keeps the instance key static: the
+# option set is only known after the certificate request, and a key derived
+# from it would make the first plan depend on the provider pre-computing it.
+resource "aws_route53_record" "cloudfront_certificate_validation" {
+  count = local.managed_certificate ? 1 : 0
+
+  zone_id         = var.route53_zone_id
+  name            = one(aws_acm_certificate.cloudfront[0].domain_validation_options).resource_record_name
+  type            = one(aws_acm_certificate.cloudfront[0].domain_validation_options).resource_record_type
+  records         = [one(aws_acm_certificate.cloudfront[0].domain_validation_options).resource_record_value]
+  ttl             = 300
+  allow_overwrite = true
+}
+
+resource "aws_acm_certificate_validation" "cloudfront" {
+  count                   = local.managed_certificate ? 1 : 0
+  provider                = aws.us_east_1
+  certificate_arn         = aws_acm_certificate.cloudfront[0].arn
+  validation_record_fqdns = aws_route53_record.cloudfront_certificate_validation[*].fqdn
+}
+
 # ─── AWS-managed CloudFront policies ──────────────────────────────────────────
 # Looked up by their documented ID rather than used as bare literals, so a wrong
 # ID fails at PLAN with "no matching policy found" instead of mid-apply at
@@ -718,15 +771,15 @@ resource "aws_cloudfront_distribution" "platform" {
   # floor on the CloudFront distribution".
   #
   # THE EXPOSURE, stated plainly: an appliance deployed WITHOUT
-  # var.acm_certificate_arn accepts TLSv1.0 and TLSv1.1 from viewers on its
-  # *.cloudfront.net name. Supplying a custom domain and a us-east-1 ACM
+  # var.acm_certificate_arn or var.route53_zone_id (AWS #51) accepts TLSv1.0
+  # and TLSv1.1 from viewers on its *.cloudfront.net name. Supplying a custom domain and a us-east-1 ACM
   # certificate is the only way to raise that floor on a standard distribution.
   # Whether prod must do so is board AWS R-004 (#57), a human decision.
   viewer_certificate {
-    cloudfront_default_certificate = var.acm_certificate_arn == null
-    acm_certificate_arn            = var.acm_certificate_arn
-    ssl_support_method             = var.acm_certificate_arn != null ? "sni-only" : null
-    minimum_protocol_version       = var.acm_certificate_arn != null ? "TLSv1.2_2021" : "TLSv1"
+    cloudfront_default_certificate = local.viewer_certificate_arn == null
+    acm_certificate_arn            = local.viewer_certificate_arn
+    ssl_support_method             = local.viewer_certificate_arn != null ? "sni-only" : null
+    minimum_protocol_version       = local.viewer_certificate_arn != null ? "TLSv1.2_2021" : "TLSv1"
   }
 
   tags = merge(var.tags, { Name = "${var.name_prefix}-cdn" })

@@ -246,7 +246,7 @@ resource "aws_iam_role_policy" "ecs_task_app" {
 # Bedrock invoke permissions are produced by the ai module and attached here so
 # the task role stays the single application identity (avoids a second role).
 resource "aws_iam_role_policy" "ecs_task_bedrock" {
-  count  = var.task_bedrock_policy_json != null ? 1 : 0
+  count  = var.attach_task_bedrock_policy ? 1 : 0
   name   = "${var.name_prefix}-ecs-task-bedrock"
   role   = aws_iam_role.ecs_task.id
   policy = var.task_bedrock_policy_json
@@ -351,7 +351,7 @@ resource "aws_iam_policy" "deploy_write" {
 
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [
+    Statement = concat([
       {
         Sid    = "ECSCreateTagged"
         Effect = "Allow"
@@ -519,6 +519,56 @@ resource "aws_iam_policy" "deploy_write" {
           "acm-pca:ListTags",
           "acm-pca:TagCertificateAuthority",
           "acm-pca:UntagCertificateAuthority",
+          # ─── Route 53 Resolver DNS Firewall + query log (AWS #59) ───
+          # NOT `route53resolver:*`: that would carry Put/GetFirewallRuleGroupPolicy
+          # and Put/GetResolverQueryLogConfigPolicy, which share a rule group
+          # or log config cross-account through AWS RAM, and the resolver
+          # endpoint / forwarding-rule actions, which can redirect the VPC's
+          # DNS. The nine suffix patterns below are written as patterns only
+          # to keep deploy_write under the 6144-character managed-policy
+          # limit; against the Service Authorization Reference (read
+          # 2026-12-21,
+          # https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazonroute53resolver.html)
+          # they expand to exactly the 27 actions hashicorp/aws v5.100.0 calls
+          # for environments/*/platform/dns_firewall.tf
+          # (internal/service/route53resolver/firewall_*.go,
+          # query_log_config*.go, tags_gen.go) plus three reads/imports on
+          # the same objects (GetFirewallConfig, ListFirewallDomainLists,
+          # ImportFirewallDomains) and nothing else. No *Policy, *Endpoint*,
+          # *ResolverRule* or *ResolverConfig* action matches. Re-check the
+          # expansion if AWS adds an action whose name ends the same way.
+          # The CloudWatch Logs delivery calls CreateResolverQueryLogConfig
+          # makes as the caller are covered by `logs:*` above.
+          "route53resolver:*FirewallDomain*",
+          "route53resolver:*FirewallRule",
+          "route53resolver:*FirewallRules",
+          "route53resolver:*FirewallRuleGroup",
+          "route53resolver:*FirewallRuleGroupAssociation",
+          "route53resolver:*FirewallConfig*",
+          "route53resolver:*ResolverQueryLogConfig",
+          "route53resolver:*ResolverQueryLogConfigAssociation",
+          "route53resolver:*Tag*",
+          # ─── ACM + Route 53 reads for the optional viewer certificate (AWS #51) ───
+          # modules/security mints the CloudFront certificate only when
+          # route53_zone_id is set (default null): aws_acm_certificate calls
+          # RequestCertificate / DescribeCertificate / DeleteCertificate and the
+          # three tag actions; aws_acm_certificate_validation polls
+          # DescribeCertificate; aws_route53_record reads GetHostedZone,
+          # ListResourceRecordSets and GetChange. The one Route 53 WRITE is in
+          # Route53CertificateValidationRecords at the end of this policy,
+          # emitted only when route53_zone_id is set and scoped to that zone
+          # and to _*.<custom_domain_name> CNAMEs. Names read from the Service
+          # Authorization Reference (list_awscertificatemanager.html,
+          # list_amazonroute53.html), 2026-12-21.
+          "acm:RequestCertificate",
+          "acm:DescribeCertificate",
+          "acm:DeleteCertificate",
+          "acm:ListTagsForCertificate",
+          "acm:AddTagsToCertificate",
+          "acm:RemoveTagsFromCertificate",
+          "route53:GetHostedZone",
+          "route53:GetChange",
+          "route53:ListResourceRecordSets",
           "bedrock:*",
           "sns:*",
           "xray:*",
@@ -526,7 +576,6 @@ resource "aws_iam_policy" "deploy_write" {
         ]
         Resource = ["*"]
       },
-
       {
         Sid    = "DeploymentBuckets"
         Effect = "Allow"
@@ -590,7 +639,27 @@ resource "aws_iam_policy" "deploy_write" {
           }
         }
       },
-    ]
+      ], var.route53_zone_id == null ? [] : [
+      {
+        # The only Route 53 write the deploy role holds (AWS #51), and only
+        # when the customer names a zone. Scoped three ways: the one hosted
+        # zone (not every zone in the account), CNAME records only, and names
+        # of the form _<anything>.<custom_domain_name>, which is the shape of
+        # ACM's DNS validation record. No A/AAAA/NS/MX change and no record a
+        # browser would resolve. Route 53 lowercases the names it compares
+        # and drops the trailing dot, hence lower(). Condition keys read
+        # 2026-12-21:
+        # https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/specifying-conditions-route53.html
+        Sid      = "Route53CertificateValidationRecords"
+        Effect   = "Allow"
+        Action   = ["route53:ChangeResourceRecordSets"]
+        Resource = ["arn:${data.aws_partition.current.partition}:route53:::hostedzone/${var.route53_zone_id}"]
+        Condition = {
+          "ForAllValues:StringEquals" = { "route53:ChangeResourceRecordSetsRecordTypes" = ["CNAME"] }
+          "ForAllValues:StringLike"   = { "route53:ChangeResourceRecordSetsNormalizedRecordNames" = ["_*.${lower(var.custom_domain_name)}"] }
+        }
+      },
+    ])
   })
 }
 
@@ -832,6 +901,70 @@ resource "aws_iam_policy" "deploy_iam" {
           "iam:CreateAccountAlias",
         ]
         Resource = ["*"]
+      },
+      {
+        # The route53resolver and ACM grants in deploy_write are account-wide
+        # (the provider needs Resource "*" for create and list calls), so two
+        # Deny statements keep them to this project's resources (review F-04,
+        # F-11). Every action listed supports aws:ResourceTag in the Service
+        # Authorization Reference
+        # (https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazonroute53resolver.html,
+        # https://docs.aws.amazon.com/service-authorization/latest/reference/list_awscertificatemanager.html).
+        # The first covers calls on resources that already exist: deletes,
+        # disassociations, rule, domain and association changes, and tag
+        # removal. StringNotEquals also matches an absent tag, so untagged
+        # resources are refused too; every resource the roots manage carries
+        # Project = var.project_name through provider default_tags, sent on
+        # the create call. UpdateFirewallConfig is not listed: the firewall
+        # config resource carries no tags. These sit here rather than in
+        # deploy_write because a Deny in either attached policy applies to the
+        # whole role and deploy_write is close to the 6144-character limit.
+        # The bootstrap script carries both in its inline policy only, not
+        # the boundary.
+        Sid    = "DenyUnownedDnsFirewallAndCertificateChanges"
+        Effect = "Deny"
+        Action = [
+          "route53resolver:DeleteFirewallDomainList",
+          "route53resolver:DeleteFirewallRule",
+          "route53resolver:DeleteFirewallRuleGroup",
+          "route53resolver:DisassociateFirewallRuleGroup",
+          "route53resolver:DeleteResolverQueryLogConfig",
+          "route53resolver:DisassociateResolverQueryLogConfig",
+          "route53resolver:UpdateFirewallDomains",
+          "route53resolver:ImportFirewallDomains",
+          "route53resolver:UpdateFirewallRule",
+          "route53resolver:CreateFirewallRule",
+          "route53resolver:UpdateFirewallRuleGroupAssociation",
+          "route53resolver:AssociateResolverQueryLogConfig",
+          "route53resolver:UntagResource",
+          "acm:DeleteCertificate",
+          "acm:RemoveTagsFromCertificate",
+        ]
+        Resource = ["*"]
+        Condition = {
+          StringNotEquals = { "aws:ResourceTag/Project" = var.project_name }
+        }
+      },
+      {
+        # The tagging calls are separate: CreateFirewallDomainList,
+        # CreateFirewallRuleGroup, AssociateFirewallRuleGroup,
+        # CreateResolverQueryLogConfig and RequestCertificate also authorize
+        # route53resolver:TagResource or acm:AddTagsToCertificate, against a
+        # resource with no tags yet. This Deny matches only a resource that
+        # already carries a different Project tag, so tagging at create time
+        # is never refused. Residual risk: the role can tag an untagged
+        # resource it does not own, then act on it.
+        Sid    = "DenyRetaggingOtherProjectsResources"
+        Effect = "Deny"
+        Action = [
+          "route53resolver:TagResource",
+          "acm:AddTagsToCertificate",
+        ]
+        Resource = ["*"]
+        Condition = {
+          Null            = { "aws:ResourceTag/Project" = "false" }
+          StringNotEquals = { "aws:ResourceTag/Project" = var.project_name }
+        }
       },
     ]
   })

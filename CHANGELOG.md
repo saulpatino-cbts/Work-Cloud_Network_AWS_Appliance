@@ -46,6 +46,115 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   against Azure `main` `6ba5fcb` still reports all eleven files byte-identical.
 
 ### Added
+- **Optional Route 53-validated CloudFront certificate, default off
+  ([#51](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/51),
+  TODO.md T-109).** New `route53_zone_id` variable in the security module and both workload
+  roots (default `null`). When set, the module does three things:
+  - requests a DNS-validated ACM certificate for `custom_domain_name` through the `aws.us_east_1`
+    provider, because CloudFront accepts ACM certificates only from `us-east-1`;
+  - writes ACM's single validation CNAME into that zone;
+  - gives CloudFront the certificate ARN from `aws_acm_certificate_validation`, so the
+    distribution never references a certificate that is still pending.
+
+  Validation rules:
+  - The zone ID and `acm_certificate_arn` are mutually exclusive.
+  - The zone ID requires CloudFront, and must be a bare zone ID.
+  - `custom_domain_name` pairs with exactly one of the two.
+
+  No alias record is written. `test_cloudfront_viewer_tls.py` now accepts a `local.` certificate
+  reference, provided one reference still drives the whole `viewer_certificate` block. New guard
+  `scripts/ci/test_cloudfront_certificate_validation.py`. The deploy-role grants were added with
+  #59.
+
+  Review follow-ups on the same branch:
+  - The deploy role's `route53:ChangeResourceRecordSets` grant is now emitted only when
+    `route53_zone_id` is set. It is scoped to `arn:<partition>:route53:::hostedzone/<zone>` and
+    to `_*.<lower(custom_domain_name)>` CNAMEs; it used to cover every zone in the account. The
+    identity module gains `route53_zone_id` and `custom_domain_name`, threaded from both workload
+    roots.
+  - `Initialize-CnaAwsGitHubSecrets.ps1` takes optional `-Route53ZoneId` and `-CustomDomainName`.
+    It splices the same scoped statement into the inline bootstrap policy and the boundary, and
+    without them grants no Route 53 write at all; the write has left the boundary's service
+    ceiling. On an existing environment, re-run the script before naming a zone.
+  - The ACM resources move above the CloudFront policy lookups in `modules/security/main.tf`.
+  - The README notes the 75-minute validation wait when the zone is not authoritative.
+  - New optional environment variable `CNA_ROUTE53_ZONE_ID`. The preflights in `100`, `210`,
+    `350` and `360` accept `CNA_CUSTOM_DOMAIN_NAME` with exactly one of it or
+    `CNA_CLOUDFRONT_CERTIFICATE_ARN`. Every workload plan step exports `TF_VAR_route53_zone_id`
+    only when it is set, never on the command line; the `210` approval-binding steps are
+    unchanged. `.secrets.baseline` moves the `100-validate-prereqs.yml` entry from line 240 to
+    246 (same hash).
+
+  Not run: issuance against a live zone.
+- **Egress DNS allowlist for the app tier
+  ([#59](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/59),
+  REVIEW.md R-006).** Decision, for owner confirmation: a Route 53 Resolver DNS Firewall rule
+  group on each platform VPC rather than AWS Network Firewall, because it needs no routing change
+  and costs per query instead of per endpoint-hour.
+  - New `dns_firewall.tf`, identical in the dev and prod platform roots. It holds an ALLOW rule for
+    an allowlist derived from this repository and the core, then a catch-all `*` rule, plus a
+    Resolver query log.
+  - New variable `dns_firewall_mode` (`off`, `alert` or `block`; default `alert`). In `alert` the
+    catch-all logs and the firewall fails open. In `block` it answers NXDOMAIN and fails closed.
+  - New variable `dns_firewall_additional_domains` for customer hosts such as MCP servers.
+  - The deploy role gains the Route 53 Resolver firewall and query-log actions, written as nine
+    suffix patterns so `deploy_write` stays under the managed-policy size limit. Neither
+    `route53resolver:*` nor a RAM-sharing `*Policy` action is granted. The same actions are added
+    to the bootstrap policy and the boundary in `Initialize-CnaAwsGitHubSecrets.ps1`.
+  - The same change grants the ACM and Route 53 actions for the optional certificate validation
+    in [#51](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/51). Record
+    changes are limited to `CNAME` names that start with `_`.
+  - New guard `scripts/ci/test_dns_firewall_egress.py`.
+  - Review follow-ups on the same branch:
+    - The allowlist gains Docker's exact layer-blob hosts, `production.cloudfront.docker.com` and
+      the `docker-images-prod.<id>.r2.cloudflarestorage.com` bucket used for Personal and
+      anonymous pulls, beside `production.cloudflare.docker.com`. Without them a block-mode pull
+      would fail on the first layer.
+    - `dns_firewall_additional_domains` now rejects `*` and TLD wildcards such as `*.com`.
+    - The guard expands the deploy role's resolver patterns against an embedded Service
+      Authorization Reference snapshot and asserts exactly the 30 expected actions, none of them
+      a `*Policy` action.
+    - The README now covers the ECR Public layer host to confirm before `block`, the
+      `*.amazonaws.com` S3 exfiltration risk (an S3 gateway-endpoint policy is the follow-up),
+      and the query log's ingestion cost and service-key encryption.
+    - The deploy role's resolver and ACM grants are account-wide, so two Deny statements keep
+      them to this project's resources. `DenyUnownedDnsFirewallAndCertificateChanges` refuses 15
+      calls on existing resources (deletes, disassociations, domain-list, rule and association
+      changes, `CreateFirewallRule`, `AssociateResolverQueryLogConfig`, `UntagResource`,
+      `acm:DeleteCertificate`, `acm:RemoveTagsFromCertificate`) unless the resource is tagged
+      `Project = <project_name>`; an absent tag is refused too. `DenyRetaggingOtherProjectsResources`
+      refuses `route53resolver:TagResource` and `acm:AddTagsToCertificate` only on a resource that
+      already carries a different `Project` tag: the create calls also authorize those two actions
+      against a resource with no tags yet, so an absent-tag match would have broken the first apply.
+      Residual risk: the role can tag an untagged foreign resource and then act on it. The Service
+      Authorization Reference lists `aws:ResourceTag` for all 17 actions. Both statements sit in
+      `deploy_iam` and in the bootstrap script's inline policy, not in the permissions boundary,
+      which is at its size limit. On an existing environment, re-run the bootstrap script to pick
+      them up. `project_name` cannot change while the stack exists, and the guard now checks that
+      the script's `-ProjectName` default, every root's `project_name` default and the
+      `Project=cna` filter in `330` agree.
+    - The README warns against public-suffix wildcards such as `*.co.uk` in
+      `dns_firewall_additional_domains`.
+
+  The API-key path is unchanged: keys are entered only on the AI Engine page. Not run: an apply,
+  and a review of the alert-mode log.
+- **AWS 1.0 ships the artifacts bucket, and a guard pins its grant
+  ([#65](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/65),
+  REVIEW.md R-012).** Decision: keep the S3 artifacts bucket, the `CNA_STORAGE_BUCKET` and
+  `AWS_REGION` injection into both tiers, and the task-role grant, because the core now reads
+  and writes the bucket. [Core #70](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/70)
+  is closed (the web tier's S3 path in `lib/storage.ts` and `lib/blob.ts`), and core PR #256's
+  portal publisher writes `portal-<engagement>/`. The findings-and-dashboards-only limitation
+  this issue proposed no longer applies. New guard `scripts/ci/test_artifact_storage_scope.py`:
+  - The grant is exactly `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` and `s3:ListBucket`
+    on `<name_prefix>-artifacts-*`.
+  - The prefix matches the storage module's bucket name.
+  - KMS is `kms:Decrypt` and `kms:GenerateDataKey` on the CMK only, with no `s3:*` and no
+    bucket-configuration action.
+  - The bucket is SSE-KMS and blocks public access.
+  - Both tiers in both roots receive the bucket and Region.
+
+  No Terraform behaviour change. The live upload and publish smoke is not run.
 - **The rollback schema-floor guard is now a shared-file manifest row
   (AZURE #127 / AWS #168 follow-up).** `check_rollback_schema_floor.py` and
   its test joined `SHARED_WITH_SIBLING` once AWS #193 (`fdaf52f`) and AZURE
@@ -259,6 +368,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   decision on #167.
 
 ### Fixed
+- **The Bedrock task-role grant now matches the ARNs Bedrock checks
+  ([#58](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/58),
+  REVIEW.md R-005).** The application inference profile was granted as
+  `inference-profile/<name_prefix>-*`, but its real ARN is
+  `application-inference-profile/<generated-id>`. So every call through the profile ARN the app
+  is given was denied; it is now granted by `aws_bedrock_inference_profile.chat[0].arn`. A call
+  routed through a cross-Region or global profile also needs the foundation model in each
+  destination Region. That is now granted on `bedrock:*::foundation-model/<id>` and the
+  Region-less global ARN, only under a `bedrock:InferenceProfileArn` condition naming this
+  deployment's profiles
+  ([inference-profile prerequisites](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-prereq.html),
+  read 2026-12-21). A bare system-defined profile ID (`us.`, `eu.`, `apac.`, `jp.`, `au.`, `ca.`,
+  `us-gov.`, `global.`) is now turned into an inference-profile ARN instead of a non-existent
+  foundation-model ARN. Provisioned throughput on a profile source is refused at plan time. The
+  identity module counts the attachment on a new plan-time `attach_task_bedrock_policy`
+  (`local.ai_saas` in both workload roots), because the policy JSON is unknown until the profile
+  exists. The task role still gets no `aws-marketplace:*`: first-use model access stays a
+  one-time owner step, and `210`'s Converse probe is the live acceptance. New guard
+  `scripts/ci/test_bedrock_invoke_policy.py`. No model default was added; `CNA_BEDROCK_MODEL_ID`
+  still fails closed for `saas`. Not verified against a live account.
 - **The migration floor check refuses every unreadable GitHub answer cleanly
   (PR #187 review follow-ups, AWS #168).**
   `check_rollback_schema_floor.py` now also treats `http.client.HTTPException`

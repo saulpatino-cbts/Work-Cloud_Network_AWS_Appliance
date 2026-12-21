@@ -479,12 +479,18 @@ jobs:
           ALB_CERTIFICATE_ARN: ${{ vars.CNA_ALB_CERTIFICATE_ARN }}
           CUSTOM_DOMAIN_NAME: ${{ vars.CNA_CUSTOM_DOMAIN_NAME }}
           CLOUDFRONT_CERTIFICATE_ARN: ${{ vars.CNA_CLOUDFRONT_CERTIFICATE_ARN }}
+          ROUTE53_ZONE_ID: ${{ vars.CNA_ROUTE53_ZONE_ID }}
         run: |
           if [[ ! "$ALB_CERTIFICATE_ARN" =~ ^arn:[a-z0-9-]+:acm:${AWS_REGION}:${ACCOUNT_ID}:certificate/[0-9a-f-]{36}$ ]]; then
             echo "::error::CNA_ALB_CERTIFICATE_ARN must be an ACM certificate in AWS_REGION and the verified target account."
             exit 1
           fi
-          if [[ -n "$CUSTOM_DOMAIN_NAME" || -n "$CLOUDFRONT_CERTIFICATE_ARN" ]]; then
+          if [[ -n "$ROUTE53_ZONE_ID" ]]; then
+            if [[ -n "$CLOUDFRONT_CERTIFICATE_ARN" || -z "$CUSTOM_DOMAIN_NAME" || ! "$CUSTOM_DOMAIN_NAME" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ || ! "$ROUTE53_ZONE_ID" =~ ^[A-Z0-9]{1,32}$ ]]; then
+              echo "::error::CNA_ROUTE53_ZONE_ID needs CNA_CUSTOM_DOMAIN_NAME and replaces CNA_CLOUDFRONT_CERTIFICATE_ARN: set the domain, leave the certificate ARN empty, and give the hosted zone ID (uppercase letters and digits)."
+              exit 1
+            fi
+          elif [[ -n "$CUSTOM_DOMAIN_NAME" || -n "$CLOUDFRONT_CERTIFICATE_ARN" ]]; then
             if [[ -z "$CUSTOM_DOMAIN_NAME" || -z "$CLOUDFRONT_CERTIFICATE_ARN" || ! "$CUSTOM_DOMAIN_NAME" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ || ! "$CLOUDFRONT_CERTIFICATE_ARN" =~ ^arn:[a-z0-9-]+:acm:us-east-1:${ACCOUNT_ID}:certificate/[0-9a-f-]{36}$ ]]; then
               echo "::error::CNA_CUSTOM_DOMAIN_NAME and CNA_CLOUDFRONT_CERTIFICATE_ARN must be supplied together; the domain must be valid and its certificate must be in us-east-1 and the verified target account."
               exit 1
@@ -943,6 +949,7 @@ jobs:
           ALB_CERTIFICATE_ARN: ${{ vars.CNA_ALB_CERTIFICATE_ARN }}
           CUSTOM_DOMAIN_NAME: ${{ vars.CNA_CUSTOM_DOMAIN_NAME }}
           CLOUDFRONT_CERTIFICATE_ARN: ${{ vars.CNA_CLOUDFRONT_CERTIFICATE_ARN }}
+          ROUTE53_ZONE_ID: ${{ vars.CNA_ROUTE53_ZONE_ID }}
           ALARM_NOTIFICATION_EMAIL: ${{ vars.CNA_ALARM_NOTIFICATION_EMAIL }}
           TFSTATE_BUCKET: ${{ vars.TFSTATE_BUCKET }}
           TFSTATE_LOCK_TABLE: ${{ vars.TFSTATE_LOCK_TABLE }}
@@ -969,6 +976,7 @@ jobs:
           CUSTOM_DOMAIN_NAME=$(optional_var "$CUSTOM_DOMAIN_NAME")
           ALARM_NOTIFICATION_EMAIL=$(optional_var "$ALARM_NOTIFICATION_EMAIL")
           CLOUDFRONT_CERTIFICATE_ARN=$(optional_var "$CLOUDFRONT_CERTIFICATE_ARN")
+          ROUTE53_ZONE_ID=$(optional_var "$ROUTE53_ZONE_ID")
 
           # Platform outputs → workload variables. Missing state (greenfield) makes
           # this plan fail, which continue-on-error tolerates; the apply job re-plans.
@@ -978,6 +986,12 @@ jobs:
           OPTIONAL_TERRAFORM_ARGS=()
           if [[ -n "$CLOUDFRONT_CERTIFICATE_ARN" ]]; then
             OPTIONAL_TERRAFORM_ARGS+=("-var=acm_certificate_arn=$CLOUDFRONT_CERTIFICATE_ARN")
+          fi
+          # The zone ID travels as an environment variable, never on the
+          # command line, and only when set: an empty TF_VAR is "" (not null)
+          # and would fail the root's validation.
+          if [[ -n "$ROUTE53_ZONE_ID" ]]; then
+            export TF_VAR_route53_zone_id="$ROUTE53_ZONE_ID"
           fi
 
           terraform plan -out=tfplan \
@@ -1300,6 +1314,7 @@ jobs:
           ALB_CERTIFICATE_ARN: ${{ vars.CNA_ALB_CERTIFICATE_ARN }}
           CUSTOM_DOMAIN_NAME: ${{ vars.CNA_CUSTOM_DOMAIN_NAME }}
           CLOUDFRONT_CERTIFICATE_ARN: ${{ vars.CNA_CLOUDFRONT_CERTIFICATE_ARN }}
+          ROUTE53_ZONE_ID: ${{ vars.CNA_ROUTE53_ZONE_ID }}
           ALARM_NOTIFICATION_EMAIL: ${{ vars.CNA_ALARM_NOTIFICATION_EMAIL }}
           ENTRA_TENANT_ID: ${{ vars.CNA_ENTRA_TENANT_ID }}
           ENTRA_CLIENT_ID: ${{ vars.CNA_ENTRA_CLIENT_ID }}
@@ -1324,6 +1339,7 @@ jobs:
           CUSTOM_DOMAIN_NAME=$(optional_var "$CUSTOM_DOMAIN_NAME")
           ALARM_NOTIFICATION_EMAIL=$(optional_var "$ALARM_NOTIFICATION_EMAIL")
           CLOUDFRONT_CERTIFICATE_ARN=$(optional_var "$CLOUDFRONT_CERTIFICATE_ARN")
+          ROUTE53_ZONE_ID=$(optional_var "$ROUTE53_ZONE_ID")
 
           PLATFORM_OUT=$(terraform -chdir=../platform output -json)
           tf_out() { echo "$PLATFORM_OUT" | jq -r --arg k "$1" '.[$k].value // empty'; }
@@ -1335,6 +1351,12 @@ jobs:
           OPTIONAL_TERRAFORM_ARGS=()
           if [[ -n "$CLOUDFRONT_CERTIFICATE_ARN" ]]; then
             OPTIONAL_TERRAFORM_ARGS+=("-var=acm_certificate_arn=$CLOUDFRONT_CERTIFICATE_ARN")
+          fi
+          # The zone ID travels as an environment variable, never on the
+          # command line, and only when set: an empty TF_VAR is "" (not null)
+          # and would fail the root's validation.
+          if [[ -n "$ROUTE53_ZONE_ID" ]]; then
+            export TF_VAR_route53_zone_id="$ROUTE53_ZONE_ID"
           fi
 
           terraform plan -out=tfplan \
@@ -1572,6 +1594,7 @@ jobs:
           ALB_CERTIFICATE_ARN: ${{ vars.CNA_ALB_CERTIFICATE_ARN }}
           CUSTOM_DOMAIN_NAME: ${{ vars.CNA_CUSTOM_DOMAIN_NAME }}
           CLOUDFRONT_CERTIFICATE_ARN: ${{ vars.CNA_CLOUDFRONT_CERTIFICATE_ARN }}
+          ROUTE53_ZONE_ID: ${{ vars.CNA_ROUTE53_ZONE_ID }}
           ALARM_NOTIFICATION_EMAIL: ${{ vars.CNA_ALARM_NOTIFICATION_EMAIL }}
           ENTRA_TENANT_ID: ${{ vars.CNA_ENTRA_TENANT_ID }}
           ENTRA_CLIENT_ID: ${{ vars.CNA_ENTRA_CLIENT_ID }}
@@ -1596,6 +1619,7 @@ jobs:
           CUSTOM_DOMAIN_NAME=$(optional_var "$CUSTOM_DOMAIN_NAME")
           ALARM_NOTIFICATION_EMAIL=$(optional_var "$ALARM_NOTIFICATION_EMAIL")
           CLOUDFRONT_CERTIFICATE_ARN=$(optional_var "$CLOUDFRONT_CERTIFICATE_ARN")
+          ROUTE53_ZONE_ID=$(optional_var "$ROUTE53_ZONE_ID")
 
           PLATFORM_OUT=$(terraform -chdir=../platform output -json)
           tf_out() { echo "$PLATFORM_OUT" | jq -r --arg k "$1" '.[$k].value // empty'; }
@@ -1607,6 +1631,12 @@ jobs:
           OPTIONAL_TERRAFORM_ARGS=()
           if [[ -n "$CLOUDFRONT_CERTIFICATE_ARN" ]]; then
             OPTIONAL_TERRAFORM_ARGS+=("-var=acm_certificate_arn=$CLOUDFRONT_CERTIFICATE_ARN")
+          fi
+          # The zone ID travels as an environment variable, never on the
+          # command line, and only when set: an empty TF_VAR is "" (not null)
+          # and would fail the root's validation.
+          if [[ -n "$ROUTE53_ZONE_ID" ]]; then
+            export TF_VAR_route53_zone_id="$ROUTE53_ZONE_ID"
           fi
 
           terraform plan -out=tfplan \

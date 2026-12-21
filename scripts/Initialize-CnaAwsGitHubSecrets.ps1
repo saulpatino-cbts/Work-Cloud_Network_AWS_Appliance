@@ -55,7 +55,9 @@ Required DynamoDB lock table for the other environment. Dev and prod must use
 distinct lock tables; the value is registered as a repository variable.
 
 .PARAMETER ProjectName
-Terraform var.project_name; first segment of every resource name.
+Terraform var.project_name; first segment of every resource name. Keep the default:
+no workflow passes another project_name to Terraform, and the deploy role's
+Project-tag Deny statements refuse to touch resources tagged with any other value.
 
 .PARAMETER Region
 AWS region for the state backend and the environment (Terraform var.region).
@@ -70,6 +72,18 @@ S3 bucket for Terraform state. Globally unique; defaults to
 .PARAMETER TfstateLockTable
 DynamoDB table for state locking. Defaults to the same project/environment/
 account/region/repository-specific name as the state bucket.
+
+.PARAMETER Route53ZoneId
+Optional (AWS #51). The Route 53 hosted zone the workload's route53_zone_id
+names. Only when it is supplied do the inline bootstrap policy and the
+permissions boundary carry route53:ChangeResourceRecordSets, and then only on
+that zone and only for _*.<CustomDomainName> CNAMEs. Requires
+-CustomDomainName. Re-run with it before enabling the zone path on an
+environment whose boundary was created without it.
+
+.PARAMETER CustomDomainName
+The CloudFront custom domain (the CNA_CUSTOM_DOMAIN_NAME repository variable's value). Required with
+-Route53ZoneId and ignored without it.
 
 .PARAMETER AwsProfile
 Named AWS CLI profile to use instead of the default credential chain.
@@ -128,6 +142,12 @@ param(
     [string]$TfstateBucket = "",
 
     [string]$TfstateLockTable = "",
+
+    # Both optional (AWS #51): only with them does the role get the one scoped
+    # Route 53 write; no defaults, because the customer owns the zone.
+    [string]$Route53ZoneId = "",
+
+    [string]$CustomDomainName = "",
 
     [string]$AwsProfile = "",
 
@@ -296,6 +316,20 @@ if ($RegionShort -notmatch '^[a-z0-9]{2,8}$') {
     throw "-RegionShort must be 2-8 lowercase letters or digits, for example use1."
 }
 Write-Ok "Region: $Region (short code: $RegionShort)"
+
+# Same shapes as the workflow preflights and the Terraform validations. Route 53
+# compares record names in lower case, so the condition value is lowered here.
+$Route53ZoneId = $Route53ZoneId.Trim()
+$CustomDomainName = $CustomDomainName.Trim().ToLowerInvariant()
+if ($Route53ZoneId) {
+    if ($Route53ZoneId -cnotmatch '^[A-Z0-9]{1,32}$') {
+        throw "-Route53ZoneId must be a bare hosted zone ID such as Z0123456789ABCDEFGHIJ, without the /hostedzone/ prefix."
+    }
+    if ($CustomDomainName -notmatch '^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$') {
+        throw "-Route53ZoneId requires -CustomDomainName, a DNS hostname without a scheme, wildcard, port, path or trailing dot."
+    }
+    Write-Ok "Route 53 validation grant: zone $Route53ZoneId, records _*.$CustomDomainName"
+}
 
 $identity = Invoke-Aws -Arguments @("sts", "get-caller-identity")
 $accountId = [string]$identity.Account
@@ -551,6 +585,27 @@ $iamScopedStatements = @(
     }
 )
 
+# The only Route 53 write (AWS #51), spliced into the inline bootstrap policy
+# and the boundary, and empty unless -Route53ZoneId is supplied: one hosted
+# zone, CNAME records only, names of the form _<anything>.<CustomDomainName>
+# (ACM's validation record). Must stay equivalent to the conditional
+# Route53CertificateValidationRecords statement in
+# infra/terraform/modules/identity/main.tf; the guard compares them.
+$certificateValidationStatements = @(
+    if ($Route53ZoneId) {
+        [ordered]@{
+            Sid       = "Route53CertificateValidationRecords"
+            Effect    = "Allow"
+            Action    = @("route53:ChangeResourceRecordSets")
+            Resource  = @("arn:${partition}:route53:::hostedzone/${Route53ZoneId}")
+            Condition = @{
+                "ForAllValues:StringEquals" = @{ "route53:ChangeResourceRecordSetsRecordTypes" = @("CNAME") }
+                "ForAllValues:StringLike"   = @{ "route53:ChangeResourceRecordSetsNormalizedRecordNames" = @("_*.$CustomDomainName") }
+            }
+        }
+    }
+)
+
 # The ceiling every role in this stack is capped by. A role the deploy role
 # creates gets permissions = its own policy INTERSECTED with this document, so
 # attaching AdministratorAccess to a new role yields no more than this - and
@@ -601,11 +656,33 @@ $boundaryPolicyDocument = [ordered]@{
                 "acm-pca:RevokeCertificate",
                 "acm-pca:ListTags",
                 "acm-pca:TagCertificateAuthority",
-                "acm-pca:UntagCertificateAuthority"
+                "acm-pca:UntagCertificateAuthority",
+                # DNS Firewall (AWS #59) and the optional viewer certificate
+                # (AWS #51): the deploy role's exact names, for the same reason
+                # acm-pca is listed - `route53resolver:*` would carry the RAM
+                # sharing actions into the ceiling.
+                "route53resolver:*FirewallDomain*",
+                "route53resolver:*FirewallRule",
+                "route53resolver:*FirewallRules",
+                "route53resolver:*FirewallRuleGroup",
+                "route53resolver:*FirewallRuleGroupAssociation",
+                "route53resolver:*FirewallConfig*",
+                "route53resolver:*ResolverQueryLogConfig",
+                "route53resolver:*ResolverQueryLogConfigAssociation",
+                "route53resolver:*Tag*",
+                "acm:RequestCertificate",
+                "acm:DescribeCertificate",
+                "acm:DeleteCertificate",
+                "acm:ListTagsForCertificate",
+                "acm:AddTagsToCertificate",
+                "acm:RemoveTagsFromCertificate",
+                "route53:GetHostedZone",
+                "route53:GetChange",
+                "route53:ListResourceRecordSets"
             )
             Resource = @("*")
         }
-    ) + $iamScopedStatements
+    ) + $iamScopedStatements + $certificateValidationStatements
 }
 if ([string]::IsNullOrWhiteSpace($TfstateBucket)) {
     $TfstateBucket = "$ProjectName-$Environment-tfstate-$accountId-$RegionShort-$repoHash"
@@ -859,6 +936,30 @@ $bootstrapPolicy = [ordered]@{
                 "acm-pca:ListTags",
                 "acm-pca:TagCertificateAuthority",
                 "acm-pca:UntagCertificateAuthority",
+                # Route 53 Resolver DNS Firewall + query log (AWS #59) and the
+                # ACM / Route 53 reads for the optional CloudFront certificate
+                # (AWS #51). Action allow-lists, not service wildcards; the
+                # per-resource derivation is in the InfraManagement statement of
+                # infra/terraform/modules/identity/main.tf, which this list must
+                # stay equivalent to.
+                "route53resolver:*FirewallDomain*",
+                "route53resolver:*FirewallRule",
+                "route53resolver:*FirewallRules",
+                "route53resolver:*FirewallRuleGroup",
+                "route53resolver:*FirewallRuleGroupAssociation",
+                "route53resolver:*FirewallConfig*",
+                "route53resolver:*ResolverQueryLogConfig",
+                "route53resolver:*ResolverQueryLogConfigAssociation",
+                "route53resolver:*Tag*",
+                "acm:RequestCertificate",
+                "acm:DescribeCertificate",
+                "acm:DeleteCertificate",
+                "acm:ListTagsForCertificate",
+                "acm:AddTagsToCertificate",
+                "acm:RemoveTagsFromCertificate",
+                "route53:GetHostedZone",
+                "route53:GetChange",
+                "route53:ListResourceRecordSets",
                 "bedrock:*", "sns:*", "xray:*", "tag:GetResources"
             )
             Resource = @("*")
@@ -924,8 +1025,53 @@ $bootstrapPolicy = [ordered]@{
                 "arn:${partition}:dynamodb:${Region}:${accountId}:table/${TfstateLockTable}"
             )
             Condition = @{ StringEquals = @{ "aws:PrincipalTag/Environment" = $environmentTagValues } }
+        },
+        [ordered]@{
+            # The same two Deny statements as the module's deploy_iam (review
+            # F-04, F-11). Kept out of $iamScopedStatements so the boundary
+            # stays under its size limit: a Deny in any of the role's policies
+            # applies to the role, the boundary need not repeat it. The first
+            # refuses calls on existing resources not tagged with this project
+            # (an absent tag is refused too).
+            Sid       = "DenyUnownedDnsFirewallAndCertificateChanges"
+            Effect    = "Deny"
+            Action    = @(
+                "route53resolver:DeleteFirewallDomainList",
+                "route53resolver:DeleteFirewallRule",
+                "route53resolver:DeleteFirewallRuleGroup",
+                "route53resolver:DisassociateFirewallRuleGroup",
+                "route53resolver:DeleteResolverQueryLogConfig",
+                "route53resolver:DisassociateResolverQueryLogConfig",
+                "route53resolver:UpdateFirewallDomains",
+                "route53resolver:ImportFirewallDomains",
+                "route53resolver:UpdateFirewallRule",
+                "route53resolver:CreateFirewallRule",
+                "route53resolver:UpdateFirewallRuleGroupAssociation",
+                "route53resolver:AssociateResolverQueryLogConfig",
+                "route53resolver:UntagResource",
+                "acm:DeleteCertificate",
+                "acm:RemoveTagsFromCertificate"
+            )
+            Resource  = @("*")
+            Condition = @{ StringNotEquals = @{ "aws:ResourceTag/Project" = $ProjectName } }
+        },
+        [ordered]@{
+            # The creates authorize TagResource/AddTagsToCertificate against an
+            # untagged resource, so this one refuses only a resource that
+            # already carries a different Project tag.
+            Sid       = "DenyRetaggingOtherProjectsResources"
+            Effect    = "Deny"
+            Action    = @(
+                "route53resolver:TagResource",
+                "acm:AddTagsToCertificate"
+            )
+            Resource  = @("*")
+            Condition = @{
+                Null            = @{ "aws:ResourceTag/Project" = "false" }
+                StringNotEquals = @{ "aws:ResourceTag/Project" = $ProjectName }
+            }
         }
-    ) + $iamScopedStatements
+    ) + $iamScopedStatements + $certificateValidationStatements
 }
 $policyFile = Write-TempJson -Document $bootstrapPolicy
 try {

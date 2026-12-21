@@ -125,3 +125,37 @@ variable "enable_ecr_endpoints" {
   type        = bool
   default     = false
 }
+
+variable "dns_firewall_mode" {
+  description = <<-EOT
+    Route 53 Resolver DNS Firewall on the VPC (AWS #59, REVIEW.md R-006); see
+    dns_firewall.tf. "alert" (default) lets every query through and logs any
+    domain outside the allowlist to the Resolver query log, with the VPC set to
+    fail open. "block" answers those queries NXDOMAIN and fails closed. "off"
+    creates nothing. Run alert first, review the ALERT entries, add legitimate
+    hosts to dns_firewall_additional_domains, then switch to block.
+  EOT
+  type        = string
+  default     = "alert"
+  nullable    = false
+
+  validation {
+    condition     = contains(["off", "alert", "block"], var.dns_firewall_mode)
+    error_message = "dns_firewall_mode must be one of off, alert or block."
+  }
+}
+
+variable "dns_firewall_additional_domains" {
+  description = "Extra domains for the DNS Firewall allowlist, on top of the derived list in dns_firewall.tf: hosts only this deployment knows, such as MCP endpoint hosts. Domain names only (optionally starting with *. and then at least two labels: a bare * or a TLD wildcard such as *.com would hollow out the allowlist); no scheme, path or port. Empty (the default) adds nothing."
+  type        = list(string)
+  default     = []
+  nullable    = false
+
+  validation {
+    condition = alltrue([
+      for d in var.dns_firewall_additional_domains :
+      length(d) <= 255 && can(regex("^([A-Za-z0-9-]+|\\*\\.[A-Za-z0-9-]+\\.[A-Za-z0-9-]+)(\\.[A-Za-z0-9-]+)*$", d))
+    ])
+    error_message = "Each dns_firewall_additional_domains entry must be a bare domain name such as mcp.example.com or *.example.com (letters, digits, hyphens and dots, optional leading *. followed by at least two labels, so neither * nor *.com; no scheme, path or port; at most 255 characters)."
+  }
+}

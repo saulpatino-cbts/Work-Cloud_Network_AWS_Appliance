@@ -45,8 +45,8 @@ variable "custom_domain_name" {
   nullable    = false
 
   validation {
-    condition     = !var.enable_cloudfront || (var.custom_domain_name == "") == (var.acm_certificate_arn == null)
-    error_message = "Supply both custom_domain_name and acm_certificate_arn or neither when CloudFront is enabled."
+    condition     = !var.enable_cloudfront || (var.custom_domain_name == "") == (var.acm_certificate_arn == null && var.route53_zone_id == null)
+    error_message = "Supply custom_domain_name with exactly one of acm_certificate_arn or route53_zone_id, or none of them, when CloudFront is enabled."
   }
 
   validation {
@@ -65,6 +65,27 @@ variable "acm_certificate_arn" {
     # Keep preflight's shape; the workflows separately bind the target account.
     condition     = !var.enable_cloudfront || var.acm_certificate_arn == null || can(regex("^arn:[a-z0-9-]+:acm:us-east-1:[0-9]{12}:certificate/[0-9a-f-]{36}$", var.acm_certificate_arn))
     error_message = "For a custom CloudFront domain, acm_certificate_arn must be an ACM certificate ARN in us-east-1."
+  }
+}
+
+variable "route53_zone_id" {
+  description = "Optional, default off (AWS #51). ID of a Route 53 public hosted zone the customer owns that is authoritative for custom_domain_name. When set, this module requests a DNS-validated ACM certificate for custom_domain_name in us-east-1, writes ACM's validation CNAME into the zone, waits for issuance and attaches the certificate to CloudFront. Mutually exclusive with acm_certificate_arn. No alias record is written: pointing the domain at the distribution stays with the DNS owner."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.route53_zone_id == null || var.acm_certificate_arn == null
+    error_message = "route53_zone_id and acm_certificate_arn are mutually exclusive: supply an existing certificate or a zone to validate a new one, not both."
+  }
+
+  validation {
+    condition     = var.route53_zone_id == null || var.enable_cloudfront
+    error_message = "route53_zone_id only validates the CloudFront certificate; it requires enable_cloudfront."
+  }
+
+  validation {
+    condition     = var.route53_zone_id == null || can(regex("^[A-Z0-9]{1,32}$", var.route53_zone_id))
+    error_message = "route53_zone_id must be a bare hosted zone ID such as Z0123456789ABCDEFGHIJ, without the /hostedzone/ prefix."
   }
 }
 

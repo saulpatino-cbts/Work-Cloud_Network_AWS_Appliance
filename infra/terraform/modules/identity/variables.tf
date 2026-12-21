@@ -57,13 +57,52 @@ variable "tfstate_lock_table_name" {
 }
 
 variable "task_bedrock_policy_json" {
-  description = "Optional IAM policy JSON (produced by the ai module) granting the ECS task role Bedrock InvokeModel access. When null, no Bedrock policy is attached to the task role."
+  description = "Optional IAM policy JSON (produced by the ai module) granting the ECS task role Bedrock InvokeModel access. Required when attach_task_bedrock_policy is true."
   type        = string
   default     = null
+
+  validation {
+    condition     = !var.attach_task_bedrock_policy || var.task_bedrock_policy_json != null
+    error_message = "task_bedrock_policy_json must be set when attach_task_bedrock_policy is true."
+  }
+}
+
+# AWS #58. The attachment is counted on this plan-time boolean, not on the
+# policy JSON being non-null: the JSON names the application inference
+# profile's generated ARN, which is unknown until apply, and an unknown count
+# fails the plan.
+variable "attach_task_bedrock_policy" {
+  description = "Attach task_bedrock_policy_json to the ECS task role. The workload root sets this from ai_mode (true only for saas)."
+  type        = bool
+  default     = false
+  nullable    = false
 }
 
 variable "enable_xray" {
   description = "Attach X-Ray write permissions to the ECS task role. Mirrors Azure Application Insights auto-instrumentation."
   type        = bool
   default     = true
+}
+
+variable "route53_zone_id" {
+  description = "Optional (AWS #51). The Route 53 hosted zone the security module writes ACM's validation CNAME into. When set, deploy_write gains route53:ChangeResourceRecordSets on that zone only, for _*.<custom_domain_name> CNAMEs; when null (the default) the deploy role holds no Route 53 write at all. Pass the workload root's route53_zone_id."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.route53_zone_id == null || can(regex("^[A-Z0-9]{1,32}$", var.route53_zone_id))
+    error_message = "route53_zone_id must be a bare hosted zone ID such as Z0123456789ABCDEFGHIJ, without the /hostedzone/ prefix."
+  }
+}
+
+variable "custom_domain_name" {
+  description = "The CloudFront custom domain (AWS #51). Read only when route53_zone_id is set, to confine the validation-record grant to _*.<custom_domain_name>. Pass the workload root's custom_domain_name."
+  type        = string
+  default     = ""
+  nullable    = false
+
+  validation {
+    condition     = var.route53_zone_id == null || var.custom_domain_name != ""
+    error_message = "custom_domain_name is required when route53_zone_id is set: without it the Route 53 grant could not be confined to the certificate's validation record."
+  }
 }

@@ -40,10 +40,16 @@ module "identity" {
   github_repository        = var.github_repository
   tfstate_bucket_name      = var.tfstate_bucket_name
   tfstate_lock_table_name  = var.tfstate_lock_table_name
-  # null in byo-api (module.ai has count 0) — identity already gates the policy
-  # attachment on null.
-  task_bedrock_policy_json = one(module.ai[*].task_bedrock_policy_json)
-  enable_xray              = var.enable_xray
+  # null in byo-api (module.ai has count 0). The attachment is gated on the
+  # plan-time mode, not on the JSON: the JSON is unknown until the application
+  # inference profile exists (AWS #58).
+  task_bedrock_policy_json   = one(module.ai[*].task_bedrock_policy_json)
+  attach_task_bedrock_policy = local.ai_saas
+  enable_xray                = var.enable_xray
+  # The deploy role's only Route 53 write, scoped to this zone and to
+  # _*.<custom_domain_name> CNAMEs; absent while route53_zone_id is null (AWS #51).
+  route53_zone_id    = var.route53_zone_id
+  custom_domain_name = var.custom_domain_name
 }
 
 # ─── Storage (S3 artifacts + edge access logs) ────────────────────────────────
@@ -349,6 +355,7 @@ module "security" {
   waf_override_action = var.waf_override_action
   custom_domain_name  = var.custom_domain_name
   acm_certificate_arn = var.acm_certificate_arn
+  route53_zone_id     = var.route53_zone_id
 
   enable_edge_logging    = var.enable_edge_logging
   log_bucket_domain_name = module.storage.logs_bucket_domain_name

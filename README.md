@@ -118,12 +118,14 @@ or files.
   actual image-publisher identity; the client repository owner is not a substitute.
 - For `ai_mode: saas`, select `CNA_BEDROCK_MODEL_ID` for each environment from the current AWS
   Bedrock model/Region documentation. Supply a model ID only when it supports on-demand inference
-  in the selected Region; for a profile-only model supply its exact system-defined inference
-  profile ARN. The deployment creates an application inference profile from that source by
-  default and injects its ARN as `CNA_BEDROCK_MODEL_ID`; the source ARN remains the fallback when
-  profile creation is disabled. No model ID is hard-coded as a client default. Confirm model
-  access and cross-Region implications with the account owner before deployment; `210`'s
-  in-environment probe is the live acceptance check.
+  in the selected Region; for a profile-only model supply its system-defined inference profile,
+  as the ARN or as the bare profile ID (for example `us.<provider>.<model>`), which Terraform
+  turns into this account and Region's profile ARN. The deployment creates an application
+  inference profile from that source by default and injects its ARN as `CNA_BEDROCK_MODEL_ID`;
+  the source ARN remains the fallback when profile creation is disabled. No model ID is
+  hard-coded as a client default. Confirm model access and cross-Region implications with the
+  account owner before deployment; `210`'s in-environment probe is the live acceptance check.
+  See [Bedrock model access and the task role's grant](#bedrock-model-access-and-the-task-roles-grant).
 - An ACM certificate in the deployment account and Region for the ALB. The optional custom domain
   requires a hostname and a matching issued CloudFront certificate in `us-east-1`. Mixed-case
   hostnames pass preflight; Terraform lowercases only the CloudFront alias.
@@ -145,7 +147,30 @@ or files.
   ([Distribution settings](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/DownloadDistValuesGeneral.html)).
   Supply `CNA_CUSTOM_DOMAIN_NAME` and `CNA_CLOUDFRONT_CERTIFICATE_ARN` (ACM, `us-east-1`) and the
   distribution moves to `TLSv1.2_2021`; leave them unset and the TLSv1 floor is what you have
-  accepted. The Terraform deliberately keeps the literal `TLSv1` on the default-certificate arm
+  accepted. If the domain's public hosted zone is in Route 53 in the same account, set the
+  environment variable `CNA_ROUTE53_ZONE_ID` (workload root variable `route53_zone_id`, default off,
+  [#51](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/51)) can be used
+  in place of the certificate ARN. With it set, the security module requests a DNS-validated ACM
+  certificate for `custom_domain_name` in `us-east-1`, writes only ACM's `_…` validation CNAME,
+  waits for issuance and then attaches the certificate
+  ([CloudFront certificate requirements](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/cnames-and-https-requirements.html),
+  [ACM DNS validation](https://docs.aws.amazon.com/acm/latest/userguide/dns-validation.html)).
+  The zone ID and the certificate ARN are mutually exclusive. No alias record is created; pointing
+  the name at the distribution stays with the DNS owner. The deploy role holds
+  `route53:ChangeResourceRecordSets` only while a zone is named, and then only on that hosted zone
+  and only for `_*.<custom domain>` CNAMEs. Enabling the zone path on an environment that already
+  exists is therefore two steps: first widen the role, by re-running
+  `Initialize-CnaAwsGitHubSecrets.ps1` with `-Route53ZoneId` and `-CustomDomainName` (it updates the
+  inline bootstrap policy and the permissions boundary, which caps the managed policy), then set
+  the zone. The apply that adds the grant to the managed policy and writes the record runs both
+  at once with no ordering between them, so if the boundary does not yet allow the write, that
+  first apply fails on the record and a re-run succeeds. `aws_acm_certificate_validation` waits up
+  to its 75-minute default for issuance: if the zone is not the one the domain's registrar
+  delegates to, ACM never sees the record and the apply hangs for that long before failing
+  ([ACM DNS validation](https://docs.aws.amazon.com/acm/latest/userguide/dns-validation.html)).
+  The preflights in `100`, `210` and the drift workflows accept the domain with exactly one of
+  `CNA_CLOUDFRONT_CERTIFICATE_ARN` or `CNA_ROUTE53_ZONE_ID`, and the plan steps pass the zone as
+  `TF_VAR_route53_zone_id` only when it is set. The Terraform deliberately keeps the literal `TLSv1` on the default-certificate arm
   rather than writing a stronger value AWS would ignore, and
   `scripts/ci/test_cloudfront_viewer_tls.py` fails the build if either arm moves. Whether prod must
   have a custom domain is tracked as AWS R-004
@@ -463,6 +488,30 @@ least-privilege policy still needs account-backed verification; its remaining br
 actions are listed in board issue AWS R-011 ([#64](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/64)). Do not treat the initializer's bootstrap policy as a
 production approval.
 
+#### Bedrock model access and the task role's grant
+
+AWS #58 (REVIEW.md R-005). The task role can call `bedrock:InvokeModel` and
+`bedrock:InvokeModelWithResponseStream` (what Converse and ConverseStream need). It can call
+them on the configured source, on the application inference profile by its real ARN, and on
+the underlying foundation model in any destination Region. That last grant includes the
+Region-less ARN that global profiles use, and it applies only with a
+`bedrock:InferenceProfileArn` condition naming this deployment's profiles. So a cross-Region or
+global profile works, and the model can't be called directly in another Region
+([inference-profile prerequisites](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-prereq.html)).
+Provisioned throughput is refused at plan time for a profile source, because AWS does not
+support it through an inference profile.
+
+[Serverless models are available without a console opt-in](https://docs.aws.amazon.com/bedrock/latest/userguide/model-access.html)
+in commercial Regions, but two first-use steps remain an owner task. A Marketplace-sold model
+starts its subscription on the first call, which needs `aws-marketplace:Subscribe`. Anthropic
+models older than Claude Opus 4.7 also need the one-time First Time Use form. The task role is
+deliberately not given `aws-marketplace:*`. A customer administrator makes the first call once
+in the Bedrock console playground for the chosen model in the deployment Region, and `210`'s
+probe then confirms the deployed path. A geographic profile (`us.`, `eu.`, `apac.`, …) keeps
+processing inside that geography. A `global.` profile can route to any commercial Region and
+needs any SCP that restricts `aws:RequestedRegion` to allow it
+([cross-Region inference](https://docs.aws.amazon.com/bedrock/latest/userguide/cross-region-inference.html)).
+
 #### The deploy role's permissions boundary (AWS ARCH-10)
 
 The initializer creates one extra IAM object before the deploy role: a
@@ -689,15 +738,17 @@ previously encrypted database credentials and BYO-AI keys unreadable. Obtain and
 owner's supported re-encryption/rotation procedure before changing it; do not rotate it as a
 routine response to another secret's rotation.
 
-`byo-api` remains blocked on the security decision in board issue AWS R-006 ([#59](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/59)). When approved, configure
+`byo-api` waits on the owner's confirmation of the egress decision in board issue AWS R-006 ([#59](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/59)); the
+default that decision proposes is the DNS allowlist below. When confirmed, configure
 `CNA_BYO_AI_PROVIDERS` as a non-empty JSON allowlist such as `["anthropic"]` or
 `["anthropic","openai"]`, and set `CNA_AI_ENGINE_DEFAULT` to one of the listed providers. Missing,
 malformed, unsupported, duplicate, or inconsistent settings fail Terraform/workflow preflight;
 the Terraform default is the empty placeholder `[]`. Existing AWS BYO deployments fail closed in
 the app until this variable is configured and the deployment applies it to both `web` and `api`.
-This application allowlist does **not** constrain SDK network egress: AWS NAT does not enforce
-provider-specific FQDN destinations, so do not claim firewall protection. Enter API keys only on
-the application's AI Engine page, never GitHub or Terraform.
+This application allowlist does **not** constrain SDK network egress by itself; that is the job of
+the DNS allowlist below, which limits names, not IP addresses. Enter API keys only on the
+application's AI Engine page, never GitHub or Terraform; no workflow input or Terraform variable
+accepts one.
 The ALB can open outbound connections only to the app security group on TCP 3000, including its
 health checks. Interface endpoint security groups allow replies to app traffic but initiate no
 connections. The ECS task group's NAT egress is unchanged: Docker Hub, public ECR, external
@@ -724,6 +775,86 @@ script in this repository names a `diagrams.net` host (`*.diagrams.net` included
 (`embed.draw.io`), the bare `draw.io` or `diagrams.net` in a CSP source list
 (`frame-src 'self' draw.io;`) or `"draw.io"` as a quoted allow-list entry. The product name
 "draw.io" in prose is not flagged.
+
+#### Egress DNS allowlist (AWS R-006)
+
+Each platform root (`environments/{dev,prod}/platform/dns_firewall.tf`, identical in both)
+attaches a Route 53 Resolver DNS Firewall rule group to the VPC: an ALLOW rule for an allowlist,
+then a catch-all `*` rule. Every lookup is written to the CloudWatch log group
+`/vpc/resolver-query-logs/<name prefix>`, kept for `flow_log_retention_days`. That group is
+encrypted with the CloudWatch Logs service key, not a customer managed key, and every query the
+tasks make is ingested at the CloudWatch Logs rate, so a chatty task shows up on the bill as log
+ingestion rather than as DNS Firewall queries
+([CloudWatch pricing](https://aws.amazon.com/cloudwatch/pricing/),
+[query logging](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/resolver-query-logs.html)).
+DNS Firewall was
+chosen over AWS Network Firewall because it needs no routing change and is billed per query and
+per domain rather than per endpoint-hour, which is proportionate for a non-production clone
+([Route 53 pricing](https://aws.amazon.com/route53/pricing/),
+[Network Firewall pricing](https://aws.amazon.com/network-firewall/pricing/)).
+
+`dns_firewall_mode` in each platform root's `variables.tf` sets the behaviour:
+
+| Mode | Catch-all rule | If the firewall is unreachable | Use |
+|---|---|---|---|
+| `alert` (default) | ALERT: resolves and logs | fails open | first deployments, to see what the tasks really resolve |
+| `block` | BLOCK, answers NXDOMAIN | fails closed | after the alert logs show nothing legitimate outside the list |
+| `off` | no firewall, no query log | n/a | only with a recorded reason |
+
+AWS recommends testing new rules with ALERT before blocking
+([rule actions](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/resolver-dns-firewall-rule-actions.html),
+[fail-open setting](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/resolver-dns-firewall-vpc-configuration.html)).
+The allowlist was derived from this repository and the core: AWS service APIs
+(`amazonaws.com`), Docker Hub (`docker.io` plus the three exact layer-blob hosts Docker documents:
+`production.cloudfront.docker.com`, `production.cloudflare.docker.com` and the
+`docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com` bucket used for
+Personal and anonymous pulls,
+[Docker allowlist](https://docs.docker.com/desktop/setup/allow-list/), read 2026-12-21; no
+`*.cloudfront.net` or `*.r2.cloudflarestorage.com` wildcard), `public.ecr.aws`, Entra ID and Azure
+discovery hosts, the two `CNA_BYO_AI_PROVIDERS` endpoints (`api.anthropic.com`,
+`api.openai.com`) and VPC-private `*.internal` names. To review what alert mode saw, run this in
+CloudWatch Logs Insights against the query log group:
+
+```
+fields query_name, firewall_rule_action
+| filter firewall_rule_action = "ALERT"
+| stats count() by query_name
+| sort count() desc
+```
+
+Before switching to `block`, confirm from these alert-mode logs which host ECR Public redirects
+image-layer downloads to (the X-Ray daemon image is pulled from `public.ecr.aws`, and AWS does not
+document the layer host), and check that a new Docker blob host has not appeared: either one
+missing from the list fails the next task start in block mode. Add each legitimate host (customer
+MCP servers, an alternative registry CDN) to
+`dns_firewall_additional_domains` in **both** platform roots (exact hosts or a wildcard under a
+domain you control, never a public-suffix wildcard such as `*.co.uk`, which the validation does not
+catch and which allows every domain registered under it), then change `dns_firewall_mode` to
+`block` in both by a reviewed change; the workflows do not take either as an input, so dev, prod
+and the drift checks always agree with the code. Residual risk: a task can still connect to a raw
+IP address, use another resolver, or tunnel DNS over HTTPS; the security groups, not this rule
+group, are the network boundary. The allowlist also carries `*.amazonaws.com`, so a task can
+resolve any account's S3 bucket and every AWS endpoint: the firewall does not stop exfiltration to an
+attacker-owned bucket. The complementary control is a policy on the S3 gateway endpoint that each
+platform root already creates when `enable_vpc_endpoints` is true: today it carries no policy, so it
+allows every bucket. A policy limited to this account's buckets (for example with
+`aws:ResourceAccount`) must still allow the AWS-owned bucket ECR serves image layers from, so it is a
+follow-up with its own live test, not part of this change
+([gateway endpoint policies](https://docs.aws.amazon.com/vpc/latest/privatelink/vpc-endpoints-s3.html#vpc-endpoints-policies-s3)).
+
+The deploy role may create DNS Firewall, Resolver query-log and ACM resources anywhere in the
+account, but two Deny statements keep it to its own. It may only delete, disassociate, untag, or
+change the rules, domains and associations of resources tagged `Project` with this deployment's
+`project_name`; an untagged resource is refused too. It may not tag a resource that already carries a
+different `Project` value. Tagging a resource with no `Project` tag stays allowed, because every
+create call also authorizes the tagging action on the new, still untagged resource. That is the
+residual risk: the role can tag an untagged resource it did not create and then act on it. The
+bootstrap script carries both statements in its inline policy, so re-run it on an existing
+environment. Because the Deny keys on the tag value, `project_name` cannot change while the stack
+exists: the Deny would refuse the re-tag itself, because each resolver and ACM resource still
+carries the old value, and so every later update or delete of them. The
+script's `-ProjectName` default, every root's `project_name` default and the `Project=cna` filter
+in `330` agree, and `test_dns_firewall_egress.py` checks it.
 
 ### First deploy of an environment
 
@@ -755,6 +886,7 @@ workflow input or a `-var`.
 | `CNA_ALB_CERTIFICATE_ARN` | `dev` and `hub` environment variables | An `ISSUED` ACM certificate in that account and Region; you own its domain and DNS |
 | `CNA_BEDROCK_MODEL_ID` | `dev` and `hub` environment variables | `ai_mode: saas` only (see step 7) |
 | `CNA_CUSTOM_DOMAIN_NAME`, `CNA_CLOUDFRONT_CERTIFICATE_ARN` | Environment variables, optional, together | Certificate in `us-east-1`; DNS is yours |
+| `CNA_ROUTE53_ZONE_ID` | Environment variable, optional, replaces `CNA_CLOUDFRONT_CERTIFICATE_ARN` | Hosted zone for `CNA_CUSTOM_DOMAIN_NAME` in the target account; re-run the bootstrap script with `-Route53ZoneId` first |
 | `CNA_ALARM_NOTIFICATION_EMAIL` | Environment variable, optional | Confirm the subscription email AWS sends |
 
 You do **not** supply the database master password, `CNA_NEXTAUTH_SECRET` or
@@ -845,19 +977,21 @@ Region and backend variables are written by the initializer in step 3.
    lists only resources that change, so an import with no other change does not appear there.
    `210` fails closed if the OIDC provider is missing or cannot be read. Choose **`ai_mode`**:
    - **`saas`** — also set the environment variable `CNA_BEDROCK_MODEL_ID` to a customer-selected
-     Bedrock model ID that supports on-demand inference in the target Region, or to the exact ARN
-     of a system-defined inference profile if the model is profile-only. Terraform creates an
+     Bedrock model ID that supports on-demand inference in the target Region, or to a
+     system-defined inference profile (ARN or bare profile ID) if the model is profile-only. Terraform creates an
      application inference profile from that source by default and passes its ARN to the app as
      `CNA_BEDROCK_MODEL_ID`. The source ARN is used only when profile creation is disabled. No
      model is assumed by this repository. Review current [model and inference-profile Region support](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-support.html)
      and [inference-profile invocation requirements](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-use.html)
-     before configuring. Account model access is still an owner prerequisite.
-   - **`byo-api`** — only after Security resolves board issue AWS R-006 ([#59](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/59)) and the required non-empty
+     before configuring. First-use model access (Marketplace subscription, Anthropic First Time
+     Use form) is still an owner step; see [Bedrock model access and the task role's grant](#bedrock-model-access-and-the-task-roles-grant).
+   - **`byo-api`** — only after the owner confirms board issue AWS R-006 ([#59](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/59)) and the required non-empty
      `CNA_BYO_AI_PROVIDERS` allowlist includes `CNA_AI_ENGINE_DEFAULT`. **No cloud AI resources
      are provisioned.** After the deploy, an admin opens **AI Engine** in the app and enters keys
      only for the allowlisted Anthropic/OpenAI providers; the core stores them encrypted in the
      database. Existing AWS BYO deployments fail closed until the allowlist is configured and
-     applied to both web and api. The allowlist does not restrict outbound SDK traffic through NAT.
+     applied to both web and api. Outbound lookups are limited by the
+     [egress DNS allowlist](#egress-dns-allowlist-aws-r-006), not by this setting.
 
    `prod` applies run under the `hub` environment and wait for its required reviewers.
 
@@ -1067,6 +1201,16 @@ An environment that has never been deployed is never touched by `230`.
     revocation on every exchange, so a logged token stops working at once.
     `scripts/ci/test_portal_token_log_protection.py` fails the build if any of these
     protections is removed. It cannot see the deployed web ACL.
+- **Artifact storage (AWS #65, REVIEW.md R-012):** the 1.0 release ships object storage, so this
+  is not a findings-and-dashboards-only release. Core #70 is closed: with
+  `CNA_APPLIANCE_CLOUD=aws` the web tier reads and writes S3 through `CNA_STORAGE_BUCKET`, and
+  the api's portal publisher writes `portal-<engagement>/` to the same bucket. Both tiers
+  therefore get `CNA_STORAGE_BUCKET` and `AWS_REGION`. The task role gets exactly
+  `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` and `s3:ListBucket` on
+  `<name_prefix>-artifacts-*`, and `kms:Decrypt` and `kms:GenerateDataKey` on the CMK that
+  encrypts it. It gets no bucket-configuration action. The bucket is SSE-KMS and blocks every
+  public path. `scripts/ci/test_artifact_storage_scope.py` pins all of this. An end-to-end
+  upload and portal publish against a deployed bucket has not been run.
 
 ---
 
@@ -1223,11 +1367,12 @@ Configuration comes from three places, in this order of authority:
 | Variable | `CNA_ENTRA_TENANT_ID`, `CNA_ENTRA_CLIENT_ID`, `CNA_NEXTAUTH_URL` | Environment wiring (the tenant is a variable here because AWS has no Azure OIDC secret to read it from) |
 | Variable | `CNA_ALB_CERTIFICATE_ARN` | Required ACM certificate in the target account and deployment region; without it the HTTPS-only origin cannot serve requests |
 | Variable | `CNA_CUSTOM_DOMAIN_NAME`, `CNA_CLOUDFRONT_CERTIFICATE_ARN` | Optional together; certificate must be in the same target account and `us-east-1` |
+| Variable | `CNA_ROUTE53_ZONE_ID` | Optional, in place of `CNA_CLOUDFRONT_CERTIFICATE_ARN`: the Route 53 public hosted zone for `CNA_CUSTOM_DOMAIN_NAME` in the target account. Terraform then issues and DNS-validates the us-east-1 certificate itself |
 | Variable | `CNA_ALARM_NOTIFICATION_EMAIL` | Optional: the address CloudWatch alarms are emailed to. Unset, the alarm SNS topic is still created and every alarm still points at it — the alarms fire and are visible in CloudWatch, nobody is emailed. Set, `210` and the drift workflows pass it as `-var="alarm_notification_email=..."` and Terraform subscribes it; AWS then emails the address a confirmation link that a human must accept before the first alarm is delivered. Prefer a monitored distribution list over an individual |
 | Variable | `CNA_PORTAL_LINK_TTL_HOURS` | Optional: lifetime of the direct link `320` prints, in whole hours from 1 to 12; unset means 1. `320` requests a role session of the same length, so the client's publishing role needs a `MaxSessionDuration` at least that long, or the run fails before publishing. `320` issues no `/api/portal/` token; the 30-day client link comes from the appliance UI's own publishing flow |
 | Variable | `CNA_AZURE_MCP_ENDPOINT`, `CNA_AZURE_MCP_TRANSPORT`, `CNA_AWS_MCP_ENDPOINT`, `CNA_AWS_MCP_TRANSPORT`, `CNA_DRAWIO_MCP_URL` | Optional MCP integrations (transports default to `streamable-http`) |
 | Environment variables | `CNA_AI_ENGINE_DEFAULT`, `CNA_BYO_AI_PROVIDERS` | Set in `dev` and `hub` when using BYO; the default engine must be in the non-empty JSON allowlist (e.g. `["anthropic"]`). Empty `[]` is the fail-closed placeholder and is rejected for a BYO plan |
-| Environment variable | `CNA_BEDROCK_MODEL_ID` | Required for `ai_mode: saas` in each environment; choose a current Region-supported on-demand model ID or exact system-defined inference-profile ARN. No product/model default is assumed; Terraform validates the input shape and the deployment probe checks live invocation |
+| Environment variable | `CNA_BEDROCK_MODEL_ID` | Required for `ai_mode: saas` in each environment; choose a current Region-supported on-demand model ID, or a system-defined inference profile as its ARN or bare ID. No product/model default is assumed; Terraform validates the input shape and the deployment probe checks live invocation |
 | Secret | `PROJECT_BOARD_TOKEN` | Optional: token `380` adds issues and PRs to the shared project board with — board issue CORE R-012 ([#162](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/162)) decides which kind; until then `380` is inert |
 | Variable | `PROJECT_BOARD_URL` | Optional: the shared GitHub Project, `https://github.com/users/<owner>/projects/<n>`; unset skips `380` entirely |
 | Environments | `dev`, `hub` (the script also creates `prod`) | Prod workflows use the protected `hub` environment for its variables, OIDC subject, and required-reviewer gate |

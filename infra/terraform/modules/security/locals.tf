@@ -4,6 +4,16 @@ locals {
   # Preflight accepts mixed case; only the CloudFront alias requires lowercase.
   aliases = var.custom_domain_name != "" ? [lower(var.custom_domain_name)] : []
 
+  # AWS #51: the certificate CloudFront serves. A customer-supplied us-east-1
+  # ARN, or, when route53_zone_id is set, the certificate this module requested
+  # and validated in that zone. The validation resource's ARN is used, not the
+  # certificate's, so CloudFront is never pointed at a certificate that is
+  # still PENDING_VALIDATION. Null means the default *.cloudfront.net
+  # certificate; scripts/ci/test_cloudfront_viewer_tls.py pins that every
+  # attribute of viewer_certificate follows this one reference.
+  managed_certificate    = var.enable_cloudfront && var.route53_zone_id != null
+  viewer_certificate_arn = local.managed_certificate ? aws_acm_certificate_validation.cloudfront[0].certificate_arn : var.acm_certificate_arn
+
   # AWS-managed CloudFront policy IDs (stable, region-agnostic). These are
   # fixed, AWS-published values — do not hand-type them. Both were once wrong
   # (AWS ARCH-26): each kept only the real ID's first group and diverged after
