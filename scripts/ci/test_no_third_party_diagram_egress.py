@@ -9,9 +9,14 @@ would also make the data-handling statement in README.md untrue.
 
 This guard reads every Terraform, workflow and script file in this
 repository (`infra/`, `.github/`, `scripts/`) and fails if any of them names
-a `diagrams.net` host or a `draw.io` URL. Prose such as the optional
-`CNA_DRAWIO_MCP_URL` ("draw.io MCP endpoint") does not match: it names
-neither the hosted domain nor a URL. README.md and CHANGELOG.md are not
+a `diagrams.net` host (wildcards such as `*.diagrams.net` included), a
+`draw.io` URL (`https://*.draw.io` included), a bare draw.io subdomain host
+as a CSP source lists it (`embed.draw.io`, `*.draw.io`), the bare apex
+`draw.io` as one source-list token on a line naming a CSP directive
+(`frame-src 'self' draw.io;`, `connect-src DRAW.IO`), or `"draw.io"` as a
+whole quoted string (an allow-list element). Prose such as the optional
+`CNA_DRAWIO_MCP_URL` ("draw.io MCP endpoint") does not match: outside a CSP
+source list the bare product name "draw.io" names no host. README.md and CHANGELOG.md are not
 scanned; they document the decision and so must be able to name the domain.
 Neither are the guards under scripts/ci/test_*.py, whose fixtures carry
 the very strings a reintroduction would.
@@ -54,12 +59,42 @@ SCANNED_SUFFIXES = frozenset(
 )
 SKIPPED_DIRECTORIES = frozenset({".terraform", "__pycache__", ".git", "worktrees"})
 
-#: Any host under diagrams.net (app., embed., viewer., www., or the apex),
-#: and any URL whose host is draw.io or a subdomain of it.
+#: Any host under diagrams.net (app., embed., viewer., www., the apex, or a
+#: `*.` wildcard). For draw.io: any URL whose host is draw.io, a subdomain or a
+#: `*.` wildcard, and any bare subdomain host as a CSP source lists it
+#: (`embed.draw.io`, `*.draw.io`). The bare apex "draw.io" is the product's
+#: name in prose and is not matched.
+_LABELS = r"(?:(?:[a-z0-9-]+|\*)\.)"
 HOSTED_EDITOR = re.compile(
-    r"(?i)(?<![\w-])(?:[a-z0-9-]+\.)*diagrams\.net(?![\w-])"
-    r"|(?:https?:)?//(?:[a-z0-9-]+\.)*draw\.io(?![\w-])"
+    rf"(?i)(?<![\w-]){_LABELS}*diagrams\.net(?![\w-])"
+    rf"|(?:(?:https?:)?//{_LABELS}*|(?<![\w.*-]){_LABELS}+)draw\.io(?![\w-])"
 )
+#: A content-security-policy directive that takes a source list (CSP Level 3
+#: fetch and navigation directives), followed by its source list up to a bare
+#: apex `draw.io` (review of #195). Every token before the apex must look
+#: like a source expression ('keyword', scheme:, *, a dotted host with an
+#: optional port and path), so prose after a directive name ("frame-src 'self'
+#: covers the draw.io editor") is not a source list.
+_DIRECTIVE = (
+    r"(?:(?:default|script|script-src-elem|script-src-attr|style|style-src-elem|"
+    r"style-src-attr|img|connect|font|object|media|frame|child|worker|manifest|prefetch|fenced-frame)"
+    r"-src|frame-ancestors|form-action|base-uri|navigate-to)"
+)
+_SOURCE = (
+    r"(?:'[^'\s]*'|[a-z][a-z0-9+.-]*:(?://[^\s;'\"]+)?|\*"
+    r"|[\w*-]+(?:\.[\w*-]+)+(?::(?:\d+|\*))?(?:/[^\s;'\"]*)?)"
+)
+CSP_APEX = re.compile(
+    rf"(?i)(?<![\w-]){_DIRECTIVE}(?:\s+{_SOURCE})*?\s+(?:draw\.io|diagrams\.net)(?=$|[\s;\"',])"
+)
+#: The bare apex as a whole quoted string, the shape of an allow-list element
+#: (`["draw.io"]`).
+QUOTED_APEX = re.compile(r"""(?i)(["'])draw\.io\1""")
+
+
+def names_hosted_editor(line):
+    """True when `line` names the hosted editor as a host, not as a product."""
+    return bool(HOSTED_EDITOR.search(line) or QUOTED_APEX.search(line) or CSP_APEX.search(line))
 
 
 def is_guard_fixture(relative):
@@ -91,7 +126,7 @@ def findings(root):
     for path in scanned_files(root):
         text = path.read_text(encoding="utf-8", errors="replace")
         for number, line in enumerate(text.splitlines(), start=1):
-            if HOSTED_EDITOR.search(line):
+            if names_hosted_editor(line):
                 found.append((path.relative_to(root).as_posix(), number, line.strip()))
     return found
 
@@ -132,6 +167,17 @@ class SelfTests(unittest.TestCase):
         "allow https://DIAGRAMS.NET\n",
         "frame-src https://www.draw.io\n",
         "connect-src //draw.io\n",
+        "frame-src https://*.draw.io\n",
+        "connect-src *.diagrams.net\n",
+        "frame-src 'self' embed.draw.io;\n",
+        "frame-src embed.diagrams.net\n",
+        "connect-src *.draw.io\n",
+        'allowed = ["app.draw.io"]\n',
+        "frame-src 'self' draw.io;\n",
+        "connect-src DRAW.IO\n",
+        "Content-Security-Policy: default-src 'self'; frame-src draw.io https://x.test\n",
+        'allowed_hosts = ["draw.io"]\n',
+        "connect-src diagrams.net\n",
     )
     ALLOWED = (
         'description = "draw.io MCP endpoint surfaced in cna-web."\n',
@@ -140,17 +186,23 @@ class SelfTests(unittest.TestCase):
         "the self-hosted draw.io editor at /drawio\n",
         "notdiagrams.network\n",
         "mydiagrams.net-like\n",
+        "Diagrams open in the draw.io editor.\n",
+        "(draw.io)\n",
+        "draw.io's own format\n",
+        "a draw.io-compatible file\n",
+        "# frame-src 'self' covers the self-hosted /drawio (the draw.io editor)\n",
+        "frame-src 'self'; the draw.io-compatible viewer\n",
     )
 
     def test_each_reintroduction_is_caught(self):
         for line in self.REINTRODUCTIONS:
             with self.subTest(line=line):
-                self.assertIsNotNone(HOSTED_EDITOR.search(line), line)
+                self.assertTrue(names_hosted_editor(line), line)
 
     def test_prose_and_the_mcp_variable_are_not(self):
         for line in self.ALLOWED:
             with self.subTest(line=line):
-                self.assertIsNone(HOSTED_EDITOR.search(line), line)
+                self.assertFalse(names_hosted_editor(line), line)
 
     def test_a_rule_in_any_scanned_tree_is_found(self):
         for tree, name in (
