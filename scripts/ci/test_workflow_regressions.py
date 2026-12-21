@@ -3254,7 +3254,13 @@ class PublishLinkLifetimeTests(unittest.TestCase):
         than the session's end; the notice must say which time to trust."""
         after = PublishDigestReassertionTests.run_step()["run"].split("docker run", 1)[1]
         notice = next(line for line in after.splitlines() if "::notice::" in line)
-        summary = after.split("GITHUB_STEP_SUMMARY", 1)[0]
+        # The summary starts at its own heading, so neither the notice nor the
+        # shell comments above it can satisfy the summary's assertions.
+        heading = "### Portal link lifetime"
+        self.assertIn(heading, after)
+        summary = after[after.index(heading) :].split("GITHUB_STEP_SUMMARY", 1)[0]
+        self.assertNotIn("::notice::", summary)
+        self.assertNotIn(heading, notice)
         for text in (notice, summary):
             with self.subTest(text=text[:40]):
                 self.assertIn("no /api/portal/ token" if text is notice else "no \\`/api/portal/\\` token", text)

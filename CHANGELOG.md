@@ -239,6 +239,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of a run that started before the check existed does not run it, and that
   "Re-run failed jobs" keeps an earlier `policy-gates` result. Operators
   start a fresh `210` or `220` run from current `main` instead.
+- **Review follow-ups to PR #195 (AWS #167, #154, #165).**
+  - **WAF portal label rule (#167).** `/api//portal/<token>/%2e%2e/%2e%2e/health`
+    evaded both branches. The unnormalised path has no literal `/api/portal/`, and
+    normalisation collapsed the path to `/api/health`. The unnormalised branch is now a
+    regex match: a path segment `api` followed later by a segment `portal`, with `/`
+    or `\` as separators, after URL decoding and lower-casing. Any path that resolves
+    to `/api/portal/...` contains that shape, because normalisation only removes
+    segments. AWS WAF has no slash-only transformation. The normalised branch now uses
+    `NORMALIZE_PATH_WIN`, so a literal or `%5c` backslash is folded too. The rule costs
+    63 WCU.
+  - **Portal log guard (#167).**
+    - It checks the regex literal, with HCL escapes decoded.
+    - Its offline model now covers the regex and `NORMALIZE_PATH_WIN`. It adds
+      combined slash and dot-segment cases, backslash and `%5c` cases, and
+      prefixes that must not match.
+    - `record_fields` string literals are HCL-unescaped, so
+      `"\u0063s-uri-stem"` is caught. An undefined escape is refused, and so is a
+      list followed by more expression.
+    - The edge log bucket's `noncurrent_days` must be a literal 1.
+    - The WAF logging configuration must have exactly one filter: DROP, with a
+      single label condition and no action condition.
+    - Its `resource_arn` must be the same web ACL's `.arn`.
+    - The mutation matrix adds a literal-prefix regex and a 30-day noncurrent
+      expiry.
+  - **Diagram egress guard (#154).** A bare `draw.io` or `diagrams.net` in a CSP
+    source list (`frame-src 'self' draw.io;`, `connect-src DRAW.IO`) and a quoted
+    `"draw.io"` allow-list entry are now caught. Prose is not.
+  - **320 test (#165).** The step-summary check now starts at its own heading, so
+    the notice cannot satisfy it.
+  - **README (#167).**
+    - The edge-log versioning text sits under CloudFront standard logs.
+    - It gives the worst case: up to about 2 days past retention, plus lifecycle
+      lag.
+    - It names the readers: `s3:GetObject` and `s3:GetObjectVersion`.
+    - "What is left" adds three unverified items: X-Ray (`enable_xray` defaults
+      to true, `url_path = "*"`, 30-day trace retention), core container logs, and
+      the `Referer` header on a portal page's subresource requests, which needs
+      `Referrer-Policy: no-referrer` from the core.
 - **Review follow-ups to PR #186 (AWS #167, #165, #154).**
   - **WAF portal label rule (#167).** `NORMALIZE_PATH` removes dot-segment
     back-references, so `/api/portal/<token>/%2e%2e/%2e%2e/health` normalised

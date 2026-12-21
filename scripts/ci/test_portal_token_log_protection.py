@@ -16,34 +16,48 @@ WHAT THIS GUARD ASSERTS, against every `.tf` file under `infra/terraform`:
      b. has a `count {}` action, so it changes no allow/block outcome;
      c. carries `rule_label { name = local.portal_token_path_label }`;
      d. joins, in one `or_statement` (no `and_statement`/`not_statement`),
-        byte matches of `uri_path` with `CONTAINS "/api/portal/"` whose text
-        transformations, taken in PRIORITY order, are exactly
-          URL_DECODE, LOWERCASE                  (decoded, not normalised)
-          URL_DECODE, NORMALIZE_PATH, LOWERCASE  (decoded and normalised)
-        with distinct literal priorities. The first is needed because
+        two matches of `uri_path` whose text transformations, taken in
+        PRIORITY order, are exactly
+          byte_match CONTAINS "/api/portal/":
+            URL_DECODE, NORMALIZE_PATH_WIN, LOWERCASE   (decoded, normalised)
+          regex_match PORTAL_REGEX (HCL escapes decoded):
+            URL_DECODE, LOWERCASE                       (decoded, NOT normalised)
+        with distinct literal priorities. The regex branch is needed because
         NORMALIZE_PATH removes back-references, so
         `/api/portal/<token>/%2e%2e/%2e%2e/health` normalises to `/api/health`
-        and the token-bearing URI would be logged (review of #186);
+        (review of #186), and a CONTAINS on the unnormalised path misses a
+        noncanonical prefix such as `/api//portal/` or `/api/./portal/`
+        (review of #195). The regex asks only for a segment `api` followed
+        later by a segment `portal`, with `/` or `\\` as separators;
+        normalisation only removes segments, so any path that resolves to
+        /api/portal/... contains that shape. NORMALIZE_PATH_WIN (not
+        NORMALIZE_PATH) folds backslashes in the normalised branch;
      e. labels every URI in PORTAL_URIS when the configured branches are run
-        through a small offline model of the three transformations, and
-        labels none of OTHER_URIS. The model is an approximation of the
-        documented behaviour, not AWS's implementation; it exists so that a
-        reordered priority or a dropped branch fails on a concrete URI;
+        through a small offline model of the transformations (and Python's
+        `re` for the regex), and labels none of OTHER_URIS. The model is an
+        approximation of the documented behaviour, not AWS's implementation;
+        it exists so that a reordered priority or a dropped branch fails on a
+        concrete URI;
      f. has `sampled_requests_enabled = false`.
-2. WAF LOGGING FILTER. Every `aws_wafv2_web_acl_logging_configuration` has a
-   static `logging_filter` with `default_behavior = "KEEP"` and a
-   `filter` whose `behavior = "DROP"` and whose `label_name_condition`
+2. WAF LOGGING FILTER. Every `aws_wafv2_web_acl_logging_configuration` has
+   `resource_arn = aws_wafv2_web_acl.<acl>.arn` and a static `logging_filter`
+   with `default_behavior = "KEEP"` and exactly one `filter`, whose
+   `behavior = "DROP"` and whose only condition is one
+   `label_name_condition` (no `action_condition`), with a label name that
    is exactly
    `awswaf:${data.aws_caller_identity.<id>.account_id}:webacl:${aws_wafv2_web_acl.<acl>.name}:${local.portal_token_path_label}`
-   — the fully qualified form of the label the rule adds — where
+   — the fully qualified form of the label the rule adds — where `<acl>` is
+   the same web ACL as in `resource_arn`, and
    `data "aws_caller_identity" "<id>"` and the web ACL `<acl>` both use
    `provider = aws.us_east_1`, and every workload root configures that alias
    with `region = "us-east-1"`. A label qualified with any other account
    matches nothing, so nothing is dropped. The configuration still redacts
    the `cookie` and `authorization` headers.
 3. EDGE LOG RETENTION. The storage module's edge log bucket expires its objects
-   after `var.edge_access_log_retention_days`, not `log_retention_days`; that
-   variable defaults to 1..7 and is validated to at most 30 in the module;
+   after `var.edge_access_log_retention_days`, not `log_retention_days`, and
+   its noncurrent versions after a literal `noncurrent_days` of 1 (the bucket
+   is versioned, so an expired log stays readable by version ID until then);
+   the variable defaults to 1..7 and is validated to at most 30 in the module;
    both workload roots declare it with a literal default of 1..7 and pass it
    to `module "storage"` by reference.
 4. ALB. No `aws_lb`/`aws_alb` declares `access_logs` or `connection_logs`: an
@@ -51,8 +65,10 @@ WHAT THIS GUARD ASSERTS, against every `.tf` file under `infra/terraform`:
    out of it. Adding ALB logs needs its own decision, recorded on #167.
 5. STANDARD LOGGING V2. Any `aws_cloudwatch_log_delivery` sets
    `record_fields` to a literal list of string literals (read in full, across
-   lines) that does not name `cs-uri-stem`. A reference such as `local.x` or
-   a function call is refused: this guard cannot see what it resolves to.
+   lines, HCL escapes such as `\\u0063` decoded) that does not name
+   `cs-uri-stem`. A reference such as `local.x`, a function call, an
+   undefined escape, or a list followed by more expression is refused: this
+   guard cannot see what it resolves to.
 
 The label local is read from `modules/security/locals.tf` and must match the
 documented label rules: characters `[0-9A-Za-z_\\-:]`, no reserved namespace.
@@ -85,11 +101,17 @@ STORAGE_VARIABLES = "modules/storage/variables.tf"
 WORKLOAD_ROOTS = ("environments/dev/workload", "environments/prod/workload")
 
 PORTAL_SEARCH_STRING = "/api/portal/"
-#: Every branch the portal rule must OR together, as transformation types in
-#: priority order. The first is not normalised on purpose (see the docstring).
+#: The regex branch's pattern, as WAF receives it (HCL escapes decoded): a
+#: path segment `api` followed, anywhere later, by a path segment `portal`,
+#: with `/` or `\` as separators. Non-capturing groups only (WAF supports no
+#: capturing subexpressions).
+PORTAL_REGEX = r"(?:^|[/\\])api(?:[/\\].*)?[/\\]portal(?:[/\\]|$)"
+#: Every branch the portal rule must OR together: (statement kind,
+#: transformation types in priority order). The regex branch is not
+#: normalised on purpose (see the docstring).
 REQUIRED_BRANCHES = (
-    ("URL_DECODE", "LOWERCASE"),
-    ("URL_DECODE", "NORMALIZE_PATH", "LOWERCASE"),
+    ("byte", ("URL_DECODE", "NORMALIZE_PATH_WIN", "LOWERCASE")),
+    ("regex", ("URL_DECODE", "LOWERCASE")),
 )
 #: Paths that carry a portal token and must be labelled (their records dropped).
 PORTAL_URIS = (
@@ -106,9 +128,29 @@ PORTAL_URIS = (
     "/api/portal/TOKEN/../../health",
     "/api/portal/TOKEN/%2e%2e/%2e%2e/health",
     "/api/portal/TOKEN/%2E%2E/%2E%2E/api/health",
+    # A noncanonical prefix AND suffix back-references (review of #195):
+    # neither the plain nor the normalised CONTAINS sees /api/portal/.
+    "/api//portal/TOKEN/%2e%2e/%2e%2e/health",
+    "/api/./portal/TOKEN/../../../health",
+    "/api/x/../portal/TOKEN/%2e%2e/%2e%2e/health",
+    "//api//portal//TOKEN/..//..//health",
+    # Backslashes, literal and encoded (security review of #195).
+    "\\api\\portal\\TOKEN",
+    "/api%5cportal%5cTOKEN",
+    "/api\\portal\\TOKEN\\..\\..\\health",
+    "/api%5C%5Cportal/TOKEN/../../health",
 )
 #: Paths that carry no portal token; their records must still be logged.
-OTHER_URIS = ("/", "/api/health", "/api/portals", "/portal/api/x", "/api/auth/callback/x")
+OTHER_URIS = (
+    "/",
+    "/api/health",
+    "/api/portals",
+    "/api/portals/x",
+    "/portal/api/x",
+    "/myapi/portal/x",
+    "/apix/portal/x",
+    "/api/auth/callback/x",
+)
 LABEL_LOCAL = "local.portal_token_path_label"
 EDGE_PROVIDER = "aws.us_east_1"
 EDGE_REGION = "us-east-1"
@@ -117,6 +159,8 @@ RESERVED_LABEL_PARTS = frozenset(
 )
 RETENTION_VARIABLE = "edge_access_log_retention_days"
 MAX_EDGE_RETENTION_DAYS = 30
+#: A noncurrent (expired) edge log version must go within this many days.
+MAX_NONCURRENT_DAYS = 1
 
 
 def _header(kind, type_pattern):
@@ -190,18 +234,54 @@ def string_value(body, name):
     return match.group(1) if match else None
 
 
-_STRING_LITERAL = re.compile(r'"((?:[^"\\$%]|\\.)*)"')
+_STRING_LITERAL = re.compile(r'"((?:[^"\\]|\\.)*)"')
+_HCL_ESCAPE = re.compile(r"\\(?:u(?P<u4>[0-9A-Fa-f]{4})|U(?P<u8>[0-9A-Fa-f]{8})|(?P<c>.))", re.S)
+_HCL_SIMPLE_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\"}
+
+
+def hcl_string(raw):
+    """The value of a quoted HCL string's contents `raw`, escapes decoded.
+
+    Returns (value, None), or (None, reason) for a template (`${`/`%{`) or an
+    escape HCL does not define. `\\u0063s-uri-stem` decodes to `cs-uri-stem`,
+    so an escape cannot hide a field name from the check (review of #195).
+    """
+    if re.search(r"(?<![$%])[$%]\{", raw.replace("$${", "").replace("%%{", "")):
+        return None, "is a template with an interpolation or directive"
+    problems = []
+
+    def decode(match):
+        if match.group("u4"):
+            return chr(int(match.group("u4"), 16))
+        if match.group("u8"):
+            code = int(match.group("u8"), 16)
+            if code > 0x10FFFF:
+                problems.append(match.group(0))
+                return ""
+            return chr(code)
+        character = match.group("c")
+        if character in _HCL_SIMPLE_ESCAPES:
+            return _HCL_SIMPLE_ESCAPES[character]
+        problems.append(match.group(0))
+        return ""
+
+    value = _HCL_ESCAPE.sub(decode, raw).replace("$${", "${").replace("%%{", "%{")
+    if problems:
+        return None, f"uses escapes HCL does not define: {problems}"
+    return value, None
 
 
 def list_literal(body, name):
     """`name = [ ... ]` at the top level of `body`, read across lines.
 
-    Returns (strings, None) when the value is a list whose every element is a
-    plain string literal, otherwise (None, reason). A reference (`local.x`,
-    `var.x`), a function call, a `for` expression or an interpolated string
-    cannot be checked offline, so it is a reason, not a pass.
+    Returns (strings, None) when the whole value is one list whose every
+    element is a plain string literal (escapes decoded), otherwise
+    (None, reason). A reference (`local.x`, `var.x`), a function call, a `for`
+    expression, an interpolated string, or a list followed by more expression
+    (`["date"] == ["time"] ? [...] : ["cs-uri-stem"]`) cannot be checked
+    offline, so it is a reason, not a pass.
     """
-    level = top_level(body)
+    level = tf_source.strip_comments(top_level(body))
     match = re.search(rf"(?m)^[ \t]*{name}[ \t]*=[ \t]*", level)
     if not match:
         return None, "is not set"
@@ -224,16 +304,22 @@ def list_literal(body, name):
                 break
     if end is None:
         return None, "is an unterminated list"
+    trailing = level[end + 1 :].split("\n", 1)[0].strip()
+    if trailing:
+        return None, f"continues past the list with {trailing!r}, so it is an expression, not a literal list"
     inner = level[start + 1 : end]
     strings = []
     position = 0
-    for element in re.finditer(r"\s*(?P<item>[^,\s][^,]*?)\s*(?:,|$)", inner):
+    for element in re.finditer(r'\s*(?P<item>(?:"(?:[^"\\]|\\.)*"|[^,"\s])(?:[^,"]|"(?:[^"\\]|\\.)*")*?)\s*(?:,|$)', inner):
         item = element.group("item")
         position = element.end()
         literal = _STRING_LITERAL.fullmatch(item)
         if not literal:
             return None, f"has the element {item!r}, which is not a plain string literal"
-        strings.append(literal.group(1))
+        value, reason = hcl_string(literal.group(1))
+        if value is None:
+            return None, f"has the element {item!r}, which {reason}"
+        strings.append(value)
     if inner[position:].strip():
         return None, "could not be read as a list of string literals"
     return strings, None
@@ -268,28 +354,44 @@ def _normalize_path(value):
     return head + "/".join(out)
 
 
+def _normalize_path_win(value):
+    """Backslashes to forward slashes, then NORMALIZE_PATH."""
+    return _normalize_path(value.replace("\\", "/"))
+
+
 TRANSFORMATIONS = {
     "URL_DECODE": _url_decode,
     "LOWERCASE": _lowercase,
     "NORMALIZE_PATH": _normalize_path,
+    "NORMALIZE_PATH_WIN": _normalize_path_win,
 }
 
 
 def labelled(branches, uri):
-    """True when any (search, constraint, transformation types) branch matches."""
-    for search, constraint, types in branches:
+    """True when any (kind, needle, constraint, transformation types) branch
+    matches. kind is "byte" (needle is the search string) or "regex" (needle
+    is the decoded pattern)."""
+    for kind, needle, constraint, types in branches:
+        if needle is None:
+            continue
         value = uri
-        for kind in types:
-            transform = TRANSFORMATIONS.get(kind)
+        for transformation in types:
+            transform = TRANSFORMATIONS.get(transformation)
             if transform is None:
                 break
             value = transform(value)
         else:
-            if constraint == "CONTAINS" and search in value:
+            if kind == "regex":
+                try:
+                    if re.search(needle, value):
+                        return True
+                except re.error:
+                    continue
+            elif constraint == "CONTAINS" and needle in value:
                 return True
-            if constraint == "STARTS_WITH" and value.startswith(search):
+            elif constraint == "STARTS_WITH" and value.startswith(needle):
                 return True
-            if constraint == "EXACTLY" and value == search:
+            elif constraint == "EXACTLY" and value == needle:
                 return True
     return False
 
@@ -332,8 +434,9 @@ def label_findings(files):
 
 
 def _rule_is_portal_label(rule):
-    statement = "".join(body for _, body in tf_source.blocks(rule, nested("byte_match_statement")))
-    return PORTAL_SEARCH_STRING in statement
+    byte = "".join(body for _, body in tf_source.blocks(rule, nested("byte_match_statement")))
+    regex = "".join(body for _, body in tf_source.blocks(rule, nested("regex_match_statement")))
+    return PORTAL_SEARCH_STRING in byte or "portal" in regex
 
 
 def portal_rule_findings(path, body, managed_priorities):
@@ -369,41 +472,62 @@ def portal_rule_findings(path, body, managed_priorities):
     if len(labels) != 1 or attribute(labels[0], "name") != LABEL_LOCAL:
         findings.append(f"{path}: the portal label rule must carry rule_label {{ name = {LABEL_LOCAL} }}.")
     branches = []
-    for _, byte_match in tf_source.blocks(rule, nested("byte_match_statement")):
-        where = f"{path}: a portal rule byte match"
-        search = string_value(byte_match, "search_string")
-        constraint = string_value(byte_match, "positional_constraint")
-        if search != PORTAL_SEARCH_STRING:
-            findings.append(f"{where} must search for exactly {PORTAL_SEARCH_STRING!r}, not {search!r}.")
-        if constraint != "CONTAINS":
-            findings.append(
-                f"{where} must use CONTAINS, not {constraint!r}; STARTS_WITH misses "
-                "`//api/portal/`, which NORMALIZE_PATH does not collapse at the start of the path."
-            )
-        if not re.search(r"(?m)^[ \t]*uri_path[ \t]*\{", byte_match):
+    statements = [("byte", b) for _, b in tf_source.blocks(rule, nested("byte_match_statement"))]
+    statements += [("regex", b) for _, b in tf_source.blocks(rule, nested("regex_match_statement"))]
+    for kind, match_body in statements:
+        where = f"{path}: a portal rule {kind} match"
+        if kind == "byte":
+            needle = string_value(match_body, "search_string")
+            constraint = string_value(match_body, "positional_constraint")
+            if needle != PORTAL_SEARCH_STRING:
+                findings.append(f"{where} must search for exactly {PORTAL_SEARCH_STRING!r}, not {needle!r}.")
+            if constraint != "CONTAINS":
+                findings.append(
+                    f"{where} must use CONTAINS, not {constraint!r}; STARTS_WITH misses "
+                    "`//api/portal/`, which NORMALIZE_PATH does not collapse at the start of the path."
+                )
+        else:
+            constraint = "REGEX"
+            raw = attribute(match_body, "regex_string") or ""
+            quoted = re.fullmatch(r'"((?:[^"\\]|\\.)*)"', raw)
+            needle, reason = hcl_string(quoted.group(1)) if quoted else (None, "is not a string literal")
+            if needle != PORTAL_REGEX:
+                findings.append(
+                    f"{where}: regex_string must be exactly {PORTAL_REGEX!r} once HCL escapes are "
+                    f"decoded, not {needle if needle is not None else raw!r}"
+                    + (f" ({reason})" if reason else "")
+                    + ". It is what labels a noncanonical prefix with back-references after it."
+                )
+            if needle is not None:
+                try:
+                    re.compile(needle)
+                except re.error as error:
+                    findings.append(f"{where}: regex_string does not compile ({error}).")
+                    needle = None
+        if not re.search(r"(?m)^[ \t]*uri_path[ \t]*\{", match_body):
             findings.append(f"{where} must match uri_path.")
         pairs = []
-        for _, item in tf_source.blocks(byte_match, nested("text_transformation")):
+        for _, item in tf_source.blocks(match_body, nested("text_transformation")):
             priority = attribute(item, "priority")
-            kind = string_value(item, "type")
-            if priority is None or not priority.isdigit() or kind is None:
+            transformation = string_value(item, "type")
+            if priority is None or not priority.isdigit() or transformation is None:
                 findings.append(
                     f"{where} has a text_transformation whose priority or type is not a literal "
-                    f"(priority={priority!r}, type={kind!r}); the order cannot be checked."
+                    f"(priority={priority!r}, type={transformation!r}); the order cannot be checked."
                 )
                 continue
-            pairs.append((int(priority), kind))
+            pairs.append((int(priority), transformation))
         priorities = [priority for priority, _ in pairs]
         if len(set(priorities)) != len(priorities):
             findings.append(f"{where} repeats a text_transformation priority {sorted(priorities)}.")
-        types = tuple(kind for _, kind in sorted(pairs))
-        branches.append((search, constraint, types))
-    sequences = sorted(types for _, _, types in branches)
+        types = tuple(transformation for _, transformation in sorted(pairs))
+        branches.append((kind, needle, constraint, types))
+    sequences = sorted((kind, types) for kind, _, _, types in branches)
     if sequences != sorted(REQUIRED_BRANCHES):
         findings.append(
-            f"{path}: the portal rule's byte matches apply, in priority order, {sequences}; "
+            f"{path}: the portal rule's statements apply, in priority order, {sequences}; "
             f"expected exactly {sorted(REQUIRED_BRANCHES)}. URL_DECODE must come first and "
-            "LOWERCASE last, and one branch must not be normalised: NORMALIZE_PATH removes "
+            "LOWERCASE last, and the regex branch must not be normalised: NORMALIZE_PATH removes "
             "back-references, so /api/portal/<token>/%2e%2e/%2e%2e/health becomes /api/health "
             "and its token would be logged."
         )
@@ -451,40 +575,70 @@ def logging_filter_findings(path, name, body, acl_providers, identity_providers)
     logging_filter = filters[0]
     if string_value(logging_filter, "default_behavior") != "KEEP":
         findings.append(f"{path}: {name}: logging_filter default_behavior must stay KEEP.")
+    resource = attribute(body, "resource_arn") or ""
+    resource_match = re.fullmatch(r"aws_wafv2_web_acl\.(?P<acl>[A-Za-z0-9_-]+)\.arn", resource)
+    if not resource_match:
+        findings.append(
+            f"{path}: {name}: resource_arn must be aws_wafv2_web_acl.<acl>.arn, not {resource!r}; "
+            "otherwise this filter may not govern the web ACL that labels the portal path."
+        )
+    items = [b for _, b in tf_source.blocks(logging_filter, nested("filter"))]
+    if re.search(r'(?m)^[ \t]*dynamic[ \t]+"(?:filter|condition)"', logging_filter):
+        findings.append(f"{path}: {name}: the logging filter's filter and condition must be static.")
+    if len(items) != 1:
+        return findings + [
+            f"{path}: {name}: logging_filter must hold exactly one filter (the portal DROP), "
+            f"found {len(items)}; another filter can drop or keep records this guard cannot reason about."
+        ]
+    item = items[0]
+    if string_value(item, "behavior") != "DROP":
+        findings.append(f"{path}: {name}: the logging filter's only filter must have behavior = \"DROP\".")
+    conditions = [b for _, b in tf_source.blocks(item, nested("condition"))]
+    labels = [b for _, b in tf_source.blocks(item, nested("label_name_condition"))]
+    if (
+        len(conditions) != 1
+        or len(labels) != 1
+        or re.search(r"(?m)^[ \t]*action_condition[ \t]*\{", item)
+    ):
+        return findings + [
+            f"{path}: {name}: the DROP filter must hold exactly one condition, a "
+            "label_name_condition, and no action_condition; with MEETS_ANY another condition "
+            "drops records that carry no portal token, and with MEETS_ALL it stops portal "
+            "records being dropped."
+        ]
+    label_name = attribute(labels[0], "label_name") or ""
+    match = LABEL_NAME.match(label_name)
     dropping = False
-    for _, item in tf_source.blocks(logging_filter, nested("filter")):
-        if string_value(item, "behavior") != "DROP":
-            continue
-        for _, condition in tf_source.blocks(item, nested("label_name_condition")):
-            label_name = attribute(condition, "label_name") or ""
-            match = LABEL_NAME.match(label_name)
-            if not match:
-                findings.append(
-                    f"{path}: {name}: the DROP label must be exactly "
-                    '"awswaf:${data.aws_caller_identity.<id>.account_id}:webacl:'
-                    '${aws_wafv2_web_acl.<acl>.name}:${local.portal_token_path_label}", '
-                    f"not {label_name}. A label qualified with any other account or "
-                    "expression matches nothing, so nothing is dropped."
-                )
-                continue
-            identity, acl = match.group("identity"), match.group("acl")
-            if acl not in acl_providers:
-                findings.append(f"{path}: {name}: the DROP label names an unknown web ACL {acl!r}.")
-                continue
-            if identity not in identity_providers:
-                findings.append(
-                    f"{path}: {name}: the DROP label's account comes from "
-                    f"data.aws_caller_identity.{identity}, which is not declared."
-                )
-                continue
-            if identity_providers[identity] != EDGE_PROVIDER or acl_providers[acl] != EDGE_PROVIDER:
-                findings.append(
-                    f"{path}: {name}: the DROP label's account must come from the caller identity "
-                    f"of the web ACL's own {EDGE_PROVIDER} provider; data.aws_caller_identity."
-                    f"{identity} uses {identity_providers[identity]!r} and the web ACL "
-                    f"{acl_providers[acl]!r}."
-                )
-                continue
+    if not match:
+        findings.append(
+            f"{path}: {name}: the DROP label must be exactly "
+            '"awswaf:${data.aws_caller_identity.<id>.account_id}:webacl:'
+            '${aws_wafv2_web_acl.<acl>.name}:${local.portal_token_path_label}", '
+            f"not {label_name}. A label qualified with any other account or "
+            "expression matches nothing, so nothing is dropped."
+        )
+    else:
+        identity, acl = match.group("identity"), match.group("acl")
+        if acl not in acl_providers:
+            findings.append(f"{path}: {name}: the DROP label names an unknown web ACL {acl!r}.")
+        elif identity not in identity_providers:
+            findings.append(
+                f"{path}: {name}: the DROP label's account comes from "
+                f"data.aws_caller_identity.{identity}, which is not declared."
+            )
+        elif identity_providers[identity] != EDGE_PROVIDER or acl_providers[acl] != EDGE_PROVIDER:
+            findings.append(
+                f"{path}: {name}: the DROP label's account must come from the caller identity "
+                f"of the web ACL's own {EDGE_PROVIDER} provider; data.aws_caller_identity."
+                f"{identity} uses {identity_providers[identity]!r} and the web ACL "
+                f"{acl_providers[acl]!r}."
+            )
+        elif resource_match and resource_match.group("acl") != acl:
+            findings.append(
+                f"{path}: {name}: resource_arn names web ACL {resource_match.group('acl')!r} but the "
+                f"DROP label names {acl!r}; the label never appears in that ACL's logs."
+            )
+        else:
             dropping = True
     if not dropping:
         findings.append(
@@ -514,6 +668,22 @@ def retention_findings(files):
         findings.append(
             f"{STORAGE_MAIN}: the edge log bucket lifecycle must expire objects after "
             f"var.{RETENTION_VARIABLE}."
+        )
+    noncurrent = [
+        b
+        for body in lifecycle
+        for _, b in tf_source.blocks(body, nested("noncurrent_version_expiration"))
+    ]
+    noncurrent_days = [attribute(b, "noncurrent_days") for b in noncurrent]
+    if not noncurrent_days or any(
+        days is None or not days.isdigit() or not 1 <= int(days) <= MAX_NONCURRENT_DAYS
+        for days in noncurrent_days
+    ):
+        findings.append(
+            f"{STORAGE_MAIN}: the edge log bucket lifecycle must expire noncurrent versions with "
+            f"a literal noncurrent_days of 1..{MAX_NONCURRENT_DAYS}, not {noncurrent_days}. The "
+            "bucket is versioned: an expired log becomes a noncurrent version that is still "
+            "readable by version ID until this runs."
         )
     variables = [
         body
@@ -664,7 +834,9 @@ class SelfTests(unittest.TestCase):
         findings = self.mutated(
             "modules/security/main.tf", '      behavior    = "DROP"', '      behavior    = "KEEP"'
         )
-        self.assertTrue(any("no DROP filter" in f for f in findings), findings)
+        self.assertTrue(
+            any("no DROP filter" in f or 'must have behavior = "DROP"' in f for f in findings), findings
+        )
 
     def test_a_terminating_portal_rule_is_caught(self):
         findings = self.mutated(
@@ -745,12 +917,12 @@ class SelfTests(unittest.TestCase):
         self.assertTrue(
             any("/api/portal/TOKEN/%2e%2e/%2e%2e/health" in f for f in findings), findings
         )
-        self.assertTrue(any("one branch must not be normalised" in f for f in findings), findings)
+        self.assertTrue(any("regex branch must not be normalised" in f for f in findings), findings)
 
     def test_dropping_the_unnormalised_branch_is_caught(self):
         files = dict(self.files)
         text = files["modules/security/main.tf"]
-        start = text.index("        statement {\n          byte_match_statement {\n")
+        start = text.index("        statement {\n          regex_match_statement {\n")
         end = text.index("        statement {\n", start + 1)
         files["modules/security/main.tf"] = text[:start] + text[end:]
         findings = all_findings(files)
@@ -764,7 +936,7 @@ class SelfTests(unittest.TestCase):
             self.UNNORMALISED_BRANCH.replace("priority = 0\n", "priority = 9\n", 1),
         )
         self.assertTrue(any("in priority order" in f for f in findings), findings)
-        reordered = [(PORTAL_SEARCH_STRING, "CONTAINS", ("LOWERCASE", "URL_DECODE"))]
+        reordered = [("byte", PORTAL_SEARCH_STRING, "CONTAINS", ("LOWERCASE", "URL_DECODE"))]
         self.assertFalse(labelled(reordered, "/%41pi/portal/TOKEN"))
         self.assertTrue(labelled(reordered, "/api/portal/TOKEN"))
 
@@ -787,13 +959,131 @@ class SelfTests(unittest.TestCase):
         self.assertEqual(_normalize_path("/api//portal/./t"), "/api/portal/t")
         self.assertEqual(_normalize_path("//api/portal/t"), "//api/portal/t")
         self.assertEqual(_normalize_path("../api/portal"), "../api/portal")
-        branches = [(PORTAL_SEARCH_STRING, "CONTAINS", types) for types in REQUIRED_BRANCHES]
+        self.assertEqual(_normalize_path_win("\\api\\portal\\t\\..\\x"), "/api/portal/x")
         for uri in PORTAL_URIS:
             with self.subTest(uri=uri):
-                self.assertTrue(labelled(branches, uri))
+                self.assertTrue(labelled(self.configured_branches(), uri))
         for uri in OTHER_URIS:
             with self.subTest(uri=uri):
-                self.assertFalse(labelled(branches, uri))
+                self.assertFalse(labelled(self.configured_branches(), uri))
+
+    @staticmethod
+    def configured_branches(byte_types=None, regex_types=None):
+        required = dict(REQUIRED_BRANCHES)
+        return [
+            ("byte", PORTAL_SEARCH_STRING, "CONTAINS", byte_types or required["byte"]),
+            ("regex", PORTAL_REGEX, "REGEX", regex_types or required["regex"]),
+        ]
+
+    # ─── review of #195 ──────────────────────────────────────────────────────
+
+    def test_a_noncanonical_prefix_with_back_references_needs_the_regex(self):
+        """`/api//portal/T/%2e%2e/%2e%2e/health`: the plain CONTAINS has no
+        `/api/portal/`, and normalising collapses the path to `/api/health`."""
+        uri = "/api//portal/TOKEN/%2e%2e/%2e%2e/health"
+        previous = [
+            ("byte", PORTAL_SEARCH_STRING, "CONTAINS", ("URL_DECODE", "LOWERCASE")),
+            ("byte", PORTAL_SEARCH_STRING, "CONTAINS", ("URL_DECODE", "NORMALIZE_PATH", "LOWERCASE")),
+        ]
+        self.assertFalse(labelled(previous, uri))
+        self.assertTrue(labelled(self.configured_branches(), uri))
+
+    def test_a_changed_regex_is_caught(self):
+        for new in (
+            '"/api/portal/"',
+            '"^/api/portal/"',
+            '"(?:^|/)api(?:/.*)?/portal(?:/|$)"',
+            "local.portal_regex",
+        ):
+            with self.subTest(new=new):
+                findings = self.mutated(
+                    "modules/security/main.tf",
+                    '"(?:^|[/\\\\\\\\])api(?:[/\\\\\\\\].*)?[/\\\\\\\\]portal(?:[/\\\\\\\\]|$)"',
+                    new,
+                )
+                self.assertTrue(any("regex_string must be exactly" in f for f in findings), findings)
+
+    def test_the_regex_shape_catches_backslashes_and_no_other_prefix(self):
+        self.assertTrue(re.search(PORTAL_REGEX, "\\api\\portal\\t"))
+        self.assertTrue(re.search(PORTAL_REGEX, "/api//portal"))
+        self.assertFalse(re.search(PORTAL_REGEX, "/myapi/portal/t"))
+        self.assertFalse(re.search(PORTAL_REGEX, "/api/portals/t"))
+
+    def test_normalize_path_instead_of_win_is_caught(self):
+        """A backslash path is not folded by NORMALIZE_PATH."""
+        findings = self.mutated(
+            "modules/security/main.tf",
+            '              type     = "NORMALIZE_PATH_WIN"\n',
+            '              type     = "NORMALIZE_PATH"\n',
+        )
+        self.assertTrue(any("in priority order" in f for f in findings), findings)
+        self.assertFalse(
+            labelled(
+                [("byte", PORTAL_SEARCH_STRING, "CONTAINS", ("URL_DECODE", "NORMALIZE_PATH", "LOWERCASE"))],
+                "/api%5cportal%5cTOKEN",
+            )
+        )
+
+    def test_hcl_escapes_in_record_fields_are_decoded(self):
+        findings = self.delivery_findings('["date", "\\u0063s-uri-stem"]')
+        self.assertTrue(any("includes cs-uri-stem" in f for f in findings), findings)
+        findings = self.delivery_findings('["date", "\\U00000063s-uri-stem"]')
+        self.assertTrue(any("includes cs-uri-stem" in f for f in findings), findings)
+        findings = self.delivery_findings('["date", "\\qs-uri-stem"]')
+        self.assertTrue(any("escapes HCL does not define" in f for f in findings), findings)
+        self.assertEqual(hcl_string("a\\tb\\\\c\\\"d"), ("a\tb\\c\"d", None))
+
+    def test_a_list_followed_by_more_expression_is_refused(self):
+        value = '["date"] == ["time"] ? ["date"] : ["cs-uri-stem"]'
+        findings = self.delivery_findings(value)
+        self.assertTrue(any("continues past the list" in f for f in findings), findings)
+        self.assertIsNone(list_literal(f"  x = {value}\n", "x")[0])
+        self.assertEqual(list_literal('  x = ["a"] # note\n', "x"), (["a"], None))
+
+    def test_a_long_lived_noncurrent_version_is_caught(self):
+        for new in ("noncurrent_days = 30", "noncurrent_days = var.log_retention_days"):
+            with self.subTest(new=new):
+                findings = self.mutated(STORAGE_MAIN, "noncurrent_days = 1", new)
+                self.assertTrue(any("noncurrent versions" in f for f in findings), findings)
+        files = dict(self.files)
+        text = files[STORAGE_MAIN]
+        start = text.index("    noncurrent_version_expiration {")
+        end = text.index("}\n", start) + 2
+        files[STORAGE_MAIN] = text[:start] + text[end:]
+        self.assertTrue(any("noncurrent versions" in f for f in all_findings(files)))
+
+    def test_a_second_logging_filter_is_caught(self):
+        text = self.files["modules/security/main.tf"]
+        start = text.index("    filter {\n", text.index("logging_filter {"))
+        end = text.index("\n    }\n", start) + len("\n    }\n")
+        block = text[start:end]
+        files = dict(self.files)
+        files["modules/security/main.tf"] = text[:end] + block.replace('"DROP"', '"KEEP"') + text[end:]
+        findings = all_findings(files)
+        self.assertTrue(any("exactly one filter" in f for f in findings), findings)
+
+    def test_an_action_condition_is_caught(self):
+        findings = self.mutated(
+            "modules/security/main.tf",
+            "        label_name_condition {",
+            '        action_condition {\n          action = "ALLOW"\n        }\n'
+            "        label_name_condition {",
+        )
+        self.assertTrue(any("no action_condition" in f for f in findings), findings)
+
+    def test_a_wrong_resource_arn_is_caught(self):
+        for new in (
+            "resource_arn = var.web_acl_arn",
+            "resource_arn = aws_wafv2_web_acl.other.arn",
+        ):
+            with self.subTest(new=new):
+                files = dict(self.files)
+                text = files["modules/security/main.tf"]
+                pattern = r"resource_arn[ \t]*=[ \t]*aws_wafv2_web_acl\.platform\.arn"
+                self.assertRegex(text, pattern)
+                files["modules/security/main.tf"] = re.sub(pattern, new, text, count=1)
+                findings = all_findings(files)
+                self.assertTrue(any("resource_arn" in f for f in findings), findings)
 
     def test_a_label_qualified_with_another_account_is_caught(self):
         for replacement in (

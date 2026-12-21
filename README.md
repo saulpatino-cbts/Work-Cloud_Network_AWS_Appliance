@@ -648,8 +648,10 @@ compressed). Nothing here is sized close to that:
 
 `scripts/ci/test_no_third_party_diagram_egress.py` fails the build if any Terraform, workflow or
 script in this repository names a `diagrams.net` host (`*.diagrams.net` included), a `draw.io` URL
-(`https://*.draw.io` included) or a draw.io subdomain host as a CSP source lists it
-(`embed.draw.io`). The product name "draw.io" in prose is not flagged.
+(`https://*.draw.io` included), a draw.io subdomain host as a CSP source lists it
+(`embed.draw.io`), the bare `draw.io` or `diagrams.net` in a CSP source list
+(`frame-src 'self' draw.io;`) or `"draw.io"` as a quoted allow-list entry. The product name
+"draw.io" in prose is not flagged.
 
 ### First deploy of an environment
 
@@ -918,18 +920,29 @@ An environment that has never been deployed is never touched by `230`.
   match one does anything but forward to the web service (#167). It cannot see the deployed
   distribution or model listener rule priority. The token is in the URL path, so every
   access log that records the path can hold it (#167). What this repository does about it:
-  - **WAF logs:** a priority-0 `Count` rule labels every request whose path contains
-    `/api/portal/` after decoding and lower-casing, either without path normalisation or with
-    it. Without normalisation, `/api/portal/<token>/%2e%2e/%2e%2e/health` is matched before
-    `NORMALIZE_PATH` would reduce it to `/api/health`. With normalisation, `/api//portal/` is
-    matched
-    ([text transformations](https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-transformation.html),
-    read 2026-12-21). The web ACL's logging filter **drops** every
-    record with that label, whatever the request's final action. Blocked portal requests are
-    dropped too: WAF can redact a field only in all records, not in one, and a blocked request
-    can still carry a valid token. The rule changes no allow/block decision. Its CloudWatch metric
-    still counts portal requests, and other requests are logged as before. Sources (read
-    2026-12-21):
+  - **WAF logs:** a priority-0 `Count` rule labels every request whose path has an `api`
+    segment followed later by a `portal` segment, separated by `/` or `\`, after URL-decoding
+    and lower-casing and with no path normalisation (a regex match). It also labels every
+    request whose path contains `/api/portal/` after decoding, `NORMALIZE_PATH_WIN` and
+    lower-casing (a string match). Path normalisation removes dot-segment back-references, so
+    `/api//portal/<token>/%2e%2e/%2e%2e/health` normalises to `/api/health`. Matching the
+    unnormalised path on segments instead of the literal `/api/portal/` catches that too: any
+    path that resolves to `/api/portal/...` contains those segments in that order. AWS WAF has
+    no transformation that only collapses slashes, and its regexes support no back-references
+    or capturing groups. `NORMALIZE_PATH_WIN` turns `\` into `/` before normalising. The rule
+    costs 63 WCU. A path such as `/api/x/portal/y` is also labelled; it carries no token, and
+    losing its log record is the accepted cost. Sources (read 2026-12-21):
+    [regex match](https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-type-regex-match.html),
+    [regex support](https://docs.aws.amazon.com/waf/latest/developerguide/waf-regex-pattern-support.html),
+    [string match](https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-type-string-match.html),
+    [text transformations](https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-statement-transformation.html).
+
+    The web ACL's logging filter **drops** every record with that label, whatever the
+    request's final action. It has one filter and one condition, so it drops nothing else.
+    Blocked portal requests are dropped too: WAF can redact a field only in all records, not
+    in one, and a blocked request can still carry a valid token. The rule changes no
+    allow/block decision. Its CloudWatch metric still counts portal requests, and other
+    requests are logged as before. Sources (read 2026-12-21):
     [logging filters](https://docs.aws.amazon.com/waf/latest/developerguide/logging-management-configure.html),
     [Count and labels](https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-action.html),
     [LoggingFilter](https://docs.aws.amazon.com/waf/latest/APIReference/API_LoggingFilter.html).
@@ -940,23 +953,44 @@ An environment that has never been deployed is never touched by `230`.
     removes the path from every request and needs a new delivery path that cannot be verified
     offline
     ([standard logging v2](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/standard-logging.html)).
+
+    `edge_access_log_retention_days` is the earliest a log can go, not a deletion deadline:
+    - The bucket is versioned, so expiration only adds a delete marker. The log becomes a
+      noncurrent version that noncurrent-version expiration removes 1 day later
+      (`noncurrent_days = 1`, pinned by the guard).
+    - S3 rounds both dates up to the next midnight UTC, so a log can outlive the retention
+      period by up to **about 2 days**.
+    - Lifecycle also runs asynchronously: Amazon S3 "might not actually delete these objects
+      until days or even weeks later" and "doesn't guarantee a completion time".
+
+    Until then any principal with `s3:GetObject` on the logs bucket can read a current log,
+    and any with `s3:GetObjectVersion` can read a noncurrent one by version ID. Sources (read
+    2026-12-21):
+    [lifecycle rules](https://docs.aws.amazon.com/AmazonS3/latest/userguide/intro-lifecycle-rules.html),
+    [expiring objects](https://docs.aws.amazon.com/AmazonS3/latest/userguide/lifecycle-expire-general-considerations.html),
+    [lifecycle delays](https://docs.aws.amazon.com/AmazonS3/latest/userguide/how-to-set-lifecycle-configuration-intro.html#lifecycle-action-delay).
   - **ALB:** no access or connection logs are configured. The web container's own request
     logging belongs to the core.
-    `edge_access_log_retention_days` is the earliest a log can go, not a deletion deadline. The
-    bucket is versioned, so expiration only adds a delete marker. The log becomes a noncurrent
-    version that is still readable by version ID (`s3:GetObjectVersion`) until noncurrent-version
-    expiration removes it about 1 day later. S3 also rounds the day count up to the next midnight
-    UTC and runs lifecycle asynchronously: Amazon S3 "might not actually delete these objects
-    until days or even weeks later" and "doesn't guarantee a completion time"
-    ([expiring objects](https://docs.aws.amazon.com/AmazonS3/latest/userguide/lifecycle-expire-general-considerations.html),
-    [lifecycle delays](https://docs.aws.amazon.com/AmazonS3/latest/userguide/how-to-set-lifecycle-configuration-intro.html#lifecycle-action-delay),
-    read 2026-12-21).
   - **What is left:**
-    - The edge logs hold portal tokens for at least the retention period plus about a day as
-      a noncurrent version, and possibly longer while S3 lifecycle catches up.
+    - The edge logs hold portal tokens for the retention period plus up to about 2 days, and
+      possibly longer while S3 lifecycle catches up.
     - The web ACL's request samples can show a portal path for up to 3 hours to anyone with
       `wafv2:GetSampledRequests`. Redaction and logging filters do not apply to samples.
-
+    - **X-Ray (unverified):** `enable_xray` defaults to `true`, and the sampling rule matches
+      every path (`url_path = "*"`). If the core instruments its HTTP requests, a sampled
+      trace's `http.request.url` holds the full URL, token included. X-Ray keeps trace data for
+      30 days. Whether the core records that field is not verified here
+      ([X-Ray concepts](https://docs.aws.amazon.com/xray/latest/devguide/xray-concepts.html),
+      [segment documents](https://docs.aws.amazon.com/xray/latest/devguide/xray-api-segmentdocuments.html),
+      read 2026-12-21).
+    - **Container logs (core-owned, unverified):** if the web container logs request paths,
+      `awslogs` sends them to CloudWatch Logs with that log group's retention.
+    - **Referer (unverified):** a browser may send the portal page's URL, token included, in
+      the `Referer` header of the requests that page makes for its own resources. Those
+      requests carry no portal path, so they are not labelled: WAF logs record their headers,
+      and CloudFront standard logs record `cs(Referer)`. Preventing that needs
+      `Referrer-Policy: no-referrer` from the core; whether the core sets it is not verified
+      here.
     If a token may have leaked, **revoke it** in the application. The web tier checks
     revocation on every exchange, so a logged token stops working at once.
     `scripts/ci/test_portal_token_log_protection.py` fails the build if any of these

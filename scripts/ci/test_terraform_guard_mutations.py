@@ -311,8 +311,8 @@ def _mutation_the_waf_log_filter_keeps_portal_records(base):
 
 
 def _mutation_every_portal_branch_is_normalised(base):
-    """Review of #186. The unnormalised branch gains NORMALIZE_PATH, so a
-    dot-segment back-reference (`/api/portal/<token>/%2e%2e/%2e%2e/health`
+    """Review of #186. The unnormalised (regex) branch gains NORMALIZE_PATH,
+    so a dot-segment back-reference (`/api/portal/<token>/%2e%2e/%2e%2e/health`
     normalises to `/api/health`) is no longer labelled and its token is
     logged. Only the portal-token log guard may go red."""
     _sub(
@@ -335,6 +335,31 @@ def _mutation_every_portal_branch_is_normalised(base):
         "          }\n"
         "        }\n"
         "        statement {\n",
+    )
+
+
+def _mutation_the_portal_regex_needs_a_canonical_prefix(base):
+    """Review of #195. The unnormalised branch only matches the literal
+    `/api/portal/`, so `/api//portal/<token>/%2e%2e/%2e%2e/health` (a
+    noncanonical prefix plus back-references) is labelled by no branch.
+    Only the portal-token log guard may go red."""
+    _sub(
+        base / "infra/terraform/modules/security/main.tf",
+        'regex_string = "(?:^|[/\\\\\\\\])api(?:[/\\\\\\\\].*)?[/\\\\\\\\]portal(?:[/\\\\\\\\]|$)"',
+        'regex_string = "/api/portal/"',
+    )
+
+
+def _mutation_expired_edge_logs_linger_as_noncurrent_versions(base):
+    """Security review of #195. The edge log bucket is versioned: an expired
+    log becomes a noncurrent version, readable by version ID, until
+    noncurrent_version_expiration removes it. Thirty days instead of one
+    keeps portal tokens a month past edge_access_log_retention_days. Only
+    the portal-token log guard may go red."""
+    _sub(
+        base / "infra/terraform/modules/storage/main.tf",
+        "      noncurrent_days = 1\n",
+        "      noncurrent_days = 30\n",
     )
 
 
@@ -434,6 +459,16 @@ MUTATIONS = (
     (
         "every portal branch is normalised (dot-segment back-references)",
         _mutation_every_portal_branch_is_normalised,
+        {"test_portal_token_log_protection.py"},
+    ),
+    (
+        "the portal regex needs a canonical /api/portal/ prefix",
+        _mutation_the_portal_regex_needs_a_canonical_prefix,
+        {"test_portal_token_log_protection.py"},
+    ),
+    (
+        "expired edge logs linger 30 days as noncurrent versions",
+        _mutation_expired_edge_logs_linger_as_noncurrent_versions,
         {"test_portal_token_log_protection.py"},
     ),
     (
