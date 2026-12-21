@@ -1557,6 +1557,132 @@ class CosignPinInventoryTests(unittest.TestCase):
             self.TOTAL_PINS_ACROSS_THE_PLATFORM,
         )
 
+    #: cosign 3.0 made the new Sigstore bundle format the default, and v3.0.3
+    #: shipped "Fix signing/verifying annotations for new bundle". Below it the
+    #: signed `role` annotation (core #207, AWS #125) can misbehave, so the
+    #: `-a role=` check REQUIRE_SIGNED_IMAGE_ROLE turns on would be unreliable.
+    ANNOTATION_FLOOR = (3, 0, 3)
+
+    def test_every_pin_is_at_or_above_the_annotation_floor(self):
+        pins = self._pins()
+        self.assertTrue(pins, "no COSIGN_VERSION pin was found, so the floor proves nothing")
+        for name, version in sorted(pins.items()):
+            with self.subTest(workflow=name):
+                match = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", str(version))
+                self.assertIsNotNone(match, f"{name}: COSIGN_VERSION {version!r} is not vX.Y.Z")
+                self.assertGreaterEqual(
+                    tuple(int(part) for part in match.groups()),
+                    self.ANNOTATION_FLOOR,
+                    f"{name}: COSIGN_VERSION {version} is below v3.0.3, the first release "
+                    "that verifies annotations in the default bundle format (AWS #125)",
+                )
+
+
+class SignedImageRoleTests(unittest.TestCase):
+    """AWS #125 / Azure #86, phase 2 of core #207.
+
+    The core signs `role=<role>` into every digest. `REQUIRE_SIGNED_IMAGE_ROLE`
+    -- a repository variable, off unless it is the literal `true` -- makes the
+    shared verifier pass `-a role=<role>` to `cosign verify`. It must reach
+    every step that calls the verifier from the repository variable (a step it
+    does not reach silently verifies without the role), and it must never be
+    hardcoded on: every digest signed before core #207 carries no annotation,
+    so turning it on early breaks rollback to them.
+
+    The behaviour -- `-a` present when true, absent otherwise, never given to
+    `verify-attestation` -- is exercised against a fake cosign in
+    `test_verify_image_signature.sh`. These are the static halves.
+    """
+
+    VERIFIER = "scripts/ci/verify_image_signature.sh"
+    #: A call that verifies an image: the script followed by a role. `bash -n`
+    #: in 300-validate only parses it and is not a caller.
+    VERIFIER_CALL = re.compile(r"scripts/ci/verify_image_signature\.sh\s+(?:cli|api|web|migrator)\b")
+    EXPECTED_CALLERS = {"210-deploy.yml", "220-fast-redeploy.yml", "320-publish-portal.yml"}
+    EXPRESSION = "${{ vars.REQUIRE_SIGNED_IMAGE_ROLE }}"
+
+    def _verifier_steps(self):
+        """`(workflow, job, step name, effective env)` for every verifier call."""
+        found = []
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            document = yaml.safe_load(path.read_text(encoding="utf-8"))
+            workflow_env = document.get("env") or {}
+            for job_id, job in (document.get("jobs") or {}).items():
+                if not isinstance(job, dict):
+                    continue
+                job_env = job.get("env") or {}
+                for step in job.get("steps") or []:
+                    if not isinstance(step, dict) or not self.VERIFIER_CALL.search(str(step.get("run", ""))):
+                        continue
+                    env = {**workflow_env, **job_env, **(step.get("env") or {})}
+                    found.append((path.name, job_id, step.get("name", ""), env))
+        return found
+
+    def test_every_verifier_call_reads_the_repository_variable(self):
+        steps = self._verifier_steps()
+        self.assertTrue(
+            self.EXPECTED_CALLERS <= {workflow for workflow, *_ in steps},
+            f"expected verifier calls in {sorted(self.EXPECTED_CALLERS)}; found {steps}",
+        )
+        for workflow, job, name, env in steps:
+            with self.subTest(workflow=workflow, job=job, step=name):
+                self.assertEqual(
+                    env.get("REQUIRE_SIGNED_IMAGE_ROLE"),
+                    self.EXPRESSION,
+                    "a step that calls the verifier must receive REQUIRE_SIGNED_IMAGE_ROLE "
+                    "from the repository variable, never a literal",
+                )
+
+    def test_no_workflow_hardcodes_the_role_requirement(self):
+        # The flip is a human decision recorded on AWS #125, made by setting the
+        # repository variable -- never by writing a value into a workflow.
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            text = path.read_text(encoding="utf-8")
+            for match in re.finditer(r"REQUIRE_SIGNED_IMAGE_ROLE\s*[:=]\s*(.+)", text):
+                with self.subTest(workflow=path.name, line=match.group(0)):
+                    self.assertEqual(match.group(1).strip(), self.EXPRESSION)
+
+    def _verifier_text(self):
+        return (ROOT / self.VERIFIER).read_text(encoding="utf-8")
+
+    def test_only_the_literal_true_turns_the_annotation_on(self):
+        text = self._verifier_text()
+        self.assertRegex(
+            text,
+            r'case "\$\{REQUIRE_SIGNED_IMAGE_ROLE:-\}" in\n\s+true\)\n\s+ROLE_ANNOTATION_ARGS=\(-a "role=\$\{ROLE\}"\)',
+        )
+        self.assertEqual(
+            text.count("ROLE_ANNOTATION_ARGS=(-a"),
+            1,
+            "the role annotation must be set in exactly one place, under the literal `true`",
+        )
+
+    def test_verify_attestation_is_never_given_an_annotation(self):
+        # `cosign attest` has no -a flag, so the attestation cannot carry the
+        # role; asking verify-attestation for one would fail every image.
+        text = self._verifier_text()
+        call = re.search(
+            r"cosign_verify_with_either_timestamp \"\$WORK/attestations\.jsonl\" verify-attestation(?:[^\n]*\\\n)*[^\n]*\n",
+            text,
+        )
+        self.assertIsNotNone(call, "the verify-attestation call was not found")
+        self.assertNotIn("-a", call.group(0).split())
+        self.assertNotIn("ROLE_ANNOTATION", call.group(0))
+        self.assertIn('if [ "$subcommand" = "verify" ]', text)
+
+    def test_the_tag_prefix_check_is_unconditional(self):
+        # It catches a caller-side role/reference transposition before cosign
+        # runs, and it is the only role check while the variable is off.
+        text = self._verifier_text()
+        prefix_check = text.index('if [ "${REF_TAG#"$EXPECTED_TAG_PREFIX"}" = "$REF_TAG" ]; then')
+        self.assertLess(prefix_check, text.index("REQUIRE_SIGNED_IMAGE_ROLE:-"))
+        self.assertLess(prefix_check, text.index('echo "${ROLE}: verifying signature on ${REF}"'))
+
+    def test_the_two_failure_modes_are_reported_distinctly(self):
+        text = self._verifier_text()
+        self.assertIn("is signed, but not as role '${ROLE}'", text)
+        self.assertIn("no signature from the expected identity", text)
+
 
 class WorkflowNumberReferenceTests(unittest.TestCase):
     """Every workflow number a tracked file names must resolve to a real file.
