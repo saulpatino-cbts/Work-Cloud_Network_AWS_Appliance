@@ -43,8 +43,11 @@ resource "aws_ecs_task_definition" "api" {
   execution_role_arn       = var.task_execution_role_arn
   task_role_arn            = var.task_role_arn
 
-  container_definitions = jsonencode(compact([
-    jsonencode(merge(
+  # A list of container OBJECTS, sidecar appended only when enabled. The earlier
+  # jsonencode(compact([jsonencode(...)])) produced a JSON array of strings,
+  # which ECS rejects ("cannot unmarshal string into ... ContainerDefinition").
+  container_definitions = jsonencode(concat([
+    merge(
       {
         name      = local.api_container_name
         image     = var.api_image
@@ -79,9 +82,8 @@ resource "aws_ecs_task_definition" "api" {
         }
       },
       local.repository_credentials != null ? { repositoryCredentials = local.repository_credentials } : {}
-    )),
-    local.xray_sidecar != null ? jsonencode(local.xray_sidecar) : "",
-  ]))
+    ),
+  ], local.xray_sidecar != null ? [local.xray_sidecar] : []))
 
   tags = merge(var.tags, { Name = local.api_service_name })
 }
@@ -95,8 +97,11 @@ resource "aws_ecs_task_definition" "web" {
   execution_role_arn       = var.task_execution_role_arn
   task_role_arn            = var.task_role_arn
 
-  container_definitions = jsonencode(compact([
-    jsonencode(merge(
+  # A list of container OBJECTS, sidecar appended only when enabled. The earlier
+  # jsonencode(compact([jsonencode(...)])) produced a JSON array of strings,
+  # which ECS rejects ("cannot unmarshal string into ... ContainerDefinition").
+  container_definitions = jsonencode(concat([
+    merge(
       {
         name         = local.web_container_name
         image        = var.web_image
@@ -126,9 +131,8 @@ resource "aws_ecs_task_definition" "web" {
         }
       },
       local.repository_credentials != null ? { repositoryCredentials = local.repository_credentials } : {}
-    )),
-    local.xray_sidecar != null ? jsonencode(local.xray_sidecar) : "",
-  ]))
+    ),
+  ], local.xray_sidecar != null ? [local.xray_sidecar] : []))
 
   tags = merge(var.tags, { Name = local.web_service_name })
 }
