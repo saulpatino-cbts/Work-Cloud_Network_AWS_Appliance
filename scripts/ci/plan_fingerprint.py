@@ -98,14 +98,15 @@ The mechanism is ported unchanged from the Azure appliance (AZURE #126, its PR
 copies of this file are still not byte-identical -- each docstring argues from
 its own appliance's inputs -- so neither repository should pretend they are,
 and neither lists this file in `scripts/ci/sibling_shared_files.py`, which
-works on whole files and deliberately holds eleven. Changing the algorithm in
+works on whole files. Changing the algorithm in
 one is a cross-repo notification, not a local edit. What detects drift is
 behavioural rather than textual (AWS #171, AZURE #132):
 `PlanFingerprintVectorTests` in `test_workflow_regressions.py` requires the
 digests recorded in `plan_fingerprint_vectors.json`, which both copies
-produced when they were recorded; the vector file is byte-identical in both
-repositories. It proves this copy still agrees with them; only the same file
-and test in the sibling can prove that copy does.
+produced when they were recorded. The vector file is byte-identical in both
+repositories and is a row in `sibling_shared_files.py`, so neither side can
+re-record it alone. It proves this copy still agrees with them; only the same
+file and test in the sibling can prove that copy does.
 
 Usage:
   terraform show -json tfplan | python3 plan_fingerprint.py
