@@ -2234,6 +2234,7 @@ class RollbackDecisionPathTests(_ShellStepTestCase):
             "PREVIOUS_API_IMAGE": "",
             "PREVIOUS_WEB_IMAGE": "",
             "PREVIOUS_MIGRATOR_IMAGE": "",
+            "GATED_WEB_IMAGE": "",
             "EFFECTIVE_API_IMAGE": "",
             "EFFECTIVE_WEB_IMAGE": "",
             "EFFECTIVE_MIGRATOR_IMAGE": "",
@@ -2269,6 +2270,7 @@ class RollbackDecisionPathTests(_ShellStepTestCase):
             EFFECTIVE_API_IMAGE=pinned("api", "a"),
             EFFECTIVE_WEB_IMAGE=pinned("web", "a"),
             EFFECTIVE_MIGRATOR_IMAGE=pinned("migrator", "a"),
+            GATED_WEB_IMAGE=pinned("web", "a"),
             PREVIOUS_API_IMAGE=pinned("api", "b"),
             PREVIOUS_WEB_IMAGE=pinned("web", "b"),
             PREVIOUS_MIGRATOR_IMAGE=pinned("migrator", "b"),
@@ -2285,6 +2287,7 @@ class RollbackDecisionPathTests(_ShellStepTestCase):
             PREVIOUS_API_IMAGE=pinned("api", "b"),
             PREVIOUS_WEB_IMAGE=pinned("web", "b"),
             PREVIOUS_MIGRATOR_IMAGE=pinned("migrator", "b"),
+            GATED_WEB_IMAGE=pinned("web", "b"),
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(outputs["api_image"], pinned("api", "b"))
@@ -2301,6 +2304,7 @@ class RollbackDecisionPathTests(_ShellStepTestCase):
             PREVIOUS_API_IMAGE=pinned("api", "b"),
             PREVIOUS_WEB_IMAGE=pinned("web", "b"),
             PREVIOUS_MIGRATOR_IMAGE=pinned("migrator", "b"),
+            GATED_WEB_IMAGE=pinned("web", "b"),
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(
@@ -2317,9 +2321,21 @@ class RollbackDecisionPathTests(_ShellStepTestCase):
             PREVIOUS_API_IMAGE=pinned("api", "b"),
             PREVIOUS_WEB_IMAGE=pinned("web", "b"),
             PREVIOUS_MIGRATOR_IMAGE=pinned("migrator", "b"),
+            GATED_WEB_IMAGE=pinned("web", "c"),
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(outputs["api_image"], pinned("api", "c"))
+
+    def test_plan_refuses_a_web_digest_that_the_policy_gate_did_not_approve(self):
+        result, _, outputs = self.plan(
+            INPUT_API_IMAGE=pinned("api", "c"),
+            INPUT_WEB_IMAGE=pinned("web", "c"),
+            INPUT_MIGRATOR_IMAGE=pinned("migrator", "c"),
+            GATED_WEB_IMAGE=pinned("web", "b"),
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("differs from the policy-gated image", result.stdout)
+        self.assertEqual(outputs, {})
 
     # --- what a rollback refuses -------------------------------------------
 
@@ -2363,6 +2379,7 @@ class RollbackDecisionPathTests(_ShellStepTestCase):
             DEPLOY_MODE="rollback",
             PREVIOUS_API_IMAGE=pinned("api", "b"),
             PREVIOUS_WEB_IMAGE=pinned("web", "b"),
+            GATED_WEB_IMAGE=pinned("web", "b"),
             jq_output=pinned("migrator", "b"),
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -2390,6 +2407,7 @@ class RollbackDecisionPathTests(_ShellStepTestCase):
             INPUT_WEB_IMAGE=pinned("web", "c"),
             INPUT_MIGRATOR_IMAGE=pinned("migrator", "c"),
             PREVIOUS_API_IMAGE=pinned("api", "b"),
+            GATED_WEB_IMAGE=pinned("web", "c"),
         )
         self.assertEqual(self.jq_argv.read_text(encoding="utf-8"), "")
 
@@ -2866,6 +2884,118 @@ class MigrationFloorFastRedeployShellTests(_ShellStepTestCase):
     def test_a_refusal_fails_the_step(self):
         result = self.run_step(pinned("api", "a"), "", 1)
         self.assertNotEqual(result.returncode, 0)
+
+
+class WebTLSFloorWiringTests(unittest.TestCase):
+    def test_210_checks_both_modes_and_pins_what_reaches_apply(self):
+        workflow = "210-deploy.yml"
+        name = "Resolve web TLS mode and verify image compatibility"
+        jobs = yaml.safe_load((WORKFLOWS / workflow).read_text(encoding="utf-8"))["jobs"]
+        names = job_step_names(workflow, "policy-gates")
+        self.assertLess(names.index(FLOOR_STEP), names.index(name))
+        self.assertLess(names.index(name), names.index("Set up Terraform"))
+        self.assertNotIn("if", workflow_step(workflow, "policy-gates", name))
+        self.assertEqual(jobs["policy-gates"]["outputs"]["web_tls_mode"], "${{ steps.web_tls_floor.outputs.mode }}")
+        resolve = workflow_step(workflow, "plan", "Resolve and validate image references")
+        self.assertEqual(resolve["env"]["GATED_WEB_IMAGE"], "${{ needs.policy-gates.outputs.web_image }}")
+        self.assertIn('[ "$WEB_IMG" != "$GATED_WEB_IMAGE" ]', resolve["run"])
+        self.assertEqual(jobs["plan"]["outputs"]["web_tls_mode"], "${{ needs.policy-gates.outputs.web_tls_mode }}")
+        for job, plan, upstream in (
+            ("plan", "Terraform plan (workload)", "policy-gates"),
+            ("apply_platform", "Terraform plan (workload) — post-platform", "plan"),
+            ("apply", "Terraform plan (workload) — post-platform", "plan"),
+        ):
+            step = workflow_step(workflow, job, plan)
+            self.assertEqual(step["env"]["VAR_WEB_TLS_MODE"], f"${{{{ needs.{upstream}.outputs.web_tls_mode }}}}")
+
+    def test_220_checks_the_deployed_revision_before_either_service_update(self):
+        workflow = "220-fast-redeploy.yml"
+        name = "Verify the replacement web image against the deployed TLS mode"
+        names = job_step_names(workflow, "refresh")
+        self.assertLess(names.index("Derive ECS names from environment"), names.index(name))
+        self.assertLess(names.index("Verify image signatures and provenance"), names.index(name))
+        self.assertLess(names.index(name), names.index("Update cna-api image"))
+        self.assertLess(names.index(name), names.index("Update cna-web image"))
+        self.assertEqual(workflow_step(workflow, "refresh", name)["if"], "inputs.web_image != ''")
+        step = workflow_step(workflow, "refresh", "Update cna-web image")
+        self.assertEqual(step["env"]["EXPECTED_TASK_DEFINITION"], "${{ steps.web_tls_floor.outputs.task_definition }}")
+
+
+class WebTLSFloorShellTests(_ShellStepTestCase):
+    arn = "arn:aws:ecs:us-east-1:123456789012:task-definition/cna-web:42"
+
+    def setUp(self):
+        super().setUp()
+        self.stub(
+            "python3",
+            '[[ "$1" == */scripts/ci/check_web_tls_floor.py && "$2" == "$WEB_REF" ]] || exit 99\n'
+            'printf "called\\n" > floor.log\nexit "$FLOOR_EXIT"\n',
+        )
+        self.stub(
+            "aws",
+            'case "$2" in\n'
+            'describe-services) printf "%s\\n" "$TASK_DEFINITION" ;;\n'
+            'describe-task-definition) [[ "$4" == "$TASK_DEFINITION" ]] || exit 98\n'
+            'printf "%s\\n" "$CONTAINERS" ;;\n'
+            '*) printf "%s\\n" "$2" > mutation.log; exit 97 ;;\n'
+            'esac\n',
+        )
+
+    def run_gate(self, script, mode="", containers=None, refusal=0):
+        for path in (self.bin / "gate.out", self.bin / "floor.log"):
+            path.unlink(missing_ok=True)
+        reference = pinned("web", "b")
+        return self.run_script(script, {
+            "GITHUB_WORKSPACE": str(self.bin),
+            "GITHUB_OUTPUT": "gate.out",
+            "VAR_WEB_TLS_MODE": mode,
+            "EFFECTIVE_WEB_IMAGE": reference,
+            "INPUT_WEB_IMAGE": reference,
+            "WEB_REF": reference,
+            "FLOOR_EXIT": str(refusal),
+            "CLUSTER": "test-cluster",
+            "SERVICE": "test-web",
+            "TASK_DEFINITION": self.arn,
+            "CONTAINERS": json.dumps(containers),
+        })
+
+    def test_210_false_or_missing_compatibility_cannot_emit_a_gated_tls_plan(self):
+        script = workflow_step("210-deploy.yml", "policy-gates", "Resolve web TLS mode and verify image compatibility")["run"]
+        for mode, refusal, status in (("SELF-SIGNED", 7, 0), ("self-signed", 7, 7), ("self-signed", 0, 0)):
+            with self.subTest(mode=mode, refusal=refusal):
+                result = self.run_gate(script, mode, refusal=refusal)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual((self.bin / "floor.log").exists(), mode == "self-signed")
+                self.assertEqual((self.bin / "gate.out").exists(), status == 0)
+        # Mutant: a case-insensitive comparison in the caller opts legacy installs in.
+        mutant = "shopt -s nocasematch\n" + script.replace('[ "$VAR_WEB_TLS_MODE" = "self-signed" ]', '[[ "$VAR_WEB_TLS_MODE" = "self-signed" ]]')
+        self.assertNotEqual(mutant, script)
+        self.assertEqual(self.run_gate(mutant, "SELF-SIGNED", refusal=7).returncode, 7)
+
+    def test_220_runs_the_gate_only_when_the_deployed_web_container_requires_tls(self):
+        if not shutil.which("jq"):
+            if os.environ.get("CI"):
+                self.fail("jq is required in CI")
+            self.skipTest("jq is not installed")
+        script = workflow_step("220-fast-redeploy.yml", "refresh", "Verify the replacement web image against the deployed TLS mode")["run"]
+        for values, expected, called in (([], 0, False), (["off"], 0, False), (["self-signed"], 7, True), (["off", "self-signed"], 1, False), (["unknown"], 1, False)):
+            with self.subTest(values=values):
+                env = [{"name": "CNA_WEB_TLS_MODE", "value": value} for value in values]
+                result = self.run_gate(script, containers=[{"name": "cna-web", "environment": env}], refusal=7)
+                self.assertEqual(result.returncode, expected, result.stderr)
+                self.assertEqual((self.bin / "floor.log").exists(), called)
+                self.assertEqual((self.bin / "gate.out").exists(), expected == 0)
+
+    def test_220_changed_revision_is_refused_before_any_mutation(self):
+        script = (ROOT / "scripts" / "ci" / "ecs_update_image.sh").read_text(encoding="utf-8")
+        result = self.run_script(script, {
+            "CLUSTER": "test-cluster", "SERVICE": "test-web", "CONTAINER": "cna-web",
+            "IMAGE": pinned("web", "b"), "TASK_DEFINITION": self.arn,
+            "EXPECTED_TASK_DEFINITION": self.arn.replace(":42", ":41"),
+        })
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("changed after the TLS compatibility check", result.stderr)
+        self.assertFalse((self.bin / "mutation.log").exists())
 
 
 # ---------------------------------------------------------------------------

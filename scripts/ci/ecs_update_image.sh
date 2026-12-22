@@ -13,6 +13,7 @@
 #   SERVICE    ECS service name (also the task-definition family)
 #   CONTAINER  container name inside the task definition (cna-api, cna-web)
 #   IMAGE      new image reference
+#   EXPECTED_TASK_DEFINITION  optional revision verified by the web TLS gate
 set -euo pipefail
 
 : "${CLUSTER:?CLUSTER is required}"
@@ -24,6 +25,10 @@ CURRENT_TD_ARN=$(aws ecs describe-services --cluster "$CLUSTER" --services "$SER
   --query 'services[0].taskDefinition' --output text)
 if [[ -z "$CURRENT_TD_ARN" || "$CURRENT_TD_ARN" == "None" ]]; then
   echo "::error::Service $SERVICE not found in cluster $CLUSTER (has 210 · Deploy run for this environment?)."
+  exit 1
+fi
+if [[ -n "${EXPECTED_TASK_DEFINITION:-}" && "$CURRENT_TD_ARN" != "$EXPECTED_TASK_DEFINITION" ]]; then
+  echo "::error::The web task definition changed after the TLS compatibility check. Start a new 220 run." >&2
   exit 1
 fi
 echo "Current task definition: $CURRENT_TD_ARN"

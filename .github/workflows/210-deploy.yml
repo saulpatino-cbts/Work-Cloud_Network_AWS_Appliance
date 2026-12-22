@@ -211,6 +211,9 @@ jobs:
     defaults:
       run:
         working-directory: infra/terraform/environments/${{ inputs.environment }}/platform
+    outputs:
+      web_tls_mode: ${{ steps.web_tls_floor.outputs.mode }}
+      web_image: ${{ steps.web_tls_floor.outputs.web_image }}
     steps:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
@@ -429,6 +432,21 @@ jobs:
           CORE_OWNER: ${{ vars.CORE_OWNER }}
           CORE_REPO: ${{ vars.CORE_REPO }}
         run: python3 "$GITHUB_WORKSPACE/scripts/ci/check_rollback_schema_floor.py" "$EFFECTIVE_API_IMAGE" "$EFFECTIVE_WEB_IMAGE" "$EFFECTIVE_MIGRATOR_IMAGE"
+
+      - name: Resolve web TLS mode and verify image compatibility
+        id: web_tls_floor
+        env:
+          VAR_WEB_TLS_MODE: ${{ vars.CNA_WEB_TLS_MODE }}
+          GH_TOKEN: ${{ steps.core-token.outputs.token }}
+          CORE_OWNER: ${{ vars.CORE_OWNER }}
+          CORE_REPO: ${{ vars.CORE_REPO }}
+        run: |
+          set -euo pipefail
+          if [ "$VAR_WEB_TLS_MODE" = "self-signed" ]; then export TF_VAR_web_tls_mode=self-signed; else export TF_VAR_web_tls_mode=off; fi
+          if [ "$TF_VAR_web_tls_mode" = "self-signed" ]; then
+            python3 "$GITHUB_WORKSPACE/scripts/ci/check_web_tls_floor.py" "$EFFECTIVE_WEB_IMAGE"
+          fi
+          printf 'mode=%s\nweb_image=%s\n' "$TF_VAR_web_tls_mode" "$EFFECTIVE_WEB_IMAGE" >> "$GITHUB_OUTPUT"
 
       - name: Set up Terraform
         uses: ./.github/actions/setup-terraform
@@ -726,6 +744,7 @@ jobs:
       api_image: ${{ steps.resolve_images.outputs.api_image }}
       web_image: ${{ steps.resolve_images.outputs.web_image }}
       migrator_image: ${{ steps.resolve_images.outputs.migrator_image }}
+      web_tls_mode: ${{ needs.policy-gates.outputs.web_tls_mode }}
     steps:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
@@ -821,6 +840,7 @@ jobs:
           PREVIOUS_API_IMAGE: ${{ inputs.previous_api_image }}
           PREVIOUS_WEB_IMAGE: ${{ inputs.previous_web_image }}
           PREVIOUS_MIGRATOR_IMAGE: ${{ inputs.previous_migrator_image }}
+          GATED_WEB_IMAGE: ${{ needs.policy-gates.outputs.web_image }}
         run: |
           set -euo pipefail
           # Shared across both appliances (T-701) — keep byte-identical.
@@ -869,6 +889,10 @@ jobs:
           validate_image_ref api "$API_IMG"
           validate_image_ref web "$WEB_IMG"
           validate_image_ref migrator "$MIGRATOR_IMG"
+          if [ "$WEB_IMG" != "$GATED_WEB_IMAGE" ]; then
+            echo "::error::The web image resolved for the plan differs from the policy-gated image."
+            exit 1
+          fi
           {
             echo "EFFECTIVE_API_IMAGE=${API_IMG}"
             echo "EFFECTIVE_WEB_IMAGE=${WEB_IMG}"
@@ -937,9 +961,8 @@ jobs:
           TF_VAR_dockerhub_token: ${{ secrets.DOCKERHUB_TOKEN }}
           TF_VAR_credential_encryption_key: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
           TF_VAR_github_token: ${{ steps.app-token.outputs.token }}
-          # AWS #180: the raw variable; `run` resolves it case-sensitively, because an
-          # expression's `==` ignores case and would let SELF-SIGNED opt in.
-          VAR_WEB_TLS_MODE: ${{ vars.CNA_WEB_TLS_MODE }}
+          # Keep the policy-gated mode even if the variable changes during the run.
+          VAR_WEB_TLS_MODE: ${{ needs.policy-gates.outputs.web_tls_mode }}
           AI_MODE: ${{ inputs.ai_mode }}
           BEDROCK_MODEL_ID: ${{ vars.CNA_BEDROCK_MODEL_ID }}
           VAR_AI_ENGINE_DEFAULT: ${{ vars.CNA_AI_ENGINE_DEFAULT }}
@@ -1307,9 +1330,8 @@ jobs:
           TF_VAR_dockerhub_token: ${{ secrets.DOCKERHUB_TOKEN }}
           TF_VAR_credential_encryption_key: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
           TF_VAR_github_token: ${{ steps.app-token.outputs.token }}
-          # AWS #180: the raw variable; `run` resolves it case-sensitively, because an
-          # expression's `==` ignores case and would let SELF-SIGNED opt in.
-          VAR_WEB_TLS_MODE: ${{ vars.CNA_WEB_TLS_MODE }}
+          # Keep the policy-gated mode even if the variable changes during the run.
+          VAR_WEB_TLS_MODE: ${{ needs.plan.outputs.web_tls_mode }}
           AI_MODE: ${{ inputs.ai_mode }}
           BEDROCK_MODEL_ID: ${{ vars.CNA_BEDROCK_MODEL_ID }}
           VAR_AI_ENGINE_DEFAULT: ${{ vars.CNA_AI_ENGINE_DEFAULT }}
@@ -1593,9 +1615,8 @@ jobs:
           TF_VAR_dockerhub_token: ${{ secrets.DOCKERHUB_TOKEN }}
           TF_VAR_credential_encryption_key: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
           TF_VAR_github_token: ${{ steps.app-token.outputs.token }}
-          # AWS #180: the raw variable; `run` resolves it case-sensitively, because an
-          # expression's `==` ignores case and would let SELF-SIGNED opt in.
-          VAR_WEB_TLS_MODE: ${{ vars.CNA_WEB_TLS_MODE }}
+          # Keep the policy-gated mode even if the variable changes during the run.
+          VAR_WEB_TLS_MODE: ${{ needs.plan.outputs.web_tls_mode }}
           AI_MODE: ${{ inputs.ai_mode }}
           BEDROCK_MODEL_ID: ${{ vars.CNA_BEDROCK_MODEL_ID }}
           VAR_AI_ENGINE_DEFAULT: ${{ vars.CNA_AI_ENGINE_DEFAULT }}
