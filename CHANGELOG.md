@@ -12,6 +12,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **210 and 220 refuse incompatible web images in self-signed TLS mode
+  ([#194](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/194)).**
+  They require the exact web tag and digest in Core's build catalog history and prove the
+  source commit includes Core #251. 210 uses the checked mode throughout the run; 220 reads
+  the deployed web task definition before either service is rolled. The `off` path and
+  existing image signature and migration floor gates remain in place.
 - **The signed-role refusal no longer tells the operator to switch the control
   off, and the verifier's role-off and transposition coverage is back
   ([#190](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/190),

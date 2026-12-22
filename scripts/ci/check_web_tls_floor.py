@@ -1,0 +1,141 @@
+"""Verify that a TLS-enabled AWS deployment uses a compatible Core web digest."""
+
+import json
+import os
+import re
+import subprocess
+import sys
+
+from check_rollback_schema_floor import CONTAINS, FULL_SHA, CannotVerify, GitHubCoreHistory, annotation
+
+# Core #251 was implemented by Core PR #303. Compare ancestry, not build time.
+TLS_FLOOR = "175b6a40-28810095-20d3819d-eb822976-3fed1e73".replace("-", "")
+CATALOG_PATH = ".deployment-catalog/latest-build.json"
+WEB_REFERENCE = re.compile(r"(docker\.io/[a-z0-9_-]+/cna):web-sha-([0-9a-f]{7})@(sha256:[0-9a-f]{64})")
+MAX_PAGES = 20
+CATALOG_QUERY = """
+query($owner: String!, $repo: String!, $start: String!, $path: String!, $after: String) {
+  repository(owner: $owner, name: $repo) {
+    object(expression: $start) {
+      ... on Commit {
+        oid
+        history(path: $path, first: 50, after: $after) {
+          nodes {
+            parents(first: 2) { totalCount nodes { oid } }
+            file(path: $path) { object { ... on Blob { text isTruncated } } }
+          }
+          pageInfo { endCursor hasNextPage }
+        }
+      }
+    }
+  }
+}
+"""
+
+
+def catalog_page(owner: str, repo: str, start: str, after: str | None) -> dict:
+    """Fetch one page with the workflow's existing contents-read Core token."""
+    variables = {"owner": owner, "repo": repo, "start": start, "path": CATALOG_PATH, "after": after}
+    try:
+        result = subprocess.run(
+            ["gh", "api", "graphql", "--hostname", "github.com", "--input", "-"],
+            input=json.dumps({"query": CATALOG_QUERY, "variables": variables}),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=25,
+            check=True,
+        )
+        response = json.loads(result.stdout)
+        if response.get("errors"):
+            raise CannotVerify("GitHub reported errors reading Core catalog history")
+        return response["data"]["repository"]["object"]
+    except (OSError, subprocess.SubprocessError, ValueError, AttributeError, KeyError, TypeError) as error:
+        raise CannotVerify(f"could not read Core catalog history ({type(error).__name__})") from None
+
+
+def published_commit(reference: str, owner: str, repo: str) -> str:
+    """Use Core main's catalog history, never a dispatch claim or an appliance commit."""
+    match = WEB_REFERENCE.fullmatch(reference)
+    if not match:
+        raise CannotVerify("expected a digest-pinned Core web reference")
+    image, short, digest = match.groups()
+    tagged = f"{image}:web-sha-{short}"
+    pinned = f"{image}@{digest}"
+    start = "refs/heads/main"
+    after = None
+    for _ in range(MAX_PAGES):
+        page = catalog_page(owner, repo, start, after)
+        try:
+            head = page["oid"]
+            if not isinstance(head, str) or not FULL_SHA.fullmatch(head):
+                raise CannotVerify("GitHub did not return a full Core catalog history commit")
+            if after is not None and head != start:
+                raise CannotVerify("Core catalog history changed during pagination")
+            start = head  # Further pages must use the same immutable main snapshot.
+            history = page["history"]
+            for node in history["nodes"]:
+                blob = node["file"]["object"]
+                if blob["isTruncated"] is not False:
+                    raise CannotVerify("GitHub returned a truncated Core catalog entry")
+                manifest = json.loads(blob["text"])
+                if manifest.get("images", {}).get("web") != tagged or manifest.get("digests", {}).get("web") != pinned:
+                    continue
+                commit = manifest.get("commit")
+                if (
+                    not isinstance(commit, str)
+                    or not FULL_SHA.fullmatch(commit)
+                    or not commit.startswith(short)
+                    or manifest.get("sha_tag") != f"sha-{short}"
+                ):
+                    raise CannotVerify("the matching Core catalog entry has inconsistent commit metadata")
+                # The Core publisher refuses to land a manifest on any other parent.
+                parents = node["parents"]
+                if parents["totalCount"] != 1 or parents["nodes"] != [{"oid": commit}]:
+                    raise CannotVerify("the Core catalog entry was not published directly atop its source commit")
+                return commit
+            cursor = history["pageInfo"]
+            if cursor["hasNextPage"] is False:
+                break
+            next_cursor = cursor["endCursor"]
+            if (
+                cursor["hasNextPage"] is not True
+                or not isinstance(next_cursor, str)
+                or not next_cursor
+                or next_cursor == after
+            ):
+                raise CannotVerify("GitHub returned invalid Core catalog pagination")
+            after = next_cursor
+        except (AttributeError, KeyError, TypeError, ValueError):
+            raise CannotVerify("GitHub returned malformed Core catalog history") from None
+    else:
+        raise CannotVerify("Core catalog history limit reached without a matching web image")
+    raise CannotVerify("Core main's catalog has no matching published web tag and digest")
+
+
+def main(reference: str) -> int:
+    try:
+        history = GitHubCoreHistory(os.getenv("CORE_OWNER", ""), os.getenv("CORE_REPO", ""), os.getenv("GH_TOKEN", ""))
+        expected_identity = (
+            f"https://github.com/{history.owner}/{history.repo}/.github/workflows/200-build-images.yml@refs/heads/main"
+        )
+        if os.getenv("IMAGE_SIGNING_IDENTITY") != expected_identity:
+            raise CannotVerify("the configured Core catalog and image signing identity do not match")
+        commit = published_commit(reference, history.owner, history.repo)
+        if history.relation(TLS_FLOOR, commit) != CONTAINS:
+            raise CannotVerify(f"published Core commit {commit[:7]} does not contain the web TLS change")
+    except CannotVerify as error:
+        message = (
+            f"Web TLS compatibility refused: {error}. Deploy a web image published by Core "
+            f"at or after {TLS_FLOOR[:7]} (Core #251 / PR #303)."
+        )
+        print(f"::error::{annotation(message)}", file=sys.stderr)
+        return 1
+    print(f"Verified published Core web commit {commit[:7]} contains the self-signed TLS change.")
+    return 0
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        sys.exit("::error::Pass one digest-pinned web reference to check_web_tls_floor.py.")
+    sys.exit(main(sys.argv[1]))

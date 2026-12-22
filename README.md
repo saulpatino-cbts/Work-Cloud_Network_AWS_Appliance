@@ -458,11 +458,15 @@ or files.
      (delete it if it was unset).
 
   **Older images.** While the mode is `self-signed`, every web image must be from CORE #251 or later.
-  A 210 rollback to a catalog release, or a 220 image-only redeploy, that picks an older web image
-  keeps the HTTPS target group and probe, the old image serves HTTP, and the web tier never becomes
-  healthy. Set that environment's `CNA_WEB_TLS_MODE` back to `off` (and run 210) before deploying
-  such an image; 220 bypasses Terraform and cannot change the mode at all. Nothing enforces this
-  yet (AWS #194).
+  210 checks the selected web image for both releases and rollbacks before planning, and binds
+  the plan and apply to the checked mode. 220 checks the mode on the deployed ECS web task
+  definition, not the GitHub variable; it cannot change the mode. Both require the exact web tag
+  and digest in Core `main`'s build catalog history and verify that the recorded source commit
+  contains [Core PR #303](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/pull/303).
+  Older or unverifiable images block the rollout. If an old build is no longer verifiable within
+  the bounded catalog lookup, use a newer published web image. With the mode `off`, the TLS
+  check adds no Core catalog lookup; the existing signature and database migration floor checks
+  still apply. Use a fresh run from current `main`, not a rerun of an older workflow revision.
 
   **To roll back**, repeat steps 2–9 in a window, except that at step 4 you set the
   environment's `CNA_WEB_TLS_MODE` variable explicitly to `off`, and at step 8 it is
@@ -482,7 +486,7 @@ or files.
   `scripts/ci/test_web_tls_mode.py` fails the build if the variable's values or default, the root
   wiring, the derived locals, the target group's protocols, name and `create_before_destroy`, the
   container health check, the web-only placement of `CNA_WEB_TLS_MODE`, or the case-sensitive
-  bash resolver in every workload plan move; it runs that resolver and proves `SELF-SIGNED` does
+  bash mode resolver change; it runs that resolver and proves `SELF-SIGNED` does
   not opt in.
 
   `scripts/ci/test_service_connect_tls.py` pins all of this — the gate's default, the CA's mode

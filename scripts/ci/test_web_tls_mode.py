@@ -73,9 +73,11 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import check_web_tls_floor as tls_floor  # noqa: E402
 import tf_source  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -483,9 +485,9 @@ TG_ARN_OUTPUT = 'web_target_group_arn=$(terraform output -raw web_target_group_a
 TG_ARN_JOB_OUTPUT = "web_target_group_arn: ${{ steps.export_ids.outputs.web_target_group_arn }}"
 TG_ARN_CONSUMER = "WEB_TARGET_GROUP_ARN: ${{ needs.apply.outputs.web_target_group_arn }}"
 ROOT_OUTPUT = 'output "web_target_group_arn"'
-# Every workload plan reads the mode from one variable, so deploy, drift and
-# teardown plan the same target group (Copilot review on #191). The step passes
-# the raw value and its `run` script resolves it with bash's exact `=`: an
+# Each workflow reads the mode from one variable. 210 resolves it before its
+# compatibility check and keeps that result through all three workload plans.
+# The `run` script resolves the raw value with bash's exact `=`: an
 # expression's `==` cannot do this, because "GitHub ignores case when comparing
 # strings" (and contains/startsWith/endsWith are "not case sensitive" either) —
 # https://docs.github.com/en/actions/reference/workflows-and-actions/expressions
@@ -516,12 +518,13 @@ def workflow_findings(workflows, deploy):
         if TG_NAME_LOOKUP.search(text)
     ]
     for name, expected in WORKLOAD_PLANS.items():
-        for required in (MODE_FROM_VARIABLE, MODE_RESOLVER):
+        required_counts = ((MODE_FROM_VARIABLE, 1), (MODE_RESOLVER, expected + (name == "210-deploy.yml")))
+        for required, count in required_counts:
             found = workflows.get(name, "").count(required)
-            if found != expected:
+            if found != count:
                 findings.append(
                     f"{name}: `{required}` appears {found} time(s), expected "
-                    f"{expected} — one per workload plan, so every plan sees the same mode."
+                    f"{count} — every plan must see the resolved mode."
                 )
     findings += [
         f"{name}: resolves web_tls_mode in an expression or step env "
@@ -537,6 +540,79 @@ def workflow_findings(workflows, deploy):
                 "must read the ARN Terraform resolved for this mode."
             )
     return findings
+
+
+class WebTLSFloorTests(unittest.TestCase):
+    head = "b" * 40
+    image = "docker.io/test/cna"
+    tagged = f"{image}:web-sha-{tls_floor.TLS_FLOOR[:7]}"
+    digest = f"sha256:{'a' * 64}"
+    reference = f"{tagged}@{digest}"
+
+    def page(self, *, digest=None, commit=None, parent=None, more=False, head=None):
+        manifest = {
+            "images": {"web": self.tagged},
+            "digests": {"web": f"{self.image}@{digest or self.digest}"},
+            "sha_tag": f"sha-{tls_floor.TLS_FLOOR[:7]}",
+            "commit": commit or tls_floor.TLS_FLOOR,
+        }
+        return {
+            "oid": head or self.head,
+            "history": {
+                "nodes": [{
+                    "file": {"object": {"text": json.dumps(manifest), "isTruncated": False}},
+                    "parents": {"totalCount": 1, "nodes": [{"oid": parent or manifest["commit"]}]},
+                }],
+                "pageInfo": {"hasNextPage": more, "endCursor": "next-catalog-page" if more else None},
+            },
+        }
+
+    def test_exact_published_digest_can_be_found_in_older_catalog_snapshot(self):
+        other_digest = f"sha256:{'c' * 64}"
+        with patch.object(tls_floor, "catalog_page", side_effect=[self.page(digest=other_digest, more=True), self.page()]) as pages:
+            self.assertEqual(tls_floor.published_commit(self.reference, "owner", "core"), tls_floor.TLS_FLOOR)
+        self.assertEqual(pages.call_args_list[0].args, ("owner", "core", "refs/heads/main", None))
+        self.assertEqual(pages.call_args_list[1].args, ("owner", "core", self.head, "next-catalog-page"))
+
+    def test_catalog_refuses_a_tag_only_match_inconsistent_commit_and_changed_snapshot(self):
+        cases = (
+            ([self.page(digest=f"sha256:{'c' * 64}")], "no matching published web tag and digest"),
+            ([self.page(commit="d" * 40)], "inconsistent commit metadata"),
+            ([self.page(parent="d" * 40)], "not published directly atop its source commit"),
+            ([self.page(digest=f"sha256:{'c' * 64}", more=True), self.page(head="d" * 40)], "changed during pagination"),
+            ([{}], "malformed Core catalog history"),
+        )
+        for pages, reason in cases:
+            with self.subTest(reason=reason), patch.object(tls_floor, "catalog_page", side_effect=pages):
+                with self.assertRaisesRegex(tls_floor.CannotVerify, reason):
+                    tls_floor.published_commit(self.reference, "owner", "core")
+
+    def test_only_verified_ancestry_of_the_full_catalog_commit_passes(self):
+        environ = {
+            "CORE_OWNER": "owner",
+            "CORE_REPO": "core",
+            "GH_TOKEN": "synthetic-token",
+            "IMAGE_SIGNING_IDENTITY": "https://github.com/owner/core/.github/workflows/200-build-images.yml@refs/heads/main",
+        }
+        floor = tls_floor.TLS_FLOOR
+        descendant = f"{floor[:7]}{'a' * 33}"
+        for status, base, commit, expected in (
+            ("identical", floor, floor, 0),
+            ("ahead", floor, descendant, 0),
+            ("behind", "e" * 40, descendant, 1),
+            ("diverged", "e" * 40, descendant, 1),
+            ("ahead", "e" * 40, descendant, 1),
+        ):
+            with (
+                self.subTest(status=status, base=base),
+                patch.dict(os.environ, environ, clear=True),
+                patch.object(tls_floor, "catalog_page", return_value=self.page(commit=commit)),
+                patch.object(tls_floor.GitHubCoreHistory, "_get", return_value={"status": status, "merge_base_commit": {"sha": base}}) as get,
+                patch("builtins.print"),
+            ):
+                self.assertEqual(tls_floor.main(self.reference), expected)
+                get.assert_called_once_with(f"compare/{floor}...{commit}?per_page=1")
+
 
 class RepositoryTests(unittest.TestCase):
     def test_the_variable_is_declared_with_a_safe_default_everywhere(self):

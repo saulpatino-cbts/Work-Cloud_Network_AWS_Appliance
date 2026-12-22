@@ -261,6 +261,47 @@ jobs:
           echo "api_service=${PREFIX}-api" >> "$GITHUB_OUTPUT"
           echo "web_service=${PREFIX}-web" >> "$GITHUB_OUTPUT"
 
+      # 220 copies the live task definition, not the configuration a future 210
+      # would apply. Check that immutable revision before rolling either service.
+      - name: Verify the replacement web image against the deployed TLS mode
+        id: web_tls_floor
+        if: inputs.web_image != ''
+        env:
+          CLUSTER: ${{ steps.names.outputs.cluster }}
+          SERVICE: ${{ steps.names.outputs.web_service }}
+          INPUT_WEB_IMAGE: ${{ inputs.web_image }}
+          GH_TOKEN: ${{ steps.core-token.outputs.token }}
+          CORE_OWNER: ${{ vars.CORE_OWNER }}
+          CORE_REPO: ${{ vars.CORE_REPO }}
+        run: |
+          set -euo pipefail
+          task_definition=$(aws ecs describe-services --cluster "$CLUSTER" --services "$SERVICE" \
+            --query 'services[0].taskDefinition' --output text)
+          if [[ ! "$task_definition" =~ ^arn:[a-z0-9-]+:ecs:[a-z0-9-]+:[0-9]{12}:task-definition/[A-Za-z0-9_-]+:[1-9][0-9]*$ ]]; then
+            echo "::error::Cannot resolve the deployed web task definition; start with 210 · Deploy."
+            exit 1
+          fi
+          if ! mode=$(aws ecs describe-task-definition --task-definition "$task_definition" \
+            --query 'taskDefinition.containerDefinitions' --output json \
+            | jq -er '
+              map(select(.name == "cna-web"))
+              | if length != 1 then error("expected one cna-web container") else .[0] end
+              | if ((.environmentFiles // []) | length) != 0
+                   or any(.secrets[]?; .name == "CNA_WEB_TLS_MODE")
+                then error("TLS mode cannot be read from the inline environment") else . end
+              | [ .environment[]? | select(.name == "CNA_WEB_TLS_MODE") ]
+              | if length == 0 then "off"
+                elif length == 1 and (.[0].value == "" or .[0].value == "off") then "off"
+                elif length == 1 and .[0].value == "self-signed" then "self-signed"
+                else error("missing, invalid or ambiguous TLS mode") end'); then
+            echo "::error::Cannot verify CNA_WEB_TLS_MODE on the deployed web task definition."
+            exit 1
+          fi
+          if [ "$mode" = "self-signed" ]; then
+            python3 "$GITHUB_WORKSPACE/scripts/ci/check_web_tls_floor.py" "$INPUT_WEB_IMAGE"
+          fi
+          echo "task_definition=$task_definition" >> "$GITHUB_OUTPUT"
+
       # `az containerapp update --image` becomes: read the service's current
       # task definition, swap the application container's image, register it as
       # a new revision (tagged so the deploy role's tag-scoped ecs:* covers the
@@ -281,7 +322,10 @@ jobs:
           CLUSTER: ${{ steps.names.outputs.cluster }}
           SERVICE: ${{ steps.names.outputs.web_service }}
           CONTAINER: cna-web
-        run: bash "$GITHUB_WORKSPACE/scripts/ci/ecs_update_image.sh"
+          EXPECTED_TASK_DEFINITION: ${{ steps.web_tls_floor.outputs.task_definition }}
+        run: |
+          : "${EXPECTED_TASK_DEFINITION:?Web TLS gate did not verify a task definition}"
+          bash "$GITHUB_WORKSPACE/scripts/ci/ecs_update_image.sh"
 
       - name: Verify cna-web health after update
         if: inputs.web_image != ''
