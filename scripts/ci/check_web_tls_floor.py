@@ -36,6 +36,8 @@ query($owner: String!, $repo: String!, $start: String!, $path: String!, $after: 
 def catalog_page(owner: str, repo: str, start: str, after: str | None) -> dict:
     """Fetch one page with the workflow's existing contents-read Core token."""
     variables = {"owner": owner, "repo": repo, "start": start, "path": CATALOG_PATH, "after": after}
+    # 220 has already authenticated to AWS to determine the active task definition.
+    cli_env = {key: os.environ[key] for key in ("PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "GH_TOKEN") if key in os.environ}
     try:
         result = subprocess.run(
             ["gh", "api", "graphql", "--hostname", "github.com", "--input", "-"],
@@ -45,6 +47,7 @@ def catalog_page(owner: str, repo: str, start: str, after: str | None) -> dict:
             encoding="utf-8",
             timeout=25,
             check=True,
+            env=cli_env,
         )
         response = json.loads(result.stdout)
         if response.get("errors"):
@@ -52,6 +55,28 @@ def catalog_page(owner: str, repo: str, start: str, after: str | None) -> dict:
         return response["data"]["repository"]["object"]
     except (OSError, subprocess.SubprocessError, ValueError, AttributeError, KeyError, TypeError) as error:
         raise CannotVerify(f"could not read Core catalog history ({type(error).__name__})") from None
+
+
+def matching_source(node: dict, tagged: str, pinned: str, short: str) -> str | None:
+    blob = node["file"]["object"]
+    if blob["isTruncated"] is not False:
+        raise CannotVerify("GitHub returned a truncated Core catalog entry")
+    manifest = json.loads(blob["text"])
+    if manifest.get("images", {}).get("web") != tagged or manifest.get("digests", {}).get("web") != pinned:
+        return None
+    commit = manifest.get("commit")
+    if (
+        not isinstance(commit, str)
+        or not FULL_SHA.fullmatch(commit)
+        or not commit.startswith(short)
+        or manifest.get("sha_tag") != f"sha-{short}"
+    ):
+        raise CannotVerify("the matching Core catalog entry has inconsistent commit metadata")
+    # The Core publisher refuses to land a manifest on any other parent.
+    parents = node["parents"]
+    if parents["totalCount"] != 1 or parents["nodes"] != [{"oid": commit}]:
+        raise CannotVerify("the Core catalog entry was not published directly atop its source commit")
+    return commit
 
 
 def published_commit(reference: str, owner: str, repo: str) -> str:
@@ -75,25 +100,9 @@ def published_commit(reference: str, owner: str, repo: str) -> str:
             start = head  # Further pages must use the same immutable main snapshot.
             history = page["history"]
             for node in history["nodes"]:
-                blob = node["file"]["object"]
-                if blob["isTruncated"] is not False:
-                    raise CannotVerify("GitHub returned a truncated Core catalog entry")
-                manifest = json.loads(blob["text"])
-                if manifest.get("images", {}).get("web") != tagged or manifest.get("digests", {}).get("web") != pinned:
-                    continue
-                commit = manifest.get("commit")
-                if (
-                    not isinstance(commit, str)
-                    or not FULL_SHA.fullmatch(commit)
-                    or not commit.startswith(short)
-                    or manifest.get("sha_tag") != f"sha-{short}"
-                ):
-                    raise CannotVerify("the matching Core catalog entry has inconsistent commit metadata")
-                # The Core publisher refuses to land a manifest on any other parent.
-                parents = node["parents"]
-                if parents["totalCount"] != 1 or parents["nodes"] != [{"oid": commit}]:
-                    raise CannotVerify("the Core catalog entry was not published directly atop its source commit")
-                return commit
+                commit = matching_source(node, tagged, pinned, short)
+                if commit is not None:
+                    return commit
             cursor = history["pageInfo"]
             if cursor["hasNextPage"] is False:
                 break

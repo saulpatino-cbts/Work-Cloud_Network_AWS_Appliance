@@ -587,6 +587,31 @@ class WebTLSFloorTests(unittest.TestCase):
                 with self.assertRaisesRegex(tls_floor.CannotVerify, reason):
                     tls_floor.published_commit(self.reference, "owner", "core")
 
+    def test_partial_catalog_response_cannot_provide_provenance(self):
+        broken = self.page(more=True)
+        broken["history"]["nodes"][0]["file"]["object"]["isTruncated"] = True
+        with patch.object(tls_floor, "catalog_page", side_effect=[broken, self.page()]) as pages:
+            with self.assertRaisesRegex(tls_floor.CannotVerify, "truncated"):
+                tls_floor.published_commit(self.reference, "owner", "core")
+            self.assertEqual(pages.call_count, 1)
+
+    def test_catalog_client_refuses_graphql_errors_without_forwarding_aws_credentials(self):
+        for reply, error in (
+            (json.dumps({"errors": [{"message": "unavailable"}]}), "reported errors"),
+            ("invalid JSON", "could not read"),
+        ):
+            with (
+                self.subTest(reply=reply),
+                patch.dict(os.environ, {"GH_TOKEN": "fixture-token", "AWS_SESSION_TOKEN": "fixture-aws-session"}, clear=True),
+                patch.object(tls_floor.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=reply)) as run,
+            ):
+                with self.assertRaisesRegex(tls_floor.CannotVerify, error):
+                    tls_floor.catalog_page("owner", "core", "refs/heads/main", None)
+                self.assertEqual(run.call_args.kwargs["env"], {"GH_TOKEN": "fixture-token"})
+        with patch.object(tls_floor.subprocess, "run", side_effect=subprocess.TimeoutExpired("gh", 25)):
+            with self.assertRaisesRegex(tls_floor.CannotVerify, "TimeoutExpired"):
+                tls_floor.catalog_page("owner", "core", "refs/heads/main", None)
+
     def test_only_verified_ancestry_of_the_full_catalog_commit_passes(self):
         environ = {
             "CORE_OWNER": "owner",

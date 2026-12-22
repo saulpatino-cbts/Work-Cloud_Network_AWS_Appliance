@@ -2234,6 +2234,7 @@ class RollbackDecisionPathTests(_ShellStepTestCase):
             "PREVIOUS_API_IMAGE": "",
             "PREVIOUS_WEB_IMAGE": "",
             "PREVIOUS_MIGRATOR_IMAGE": "",
+            "GATED_WEB_IMAGE": "",
             "EFFECTIVE_API_IMAGE": "",
             "EFFECTIVE_WEB_IMAGE": "",
             "EFFECTIVE_MIGRATOR_IMAGE": "",
@@ -2269,6 +2270,7 @@ class RollbackDecisionPathTests(_ShellStepTestCase):
             EFFECTIVE_API_IMAGE=pinned("api", "a"),
             EFFECTIVE_WEB_IMAGE=pinned("web", "a"),
             EFFECTIVE_MIGRATOR_IMAGE=pinned("migrator", "a"),
+            GATED_WEB_IMAGE=pinned("web", "a"),
             PREVIOUS_API_IMAGE=pinned("api", "b"),
             PREVIOUS_WEB_IMAGE=pinned("web", "b"),
             PREVIOUS_MIGRATOR_IMAGE=pinned("migrator", "b"),
@@ -2285,6 +2287,7 @@ class RollbackDecisionPathTests(_ShellStepTestCase):
             PREVIOUS_API_IMAGE=pinned("api", "b"),
             PREVIOUS_WEB_IMAGE=pinned("web", "b"),
             PREVIOUS_MIGRATOR_IMAGE=pinned("migrator", "b"),
+            GATED_WEB_IMAGE=pinned("web", "b"),
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(outputs["api_image"], pinned("api", "b"))
@@ -2301,6 +2304,7 @@ class RollbackDecisionPathTests(_ShellStepTestCase):
             PREVIOUS_API_IMAGE=pinned("api", "b"),
             PREVIOUS_WEB_IMAGE=pinned("web", "b"),
             PREVIOUS_MIGRATOR_IMAGE=pinned("migrator", "b"),
+            GATED_WEB_IMAGE=pinned("web", "b"),
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(
@@ -2317,9 +2321,21 @@ class RollbackDecisionPathTests(_ShellStepTestCase):
             PREVIOUS_API_IMAGE=pinned("api", "b"),
             PREVIOUS_WEB_IMAGE=pinned("web", "b"),
             PREVIOUS_MIGRATOR_IMAGE=pinned("migrator", "b"),
+            GATED_WEB_IMAGE=pinned("web", "c"),
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(outputs["api_image"], pinned("api", "c"))
+
+    def test_plan_refuses_a_web_digest_that_the_policy_gate_did_not_approve(self):
+        result, _, outputs = self.plan(
+            INPUT_API_IMAGE=pinned("api", "c"),
+            INPUT_WEB_IMAGE=pinned("web", "c"),
+            INPUT_MIGRATOR_IMAGE=pinned("migrator", "c"),
+            GATED_WEB_IMAGE=pinned("web", "b"),
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("differs from the policy-gated image", result.stdout)
+        self.assertEqual(outputs, {})
 
     # --- what a rollback refuses -------------------------------------------
 
@@ -2363,6 +2379,7 @@ class RollbackDecisionPathTests(_ShellStepTestCase):
             DEPLOY_MODE="rollback",
             PREVIOUS_API_IMAGE=pinned("api", "b"),
             PREVIOUS_WEB_IMAGE=pinned("web", "b"),
+            GATED_WEB_IMAGE=pinned("web", "b"),
             jq_output=pinned("migrator", "b"),
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -2390,6 +2407,7 @@ class RollbackDecisionPathTests(_ShellStepTestCase):
             INPUT_WEB_IMAGE=pinned("web", "c"),
             INPUT_MIGRATOR_IMAGE=pinned("migrator", "c"),
             PREVIOUS_API_IMAGE=pinned("api", "b"),
+            GATED_WEB_IMAGE=pinned("web", "c"),
         )
         self.assertEqual(self.jq_argv.read_text(encoding="utf-8"), "")
 
