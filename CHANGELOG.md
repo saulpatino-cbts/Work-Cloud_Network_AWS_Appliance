@@ -12,6 +12,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **The signed-role refusal no longer tells the operator to switch the control
+  off, and the verifier's role-off and transposition coverage is back
+  ([#190](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/190),
+  mirrored by
+  [Azure #150](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/150)).**
+  The "signed, but not as role" error ended with "keep
+  REQUIRE_SIGNED_IMAGE_ROLE off until every rollback-reachable digest carries
+  it", yet the same branch is reached by a digest signed as a *different* role
+  -- the transposition the control exists to refuse. It now tells the operator
+  to check that the reference names the intended role and digest, and mentions
+  a pre-core-#207 digest only as one possible cause.
+  `test_verify_image_signature.sh` restores the cases dropped in the #125
+  convergence: a signature failure with the role requirement off (plain
+  identity error, no role diagnosis, exactly one `cosign verify` per timestamp
+  path), a cli/web transposition with the role required (by tag and by signed
+  role), a passing non-api role, an unannotated cli digest, and the look-alike
+  values `TRUE`, `yes` and `1`. Both files are shared with the Azure appliance;
+  both `sibling_shared_files.py` rows move.
 - **The signed-role verifier is byte-identical with the Azure appliance again
   ([#125](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/125),
   converging with
