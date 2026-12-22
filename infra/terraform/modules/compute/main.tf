@@ -41,7 +41,7 @@ resource "aws_ecs_task_definition" "api" {
   cpu                      = var.api_cpu
   memory                   = var.api_memory
   execution_role_arn       = var.task_execution_role_arn
-  task_role_arn            = var.task_role_arn
+  task_role_arn            = var.api_task_role_arn
 
   # A list of container OBJECTS, sidecar appended only when enabled. The earlier
   # jsonencode(compact([jsonencode(...)])) produced a JSON array of strings,

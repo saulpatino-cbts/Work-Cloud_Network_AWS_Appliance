@@ -411,6 +411,8 @@ $oidcProviderArn = "arn:${partition}:iam::${accountId}:oidc-provider/token.actio
 # scripts/ci/test_deploy_role_least_privilege.py fails the build on drift.
 $boundaryPolicyName = "$namePrefix-deploy-boundary"
 $boundaryPolicyArn = "arn:${partition}:iam::${accountId}:policy/${boundaryPolicyName}"
+$apiTaskRoleArn = "arn:${partition}:iam::${accountId}:role/${namePrefix}-ecs-api-task"
+$discoveryRoleArn = "arn:${partition}:iam::*:role/CNA-Assessment-Scanner"
 $iamRoleFamilyArn = "arn:${partition}:iam::${accountId}:role/${namePrefix}-*"
 $iamPolicyFamilyArn = "arn:${partition}:iam::${accountId}:policy/${namePrefix}-*"
 $iamServiceLinkedRoles = "arn:${partition}:iam::${accountId}:role/aws-service-role/*"
@@ -419,7 +421,7 @@ $iamServiceLinkedRoles = "arn:${partition}:iam::${accountId}:role/aws-service-ro
 $deployRoleArn = "arn:${partition}:iam::${accountId}:role/${deployRoleName}"
 
 # The only services this stack hands a role to:
-#   ecs-tasks.amazonaws.com       modules/identity  ecs_task_execution, ecs_task
+#   ecs-tasks.amazonaws.com       modules/identity  ecs_task_execution, ecs_task, ecs_api_task
 #   monitoring.rds.amazonaws.com  modules/database  monitoring
 #   vpc-flow-logs.amazonaws.com   environments/*/platform  flow
 #   ecs.amazonaws.com             modules/compute   service_connect_tls
@@ -681,6 +683,15 @@ $boundaryPolicyDocument = [ordered]@{
                 "route53:ListResourceRecordSets"
             )
             Resource = @("*")
+        },
+        [ordered]@{
+            # The boundary intersects the API role policy. Do not let the
+            # deploy role or other bounded roles gain this permission.
+            Sid       = "ApiTaskDiscoveryCeiling"
+            Effect    = "Allow"
+            Action    = @("sts:AssumeRole")
+            Resource  = @($discoveryRoleArn)
+            Condition = @{ ArnEquals = @{ "aws:PrincipalArn" = $apiTaskRoleArn } }
         }
     ) + $iamScopedStatements + $certificateValidationStatements
 }

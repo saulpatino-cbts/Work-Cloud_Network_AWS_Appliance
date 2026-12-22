@@ -1799,16 +1799,19 @@ jobs:
       # ECS has no one-off "job" resource, so the migration runs as a Fargate
       # task from a task definition registered here: the api task definition
       # with its image swapped for the migrator image, its port mappings and
-      # health check removed, and only DATABASE_URL kept from its secrets. Same
-      # task/execution roles, same app subnets and security group (the platform
-      # SG rule already allows 5432 from the app SG), same awslogs group as the
+      # health check removed, and only DATABASE_URL kept from its secrets. Use
+      # the non-discovery task role, the API's execution role, and the same app
+      # subnets and security group (the platform SG rule already allows 5432
+      # from the app SG), same awslogs group as the
       # api with a `migrator` stream prefix. The definition is tagged
       # Project=cna so the deploy role's tag-scoped ecs:* covers RunTask on it.
       - name: Run database migrations
         env:
           CLUSTER: ${{ steps.export_ids.outputs.ecs_cluster_name }}
+          MIGRATOR_TASK_ROLE_ARN: ${{ steps.export_ids.outputs.task_role_arn }}
         run: |
           set -euo pipefail
+          : "${MIGRATOR_TASK_ROLE_ARN:?Missing non-discovery task role ARN}"
           API_FAMILY="${NAME_PREFIX}-api"
           MIGRATOR_FAMILY="${NAME_PREFIX}-migrator"
 
@@ -1817,7 +1820,7 @@ jobs:
           APP_SG=$(echo "$PLATFORM_OUT" | jq -r '.app_security_group_id.value')
 
           API_TD=$(aws ecs describe-task-definition --task-definition "$API_FAMILY" --query 'taskDefinition' --output json)
-          MIGRATOR_TD=$(echo "$API_TD" | jq --arg family "$MIGRATOR_FAMILY" --arg image "$MIGRATOR_IMAGE" '
+          MIGRATOR_TD=$(echo "$API_TD" | jq --arg family "$MIGRATOR_FAMILY" --arg image "$MIGRATOR_IMAGE" --arg task_role "$MIGRATOR_TASK_ROLE_ARN" '
             {
               family: $family,
               networkMode: .networkMode,
@@ -1825,7 +1828,7 @@ jobs:
               cpu: .cpu,
               memory: .memory,
               executionRoleArn: .executionRoleArn,
-              taskRoleArn: .taskRoleArn,
+              taskRoleArn: $task_role,
               runtimePlatform: .runtimePlatform,
               containerDefinitions: [
                 (.containerDefinitions[] | select(.name == "cna-api") | {

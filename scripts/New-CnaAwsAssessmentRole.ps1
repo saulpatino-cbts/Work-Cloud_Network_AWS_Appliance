@@ -2,29 +2,29 @@
 .SYNOPSIS
 Creates the read-only AWS role the CNA app's "Add Cloud Connection" form asks
 for — in the management account and, optionally, in every account of the
-organization — and emits everything the form needs.
+organization — and configures trust for the selected credential mode.
 
 .DESCRIPTION
 The AWS counterpart of the Azure appliance's New-CnaAssessmentServicePrincipal.ps1.
-Discovery signs in to the management account with the access key entered on
-the form, lists the organization's accounts, and assumes a role of the SAME
-NAME in each one (the name is taken from the role ARN on the form), passing the
-external ID. This script builds exactly that shape:
+On an AWS appliance, use -ApplianceIdentity with the API's ECS task role ARN
+and the ExternalId shown by CNA. Discovery assumes the management account role
+to list accounts and then uses the same scanner role name and ExternalId in the
+other accounts. No scanner user or access key is needed. This script builds:
 
   1. The scanner role in the current (management) account, trusting one
      principal — the scanner principal — with an sts:ExternalId condition, and
      carrying ONE policy this script writes: the exact read actions CNA network
-     discovery calls, and nothing else.
+     discovery calls. In appliance-identity mode this role can also list the
+     organization's accounts. Member roles do not receive that permission.
   2. With -OrganizationWide: a CloudFormation StackSet (service-managed
      permissions, auto-deployment on) that creates the identical role in every
      member account under the given organizational units, so new accounts are
      covered as they join.
-  3. With -CreateScannerUser: the scanner principal itself — an IAM user whose
+  3. For the explicit access-key fallback, -CreateScannerUser creates an IAM user whose
      only permissions are to assume the scanner role IN NAMED ACCOUNTS, list the
      organization's accounts and enumerate regions — plus one access key, shown
-     once. The form needs an access key because the API container has no ambient
-     AWS credential chain; a long-lived key is the trade-off, so rotate it
-     (re-run the script) and delete the user when the engagement ends.
+     once unless -SkipAccessKey is supplied. Rotate the key when needed and
+     delete the user when the engagement ends.
 
 What the role may do
 --------------------
@@ -67,8 +67,8 @@ script detaches those three policies from an existing role. It does NOT remove
 any other policy someone attached to the role by hand; it lists what it finds
 and warns, because deleting a grant this script never wrote is not its call.
 
-Idempotent: re-running reuses the role, StackSet and user, refreshes the trust
-policy and, unless -SkipAccessKey, mints a fresh access key.
+Re-running reuses the role, StackSet and any scanner user. It refreshes trust
+and permissions; only -CreateScannerUser without -SkipAccessKey mints a key.
 
 Secrets policy: the secret access key is printed ONCE to the console and is
 never written to disk or to the report. The external ID is not a credential
@@ -79,11 +79,17 @@ Name of the scanner role in every account. Must be identical everywhere —
 discovery derives it from the ARN on the form.
 
 .PARAMETER ScannerPrincipalArn
-ARN of the IAM principal (in the management account) that will assume the
-scanner role. Required unless -CreateScannerUser.
+ARN of the IAM principal that will assume the scanner role. For
+-ApplianceIdentity, use the appliance's api_task_role_arn output. Required
+unless -CreateScannerUser.
 
 .PARAMETER ExternalId
-External ID for the assume-role condition. Generated when omitted.
+External ID for the assume-role condition. Copy the value from CNA with
+-ApplianceIdentity. For access-key setup, generated when omitted.
+
+.PARAMETER ApplianceIdentity
+Use the API's ECS task role as the trusted principal. Requires the default
+scanner role and the ExternalId shown by CNA. Creates no IAM user or key.
 
 .PARAMETER CreateScannerUser
 Create (or reuse) the IAM user named by -ScannerUserName as the scanner
@@ -122,7 +128,8 @@ network-spend collector. Off by default.
 .PARAMETER OrganizationWide
 Also deploy the role to every member account through a service-managed
 CloudFormation StackSet. Requires running from the organization's management
-account (or a delegated administrator) with trusted access for StackSets.
+account with trusted access for StackSets. The access-key fallback also
+supports a delegated administrator as the StackSet operator.
 
 .PARAMETER OrganizationalUnitIds
 OU ids the StackSet's instances are created in, when this run creates the
@@ -141,8 +148,8 @@ Where the JSON run report is written (gitignored). Contains ARNs and account
 ids only — never the external ID or a key.
 
 .EXAMPLE
-# Management account only; you bring the scanner principal:
-./scripts/New-CnaAwsAssessmentRole.ps1 -ScannerPrincipalArn arn:aws:iam::111111111111:user/cna-scanner
+# Keyless setup: use the API task role ARN and the ExternalId copied from CNA.
+./scripts/New-CnaAwsAssessmentRole.ps1 -ApplianceIdentity -ScannerPrincipalArn $apiTaskRoleArn -ExternalId $externalId
 
 .EXAMPLE
 # Whole organization, and create the scanner user + access key for the form:
@@ -177,6 +184,8 @@ param(
     [string]$ScannerPrincipalArn = "",
 
     [string]$ExternalId = "",
+
+    [switch]$ApplianceIdentity,
 
     [switch]$CreateScannerUser,
 
@@ -298,7 +307,8 @@ function New-ScannerPolicyDocument {
     param(
         [switch]$WithFlowLogSummary,
         [string[]]$FlowLogGroupResources = @(),
-        [switch]$WithCostCollection
+        [switch]$WithCostCollection,
+        [switch]$WithOrganizationEnumeration
     )
 
     # --- guard:base-actions-begin ---
@@ -402,6 +412,14 @@ function New-ScannerPolicyDocument {
             Sid      = "ReadNetworkSpend"
             Effect   = "Allow"
             Action   = @("ce:GetCostAndUsage")
+            Resource = @("*")
+        }
+    }
+    if ($WithOrganizationEnumeration) {
+        $statements += [ordered]@{
+            Sid      = "EnumerateCustomerOrganization"
+            Effect   = "Allow"
+            Action   = @("organizations:ListAccounts")
             Resource = @("*")
         }
     }
@@ -523,6 +541,21 @@ function Resolve-AssumeRoleAccountIds {
 }
 
 # ─── Preflight ────────────────────────────────────────────────────────────────
+if ($ApplianceIdentity) {
+    if ($CreateScannerUser -or $SkipAccessKey -or $AssumeRoleAccountIds.Count -ne 0) {
+        throw "-ApplianceIdentity cannot be combined with scanner-user or access-key options."
+    }
+    if ($RoleName -cne "CNA-Assessment-Scanner" -or $ScannerPrincipalArn -cnotmatch ':role/') {
+        throw "-ApplianceIdentity requires the API task role ARN and the default root-path CNA-Assessment-Scanner role."
+    }
+    if ($ExternalId -cnotmatch '\Acna-[A-Za-z0-9]{1,64}-[0-9a-f]{32}\z') {
+        throw "Copy the generated ExternalId from the CNA connection form and pass it with -ExternalId."
+    }
+}
+if (-not $CreateScannerUser -and [string]::IsNullOrWhiteSpace($ScannerPrincipalArn)) {
+    throw "Pass -ScannerPrincipalArn (the principal that will assume $RoleName) or -CreateScannerUser."
+}
+
 Write-Step "Checking prerequisites"
 Assert-Command aws
 $identity = Invoke-Aws -Arguments @("sts", "get-caller-identity")
@@ -530,17 +563,34 @@ $accountId = [string]$identity.Account
 $partition = ([string]$identity.Arn).Split(":")[1]
 Write-Ok "AWS account $accountId ($partition), caller $($identity.Arn)"
 
-if (-not $CreateScannerUser -and [string]::IsNullOrWhiteSpace($ScannerPrincipalArn)) {
-    throw "Pass -ScannerPrincipalArn (the principal that will assume $RoleName) or -CreateScannerUser."
+if ($ApplianceIdentity) {
+    $principalArnParts = $ScannerPrincipalArn.Split(":")
+    if ($principalArnParts[1] -cne $partition -or $principalArnParts[4] -eq $accountId) {
+        throw "The appliance API task role must be in the same AWS partition and a different account from this scanner role."
+    }
 }
 
-# Resolved before anything is written, because the scanner user's policy names
-# these accounts explicitly.
-$assumeRoleAccountIds = Resolve-AssumeRoleAccountIds `
-    -CurrentAccountId $accountId `
-    -Requested $AssumeRoleAccountIds `
-    -FromOrganization:$OrganizationWide
-Write-Ok "Assume-role scope: $($assumeRoleAccountIds.Count) account(s) — $($assumeRoleAccountIds -join ', ')"
+if ($OrganizationWide) {
+    $org = Invoke-Aws -Arguments @("organizations", "describe-organization") -AllowFailure
+    if (-not $org) {
+        throw "Could not read the AWS Organization. Run per account without -OrganizationWide if this is a standalone account."
+    }
+    if ([string]$org.Organization.MasterAccountId -ne $accountId) {
+        if ($ApplianceIdentity) {
+            throw "-OrganizationWide with -ApplianceIdentity must run in the customer management account, where the entry role lists accounts."
+        }
+        Write-Warn "Account $accountId is not the management account ($($org.Organization.MasterAccountId)). StackSet deployment needs delegated-administrator rights for CloudFormation."
+    }
+}
+
+$assumeRoleAccountIds = @()
+if (-not $ApplianceIdentity) {
+    $assumeRoleAccountIds = Resolve-AssumeRoleAccountIds `
+        -CurrentAccountId $accountId `
+        -Requested $AssumeRoleAccountIds `
+        -FromOrganization:$OrganizationWide
+    Write-Ok "Assume-role scope: $($assumeRoleAccountIds.Count) account(s) — $($assumeRoleAccountIds -join ', ')"
+}
 
 # The flow-log summary is the only grant that reads log content, so its scope is
 # settled before anything is written and is never a wildcard. Two forms of the
@@ -560,10 +610,13 @@ if ($IncludeFlowLogSummary) {
     $flowLogResourcesTemplate = @('arn:${AWS::Partition}:logs:*:${AWS::AccountId}:log-group:' + $FlowLogGroupNamePrefix + '*')
 }
 
+# Core enumerates accounts through the local role even for standalone
+# accounts. The member StackSet policy does not need Organizations.
 $scannerPolicyDocument = New-ScannerPolicyDocument `
     -WithFlowLogSummary:$IncludeFlowLogSummary `
     -FlowLogGroupResources $flowLogResourcesLocal `
-    -WithCostCollection:$IncludeCostCollection
+    -WithCostCollection:$IncludeCostCollection `
+    -WithOrganizationEnumeration:$ApplianceIdentity
 
 $scannerPolicyDocumentForTemplate = New-ScannerPolicyDocument `
     -WithFlowLogSummary:$IncludeFlowLogSummary `
@@ -705,13 +758,6 @@ $coveredAccounts = @([pscustomobject]@{ Id = $accountId; Name = "management (thi
 $stackSetName = "cna-assessment-scanner-role"
 if ($OrganizationWide) {
     Write-Step "Deploying $RoleName to the organization with StackSet $stackSetName"
-    $org = Invoke-Aws -Arguments @("organizations", "describe-organization") -AllowFailure
-    if (-not $org) {
-        throw "This account is not an AWS Organizations management or delegated-administrator account (describe-organization failed). Run per account without -OrganizationWide instead."
-    }
-    if ([string]$org.Organization.MasterAccountId -ne $accountId) {
-        Write-Warn "Account $accountId is not the management account ($($org.Organization.MasterAccountId)). StackSet deployment needs delegated-administrator rights for CloudFormation."
-    }
 
     # Trusted access lets CloudFormation create the execution roles in member
     # accounts itself (service-managed permissions). Idempotent.
@@ -724,10 +770,9 @@ if ($OrganizationWide) {
     # reports the OUs its existing instances were deployed to.
     $stackSetTargets = $null
 
-    # Same role, same trust, same single least-privilege policy — the document
-    # is serialised from New-ScannerPolicyDocument so the member accounts can
-    # never drift from the management account's grant. It is embedded as a YAML
-    # block scalar under !Sub rather than as a flow mapping: a block scalar needs
+    # Same role, trust and discovery permissions, but no Organizations read.
+    # New-ScannerPolicyDocument keeps the discovery grants in sync. The policy
+    # is embedded as a YAML block scalar rather than as a flow mapping: it needs
     # no quote escaping, and !Sub resolves ${AWS::Partition}/${AWS::AccountId} in
     # the flow-log resource ARN to each member account's own values. The
     # external ID stays a parameter and never lives in the template body.
@@ -928,7 +973,9 @@ Write-Host "  External ID      : $ExternalId" -ForegroundColor Yellow
 if ($externalIdGenerated) {
     Write-Host "                     (generated now — shown ONCE, not saved anywhere by this script)" -ForegroundColor Yellow
 }
-if ($CreateScannerUser) {
+if ($ApplianceIdentity) {
+    Write-Host "  Credential mode  : Appliance identity (no access key)." -ForegroundColor White
+} elseif ($CreateScannerUser) {
     Write-Host "  Access Key ID    : $(if ($accessKeyId) { $accessKeyId } else { '(unchanged — -SkipAccessKey)' })" -ForegroundColor White
     if ($secretAccessKey) {
         Write-Host "  Secret Access Key: $secretAccessKey" -ForegroundColor Yellow
@@ -943,7 +990,9 @@ if ($CreateScannerUser) {
 }
 Write-Host ""
 Write-Host "  Accounts covered : $($coveredAccounts.Count)$(if (-not $OrganizationWide) { ' — re-run with -OrganizationWide to cover every member account' })"
-Write-Host "  Assume-role scope: $($assumeRoleAccountIds.Count) named account(s); no wildcard account is granted."
+if (-not $ApplianceIdentity) {
+    Write-Host "  Assume-role scope: $($assumeRoleAccountIds.Count) named account(s); no wildcard account is granted."
+}
 Write-Host "  Role grant       : read-only, $script:ScannerPolicyName$(if ($IncludeFlowLogSummary) { ' +flow-log summary' })$(if ($IncludeCostCollection) { ' +cost' })"
 if ($IncludeFlowLogSummary) {
     Write-Warn "The flow-log summary reads log CONTENT, limited to log groups matching '$FlowLogGroupNamePrefix*'. Confirm that prefix matches only flow-log groups."
@@ -952,8 +1001,10 @@ if ($IncludeFlowLogSummary) {
 }
 Write-Host "  Not removed      : any policy attached to an existing role that this script did not write — it warns about those above but leaves them in place."
 Write-Host "  New IAM principals can take a minute to propagate before 'Test connection' passes."
-Write-Host "  An account that joins the organization later is covered by the StackSet, but the"
-Write-Host "  scanner user's account list is not — re-run this script with -SkipAccessKey to refresh it."
+if ($CreateScannerUser -and $OrganizationWide) {
+    Write-Host "  An account that joins the organization later is covered by the StackSet, but the"
+    Write-Host "  scanner user's account list is not — re-run this script with -SkipAccessKey to refresh it."
+}
 
 New-Item -ItemType Directory -Path $ReportDirectory -Force | Out-Null
 $reportPath = Join-Path $ReportDirectory "$((Get-Date).ToString('yyyyMMdd-HHmmss'))-aws-scanner.json"

@@ -110,6 +110,8 @@ EXPECTED_OPTIONAL_ACTIONS = {
     "logs:GetQueryResults": "aws_network_depth.FlowLogAnalyzer._summarize_cw",
     # -IncludeCostCollection
     "ce:GetCostAndUsage": "aws_cost.AWSCostCollector",
+    # -ApplianceIdentity: management account only, never the member template.
+    "organizations:ListAccounts": "aws_discovery.AWSDiscovery._list_org_accounts",
 }
 
 # Withdrawn (AWS #151). -IncludeSecurityCollection granted these on Resource "*"
@@ -142,6 +144,7 @@ ALLOWED_SERVICE_PREFIXES = frozenset(
         "cloudwatch",
         "logs",
         "ce",
+        "organizations",
     }
 )
 
@@ -207,7 +210,7 @@ QUOTED = re.compile(r"""["']([^"']*)["']""")
 # The optional block's statements are each gated on their own switch. Nothing
 # else may act as the gate — `if ($true)` would make a switch-gated grant
 # unconditional while leaving it inside the optional sentinels.
-EXPECTED_OPTIONAL_GATES = frozenset({"WithFlowLogSummary", "WithCostCollection"})
+EXPECTED_OPTIONAL_GATES = frozenset({"WithFlowLogSummary", "WithCostCollection", "WithOrganizationEnumeration"})
 
 # The account field of an sts:AssumeRole resource ARN, as written in the script.
 ASSUME_ROLE_ACCOUNT_FIELD = re.compile(r"iam::([^:\"']*):role/")
@@ -870,6 +873,20 @@ class AssessmentRoleLeastPrivilegeTests(unittest.TestCase):
             "the switch-gated grant is not exactly the optional inventory. Extra: "
             f"{sorted(found - set(EXPECTED_OPTIONAL_ACTIONS))}; missing: "
             f"{sorted(set(EXPECTED_OPTIONAL_ACTIONS) - found)}.",
+        )
+
+    def test_only_keyless_management_role_can_list_accounts(self):
+        self.assertRegex(
+            self.optional,
+            r'if \(\$WithOrganizationEnumeration\) \{\s*\$statements \+= \[ordered\]@\{'
+            r'\s*Sid\s*=\s*"EnumerateCustomerOrganization"\s*Effect\s*=\s*"Allow"'
+            r'\s*Action\s*=\s*@\("organizations:ListAccounts"\)\s*Resource\s*=\s*@\("\*"\)\s*\}',
+        )
+        self.assertEqual(self.text.count("-WithOrganizationEnumeration"), 1)
+        self.assertRegex(
+            self.text,
+            r"\$scannerPolicyDocument = New-ScannerPolicyDocument[^\n]*`\n"
+            r"(?:[^\n]+`\n)*\s+-WithOrganizationEnumeration:\$ApplianceIdentity",
         )
 
     def test_every_action_belongs_to_an_allowed_service(self):

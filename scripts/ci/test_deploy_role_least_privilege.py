@@ -1456,6 +1456,24 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
         # Inside the outer brace, or the whole literal reads as one statement.
         return self.script[start + 1:stop - 1]
 
+    def test_only_the_api_task_role_can_use_the_discovery_boundary_grant(self):
+        grants = [
+            st for st in statements("powershell", self._boundary_region())
+            if st.effect == "Allow" and any(
+                action.lower() in {"sts:assumerole", "sts:*", "*"} for action in st.actions
+            )
+        ]
+        self.assertEqual(len(grants), 1)
+        grant = grants[0]
+        self.assertEqual(grant.actions, ["sts:AssumeRole"])
+        self.assertEqual(self._resources(grant), ("arn:<partition>:iam::*:role/CNA-Assessment-Scanner",))
+        self.assertEqual(grant.condition_operators(), {"ArnEquals"})
+        self.assertEqual(grant.condition_keys(), {"aws:PrincipalArn"})
+        self.assertEqual(
+            [self._resolve("powershell", value) for value in grant.condition_values("aws:PrincipalArn")],
+            ["arn:<partition>:iam::<account>:role/<prefix>-ecs-api-task"],
+        )
+
     # --- 9. the bootstrap replaces rather than skips ---------------------
 
     def test_the_bootstrap_replaces_an_existing_boundary(self):

@@ -1350,30 +1350,77 @@ An environment that has never been deployed is never touched by `230`.
 ## Giving CNA read-only access to an AWS account
 
 `scripts/New-CnaAwsAssessmentRole.ps1` is the script **the customer runs in their
-own AWS account**, before the assessment starts. It produces the three values the
-app's *Add Cloud Connection* form asks for: a role ARN, an external ID, and an
-access key. Nothing in this repository ever holds the customer's AWS credentials.
+own AWS account**. Use **Appliance identity** on an AWS appliance with images
+that include the [Core keyless release](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/pull/307).
+It uses the API's ECS task role and stores no scanner access key. **Access key**
+remains an explicit fallback. Never put customer credentials in this repository.
+
+### Appliance identity (keyless)
+
+1. For an existing appliance, the bootstrap owner must refresh each environment's
+   permissions boundary using `Initialize-CnaAwsGitHubSecrets.ps1` with the
+   original environment/account settings **before** the workload upgrade.
+   Preserve any existing Route 53 arguments. This is a regular bootstrap rerun,
+   not `-RemoveBootstrapPolicy`; if the Terraform-managed deploy policy is
+   already attached, re-run `-RemoveBootstrapPolicy` afterward to remove the
+   temporary inline copy. The deploy role cannot edit its own boundary. The web
+   and database migrator keep the original task role; the API-image Bedrock
+   verifier intentionally exercises the new API identity.
+2. Leave `aws_discovery_vendor_hosted` at its default (`false`) for
+   client-hosted or standalone appliances. For a vendor-hosted environment in
+   a separate AWS organization, set it to `true` in that workload root (for
+   the GitHub deployment, add `discovery.auto.tfvars.json` with
+   `{"aws_discovery_vendor_hosted":true}` under the environment's `workload`
+   directory on its deploy ref). This denies assumptions into the API
+   principal's organization. Never enable it inside the assessed client's
+   organization. The hosting **account** is always excluded. For an organization
+   assessment, do not host the appliance in the management account the scanner
+   needs to assume for account enumeration.
+3. Give the customer the workload's `terraform output -raw api_task_role_arn`.
+   Do not delete or recreate that IAM role (including by renaming the stack).
+   [IAM saves the role's unique principal ID](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_elements_principal.html#principal-roles)
+   in customer trust, so even restoring the same ARN requires updating the
+   trust policy in every target account and running **Test and save** again.
+4. In *Add Cloud Connection*, select **Appliance identity** and copy the
+   generated, read-only ExternalId. In the account to assess, or the customer's
+   management account for organization discovery, run the script with that
+   exact value and the API role ARN:
+
+   ```powershell
+   ./scripts/New-CnaAwsAssessmentRole.ps1 -ApplianceIdentity -ScannerPrincipalArn $apiTaskRoleArn -ExternalId $externalId
+   ```
+
+   Add `-OrganizationWide` to provision the member roles through StackSets.
+   The exact role is `/CNA-Assessment-Scanner` in every target account. The
+   standalone/management role gets `organizations:ListAccounts`; member
+   roles do not. Trust the API role ARN and use `StringEquals` with exactly
+   one `sts:ExternalId` value, never `StringLike`, wildcards, or a list.
+   Do not add ExternalId conditions to the appliance role's permissions
+   policy, boundary, or SCP: they would mask the customer-side check.
+5. Enter the scanner role ARN in the form and use **Test and save**. CloudTrail
+   should show two denied `AssumeRole` calls before each successful test
+   (`CNA-TestConnection`), discovery session (`CNA-Discovery`), and refresh
+   (roughly hourly). They use the real session name and duration. These
+   checks are not a substitute for exact-match trust; if Core detects
+   loosened trust during discovery, it fails the job.
+
+### Access-key fallback
+
+Select **Access key** only when needed. Use an existing scanner IAM user as
+`-ScannerPrincipalArn` or explicitly create one and its key:
 
 ```powershell
-# One account, you supply the principal that will assume the role:
-./scripts/New-CnaAwsAssessmentRole.ps1 -ScannerPrincipalArn arn:aws:iam::111111111111:user/cna-scanner
-
-# Whole organization, and create the scanner user and access key for the form:
 ./scripts/New-CnaAwsAssessmentRole.ps1 -CreateScannerUser -OrganizationWide
-
-# Two named accounts only:
-./scripts/New-CnaAwsAssessmentRole.ps1 -CreateScannerUser -AssumeRoleAccountIds '111111111111','222222222222'
-
-# Add the flow-log summary, scoped to the log groups that hold flow logs:
-./scripts/New-CnaAwsAssessmentRole.ps1 -CreateScannerUser -IncludeFlowLogSummary -FlowLogGroupNamePrefix /aws/vpc/flow-logs
 ```
 
-Preview any of these with `-WhatIf` first: nothing is written, and every line
-the script prints for a step it did not take begins with "Would".
-
-Run it from the account you want assessed, or from the organization's management
-account with `-OrganizationWide`. It is idempotent: re-running refreshes the
-trust policy, the permissions and (unless `-SkipAccessKey`) the access key.
+`-WhatIf` previews AWS writes. Reuse the saved ExternalId on an existing
+connection and use `-SkipAccessKey` with `-CreateScannerUser` when not rotating
+the key. The script replaces trust when re-run: switching an existing role or
+StackSet to keyless stops the old access-key connection from using that role.
+Plan that cutover rather than treating both modes as simultaneous fallback for
+the same role. Core also validates the ARN and ExternalId of existing access-key
+credentials more strictly; correct and re-save nonconforming connections if
+discovery refuses them.
 
 ### What the customer is being asked to grant
 
@@ -1629,7 +1676,7 @@ module gains a mutating AWS call again.
 > role's owner. So a re-run guarantees "none of those three, plus exactly the
 > inline policy above" — not "no broader than a fresh role".
 
-### Where the role can be assumed
+### Where the fallback access-key role can be assumed
 
 The scanner principal may assume the role only in accounts named explicitly in
 its policy — never "any account with a role of this name". The list is resolved
@@ -1649,10 +1696,10 @@ without rotating the key.
 
 ### After the engagement
 
-Delete the scanner user and the role. The access key is long-lived — the API
-container runs outside AWS and has no ambient credential chain, so the form needs
-one — which is exactly why it should not outlive the assessment. Rotate it by
-re-running the script; the previous key stays active until you delete it.
+Remove the customer scanner role or its CNA trust when it is no longer needed.
+If you used the fallback, remove its IAM user and keys too. A fallback key is
+long-lived; rotation creates a new key and the previous one stays active until
+you delete it.
 
 ---
 

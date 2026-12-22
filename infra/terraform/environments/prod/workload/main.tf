@@ -43,9 +43,10 @@ module "identity" {
   # null in byo-api (module.ai has count 0). The attachment is gated on the
   # plan-time mode, not on the JSON: the JSON is unknown until the application
   # inference profile exists (AWS #58).
-  task_bedrock_policy_json   = one(module.ai[*].task_bedrock_policy_json)
-  attach_task_bedrock_policy = local.ai_saas
-  enable_xray                = var.enable_xray
+  task_bedrock_policy_json    = one(module.ai[*].task_bedrock_policy_json)
+  attach_task_bedrock_policy  = local.ai_saas
+  enable_xray                 = var.enable_xray
+  aws_discovery_vendor_hosted = var.aws_discovery_vendor_hosted
   # The deploy role's only Route 53 write, scoped to this zone and to
   # _*.<custom_domain_name> CNAMEs; absent while route53_zone_id is null (AWS #51).
   route53_zone_id    = var.route53_zone_id
@@ -250,6 +251,7 @@ module "compute" {
 
   task_execution_role_arn = module.identity.task_execution_role_arn
   task_role_arn           = module.identity.task_role_arn
+  api_task_role_arn       = module.identity.api_task_role_arn
 
   alb_certificate_arn = var.alb_certificate_arn
   enable_autoscaling  = true
