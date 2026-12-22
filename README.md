@@ -1424,10 +1424,14 @@ original role trust and StackSet template/parameters securely. Use
 `-ReplaceExistingTrust` only after planning for the old connection to stop
 working. For an organization, the script changes the management entry role
 only after the member operation succeeds and the StackSet has instances that
-are all `CURRENT`. A failed rollout can still have changed some member roles.
+are all `CURRENT` without scanner parameter overrides. The setup operator
+needs `cloudformation:DescribeStackInstance` for this check. If overrides
+remain, reset them to the StackSet defaults before retrying. A failed rollout
+can still have changed some member roles.
 To roll back, restore the original StackSet template and parameters (including
 the old principal and ExternalId) and verify every intended instance is
-`CURRENT`; restore the management role's saved trust if it was changed. Keep
+`CURRENT`; restore the management role's saved trust and script-owned inline
+policy if they were changed. Keep
 the existing access key and re-test the old connection. Core validates the
 ARN and ExternalId of existing access-key credentials more strictly; correct
 and re-save nonconforming connections if discovery refuses them.

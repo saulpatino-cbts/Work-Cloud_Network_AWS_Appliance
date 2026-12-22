@@ -1010,6 +1010,17 @@ Resources:
             if (-not $instances.Summaries -or @($instances.Summaries | Where-Object { $_.Status -ne "CURRENT" }).Count -ne 0) {
                 throw "Keyless cutover incomplete: the StackSet must have instances and all must be CURRENT. The management role was not changed; verify or restore member-role trust before reusing the old connection."
             }
+            # CURRENT instances can retain overrides even after a successful update.
+            foreach ($instance in $instances.Summaries) {
+                $overrideKeys = Invoke-Aws -Arguments @(
+                    "cloudformation", "describe-stack-instance", "--stack-set-name", $stackSetName,
+                    "--stack-instance-account", $instance.Account, "--stack-instance-region", $instance.Region,
+                    "--query", "StackInstance.ParameterOverrides[].ParameterKey"
+                )
+                if (@($overrideKeys | Where-Object { $_ -in @("RoleName", "ScannerPrincipalArn", "ExternalId") }).Count -gt 0) {
+                    throw "Keyless cutover incomplete: scanner parameter overrides remain on the StackSet instance for $($instance.Account) in $($instance.Region). The management role was not changed. Reset the instance's scanner parameters to the StackSet defaults before retrying."
+                }
+            }
         }
     } finally {
         Remove-Item -Path $templateFile -Force -ErrorAction SilentlyContinue

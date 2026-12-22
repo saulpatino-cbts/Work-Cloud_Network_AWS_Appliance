@@ -155,3 +155,22 @@ run "vendor_workload_rejects_client_hosted_boundary" {
 
   expect_failures = [aws_iam_role.ecs_api_task]
 }
+
+run "unexpected_wildcard_deny_blocks_api_rollout" {
+  command = plan
+
+  override_data {
+    target = data.aws_iam_policy.discovery_boundary
+    values = {
+      policy = <<-JSON
+        {"Version":"2012-10-17","Statement":[
+          {"Sid":"ApiTaskDiscoveryCeiling","Effect":"Allow","Action":["sts:AssumeRole"],"Resource":["arn:aws-us-gov:iam::????????????:role/CNA-Assessment-Scanner"],"Condition":{"ArnEquals":{"aws:PrincipalArn":"arn:aws-us-gov:iam::111111111111:role/cna-dev-ugw1-ecs-api-task"}}},
+          {"Effect":"Deny","Action":["sts:AssumeRole"],"Resource":["arn:aws-us-gov:iam::111111111111:role/*"]},
+          {"Effect":"Deny","Action":"sts:*","Resource":"*"}
+        ]}
+      JSON
+    }
+  }
+
+  expect_failures = [aws_iam_role.ecs_api_task]
+}

@@ -28,7 +28,11 @@ locals {
   ] : [])
   installed_discovery_boundary_statements = [
     for statement in jsondecode(data.aws_iam_policy.discovery_boundary.policy).Statement : jsonencode(statement)
-    if try(contains(tolist(statement.Action), "sts:AssumeRole"), statement.Action == "sts:AssumeRole", false)
+    # Unexpected STS, wildcard-service, or NotAction statements can change
+    # effective discovery permissions even if the exact bootstrap rules exist.
+    if can(statement.NotAction) || anytrue([
+      for action in try(flatten([statement.Action]), []) : can(regex("(?i)^(sts:|[^:]*[?*])", action))
+    ])
   ]
 
   ecs_task_xray_policy = jsonencode({

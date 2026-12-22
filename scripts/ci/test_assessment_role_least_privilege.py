@@ -1334,7 +1334,14 @@ function global:aws {
         'cloudformation list-stack-instances' {
             $status = if ($env:CNA_SETUP_CASE -eq 'stale') { 'OUTDATED' } else { 'CURRENT' }
             Write-Host "fixture:instances:$status"
-            '{"Summaries":[{"Account":"333333333333","Status":"' + $status + '","OrganizationalUnitId":"ou-test-12345678"}]}'
+            '{"Summaries":[{"Account":"333333333333","Region":"us-east-1","Status":"' + $status + '","OrganizationalUnitId":"ou-test-12345678"}]}'
+        }
+        'cloudformation describe-stack-instance' {
+            if ($args -notcontains 'StackInstance.ParameterOverrides[].ParameterKey') {
+                throw 'Expected to query parameter names only'
+            }
+            Write-Host 'fixture:override-keys-checked'
+            if ($env:CNA_SETUP_CASE -eq 'override') { '["ExternalId"]' } else { 'null' }
         }
         'organizations enable-aws-service-access' { Write-Host 'fixture:write:trusted-access'; '{}' }
         'cloudformation update-stack-set' {
@@ -1364,7 +1371,7 @@ $options = @{
     ApplianceIdentity = $true
     ScannerPrincipalArn = 'arn:aws:iam::222222222222:role/cna-dev-use1-ecs-api-task'
     ExternalId = 'cna-fixture-' + ('a' * 32)
-    OrganizationWide = $env:CNA_SETUP_CASE -in @('stale', 'failed', 'current')
+    OrganizationWide = $env:CNA_SETUP_CASE -in @('stale', 'failed', 'override', 'current')
     ReplaceExistingTrust = $env:CNA_SETUP_CASE -ne 'no-consent'
     ReportDirectory = $env:CNA_SETUP_REPORT
 }
@@ -1412,7 +1419,7 @@ try {
                 self.assertNotIn("fixture:write:", result.stdout)
 
     def test_partial_member_rollout_stops_before_changing_entry_trust(self):
-        for case in ("failed", "stale"):
+        for case in ("failed", "stale", "override"):
             with self.subTest(case=case):
                 result = self.run_setup(case)
                 self.assertNotEqual(result.returncode, 0)
@@ -1420,14 +1427,18 @@ try {
                 self.assertIn("fixture:write:stackset", result.stdout)
                 self.assertNotIn("fixture:write:entry-trust", result.stdout)
                 self.assertNotIn("Values for the Add Cloud Connection form", result.stdout)
+                if case == "override":
+                    self.assertIn("scanner parameter overrides remain", result.stderr)
+                    self.assertIn("fixture:instances:CURRENT", result.stdout)
 
     def test_current_member_rollout_allows_the_entry_role_cutover(self):
         result = self.run_setup("current")
         self.assertEqual(result.returncode, 0, result.stderr[-1500:])
         succeeded = result.stdout.index("fixture:operation:SUCCEEDED")
         current = result.stdout.index("fixture:instances:CURRENT", succeeded)
+        overrides = result.stdout.index("fixture:override-keys-checked", current)
         update = result.stdout.index("fixture:write:entry-trust")
-        self.assertLess(current, update)
+        self.assertLess(overrides, update)
         self.assertIn("Appliance identity (no access key)", result.stdout)
         self.assertIn("2 active account(s) with the keyless role configured", result.stdout)
 
