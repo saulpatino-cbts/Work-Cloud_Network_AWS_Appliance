@@ -1466,13 +1466,26 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
         self.assertEqual(len(grants), 1)
         grant = grants[0]
         self.assertEqual(grant.actions, ["sts:AssumeRole"])
-        self.assertEqual(self._resources(grant), ("arn:<partition>:iam::*:role/CNA-Assessment-Scanner",))
+        self.assertEqual(self._resources(grant), ("arn:<partition>:iam::????????????:role/CNA-Assessment-Scanner",))
         self.assertEqual(grant.condition_operators(), {"ArnEquals"})
         self.assertEqual(grant.condition_keys(), {"aws:PrincipalArn"})
         self.assertEqual(
             [self._resolve("powershell", value) for value in grant.condition_values("aws:PrincipalArn")],
             ["arn:<partition>:iam::<account>:role/<prefix>-ecs-api-task"],
         )
+
+    def test_boundary_enforces_host_exclusions_independently_of_the_api_role(self):
+        deny = [
+            st for st in statements("powershell", self._boundary_region())
+            if st.effect == "Deny" and st.actions == ["sts:AssumeRole"]
+        ]
+        self.assertEqual([self._resources(st) for st in deny], [
+            ("arn:<partition>:iam::<account>:role/*",),
+            ("*",),
+        ])
+        self.assertFalse(deny[0].condition_raw)
+        self.assertIn('if ($VendorHostedDiscovery) {', self._boundary_region())
+        self.assertIn('"aws:ResourceOrgID" = \'${aws:PrincipalOrgID}\'', deny[1].condition_raw)
 
     # --- 9. the bootstrap replaces rather than skips ---------------------
 

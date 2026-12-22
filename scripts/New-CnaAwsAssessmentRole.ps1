@@ -91,6 +91,11 @@ External ID for the assume-role condition. Copy the value from CNA with
 Use the API's ECS task role as the trusted principal. Requires the default
 scanner role and the ExternalId shown by CNA. Creates no IAM user or key.
 
+.PARAMETER ReplaceExistingTrust
+With -ApplianceIdentity, acknowledge that an existing scanner role or StackSet
+will stop trusting its previous principal and ExternalId. Save the original
+trust and StackSet settings securely before starting the cutover.
+
 .PARAMETER CreateScannerUser
 Create (or reuse) the IAM user named by -ScannerUserName as the scanner
 principal and mint an access key for the form.
@@ -187,6 +192,8 @@ param(
 
     [switch]$ApplianceIdentity,
 
+    [switch]$ReplaceExistingTrust,
+
     [switch]$CreateScannerUser,
 
     [ValidatePattern('^[A-Za-z0-9+=,.@_-]{1,64}$')]
@@ -264,13 +271,18 @@ function Invoke-Aws {
     param(
         [string[]]$Arguments,
         [switch]$AllowFailure,
+        [string[]]$AllowErrorCode = @(),
         [switch]$NoOutput
     )
     $args = @($Arguments) + @("--region", $Region, "--output", "json")
     if (-not [string]::IsNullOrWhiteSpace($AwsProfile)) { $args += @("--profile", $AwsProfile) }
     $raw = & aws @args 2>&1
     if ($LASTEXITCODE -ne 0) {
-        if ($AllowFailure) { return $null }
+        if ($AllowFailure -or (
+            $AllowErrorCode.Count -gt 0 -and
+            ($raw | Out-String) -cmatch 'An error occurred \(([A-Za-z0-9]+)\) when calling the [A-Za-z]+ operation' -and
+            $Matches[1] -cin $AllowErrorCode
+        )) { return $null }
         throw "aws $($Arguments -join ' ') failed: $raw"
     }
     if ($NoOutput -or [string]::IsNullOrWhiteSpace(($raw | Out-String))) { return $null }
@@ -540,6 +552,19 @@ function Resolve-AssumeRoleAccountIds {
     return $resolved.ToArray()
 }
 
+function Get-KeylessScannerRole {
+    $currentRole = Invoke-Aws -Arguments @("iam", "get-role", "--role-name", $RoleName) -AllowErrorCode "NoSuchEntity"
+    if ($currentRole) {
+        if ($currentRole.Role.Path -cne "/" -or $currentRole.Role.Arn -cne $roleArn) {
+            throw "An existing $RoleName is not at the required root-path ARN. No trust will be changed on that role."
+        }
+        if (-not $ReplaceExistingTrust) {
+            throw "An existing scanner role would have its trust replaced. Save the prior trust for rollback, then opt in with -ReplaceExistingTrust."
+        }
+    }
+    return $currentRole
+}
+
 # ─── Preflight ────────────────────────────────────────────────────────────────
 if ($ApplianceIdentity) {
     if ($CreateScannerUser -or $SkipAccessKey -or $AssumeRoleAccountIds.Count -ne 0) {
@@ -551,6 +576,8 @@ if ($ApplianceIdentity) {
     if ($ExternalId -cnotmatch '\Acna-[A-Za-z0-9]{1,64}-[0-9a-f]{32}\z') {
         throw "Copy the generated ExternalId from the CNA connection form and pass it with -ExternalId."
     }
+} elseif ($ReplaceExistingTrust) {
+    throw "-ReplaceExistingTrust is only used with -ApplianceIdentity."
 }
 if (-not $CreateScannerUser -and [string]::IsNullOrWhiteSpace($ScannerPrincipalArn)) {
     throw "Pass -ScannerPrincipalArn (the principal that will assume $RoleName) or -CreateScannerUser."
@@ -561,6 +588,9 @@ Assert-Command aws
 $identity = Invoke-Aws -Arguments @("sts", "get-caller-identity")
 $accountId = [string]$identity.Account
 $partition = ([string]$identity.Arn).Split(":")[1]
+$roleArn = "arn:${partition}:iam::${accountId}:role/${RoleName}"
+$stackSetName = "cna-assessment-scanner-role"
+$existingStackSet = $null
 Write-Ok "AWS account $accountId ($partition), caller $($identity.Arn)"
 
 if ($ApplianceIdentity) {
@@ -568,17 +598,26 @@ if ($ApplianceIdentity) {
     if ($principalArnParts[1] -cne $partition -or $principalArnParts[4] -eq $accountId) {
         throw "The appliance API task role must be in the same AWS partition and a different account from this scanner role."
     }
-}
-
-if ($OrganizationWide) {
+    $org = Invoke-Aws -Arguments @("organizations", "describe-organization") -AllowErrorCode "AWSOrganizationsNotInUseException"
+    if ($org -and [string]$org.Organization.MasterAccountId -ne $accountId) {
+        throw "Keyless setup must run in a standalone account or the customer management account. Use the management entry role and scope discovery to the member accounts."
+    }
+    if ($OrganizationWide -and -not $org) {
+        throw "-OrganizationWide needs an AWS Organization. Remove it for a standalone account."
+    }
+    if ($OrganizationWide) {
+        Get-KeylessScannerRole | Out-Null
+        $existingStackSet = Invoke-Aws -Arguments @("cloudformation", "describe-stack-set", "--stack-set-name", $stackSetName, "--call-as", "SELF") -AllowErrorCode @("StackSetNotFoundException", "StackSetNotFound")
+        if ($existingStackSet -and -not $ReplaceExistingTrust) {
+            throw "An existing scanner StackSet would have its member-role trust replaced. Save the prior settings for rollback, then opt in with -ReplaceExistingTrust."
+        }
+    }
+} elseif ($OrganizationWide) {
     $org = Invoke-Aws -Arguments @("organizations", "describe-organization") -AllowFailure
     if (-not $org) {
         throw "Could not read the AWS Organization. Run per account without -OrganizationWide if this is a standalone account."
     }
     if ([string]$org.Organization.MasterAccountId -ne $accountId) {
-        if ($ApplianceIdentity) {
-            throw "-OrganizationWide with -ApplianceIdentity must run in the customer management account, where the entry role lists accounts."
-        }
         Write-Warn "Account $accountId is not the management account ($($org.Organization.MasterAccountId)). StackSet deployment needs delegated-administrator rights for CloudFormation."
     }
 }
@@ -708,7 +747,6 @@ if ($CreateScannerUser) {
 }
 
 # ─── 2. Scanner role in this (management) account ─────────────────────────────
-Write-Step "Ensuring scanner role $RoleName in account $accountId"
 $trustPolicy = [ordered]@{
     Version   = "2012-10-17"
     Statement = @(
@@ -721,41 +759,49 @@ $trustPolicy = [ordered]@{
         }
     )
 }
-$trustFile = Write-TempJson -Document $trustPolicy
-try {
-    $role = Invoke-Aws -Arguments @("iam", "get-role", "--role-name", $RoleName) -AllowFailure
-    if ($role) {
-        if ($PSCmdlet.ShouldProcess($RoleName, "update trust policy")) {
-            Invoke-Aws -Arguments @("iam", "update-assume-role-policy", "--role-name", $RoleName, "--policy-document", "file://$trustFile") -NoOutput | Out-Null
-            Write-Ok "Role exists; trust policy refreshed for $ScannerPrincipalArn"
-        } else {
-            Write-Ok "Role exists; would refresh its trust policy for $ScannerPrincipalArn; nothing was written."
-        }
+function Set-LocalScannerRole {
+    Write-Step "Ensuring scanner role $RoleName in account $accountId"
+    $role = if ($ApplianceIdentity) {
+        Get-KeylessScannerRole
     } else {
-        if ($PSCmdlet.ShouldProcess($RoleName, "create role")) {
-            Invoke-Aws -Arguments @(
-                "iam", "create-role",
-                "--role-name", $RoleName,
-                "--assume-role-policy-document", "file://$trustFile",
-                "--description", "Read-only role assumed by the CNA assessment scanner",
-                "--max-session-duration", "3600",
-                "--tags", "Key=Project,Value=cna", "Key=Purpose,Value=assessment-scanner"
-            ) | Out-Null
-            Write-Ok "Created role"
-        } else {
-            Write-Ok "Would create role $RoleName; nothing was written."
-        }
+        Invoke-Aws -Arguments @("iam", "get-role", "--role-name", $RoleName) -AllowFailure
     }
-} finally {
-    Remove-Item -Path $trustFile -Force -ErrorAction SilentlyContinue
+    $trustFile = Write-TempJson -Document $trustPolicy
+    try {
+        if ($role) {
+            if ($PSCmdlet.ShouldProcess($RoleName, "update trust policy")) {
+                Invoke-Aws -Arguments @("iam", "update-assume-role-policy", "--role-name", $RoleName, "--policy-document", "file://$trustFile") -NoOutput | Out-Null
+                Write-Ok "Role exists; trust policy refreshed for $ScannerPrincipalArn"
+            } else {
+                Write-Ok "Role exists; would refresh its trust policy for $ScannerPrincipalArn; nothing was written."
+            }
+        } else {
+            if ($PSCmdlet.ShouldProcess($RoleName, "create role")) {
+                Invoke-Aws -Arguments @(
+                    "iam", "create-role",
+                    "--role-name", $RoleName,
+                    "--assume-role-policy-document", "file://$trustFile",
+                    "--description", "Read-only role assumed by the CNA assessment scanner",
+                    "--max-session-duration", "3600",
+                    "--tags", "Key=Project,Value=cna", "Key=Purpose,Value=assessment-scanner"
+                ) | Out-Null
+                Write-Ok "Created role"
+            } else {
+                Write-Ok "Would create role $RoleName; nothing was written."
+            }
+        }
+    } finally {
+        Remove-Item -Path $trustFile -Force -ErrorAction SilentlyContinue
+    }
+    Remove-LegacyManagedPolicyAttachments -Role $RoleName -Partition $partition
+    Set-ScannerRolePolicy -Role $RoleName -PolicyDocument $scannerPolicyDocument
 }
-Remove-LegacyManagedPolicyAttachments -Role $RoleName -Partition $partition
-Set-ScannerRolePolicy -Role $RoleName -PolicyDocument $scannerPolicyDocument
-$roleArn = "arn:${partition}:iam::${accountId}:role/${RoleName}"
+if (-not ($ApplianceIdentity -and $OrganizationWide)) {
+    Set-LocalScannerRole
+}
 
 # ─── 3. Every member account via a StackSet (optional) ────────────────────────
 $coveredAccounts = @([pscustomobject]@{ Id = $accountId; Name = "management (this account)" })
-$stackSetName = "cna-assessment-scanner-role"
 if ($OrganizationWide) {
     Write-Step "Deploying $RoleName to the organization with StackSet $stackSetName"
 
@@ -816,7 +862,7 @@ Resources:
         - Key: Purpose
           Value: assessment-scanner
 "@
-    $templateFile = [System.IO.Path]::GetTempFileName() + ".yaml"
+    $templateFile = [System.IO.Path]::GetTempFileName()
     Set-Content -Path $templateFile -Value $template -Encoding UTF8
     # The external ID is treated as a credential, so it never travels on a
     # command line (where it would land in shell history, ps output and process
@@ -830,7 +876,11 @@ Resources:
     $parameters = @("--parameters", "file://$parameterFile")
     $cliScope = "--region $Region" + $(if ([string]::IsNullOrWhiteSpace($AwsProfile)) { "" } else { " --profile $AwsProfile" })
     try {
-        $existing = Invoke-Aws -Arguments @("cloudformation", "describe-stack-set", "--stack-set-name", $stackSetName, "--call-as", "SELF") -AllowFailure
+        $existing = if ($ApplianceIdentity) {
+            $existingStackSet
+        } else {
+            Invoke-Aws -Arguments @("cloudformation", "describe-stack-set", "--stack-set-name", $stackSetName, "--call-as", "SELF") -AllowFailure
+        }
         $operationId = $null
         $createInstancesHint = $null
         if ($existing) {
@@ -885,8 +935,7 @@ Resources:
                 $op = Invoke-Aws -Arguments (@(
                     "cloudformation", "update-stack-set",
                     "--stack-set-name", $stackSetName,
-                    "--template-body", "file://$templateFile",
-                    "--parameters") + $parameters + @(
+                    "--template-body", "file://$templateFile") + $parameters + @(
                     "--capabilities", "CAPABILITY_NAMED_IAM",
                     "--permission-model", "SERVICE_MANAGED",
                     "--operation-preferences", "FailureTolerancePercentage=100,MaxConcurrentPercentage=100"
@@ -909,8 +958,7 @@ Resources:
                     "cloudformation", "create-stack-set",
                     "--stack-set-name", $stackSetName,
                     "--description", "CNA assessment scanner read-only role in every member account",
-                    "--template-body", "file://$templateFile",
-                    "--parameters") + $parameters + @(
+                    "--template-body", "file://$templateFile") + $parameters + @(
                     "--capabilities", "CAPABILITY_NAMED_IAM",
                     "--permission-model", "SERVICE_MANAGED",
                     "--auto-deployment", "Enabled=true,RetainStacksOnAccountRemoval=false",
@@ -953,6 +1001,16 @@ Resources:
                 }
             }
         }
+        if ($ApplianceIdentity) {
+            if (-not $operationId -and $WhatIfPreference) { return }
+            if (-not $operationId -or $state -ne "SUCCEEDED") {
+                throw "Keyless cutover incomplete: the member rollout did not succeed. The management role was not changed; verify or restore member-role trust before reusing the old connection."
+            }
+            $instances = Invoke-Aws -Arguments @("cloudformation", "list-stack-instances", "--stack-set-name", $stackSetName)
+            if (-not $instances.Summaries -or @($instances.Summaries | Where-Object { $_.Status -ne "CURRENT" }).Count -ne 0) {
+                throw "Keyless cutover incomplete: the StackSet must have instances and all must be CURRENT. The management role was not changed; verify or restore member-role trust before reusing the old connection."
+            }
+        }
     } finally {
         Remove-Item -Path $templateFile -Force -ErrorAction SilentlyContinue
         Remove-Item -Path $parameterFile -Force -ErrorAction SilentlyContinue
@@ -962,7 +1020,14 @@ Resources:
     $coveredAccounts = @($accounts.Accounts | Where-Object { $_.Status -eq "ACTIVE" } | ForEach-Object {
         [pscustomobject]@{ Id = [string]$_.Id; Name = [string]$_.Name }
     })
-    Write-Ok "$($coveredAccounts.Count) active account(s) in the organization"
+    if ($ApplianceIdentity) {
+        Set-LocalScannerRole
+        $memberAccountIds = @($instances.Summaries.Account)
+        $coveredAccounts = @($coveredAccounts | Where-Object { $_.Id -eq $accountId -or $_.Id -in $memberAccountIds })
+        Write-Ok "$($coveredAccounts.Count) active account(s) with the keyless role configured"
+    } else {
+        Write-Ok "$($coveredAccounts.Count) active account(s) in the organization"
+    }
 }
 
 # ─── Output ───────────────────────────────────────────────────────────────────

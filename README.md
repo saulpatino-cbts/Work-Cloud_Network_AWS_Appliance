@@ -1360,6 +1360,8 @@ remains an explicit fallback. Never put customer credentials in this repository.
 1. For an existing appliance, the bootstrap owner must refresh each environment's
    permissions boundary using `Initialize-CnaAwsGitHubSecrets.ps1` with the
    original environment/account settings **before** the workload upgrade.
+   Terraform reads the boundary's default policy version and refuses to plan
+   the API role if the discovery rules are missing or the hosting modes differ.
    Preserve any existing Route 53 arguments. This is a regular bootstrap rerun,
    not `-RemoveBootstrapPolicy`; if the Terraform-managed deploy policy is
    already attached, re-run `-RemoveBootstrapPolicy` afterward to remove the
@@ -1367,24 +1369,30 @@ remains an explicit fallback. Never put customer credentials in this repository.
    and database migrator keep the original task role; the API-image Bedrock
    verifier intentionally exercises the new API identity.
 2. Leave `aws_discovery_vendor_hosted` at its default (`false`) for
-   client-hosted or standalone appliances. For a vendor-hosted environment in
-   a separate AWS organization, set it to `true` in that workload root (for
+   client-hosted or standalone appliances; omit `-VendorHostedDiscovery` on
+   bootstrap. For a vendor-hosted appliance in a separate AWS organization,
+   pass `-VendorHostedDiscovery` to the bootstrap owner script and set
+   `aws_discovery_vendor_hosted` to `true` in that workload root (for
    the GitHub deployment, add `discovery.auto.tfvars.json` with
    `{"aws_discovery_vendor_hosted":true}` under the environment's `workload`
-   directory on its deploy ref). This denies assumptions into the API
-   principal's organization. Never enable it inside the assessed client's
-   organization. The hosting **account** is always excluded. For an organization
-   assessment, do not host the appliance in the management account the scanner
-   needs to assume for account enumeration.
+   directory on its deploy ref). The bootstrap-owned boundary denies
+   assumptions into the vendor organization, so the deploy role cannot remove
+   that protection. Never enable it inside the assessed client's organization.
+   The hosting **account** is always excluded. For an organization assessment,
+   do not host the appliance in the management account the scanner needs to
+   assume for account enumeration.
 3. Give the customer the workload's `terraform output -raw api_task_role_arn`.
    Do not delete or recreate that IAM role (including by renaming the stack).
    [IAM saves the role's unique principal ID](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_elements_principal.html#principal-roles)
    in customer trust, so even restoring the same ARN requires updating the
    trust policy in every target account and running **Test and save** again.
 4. In *Add Cloud Connection*, select **Appliance identity** and copy the
-   generated, read-only ExternalId. In the account to assess, or the customer's
-   management account for organization discovery, run the script with that
-   exact value and the API role ARN:
+   generated, read-only ExternalId. In a standalone account or the customer's
+   Organizations management account, run the script with that exact value and
+   the API role ARN. The setup operator needs `organizations:DescribeOrganization`.
+   An ordinary member account is not a supported entry point: use the
+   management role for enumeration, then scope the assessment to the target
+   accounts.
 
    ```powershell
    ./scripts/New-CnaAwsAssessmentRole.ps1 -ApplianceIdentity -ScannerPrincipalArn $apiTaskRoleArn -ExternalId $externalId
@@ -1397,12 +1405,8 @@ remains an explicit fallback. Never put customer credentials in this repository.
    one `sts:ExternalId` value, never `StringLike`, wildcards, or a list.
    Do not add ExternalId conditions to the appliance role's permissions
    policy, boundary, or SCP: they would mask the customer-side check.
-5. Enter the scanner role ARN in the form and use **Test and save**. CloudTrail
-   should show two denied `AssumeRole` calls before each successful test
-   (`CNA-TestConnection`), discovery session (`CNA-Discovery`), and refresh
-   (roughly hourly). They use the real session name and duration. These
-   checks are not a substitute for exact-match trust; if Core detects
-   loosened trust during discovery, it fails the job.
+5. Enter the scanner role ARN in the form and use **Test and save**. A
+   connection test does not verify account enumeration or member-role deployment.
 
 ### Access-key fallback
 
@@ -1415,12 +1419,18 @@ Select **Access key** only when needed. Use an existing scanner IAM user as
 
 `-WhatIf` previews AWS writes. Reuse the saved ExternalId on an existing
 connection and use `-SkipAccessKey` with `-CreateScannerUser` when not rotating
-the key. The script replaces trust when re-run: switching an existing role or
-StackSet to keyless stops the old access-key connection from using that role.
-Plan that cutover rather than treating both modes as simultaneous fallback for
-the same role. Core also validates the ARN and ExternalId of existing access-key
-credentials more strictly; correct and re-save nonconforming connections if
-discovery refuses them.
+the key. Before switching an existing role or StackSet to keyless, save the
+original role trust and StackSet template/parameters securely. Use
+`-ReplaceExistingTrust` only after planning for the old connection to stop
+working. For an organization, the script changes the management entry role
+only after the member operation succeeds and the StackSet has instances that
+are all `CURRENT`. A failed rollout can still have changed some member roles.
+To roll back, restore the original StackSet template and parameters (including
+the old principal and ExternalId) and verify every intended instance is
+`CURRENT`; restore the management role's saved trust if it was changed. Keep
+the existing access key and re-test the old connection. Core validates the
+ARN and ExternalId of existing access-key credentials more strictly; correct
+and re-save nonconforming connections if discovery refuses them.
 
 ### What the customer is being asked to grant
 

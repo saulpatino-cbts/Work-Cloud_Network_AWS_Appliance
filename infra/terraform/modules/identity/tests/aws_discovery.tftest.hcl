@@ -16,6 +16,18 @@ mock_provider "aws" {
   mock_data "aws_iam_policy_document" {
     defaults = { json = "{\"Version\":\"2012-10-17\",\"Statement\":[]}" }
   }
+
+  mock_data "aws_iam_policy" {
+    defaults = {
+      policy = <<-JSON
+        {"Version":"2012-10-17","Statement":[
+          {"Effect":"Allow","Action":["ec2:*"],"Resource":["*"]},
+          {"Sid":"ApiTaskDiscoveryCeiling","Effect":"Allow","Action":["sts:AssumeRole"],"Resource":["arn:aws-us-gov:iam::????????????:role/CNA-Assessment-Scanner"],"Condition":{"ArnEquals":{"aws:PrincipalArn":"arn:aws-us-gov:iam::111111111111:role/cna-dev-ugw1-ecs-api-task"}}},
+          {"Effect":"Deny","Action":["sts:AssumeRole"],"Resource":["arn:aws-us-gov:iam::111111111111:role/*"]}
+        ]}
+      JSON
+    }
+  }
 }
 
 override_resource {
@@ -56,7 +68,7 @@ run "client_hosted_allows_scanner_roles_elsewhere_in_the_customer_org" {
           Sid      = "AssumeClientScannerRoles"
           Effect   = "Allow"
           Action   = "sts:AssumeRole"
-          Resource = "arn:aws-us-gov:iam::*:role/CNA-Assessment-Scanner"
+          Resource = "arn:aws-us-gov:iam::????????????:role/CNA-Assessment-Scanner"
         },
         {
           Sid      = "IdentifyCaller"
@@ -86,9 +98,22 @@ run "vendor_hosted_adds_only_the_same_org_deny" {
     aws_discovery_vendor_hosted = true
   }
 
+  override_data {
+    target = data.aws_iam_policy.discovery_boundary
+    values = {
+      policy = <<-JSON
+        {"Version":"2012-10-17","Statement":[
+          {"Sid":"ApiTaskDiscoveryCeiling","Effect":"Allow","Action":["sts:AssumeRole"],"Resource":["arn:aws-us-gov:iam::????????????:role/CNA-Assessment-Scanner"],"Condition":{"ArnEquals":{"aws:PrincipalArn":"arn:aws-us-gov:iam::111111111111:role/cna-dev-ugw1-ecs-api-task"}}},
+          {"Effect":"Deny","Action":["sts:AssumeRole"],"Resource":["arn:aws-us-gov:iam::111111111111:role/*"]},
+          {"Effect":"Deny","Action":["sts:AssumeRole"],"Resource":["*"],"Condition":{"StringEquals":{"aws:ResourceOrgID":"$${aws:PrincipalOrgID}"}}}
+        ]}
+      JSON
+    }
+  }
+
   assert {
     condition = (
-      jsondecode(aws_iam_role_policy.ecs_api_task_discovery.policy).Statement[0].Resource == "arn:aws-us-gov:iam::*:role/CNA-Assessment-Scanner" &&
+      jsondecode(aws_iam_role_policy.ecs_api_task_discovery.policy).Statement[0].Resource == "arn:aws-us-gov:iam::????????????:role/CNA-Assessment-Scanner" &&
       jsondecode(aws_iam_role_policy.ecs_api_task_discovery.policy).Statement[2].Condition.StringEquals["aws:ResourceAccount"] == "111111111111"
     )
     error_message = "Vendor-hosted mode must retain the exact scanner scope and hosting-account deny."
@@ -106,4 +131,27 @@ run "vendor_hosted_adds_only_the_same_org_deny" {
     })), false) && length(jsondecode(aws_iam_role_policy.ecs_api_task_discovery.policy).Statement) == 4
     error_message = "Vendor-hosted mode must add exactly one deny for resources in the role's own organization."
   }
+}
+
+run "legacy_boundary_blocks_api_rollout" {
+  command = plan
+
+  override_data {
+    target = data.aws_iam_policy.discovery_boundary
+    values = {
+      policy = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[\"ec2:*\"],\"Resource\":[\"*\"]}]}"
+    }
+  }
+
+  expect_failures = [aws_iam_role.ecs_api_task]
+}
+
+run "vendor_workload_rejects_client_hosted_boundary" {
+  command = plan
+
+  variables {
+    aws_discovery_vendor_hosted = true
+  }
+
+  expect_failures = [aws_iam_role.ecs_api_task]
 }

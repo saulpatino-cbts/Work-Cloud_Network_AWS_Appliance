@@ -16,9 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Use the API ECS task role to assume only the customer's root-path
   `CNA-Assessment-Scanner` roles. The appliance account is always denied;
   vendor-hosted deployments can also deny their own organization. Existing
-  appliances must refresh the bootstrap boundary before deploying the
-  workload. The customer setup script supports keyless trust and retains the
-  explicit access-key fallback.
+  appliances must refresh the bootstrap-owned boundary before deploying the
+  workload; planning rejects outdated boundaries or a hosting-mode mismatch.
+  Customer setup retains the explicit access-key fallback and requires
+  acknowledgment before replacing existing trust.
 
 ### Changed
 - **The signed-role refusal no longer tells the operator to switch the control

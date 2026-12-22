@@ -85,6 +85,11 @@ environment whose boundary was created without it.
 The CloudFront custom domain (the CNA_CUSTOM_DOMAIN_NAME repository variable's value). Required with
 -Route53ZoneId and ignored without it.
 
+.PARAMETER VendorHostedDiscovery
+Deny the API task's keyless AWS discovery into the appliance organization.
+Use only when the appliance is vendor-hosted in an organization separate
+from the customer, and set aws_discovery_vendor_hosted in the workload too.
+
 .PARAMETER AwsProfile
 Named AWS CLI profile to use instead of the default credential chain.
 
@@ -148,6 +153,8 @@ param(
     [string]$Route53ZoneId = "",
 
     [string]$CustomDomainName = "",
+
+    [switch]$VendorHostedDiscovery,
 
     [string]$AwsProfile = "",
 
@@ -412,7 +419,7 @@ $oidcProviderArn = "arn:${partition}:iam::${accountId}:oidc-provider/token.actio
 $boundaryPolicyName = "$namePrefix-deploy-boundary"
 $boundaryPolicyArn = "arn:${partition}:iam::${accountId}:policy/${boundaryPolicyName}"
 $apiTaskRoleArn = "arn:${partition}:iam::${accountId}:role/${namePrefix}-ecs-api-task"
-$discoveryRoleArn = "arn:${partition}:iam::*:role/CNA-Assessment-Scanner"
+$discoveryRoleArn = "arn:${partition}:iam::????????????:role/CNA-Assessment-Scanner"
 $iamRoleFamilyArn = "arn:${partition}:iam::${accountId}:role/${namePrefix}-*"
 $iamPolicyFamilyArn = "arn:${partition}:iam::${accountId}:policy/${namePrefix}-*"
 $iamServiceLinkedRoles = "arn:${partition}:iam::${accountId}:role/aws-service-role/*"
@@ -692,6 +699,19 @@ $boundaryPolicyDocument = [ordered]@{
             Action    = @("sts:AssumeRole")
             Resource  = @($discoveryRoleArn)
             Condition = @{ ArnEquals = @{ "aws:PrincipalArn" = $apiTaskRoleArn } }
+        },
+        [ordered]@{
+            Effect   = "Deny"
+            Action   = @("sts:AssumeRole")
+            Resource = @("arn:${partition}:iam::${accountId}:role/*")
+        }
+        if ($VendorHostedDiscovery) {
+            [ordered]@{
+                Effect    = "Deny"
+                Action    = @("sts:AssumeRole")
+                Resource  = @("*")
+                Condition = @{ StringEquals = @{ "aws:ResourceOrgID" = '${aws:PrincipalOrgID}' } }
+            }
         }
     ) + $iamScopedStatements + $certificateValidationStatements
 }
@@ -733,6 +753,10 @@ if ($RemoveBootstrapPolicy) {
     }
     Write-Ok "Inline bootstrap policy removed; $deployRoleName now carries only Terraform-managed permissions."
     return
+}
+
+if (($boundaryPolicyDocument | ConvertTo-Json -Depth 10 -Compress).Length -gt 6144) {
+    throw "The generated permissions boundary exceeds the 6144-character IAM managed-policy limit. Check the environment name and any Route 53 arguments before retrying."
 }
 
 # ─── 1. GitHub OIDC identity provider ─────────────────────────────────────────
