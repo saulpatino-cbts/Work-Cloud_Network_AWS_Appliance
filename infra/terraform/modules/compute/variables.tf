@@ -50,7 +50,12 @@ variable "task_execution_role_arn" {
 }
 
 variable "task_role_arn" {
-  description = "ECS task role ARN (application identity)."
+  description = "ECS task role ARN for the web task."
+  type        = string
+}
+
+variable "api_task_role_arn" {
+  description = "ECS task role ARN for the API task, including AWS discovery."
   type        = string
 }
 

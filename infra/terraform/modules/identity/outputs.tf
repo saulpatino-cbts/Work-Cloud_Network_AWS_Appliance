@@ -24,8 +24,19 @@ output "task_execution_role_name" {
 }
 
 output "task_role_arn" {
-  description = "ARN of the ECS task role (application identity). Passed to the compute module."
+  description = "ARN of the original ECS task role (web and non-discovery tasks)."
   value       = aws_iam_role.ecs_task.arn
+}
+
+output "api_task_role_arn" {
+  description = "Stable API task role ARN for client scanner trust policies."
+  value       = aws_iam_role.ecs_api_task.arn
+  depends_on = [
+    aws_iam_role_policy.ecs_api_task_app,
+    aws_iam_role_policy.ecs_api_task_bedrock,
+    aws_iam_role_policy.ecs_api_task_xray,
+    aws_iam_role_policy.ecs_api_task_discovery,
+  ]
 }
 
 output "task_role_name" {

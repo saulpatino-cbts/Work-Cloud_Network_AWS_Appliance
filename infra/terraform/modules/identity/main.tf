@@ -243,8 +243,7 @@ resource "aws_iam_role_policy" "ecs_task_app" {
   policy = data.aws_iam_policy_document.ecs_task_app.json
 }
 
-# Bedrock invoke permissions are produced by the ai module and attached here so
-# the task role stays the single application identity (avoids a second role).
+# Preserve the existing task role's grants for older task revisions.
 resource "aws_iam_role_policy" "ecs_task_bedrock" {
   count  = var.attach_task_bedrock_policy ? 1 : 0
   name   = "${var.name_prefix}-ecs-task-bedrock"
@@ -259,23 +258,7 @@ resource "aws_iam_role_policy" "ecs_task_xray" {
   name  = "${var.name_prefix}-ecs-task-xray"
   role  = aws_iam_role.ecs_task.id
 
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [
-      {
-        Sid    = "XRayDaemonWrite"
-        Effect = "Allow"
-        Action = [
-          "xray:PutTraceSegments",
-          "xray:PutTelemetryRecords",
-          "xray:GetSamplingRules",
-          "xray:GetSamplingTargets",
-          "xray:GetSamplingStatisticSummaries",
-        ]
-        Resource = ["*"]
-      }
-    ]
-  })
+  policy = local.ecs_task_xray_policy
 }
 
 # ─── GitHub Actions OIDC deploy role ──────────────────────────────────────────

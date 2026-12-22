@@ -47,9 +47,13 @@ Requires PyYAML (installed by the workflow step that runs this file).
 Set CNA_ASSESSMENT_ROLE_SCRIPT to check a different copy of the script.
 """
 
+import base64
 import json
 import os
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -110,6 +114,8 @@ EXPECTED_OPTIONAL_ACTIONS = {
     "logs:GetQueryResults": "aws_network_depth.FlowLogAnalyzer._summarize_cw",
     # -IncludeCostCollection
     "ce:GetCostAndUsage": "aws_cost.AWSCostCollector",
+    # -ApplianceIdentity: management account only, never the member template.
+    "organizations:ListAccounts": "aws_discovery.AWSDiscovery._list_org_accounts",
 }
 
 # Withdrawn (AWS #151). -IncludeSecurityCollection granted these on Resource "*"
@@ -142,6 +148,7 @@ ALLOWED_SERVICE_PREFIXES = frozenset(
         "cloudwatch",
         "logs",
         "ce",
+        "organizations",
     }
 )
 
@@ -207,7 +214,7 @@ QUOTED = re.compile(r"""["']([^"']*)["']""")
 # The optional block's statements are each gated on their own switch. Nothing
 # else may act as the gate — `if ($true)` would make a switch-gated grant
 # unconditional while leaving it inside the optional sentinels.
-EXPECTED_OPTIONAL_GATES = frozenset({"WithFlowLogSummary", "WithCostCollection"})
+EXPECTED_OPTIONAL_GATES = frozenset({"WithFlowLogSummary", "WithCostCollection", "WithOrganizationEnumeration"})
 
 # The account field of an sts:AssumeRole resource ARN, as written in the script.
 ASSUME_ROLE_ACCOUNT_FIELD = re.compile(r"iam::([^:\"']*):role/")
@@ -872,6 +879,20 @@ class AssessmentRoleLeastPrivilegeTests(unittest.TestCase):
             f"{sorted(set(EXPECTED_OPTIONAL_ACTIONS) - found)}.",
         )
 
+    def test_only_keyless_management_role_can_list_accounts(self):
+        self.assertRegex(
+            self.optional,
+            r'if \(\$WithOrganizationEnumeration\) \{\s*\$statements \+= \[ordered\]@\{'
+            r'\s*Sid\s*=\s*"EnumerateCustomerOrganization"\s*Effect\s*=\s*"Allow"'
+            r'\s*Action\s*=\s*@\("organizations:ListAccounts"\)\s*Resource\s*=\s*@\("\*"\)\s*\}',
+        )
+        self.assertEqual(self.text.count("-WithOrganizationEnumeration"), 1)
+        self.assertRegex(
+            self.text,
+            r"\$scannerPolicyDocument = New-ScannerPolicyDocument[^\n]*`\n"
+            r"(?:[^\n]+`\n)*\s+-WithOrganizationEnumeration:\$ApplianceIdentity",
+        )
+
     def test_every_action_belongs_to_an_allowed_service(self):
         bad = sorted(a for a in actions(self.fn) if a.split(":", 1)[0] not in ALLOWED_SERVICE_PREFIXES)
         self.assertEqual(
@@ -1278,6 +1299,155 @@ class AssessmentRoleLeastPrivilegeTests(unittest.TestCase):
             [ln.strip() for ln in self.text.splitlines() if "Write-" in ln and "$createInstancesHint" in ln],
             [ln.strip() for ln in self.text[succeeded:].splitlines() if "Write-" in ln and "$createInstancesHint" in ln],
         )
+
+class KeylessSetupTests(unittest.TestCase):
+    FIXTURE = r"""
+$ErrorActionPreference = 'Stop'
+$global:ProgressPreference = 'SilentlyContinue'
+function global:Start-Sleep {}
+function global:aws {
+    $global:LASTEXITCODE = 0
+    switch ("$($args[0]) $($args[1])") {
+        'sts get-caller-identity' {
+            '{"Account":"111111111111","Arn":"arn:aws:iam::111111111111:role/operator"}'
+        }
+        'organizations describe-organization' {
+            if ($env:CNA_SETUP_CASE -eq 'standalone') {
+                $global:LASTEXITCODE = 254
+                'An error occurred (AWSOrganizationsNotInUseException) when calling the DescribeOrganization operation: fixture'
+                return
+            }
+            $master = if ($env:CNA_SETUP_CASE -eq 'member') { '333333333333' } else { '111111111111' }
+            '{"Organization":{"MasterAccountId":"' + $master + '"}}'
+        }
+        'iam get-role' {
+            if ($env:CNA_SETUP_CASE -eq 'standalone') {
+                $global:LASTEXITCODE = 254
+                'An error occurred (NoSuchEntity) when calling the GetRole operation: fixture'
+                return
+            }
+            $path = if ($env:CNA_SETUP_CASE -eq 'non-root') { '/legacy/' } else { '/' }
+            @{ Role = @{ Path = $path; Arn = "arn:aws:iam::111111111111:role${path}CNA-Assessment-Scanner" } } |
+                ConvertTo-Json -Compress
+        }
+        'cloudformation describe-stack-set' { '{"StackSet":{"StackSetName":"cna-assessment-scanner-role"}}' }
+        'cloudformation list-stack-instances' {
+            $status = if ($env:CNA_SETUP_CASE -eq 'stale') { 'OUTDATED' } else { 'CURRENT' }
+            Write-Host "fixture:instances:$status"
+            '{"Summaries":[{"Account":"333333333333","Region":"us-east-1","Status":"' + $status + '","OrganizationalUnitId":"ou-test-12345678"}]}'
+        }
+        'cloudformation describe-stack-instance' {
+            if ($args -notcontains 'StackInstance.ParameterOverrides[].ParameterKey') {
+                throw 'Expected to query parameter names only'
+            }
+            Write-Host 'fixture:override-keys-checked'
+            if ($env:CNA_SETUP_CASE -eq 'override') { '["ExternalId"]' } else { 'null' }
+        }
+        'organizations enable-aws-service-access' { Write-Host 'fixture:write:trusted-access'; '{}' }
+        'cloudformation update-stack-set' {
+            if (@($args | Where-Object { $_ -eq '--parameters' }).Count -ne 1) {
+                throw 'Expected one StackSet --parameters argument'
+            }
+            Write-Host 'fixture:write:stackset'
+            '{"OperationId":"fixture"}'
+        }
+        'cloudformation describe-stack-set-operation' {
+            $status = if ($env:CNA_SETUP_CASE -eq 'failed') { 'FAILED' } else { 'SUCCEEDED' }
+            Write-Host "fixture:operation:$status"
+            '{"StackSetOperation":{"Status":"' + $status + '"}}'
+        }
+        'iam create-role' { Write-Host 'fixture:write:create-entry'; '{}' }
+        'iam update-assume-role-policy' { Write-Host 'fixture:write:entry-trust'; '{}' }
+        'iam list-attached-role-policies' { '{"AttachedPolicies":[]}' }
+        'iam list-role-policies' { '{"PolicyNames":[]}' }
+        'iam put-role-policy' { Write-Host 'fixture:write:entry-policy'; '{}' }
+        'organizations list-accounts' {
+            '{"Accounts":[{"Id":"111111111111","Name":"entry","Status":"ACTIVE"},{"Id":"333333333333","Name":"target","Status":"ACTIVE"},{"Id":"444444444444","Name":"untargeted","Status":"ACTIVE"}]}'
+        }
+        default { throw "Unexpected fixture call: $($args[0]) $($args[1])" }
+    }
+}
+$options = @{
+    ApplianceIdentity = $true
+    ScannerPrincipalArn = 'arn:aws:iam::222222222222:role/cna-dev-use1-ecs-api-task'
+    ExternalId = 'cna-fixture-' + ('a' * 32)
+    OrganizationWide = $env:CNA_SETUP_CASE -in @('stale', 'failed', 'override', 'current')
+    ReplaceExistingTrust = $env:CNA_SETUP_CASE -ne 'no-consent'
+    ReportDirectory = $env:CNA_SETUP_REPORT
+}
+try {
+    & $env:CNA_SETUP_SCRIPT @options
+    exit 0
+} catch {
+    [Console]::Error.WriteLine($_.Exception.Message)
+    exit 1
+}
+"""
+
+    def run_setup(self, case):
+        executable = shutil.which("pwsh")
+        if not executable:
+            self.skipTest("pwsh is required for the offline scanner setup fixture")
+        encoded = base64.b64encode(self.FIXTURE.encode("utf-16-le")).decode("ascii")
+        with tempfile.TemporaryDirectory() as tmp:
+            return subprocess.run(
+                [executable, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+                cwd=tmp,
+                env={
+                    **os.environ,
+                    "PATH": "",
+                    "CNA_SETUP_CASE": case,
+                    "CNA_SETUP_SCRIPT": str(SCRIPT.resolve()),
+                    "CNA_SETUP_REPORT": tmp,
+                },
+                capture_output=True,
+                encoding="utf-8",
+                timeout=30,
+                check=False,
+            )
+
+    def test_bad_entry_role_or_unacknowledged_cutover_writes_nothing(self):
+        for case, message in (
+            ("member", "standalone account or the customer management account"),
+            ("non-root", "not at the required root-path ARN"),
+            ("no-consent", "-ReplaceExistingTrust"),
+        ):
+            with self.subTest(case=case):
+                result = self.run_setup(case)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn("fixture:write:", result.stdout)
+
+    def test_partial_member_rollout_stops_before_changing_entry_trust(self):
+        for case in ("failed", "stale", "override"):
+            with self.subTest(case=case):
+                result = self.run_setup(case)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Keyless cutover incomplete", result.stderr)
+                self.assertIn("fixture:write:stackset", result.stdout)
+                self.assertNotIn("fixture:write:entry-trust", result.stdout)
+                self.assertNotIn("Values for the Add Cloud Connection form", result.stdout)
+                if case == "override":
+                    self.assertIn("scanner parameter overrides remain", result.stderr)
+                    self.assertIn("fixture:instances:CURRENT", result.stdout)
+
+    def test_current_member_rollout_allows_the_entry_role_cutover(self):
+        result = self.run_setup("current")
+        self.assertEqual(result.returncode, 0, result.stderr[-1500:])
+        succeeded = result.stdout.index("fixture:operation:SUCCEEDED")
+        current = result.stdout.index("fixture:instances:CURRENT", succeeded)
+        overrides = result.stdout.index("fixture:override-keys-checked", current)
+        update = result.stdout.index("fixture:write:entry-trust")
+        self.assertLess(overrides, update)
+        self.assertIn("Appliance identity (no access key)", result.stdout)
+        self.assertIn("2 active account(s) with the keyless role configured", result.stdout)
+
+    def test_standalone_setup_creates_the_root_role_without_an_org(self):
+        result = self.run_setup("standalone")
+        self.assertEqual(result.returncode, 0, result.stderr[-1500:])
+        self.assertIn("fixture:write:create-entry", result.stdout)
+        self.assertNotIn("fixture:write:stackset", result.stdout)
+
 
 class WithdrawnSecurityCollectionTests(unittest.TestCase):
     """AWS #151: the security-findings grant is gone and cannot quietly return.

@@ -24,8 +24,13 @@ output "kms_key_arn" {
 }
 
 output "task_role_arn" {
-  description = "ECS task role ARN (application identity)."
+  description = "Original ECS task role ARN (web and non-discovery tasks)."
   value       = module.identity.task_role_arn
+}
+
+output "api_task_role_arn" {
+  description = "API task role ARN to give the customer for keyless AWS scanner trust."
+  value       = module.identity.api_task_role_arn
 }
 
 output "github_deploy_role_arn" {

@@ -573,3 +573,9 @@ variable "alb_origin_verify_rotation_ids" {
     error_message = "alb_origin_verify_rotation_ids must define a non-empty id for both the \"a\" and \"b\" slots."
   }
 }
+variable "aws_discovery_vendor_hosted" {
+  description = "Deny keyless AWS discovery into the hosting organization. Leave false for client-hosted or standalone appliances."
+  type        = bool
+  default     = false
+  nullable    = false
+}

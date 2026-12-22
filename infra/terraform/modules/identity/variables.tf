@@ -106,3 +106,21 @@ variable "custom_domain_name" {
     error_message = "custom_domain_name is required when route53_zone_id is set: without it the Route 53 grant could not be confined to the certificate's validation record."
   }
 }
+variable "aws_discovery_vendor_hosted" {
+  description = "Deny keyless AWS discovery into the hosting organization. Only enable for vendor hosting in an organization separate from every assessed customer."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "aws_discovery_role_name" {
+  description = "Exact root-path role name for keyless AWS discovery. Keep in sync with the bootstrap boundary and the customer setup script."
+  type        = string
+  default     = "CNA-Assessment-Scanner"
+  nullable    = false
+
+  validation {
+    condition     = var.aws_discovery_role_name == "CNA-Assessment-Scanner"
+    error_message = "Keyless AWS discovery requires the root-path CNA-Assessment-Scanner role."
+  }
+}
