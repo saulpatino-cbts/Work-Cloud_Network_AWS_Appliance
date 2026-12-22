@@ -100,7 +100,7 @@ jobs:
       # before deploying any image. Offline; the GitHub API is faked.
       - name: Rollback schema floor regression tests
         run: python3 scripts/ci/test_check_rollback_schema_floor.py
-      # AWS #159. Thirteen files here are copies of the Azure appliance's, and
+      # AWS #159. Fourteen files here are copies of the Azure appliance's, and
       # before this step one of them said so and nothing checked it. The guard
       # is offline on purpose: it reads only this checkout, so there is no
       # "could not reach the sibling" branch to get wrong. It proves the copies

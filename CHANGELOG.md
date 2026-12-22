@@ -12,6 +12,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **The approval-gate golden vectors are a shared file, and close two gaps
+  ([#171](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/171),
+  mirrored by [Azure #132](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/issues/132)).**
+  `scripts/ci/plan_fingerprint_vectors.json` was byte-identical in both
+  appliances but nothing checked that, so either side could re-record it
+  alone. It is now the fourteenth row of `sibling_shared_files.py`; the
+  thirteen existing rows are unchanged, and the count is updated in
+  `CLAUDE.md`, the manifest, its test and the `300-validate` comment. Two
+  vectors are appended (the first twenty are untouched): `deposed-current-first`
+  lists a replace with the current object first and must still hash as
+  `deposed`, and `sentinel-second-name` puts the token for the second folded
+  name into the plan and must be refused. Both fill gaps an independent review
+  of the corpus found — a sort that ignores `deposed`, and a sentinel check of
+  only the first name, both passed every earlier vector — and both are now
+  listed mutations the corpus must notice. Both appliances' `plan_fingerprint.py`
+  (AWS `edf3a05`, Azure `cb4948d`) produce all twenty-two recorded outcomes.
+  The vector-uniqueness test now compares digests without their dash
+  grouping. No change to the algorithm or to any workflow step.
 - **The signed-role verifier is byte-identical with the Azure appliance again
   ([#125](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/125),
   converging with
