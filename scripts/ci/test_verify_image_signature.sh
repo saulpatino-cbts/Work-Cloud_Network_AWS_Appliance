@@ -315,7 +315,10 @@ expect_wrong_role_advice() {
     cat "$WORK/stderr" >&2
     exit 1
   fi
-  if grep -Eiq 'REQUIRE_SIGNED_IMAGE_ROLE (off|false)|keep REQUIRE_SIGNED_IMAGE_ROLE|turn(ing)? (it |the [a-z ]+)?off|switch(ing)? (it |the [a-z ]+)?off|disabl' "$WORK/stderr"; then
+  # The refusal line must not steer the operator toward the switch at all: any
+  # mention of the variable, or of turning, setting, unsetting or disabling
+  # something off, is refused rather than enumerating phrasings.
+  if grep -F "but not as role" "$WORK/stderr" | grep -Eiq 'REQUIRE_SIGNED_IMAGE_ROLE|(^|[^a-z])off([^a-z]|$)|unset|disabl|false'; then
     echo "FAIL: ${description}: the advice tells the operator to turn the role requirement off" >&2
     cat "$WORK/stderr" >&2
     exit 1
