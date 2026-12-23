@@ -141,15 +141,17 @@ HTTPS_PROBE_TOKENS = (
     "port:${var.web_target_port}",
     "path:'/api/health'",
     "rejectUnauthorized:false",
-    "process.exit(r.statusCode<500?0:1)",
+    "process.exit(r.statusCode<500||r.statusCode===503?0:1)",
     ".on('timeout',()=>process.exit(1))",
     ".on('error',()=>process.exit(1))",
 )
-# The `off` branch is the probe every existing deployment runs today; an edit to
-# it would roll the web tier on the default path, so it is pinned byte for byte.
+# The `off` branch is the probe every default deployment runs; an edit to it
+# rolls the web tier on the default path, so it is pinned byte for byte. It
+# passes on 503 (database unreachable) so liveness does not depend on the
+# database (AWS #189).
 OFF_PROBE = (
     '"node -e \\"fetch(\'http://127.0.0.1:${var.web_target_port}/api/health\')'
-    '.then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))\\""'
+    '.then(r=>process.exit(r.status<500||r.status===503?0:1)).catch(()=>process.exit(1))\\""'
 )
 
 WEB_ENVIRONMENT = (
@@ -809,9 +811,9 @@ LOCALS_FIXTURE = """locals {
   )
 
   web_container_health_command = local.web_tls_enabled ? (
-    "node -e \\"require('https').get({host:'127.0.0.1',port:${var.web_target_port},path:'/api/health',rejectUnauthorized:false,timeout:4000},r=>process.exit(r.statusCode<500?0:1)).on('timeout',()=>process.exit(1)).on('error',()=>process.exit(1))\\""
+    "node -e \\"require('https').get({host:'127.0.0.1',port:${var.web_target_port},path:'/api/health',rejectUnauthorized:false,timeout:4000},r=>process.exit(r.statusCode<500||r.statusCode===503?0:1)).on('timeout',()=>process.exit(1)).on('error',()=>process.exit(1))\\""
     ) : (
-    "node -e \\"fetch('http://127.0.0.1:${var.web_target_port}/api/health').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))\\""
+    "node -e \\"fetch('http://127.0.0.1:${var.web_target_port}/api/health').then(r=>process.exit(r.status<500||r.status===503?0:1)).catch(()=>process.exit(1))\\""
   )
 
   api_environment = [for k, v in var.api_environment : { name = k, value = v }]
@@ -1084,16 +1086,27 @@ class FixtureTests(unittest.TestCase):
         self.assertEqual(len(container_health_findings(text, "f")), 1)
 
     def test_an_https_probe_without_port_or_exits_is_a_finding(self):
-        for token in ("port:${var.web_target_port},", ".on('error',()=>process.exit(1))", "r.statusCode<500?0:1"):
+        for token in ("port:${var.web_target_port},", ".on('error',()=>process.exit(1))", "r.statusCode<500||r.statusCode===503?0:1"):
             with self.subTest(removed=token):
                 source = LOCALS_FIXTURE.replace(token, "")
                 self.assertNotEqual(source, LOCALS_FIXTURE)
                 self.assertTrue(locals_findings(source, "fixture"))
     def test_an_edited_off_probe_is_a_finding(self):
-        source = LOCALS_FIXTURE.replace("r.status<500?0:1", "r.ok?0:1")
+        source = LOCALS_FIXTURE.replace("r.status<500||r.status===503?0:1", "r.ok?0:1")
         findings = locals_findings(source, "fixture")
         self.assertEqual(len(findings), 1, findings)
         self.assertIn("`off` branch", findings[0])
+
+    def test_a_probe_that_fails_on_503_is_a_finding(self):
+        # AWS #189: liveness must survive a database outage in both modes.
+        for old, new in (
+            ("r.status<500||r.status===503?0:1", "r.status<500?0:1"),
+            ("r.statusCode<500||r.statusCode===503?0:1", "r.statusCode<500?0:1"),
+        ):
+            with self.subTest(branch=old):
+                source = LOCALS_FIXTURE.replace(old, new)
+                self.assertNotEqual(source, LOCALS_FIXTURE)
+                self.assertEqual(len(locals_findings(source, "fixture")), 1)
     def test_a_verifying_https_probe_is_a_finding(self):
         text = LOCALS_FIXTURE.replace("rejectUnauthorized:false", "rejectUnauthorized:true")
         self.assertEqual(len(locals_findings(text, "f")), 1)

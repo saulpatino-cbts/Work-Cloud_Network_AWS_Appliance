@@ -363,8 +363,9 @@ or files.
   name; that form needs `name_prefix` of at most 24 characters, and a VPC move at port 3000 keeps
   the fixed name and so still collides); and
   the ECS container health check (an HTTPS probe that skips certificate verification for the
-  loopback call, or the unchanged HTTP probe; both pass only below status 500, so a `503` from
-  `/api/health` fails either — a known mismatch with the code comments, tracked as
+  loopback call, or the HTTP probe; both pass below status 500 and on the `503` that
+  `/api/health` returns while the database is unreachable, so a database outage does not restart
+  the web tier, and fail on any other 5xx, a timeout or no answer —
   [#189](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/189)). With
   the default an existing deployment plans no
   change to its target group or listener rule; it gets a new web task definition revision that

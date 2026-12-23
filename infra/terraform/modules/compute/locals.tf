@@ -101,13 +101,15 @@ locals {
   # HTTPS with certificate verification off for this loopback call only — the
   # certificate is generated per start and there is no trust anchor to check
   # (the core's own runtime/healthcheck.mjs makes the same choice). Both keep
-  # the same pass rule, status < 500, so the mode changes only the transport.
-  # (A 503 therefore fails both; that this contradicts the main.tf comment is
-  # tracked as AWS #189 and is not changed by #180.)
+  # the same pass rule, so the mode changes only the transport: pass on any
+  # status below 500 and on 503, which `/api/health` returns while the database
+  # is unreachable (AWS #189). Liveness must not depend on the database, or a
+  # database outage restarts the web tier; any other 5xx, a timeout or no
+  # answer still fails.
   web_container_health_command = local.web_tls_enabled ? (
-    "node -e \"require('https').get({host:'127.0.0.1',port:${var.web_target_port},path:'/api/health',rejectUnauthorized:false,timeout:4000},r=>process.exit(r.statusCode<500?0:1)).on('timeout',()=>process.exit(1)).on('error',()=>process.exit(1))\""
+    "node -e \"require('https').get({host:'127.0.0.1',port:${var.web_target_port},path:'/api/health',rejectUnauthorized:false,timeout:4000},r=>process.exit(r.statusCode<500||r.statusCode===503?0:1)).on('timeout',()=>process.exit(1)).on('error',()=>process.exit(1))\""
     ) : (
-    "node -e \"fetch('http://127.0.0.1:${var.web_target_port}/api/health').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))\""
+    "node -e \"fetch('http://127.0.0.1:${var.web_target_port}/api/health').then(r=>process.exit(r.status<500||r.status===503?0:1)).catch(()=>process.exit(1))\""
   )
 
   # Container-definition env/secret shapes derived from the input maps.

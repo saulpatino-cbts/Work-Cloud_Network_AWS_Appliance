@@ -121,11 +121,9 @@ resource "aws_ecs_task_definition" "web" {
 
         # Liveness via node (the runtime image has no curl); `/api/health`
         # returns 503 while the database is unreachable, so pass on any status
-        # below 500 to keep a database blip from restarting the web tier.
+        # below 500 and on 503 to keep a database outage from restarting the
+        # web tier (AWS #189); any other 5xx or no answer still fails.
         # HTTP or HTTPS follows var.web_tls_mode (locals.tf, AWS #180).
-        # Known mismatch, tracked as AWS #189 and deliberately not changed
-        # here: the probe passes only on status < 500, so a 503 FAILS it,
-        # contrary to the sentence above.
         healthCheck = {
           command     = ["CMD-SHELL", local.web_container_health_command]
           interval    = 30
