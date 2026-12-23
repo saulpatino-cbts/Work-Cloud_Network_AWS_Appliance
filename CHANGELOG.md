@@ -22,6 +22,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   acknowledgment before replacing existing trust.
 
 ### Changed
+- **The web container's ECS liveness probe passes on a `503` from `/api/health`
+  ([#189](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/189)).**
+  `/api/health` returns 503 while the database is unreachable, and the probe failed on it,
+  so a database outage of about 90 s marked web tasks unhealthy and ECS replaced them —
+  the restart churn the code comment said it avoided. Both the HTTP and the self-signed
+  HTTPS probe now pass below 500 and on 503, and still fail on any other 5xx, a timeout
+  or no answer. The ALB target-group health check is unchanged. Every deployment gets a
+  new web task definition revision, so the web service rolls its tasks once on the next
+  `210` run.
 - **210 and 220 refuse incompatible web images in self-signed TLS mode
   ([#194](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/194)).**
   They require the exact web tag and digest in Core's build catalog history and prove the
