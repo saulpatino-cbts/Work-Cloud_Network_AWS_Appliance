@@ -1,3 +1,10 @@
+resource "terraform_data" "ai_config_epoch" {
+  triggers_replace = {
+    mode      = var.ai_mode
+    providers = local.effective_byo_ai_providers
+  }
+}
+
 locals {
   # Image-update check contract (apps/cna-web/lib/image-update.ts): the web
   # tier compares its baked build SHA with the newest published build under the
@@ -18,18 +25,20 @@ locals {
   }
 
   # ── AI mode ─────────────────────────────────────────────────────────────────
-  ai_saas = var.ai_mode == "saas"
+  ai_saas                    = var.ai_mode == "saas"
+  effective_byo_ai_providers = local.ai_saas ? [] : sort(distinct(var.byo_ai_providers))
 
   # Mode-independent runtime contract, injected into both services. The
   # app resolves its engine family from these (apps/cna-web/lib/ai-engine-rules.ts,
   # cna/ai_engine/chat_agent.py).
   ai_mode_env_vars = {
     CNA_AI_MODE           = var.ai_mode
+    CNA_AI_CONFIG_EPOCH   = terraform_data.ai_config_epoch.id
     CNA_APPLIANCE_CLOUD   = "aws"
     CNA_AI_ENGINE_DEFAULT = var.ai_engine_default
   }
   byo_ai_env_vars = var.ai_mode == "byo-api" ? {
-    CNA_BYO_AI_PROVIDERS = jsonencode(var.byo_ai_providers)
+    CNA_BYO_AI_PROVIDERS = jsonencode(local.effective_byo_ai_providers)
   } : {}
 
   # saas-only env. The model source is explicitly selected for the target

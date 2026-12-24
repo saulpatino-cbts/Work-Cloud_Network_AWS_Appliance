@@ -11,6 +11,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **BYO AI consent ([#205](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/205)).**
+  Deploy a shared configuration epoch to web and API, rotating it on AI mode or
+  effective provider-set changes and on explicit rollbacks, so reverting a change
+  cannot restore stale consent. BYO deploys refuse application images that do not
+  enforce the epoch; SaaS recovery remains subject to the existing rollback gates.
+
 ### Added
 - **Keyless AWS discovery ([#182](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/182)).**
   Use the API ECS task role to assume only the customer's root-path

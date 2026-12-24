@@ -13,7 +13,7 @@
 #   SERVICE    ECS service name (also the task-definition family)
 #   CONTAINER  container name inside the task definition (cna-api, cna-web)
 #   IMAGE      new image reference
-#   EXPECTED_TASK_DEFINITION  optional revision verified by the web TLS gate
+#   EXPECTED_TASK_DEFINITION  optional revision verified by the compatibility gates
 set -euo pipefail
 
 : "${CLUSTER:?CLUSTER is required}"
@@ -28,7 +28,7 @@ if [[ -z "$CURRENT_TD_ARN" || "$CURRENT_TD_ARN" == "None" ]]; then
   exit 1
 fi
 if [[ -n "${EXPECTED_TASK_DEFINITION:-}" && "$CURRENT_TD_ARN" != "$EXPECTED_TASK_DEFINITION" ]]; then
-  echo "::error::The web task definition changed after the TLS compatibility check. Start a new 220 run." >&2
+  echo "::error::The task definition changed after the compatibility checks. Start a new 220 run." >&2
   exit 1
 fi
 echo "Current task definition: $CURRENT_TD_ARN"

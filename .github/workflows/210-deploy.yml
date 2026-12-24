@@ -475,6 +475,14 @@ jobs:
           CORE_REPO: ${{ vars.CORE_REPO }}
         run: python3 "$GITHUB_WORKSPACE/scripts/ci/check_web_tls_floor.py" --release-pair "$EFFECTIVE_WEB_IMAGE" "$EFFECTIVE_MIGRATOR_IMAGE"
 
+      - name: Require epoch-aware images in BYO mode
+        if: inputs.ai_mode == 'byo-api'
+        env:
+          GH_TOKEN: ${{ steps.core-token.outputs.token }}
+          CORE_OWNER: ${{ vars.CORE_OWNER }}
+          CORE_REPO: ${{ vars.CORE_REPO }}
+        run: python3 "$GITHUB_WORKSPACE/scripts/ci/check_web_tls_floor.py" --ai-epoch "$EFFECTIVE_API_IMAGE" "$EFFECTIVE_WEB_IMAGE"
+
       - name: Set up Terraform
         uses: ./.github/actions/setup-terraform
 
@@ -1001,6 +1009,7 @@ jobs:
           TF_VAR_github_token: ${{ steps.app-token.outputs.token }}
           # Keep the policy-gated mode even if the variable changes during the run.
           VAR_WEB_TLS_MODE: ${{ needs.policy-gates.outputs.web_tls_mode }}
+          DEPLOY_MODE: ${{ inputs.deploy_mode }}
           AI_MODE: ${{ inputs.ai_mode }}
           BEDROCK_MODEL_ID: ${{ vars.CNA_BEDROCK_MODEL_ID }}
           VAR_AI_ENGINE_DEFAULT: ${{ vars.CNA_AI_ENGINE_DEFAULT }}
@@ -1050,6 +1059,10 @@ jobs:
           tf_out() { echo "$PLATFORM_OUT" | jq -r --arg k "$1" '.[$k].value // empty'; }
           tf_out_json() { echo "$PLATFORM_OUT" | jq -c --arg k "$1" '.[$k].value // []'; }
           OPTIONAL_TERRAFORM_ARGS=()
+          # A rollback creates fresh task definitions and must not reuse consent.
+          if [[ "$DEPLOY_MODE" == "rollback" ]]; then
+            OPTIONAL_TERRAFORM_ARGS+=("-replace=terraform_data.ai_config_epoch")
+          fi
           if [[ -n "$CLOUDFRONT_CERTIFICATE_ARN" ]]; then
             OPTIONAL_TERRAFORM_ARGS+=("-var=acm_certificate_arn=$CLOUDFRONT_CERTIFICATE_ARN")
           fi
@@ -1382,6 +1395,7 @@ jobs:
           TF_VAR_github_token: ${{ steps.app-token.outputs.token }}
           # Keep the policy-gated mode even if the variable changes during the run.
           VAR_WEB_TLS_MODE: ${{ needs.plan.outputs.web_tls_mode }}
+          DEPLOY_MODE: ${{ inputs.deploy_mode }}
           AI_MODE: ${{ inputs.ai_mode }}
           BEDROCK_MODEL_ID: ${{ vars.CNA_BEDROCK_MODEL_ID }}
           VAR_AI_ENGINE_DEFAULT: ${{ vars.CNA_AI_ENGINE_DEFAULT }}
@@ -1431,6 +1445,10 @@ jobs:
             exit 1
           fi
           OPTIONAL_TERRAFORM_ARGS=()
+          # A rollback creates fresh task definitions and must not reuse consent.
+          if [[ "$DEPLOY_MODE" == "rollback" ]]; then
+            OPTIONAL_TERRAFORM_ARGS+=("-replace=terraform_data.ai_config_epoch")
+          fi
           if [[ -n "$CLOUDFRONT_CERTIFICATE_ARN" ]]; then
             OPTIONAL_TERRAFORM_ARGS+=("-var=acm_certificate_arn=$CLOUDFRONT_CERTIFICATE_ARN")
           fi
@@ -1679,6 +1697,7 @@ jobs:
           TF_VAR_github_token: ${{ steps.app-token.outputs.token }}
           # Keep the policy-gated mode even if the variable changes during the run.
           VAR_WEB_TLS_MODE: ${{ needs.plan.outputs.web_tls_mode }}
+          DEPLOY_MODE: ${{ inputs.deploy_mode }}
           AI_MODE: ${{ inputs.ai_mode }}
           BEDROCK_MODEL_ID: ${{ vars.CNA_BEDROCK_MODEL_ID }}
           VAR_AI_ENGINE_DEFAULT: ${{ vars.CNA_AI_ENGINE_DEFAULT }}
@@ -1728,6 +1747,10 @@ jobs:
             exit 1
           fi
           OPTIONAL_TERRAFORM_ARGS=()
+          # A rollback creates fresh task definitions and must not reuse consent.
+          if [[ "$DEPLOY_MODE" == "rollback" ]]; then
+            OPTIONAL_TERRAFORM_ARGS+=("-replace=terraform_data.ai_config_epoch")
+          fi
           if [[ -n "$CLOUDFRONT_CERTIFICATE_ARN" ]]; then
             OPTIONAL_TERRAFORM_ARGS+=("-var=acm_certificate_arn=$CLOUDFRONT_CERTIFICATE_ARN")
           fi

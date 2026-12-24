@@ -1,4 +1,4 @@
-"""Verify that a TLS-enabled AWS deployment uses a compatible Core web digest."""
+"""Verify published Core digests and runtime compatibility for AWS deployments."""
 
 import json
 import os
@@ -10,8 +10,11 @@ from check_rollback_schema_floor import CONTAINS, FULL_SHA, CannotVerify, GitHub
 
 # Core #251 was implemented by Core PR #303. Compare ancestry, not build time.
 TLS_FLOOR = "175b6a40-28810095-20d3819d-eb822976-3fed1e73".replace("-", "")
+# Core PR #332 merged the consent epoch in both application tiers.
+AI_EPOCH_FLOOR = "d7f76881-28f457d9-6dcc18ef-ead9c8b3-b1cb66e7".replace("-", "")
 CATALOG_PATH = ".deployment-catalog/latest-build.json"
 WEB_REFERENCE = re.compile(r"(docker\.io/[a-z0-9_-]+/cna):web-sha-([0-9a-f]{7})@(sha256:[0-9a-f]{64})")
+API_REFERENCE = re.compile(r"(docker\.io/[a-z0-9_-]+/cna):api-sha-([0-9a-f]{7})@(sha256:[0-9a-f]{64})")
 MIGRATOR_REFERENCE = re.compile(r"(docker\.io/[a-z0-9_-]+/cna):migrator-sha-([0-9a-f]{7})@(sha256:[0-9a-f]{64})")
 MAX_PAGES = 20
 CATALOG_QUERY = """
@@ -58,12 +61,13 @@ def catalog_page(owner: str, repo: str, start: str, after: str | None) -> dict:
         raise CannotVerify(f"could not read Core catalog history ({type(error).__name__})") from None
 
 
-def matching_source(node: dict, tagged: str, pinned: str, short: str, migrator: tuple[str, str] | None) -> str | None:
+def matching_source(node: dict, tagged: str, pinned: str, short: str, migrator: tuple[str, str] | None,
+                    role: str = "web") -> str | None:
     blob = node["file"]["object"]
     if blob["isTruncated"] is not False:
         raise CannotVerify("GitHub returned a truncated Core catalog entry")
     manifest = json.loads(blob["text"])
-    if manifest.get("images", {}).get("web") != tagged or manifest.get("digests", {}).get("web") != pinned:
+    if manifest.get("images", {}).get(role) != tagged or manifest.get("digests", {}).get(role) != pinned:
         return None
     if migrator is not None:
         migrator_tag, migrator_digest = migrator
@@ -87,13 +91,14 @@ def matching_source(node: dict, tagged: str, pinned: str, short: str, migrator: 
     return commit
 
 
-def published_commit(reference: str, owner: str, repo: str, migrator_reference: str | None = None) -> str:
+def published_commit(reference: str, owner: str, repo: str, migrator_reference: str | None = None,
+                     *, role: str = "web") -> str:
     """Use Core main's catalog history, never a dispatch claim or an appliance commit."""
-    match = WEB_REFERENCE.fullmatch(reference)
+    match = {"web": WEB_REFERENCE, "api": API_REFERENCE}[role].fullmatch(reference)
     if not match:
-        raise CannotVerify("expected a digest-pinned Core web reference")
+        raise CannotVerify(f"expected a digest-pinned Core {role} reference")
     image, short, digest = match.groups()
-    tagged = f"{image}:web-sha-{short}"
+    tagged = f"{image}:{role}-sha-{short}"
     pinned = f"{image}@{digest}"
     migrator = None
     if migrator_reference is not None:
@@ -114,7 +119,7 @@ def published_commit(reference: str, owner: str, repo: str, migrator_reference: 
             start = head  # Further pages must use the same immutable main snapshot.
             history = page["history"]
             for node in history["nodes"]:
-                commit = matching_source(node, tagged, pinned, short, migrator)
+                commit = matching_source(node, tagged, pinned, short, migrator, role)
                 if commit is not None:
                     return commit
             cursor = history["pageInfo"]
@@ -132,20 +137,24 @@ def published_commit(reference: str, owner: str, repo: str, migrator_reference: 
         except (AttributeError, KeyError, TypeError, ValueError):
             raise CannotVerify("GitHub returned malformed Core catalog history") from None
     else:
-        raise CannotVerify("Core catalog history limit reached without a matching web image")
+        raise CannotVerify(f"Core catalog history limit reached without a matching {role} image")
     if migrator is not None:
         raise CannotVerify("Core main's catalog has no release with both exact web and migrator references")
-    raise CannotVerify("Core main's catalog has no matching published web tag and digest")
+    raise CannotVerify(f"Core main's catalog has no matching published {role} tag and digest")
 
 
-def verified_published_web_commit(
-    reference: str, history: GitHubCoreHistory, migrator_reference: str | None = None
-) -> str:
+def verify_catalog_identity(history: GitHubCoreHistory) -> None:
     expected_identity = (
         f"https://github.com/{history.owner}/{history.repo}/.github/workflows/200-build-images.yml@refs/heads/main"
     )
     if os.getenv("IMAGE_SIGNING_IDENTITY") != expected_identity:
         raise CannotVerify("the configured Core catalog and image signing identity do not match")
+
+
+def verified_published_web_commit(
+    reference: str, history: GitHubCoreHistory, migrator_reference: str | None = None
+) -> str:
+    verify_catalog_identity(history)
     return published_commit(reference, history.owner, history.repo, migrator_reference)
 
 
@@ -178,9 +187,28 @@ def main(reference: str) -> int:
     return 0
 
 
+def check_ai_epoch(references: list[str]) -> int:
+    try:
+        history = GitHubCoreHistory(os.getenv("CORE_OWNER", ""), os.getenv("CORE_REPO", ""), os.getenv("GH_TOKEN", ""))
+        verify_catalog_identity(history)
+        for reference in references:
+            role = "api" if API_REFERENCE.fullmatch(reference) else "web"
+            commit = published_commit(reference, history.owner, history.repo, role=role)
+            if history.relation(AI_EPOCH_FLOOR, commit) != CONTAINS:
+                raise CannotVerify(f"published Core {role} commit {commit[:7]} does not enforce the AI configuration epoch")
+            print(f"Verified published Core {role} commit {commit[:7]} enforces the AI configuration epoch.")
+    except CannotVerify as error:
+        print(f"::error::BYO AI image refused: {annotation(error)}. Use images containing Core #332, "
+              "or use a human-approved 210 recovery in saas mode.", file=sys.stderr)
+        return 1
+    return 0
+
+
 if __name__ == "__main__":
     if len(sys.argv) == 4 and sys.argv[1] == "--release-pair":
         sys.exit(check_release_pair(sys.argv[2], sys.argv[3]))
+    if len(sys.argv) in (3, 4) and sys.argv[1] == "--ai-epoch":
+        sys.exit(check_ai_epoch(sys.argv[2:]))
     if len(sys.argv) != 2:
         sys.exit("::error::Pass one digest-pinned web reference to check_web_tls_floor.py.")
     sys.exit(main(sys.argv[1]))
