@@ -1187,6 +1187,15 @@ An environment that has never been deployed is never touched by `230`.
 
 ### Everything else
 
+- **Database migration:** `210` verifies the exact web and migrator tags and
+  digests were published together in the Core catalog. The approved workload plan
+  runs the pinned migrator and waits for exit code `0` before changing either
+  ECS service. If it fails, check the reported CloudWatch stream, confirm the task
+  stopped, and start a fresh `210` run on current `main` after resolving the
+  failure. Don't re-run an old Actions job: a fresh run binds a new migration
+  attempt to a new plan. An image rollback does not undo schema changes.
+  After the first release with the shared rate-limit migration, exercise one
+  rate-limited action such as chat; HTTP health alone does not verify the limiter.
 - **Rollback:** `210` with `deploy_mode: rollback`. With every `previous_*` reference empty,
   `scripts/ci/resolve_rollback_target.py` picks the newest approved, healthy, promotion-ready
   record in `.deployment-catalog/<env>/` older than the release that is running — the release
@@ -1202,9 +1211,9 @@ An environment that has never been deployed is never touched by `230`.
   the newest candidate references with their commits, in the log and in the run summary, so
   re-running with one pasted is a copy and paste. Paste **both** pinned references from a
   `<run_id>.json` archive to target a specific release instead; the migrator then comes from the
-  catalog record that deployed that api image (`workflow_call` callers may pass
-  `previous_migrator_image`, and must then pass all three — passing it alone is refused, not
-  silently displaced by the catalog's). One reference without the other is refused. The three
+  catalog records matching both image references, which must identify one migrator.
+  `workflow_call` callers may instead pass `previous_migrator_image` alongside both images.
+  A partial set of references is refused. The three
   references and their origin appear in the run summary in the policy-gates job, in time for the
   apply gate, naming the release that was excluded; on prod that job itself sits behind the `hub`
   reviewer, so it is the apply approval the summary informs.
@@ -1231,8 +1240,12 @@ An environment that has never been deployed is never touched by `230`.
   against whatever floors existed at the time. To roll back or redeploy, dispatch a new `210` or
   `220` run from current `main`. When the core adds another irreversible migration, add a row to `MIGRATION_FLOORS` in
   both appliances (the file is meant to be the same bytes as the Azure appliance's copy).
-- **Emergency image swap:** `220` — fast, but it bypasses Terraform and the catalog; follow with a
-  real `210` release. It does not bypass the signature check or the migration floor.
+- **Emergency image swap:** `220` bypasses Terraform, migrations and the release catalog;
+  follow it with a real `210` release. API-only swaps still work. A web swap must use a
+  published image whose Core tag and digest resolve to `e635c3f` or an ancestor, before
+  the shared rate-limit migration. Use `210` with the matching migrator for a newer web
+  image or when `220` cannot verify the image predates the migration. The signature and
+  irreversible-migration floor checks still apply.
 - **Drift:** `350` (dev, daily) and `360` (prod, manual) plan against the deployed images and
   `ai_mode` from the catalog and warn on differences. A check that *fails* — or finds that the
   environment no longer exists — opens (or updates) one issue assigned to the repository owner.

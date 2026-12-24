@@ -281,6 +281,11 @@ module "compute" {
   api_image = var.api_image
   web_image = var.web_image
 
+  migrator_image            = var.migrator_image
+  migration_run_id          = var.migration_run_id
+  migration_database        = module.database.migration_database
+  migration_secret_versions = module.runtime.migration_secret_versions
+
   api_log_group_name = module.observability.api_log_group_name
   web_log_group_name = module.observability.web_log_group_name
 

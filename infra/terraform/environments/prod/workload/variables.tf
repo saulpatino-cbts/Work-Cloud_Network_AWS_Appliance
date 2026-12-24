@@ -111,6 +111,18 @@ variable "web_image" {
   type        = string
 }
 
+variable "migrator_image" {
+  description = "Digest-pinned Core migrator image for the same build as web_image. The compute precondition requires it except on destroy plans."
+  type        = string
+  default     = null
+}
+
+variable "migration_run_id" {
+  description = "GitHub run ID that creates the migration attempt in 210; use the catalog workflow_run_id for drift and omit for destroy."
+  type        = string
+  default     = null
+}
+
 # ─── Database ─────────────────────────────────────────────────────────────────
 variable "db_admin_username" {
   description = "RDS master username."

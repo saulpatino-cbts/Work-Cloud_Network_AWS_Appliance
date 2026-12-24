@@ -576,6 +576,27 @@ class WebTLSFloorTests(unittest.TestCase):
         self.assertEqual(pages.call_args_list[0].args, ("owner", "core", "refs/heads/main", None))
         self.assertEqual(pages.call_args_list[1].args, ("owner", "core", self.head, "next-catalog-page"))
 
+    def test_release_pair_requires_exact_migrator_digest_in_the_same_entry(self):
+        tag = f"{self.image}:migrator-sha-{tls_floor.TLS_FLOOR[:7]}"
+        digest = f"sha256:{'b' * 64}"
+        pair = self.page()
+        node = pair["history"]["nodes"][0]["file"]["object"]
+        manifest = json.loads(node["text"])
+        manifest["images"]["migrator"] = tag
+        manifest["digests"]["migrator"] = f"{self.image}@{digest}"
+        node["text"] = json.dumps(manifest)
+        for candidate, pages, expected in (
+            (digest, pair, tls_floor.TLS_FLOOR),
+            (digest, self.page(), None),
+            (f"sha256:{'d' * 64}", pair, None),
+        ):
+            with self.subTest(candidate=candidate, expected=expected), patch.object(tls_floor, "catalog_page", return_value=pages):
+                if expected is None:
+                    with self.assertRaisesRegex(tls_floor.CannotVerify, "no release with both exact"):
+                        tls_floor.published_commit(self.reference, "owner", "core", f"{tag}@{candidate}")
+                else:
+                    self.assertEqual(tls_floor.published_commit(self.reference, "owner", "core", f"{tag}@{candidate}"), expected)
+
     def test_catalog_refuses_a_tag_only_match_inconsistent_commit_and_changed_snapshot(self):
         cases = (
             ([self.page(digest=f"sha256:{'c' * 64}")], "no matching published web tag and digest"),
