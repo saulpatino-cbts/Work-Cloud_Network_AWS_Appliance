@@ -80,3 +80,11 @@ output "origin_verify_secret_names" {
   description = "Secrets Manager name per origin-verify slot, for the operator read-path described in README."
   value       = { for slot, secret in aws_secretsmanager_secret.origin_verify : slot => secret.name }
 }
+
+output "migration_secret_versions" {
+  description = "Managed version IDs the migrator must wait for before the ECS task reads DATABASE_URL and the optional pull credentials."
+  value = {
+    database_url = aws_secretsmanager_secret_version.database_url.version_id
+    dockerhub    = one(aws_secretsmanager_secret_version.dockerhub[*].version_id)
+  }
+}

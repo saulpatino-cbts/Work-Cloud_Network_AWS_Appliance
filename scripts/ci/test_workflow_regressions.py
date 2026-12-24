@@ -10,12 +10,14 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import tf_source  # noqa: E402
+import check_fast_web_redeploy  # noqa: E402
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -2216,14 +2218,20 @@ class RollbackDecisionPathTests(_ShellStepTestCase):
         ):
             recorder.write_text("", encoding="utf-8", newline="\n")
 
-    def resolve(self, step_name, job, *, jq_output="", **inputs):
+    def resolve(self, step_name, job, *, jq_output="", records=None, **inputs):
         # `jq` is not installed on every development machine, and stubbing it
         # also makes the catalog lookup deterministic. What the step asked for
         # is asserted from the recorded argv; jq's own behaviour is not under
         # test here.
-        self.stub(
-            "jq", 'printf "%s\\n" "$*" >> "$MOCK_JQ_ARGV"\nprintf "%s" "$MOCK_JQ_OUTPUT"\n'
-        )
+        workspace = self.bin
+        if records is None:
+            self.stub("jq", 'printf "%s\\n" "$*" >> "$MOCK_JQ_ARGV"\nprintf "%s" "$MOCK_JQ_OUTPUT"\n')
+        else:
+            workspace = Path(tempfile.mkdtemp(dir=self.bin))
+            catalog = workspace / ".deployment-catalog" / "dev"
+            catalog.mkdir(parents=True)
+            for i, record in enumerate(records):
+                (catalog / f"{i}.json").write_text(json.dumps(record), encoding="utf-8")
         script = workflow_step("210-deploy.yml", job, step_name)["run"]
         self.assertNotIn("${{", script)
         env = {
@@ -2234,14 +2242,16 @@ class RollbackDecisionPathTests(_ShellStepTestCase):
             "PREVIOUS_API_IMAGE": "",
             "PREVIOUS_WEB_IMAGE": "",
             "PREVIOUS_MIGRATOR_IMAGE": "",
+            "GATED_API_IMAGE": "",
             "GATED_WEB_IMAGE": "",
+            "GATED_MIGRATOR_IMAGE": "",
             "EFFECTIVE_API_IMAGE": "",
             "EFFECTIVE_WEB_IMAGE": "",
             "EFFECTIVE_MIGRATOR_IMAGE": "",
             "EFFECTIVE_ROLLBACK_EXCLUDED_RUN_ID": "",
             "ENVIRONMENT": "dev",
             "DOCKERHUB_NAMESPACE": FIXTURE_NAMESPACE,
-            "GITHUB_WORKSPACE": str(self.bin),
+            "GITHUB_WORKSPACE": str(workspace),
             "GITHUB_ENV": str(self.github_env),
             "GITHUB_OUTPUT": str(self.github_output),
             "GITHUB_STEP_SUMMARY": str(self.github_summary),
@@ -2270,7 +2280,9 @@ class RollbackDecisionPathTests(_ShellStepTestCase):
             EFFECTIVE_API_IMAGE=pinned("api", "a"),
             EFFECTIVE_WEB_IMAGE=pinned("web", "a"),
             EFFECTIVE_MIGRATOR_IMAGE=pinned("migrator", "a"),
+            GATED_API_IMAGE=pinned("api", "a"),
             GATED_WEB_IMAGE=pinned("web", "a"),
+            GATED_MIGRATOR_IMAGE=pinned("migrator", "a"),
             PREVIOUS_API_IMAGE=pinned("api", "b"),
             PREVIOUS_WEB_IMAGE=pinned("web", "b"),
             PREVIOUS_MIGRATOR_IMAGE=pinned("migrator", "b"),
@@ -2287,7 +2299,9 @@ class RollbackDecisionPathTests(_ShellStepTestCase):
             PREVIOUS_API_IMAGE=pinned("api", "b"),
             PREVIOUS_WEB_IMAGE=pinned("web", "b"),
             PREVIOUS_MIGRATOR_IMAGE=pinned("migrator", "b"),
+            GATED_API_IMAGE=pinned("api", "b"),
             GATED_WEB_IMAGE=pinned("web", "b"),
+            GATED_MIGRATOR_IMAGE=pinned("migrator", "b"),
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(outputs["api_image"], pinned("api", "b"))
@@ -2304,7 +2318,9 @@ class RollbackDecisionPathTests(_ShellStepTestCase):
             PREVIOUS_API_IMAGE=pinned("api", "b"),
             PREVIOUS_WEB_IMAGE=pinned("web", "b"),
             PREVIOUS_MIGRATOR_IMAGE=pinned("migrator", "b"),
+            GATED_API_IMAGE=pinned("api", "b"),
             GATED_WEB_IMAGE=pinned("web", "b"),
+            GATED_MIGRATOR_IMAGE=pinned("migrator", "b"),
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(
@@ -2321,7 +2337,9 @@ class RollbackDecisionPathTests(_ShellStepTestCase):
             PREVIOUS_API_IMAGE=pinned("api", "b"),
             PREVIOUS_WEB_IMAGE=pinned("web", "b"),
             PREVIOUS_MIGRATOR_IMAGE=pinned("migrator", "b"),
+            GATED_API_IMAGE=pinned("api", "c"),
             GATED_WEB_IMAGE=pinned("web", "c"),
+            GATED_MIGRATOR_IMAGE=pinned("migrator", "c"),
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(outputs["api_image"], pinned("api", "c"))
@@ -2331,11 +2349,43 @@ class RollbackDecisionPathTests(_ShellStepTestCase):
             INPUT_API_IMAGE=pinned("api", "c"),
             INPUT_WEB_IMAGE=pinned("web", "c"),
             INPUT_MIGRATOR_IMAGE=pinned("migrator", "c"),
+            GATED_API_IMAGE=pinned("api", "c"),
             GATED_WEB_IMAGE=pinned("web", "b"),
+            GATED_MIGRATOR_IMAGE=pinned("migrator", "c"),
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("differs from the policy-gated image", result.stdout)
         self.assertEqual(outputs, {})
+
+    def test_plan_refuses_a_migrator_digest_that_the_policy_gate_did_not_approve(self):
+        # The release tag agrees, but the exact digest is not the one gated.
+        result, _, outputs = self.plan(
+            INPUT_API_IMAGE=pinned("api", "c"),
+            INPUT_WEB_IMAGE=pinned("web", "c"),
+            INPUT_MIGRATOR_IMAGE=pinned("migrator", "c"),
+            GATED_API_IMAGE=pinned("api", "c"),
+            GATED_WEB_IMAGE=pinned("web", "c"),
+            GATED_MIGRATOR_IMAGE=pinned("migrator", "c").replace("c" * 64, "d" * 64),
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("differs from the policy-gated image", result.stdout)
+        self.assertEqual(outputs, {})
+
+    def test_policy_refuses_an_older_migrator_for_release_and_rollback(self):
+        for mode, prefix in (("release", "INPUT"), ("rollback", "PREVIOUS")):
+            with self.subTest(mode=mode):
+                result, written, outputs = self.gates(
+                    DEPLOY_MODE=mode,
+                    **{
+                        f"{prefix}_API_IMAGE": pinned("api", "c"),
+                        f"{prefix}_WEB_IMAGE": pinned("web", "c"),
+                        f"{prefix}_MIGRATOR_IMAGE": pinned("migrator", "b"),
+                    },
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("same Core build", result.stdout)
+                self.assertEqual(written, {})
+                self.assertEqual(outputs, {})
 
     # --- what a rollback refuses -------------------------------------------
 
@@ -2372,21 +2422,51 @@ class RollbackDecisionPathTests(_ShellStepTestCase):
 
     # --- the migrator a rollback has to find for itself --------------------
 
-    def test_a_rollback_reads_the_migrator_from_the_record_that_deployed_the_api(self):
+    def test_a_rollback_reads_the_migrator_from_the_record_that_deployed_both_images(self):
         # workflow_dispatch has no previous_migrator_image input, so the step
-        # looks the migrator up in the catalog by matching api_image.
+        # looks the migrator up in the catalog by matching both image references.
         result, _, outputs = self.plan(
             DEPLOY_MODE="rollback",
             PREVIOUS_API_IMAGE=pinned("api", "b"),
             PREVIOUS_WEB_IMAGE=pinned("web", "b"),
+            GATED_API_IMAGE=pinned("api", "b"),
             GATED_WEB_IMAGE=pinned("web", "b"),
+            GATED_MIGRATOR_IMAGE=pinned("migrator", "b"),
             jq_output=pinned("migrator", "b"),
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(outputs["migrator_image"], pinned("migrator", "b"))
         asked = self.jq_argv.read_text(encoding="utf-8").replace("\\", "/")
         self.assertIn(pinned("api", "b"), asked)
+        self.assertIn(pinned("web", "b"), asked)
         self.assertIn(".deployment-catalog/dev", asked)
+
+    @unittest.skipUnless(shutil.which("jq"), "rollback catalog fixture requires jq")
+    def test_catalog_lookup_handles_reused_api_and_refuses_conflicting_matches(self):
+        api = pinned("api", "a")
+        web = pinned("web", "b")
+        migrator = pinned("migrator", "b")
+        old = {"api_image": api, "web_image": pinned("web", "a"), "migrator_image": pinned("migrator", "a")}
+        target = {"api_image": api, "web_image": web, "migrator_image": migrator}
+        records = [old, target, target, {**target, "migrator_image": ""}]
+        conflict = {**target, "migrator_image": pinned("migrator", "c")}
+        env = {
+            "DEPLOY_MODE": "rollback",
+            "PREVIOUS_API_IMAGE": api,
+            "PREVIOUS_WEB_IMAGE": web,
+            "GATED_API_IMAGE": api,
+            "GATED_WEB_IMAGE": web,
+            "GATED_MIGRATOR_IMAGE": migrator,
+        }
+        for resolve in (self.gates, self.plan):
+            with self.subTest(job=resolve.__name__):
+                result, written, _ = resolve(records=records, **env)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(written["EFFECTIVE_MIGRATOR_IMAGE"], migrator)
+                for rejected in ([old], [*records, conflict]):
+                    result, _, _ = resolve(records=rejected, **env)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("unambiguous migrator", result.stdout)
 
     def test_a_rollback_with_no_matching_catalog_record_fails(self):
         # Deploying api and web from one release with a migrator from another
@@ -2407,7 +2487,9 @@ class RollbackDecisionPathTests(_ShellStepTestCase):
             INPUT_WEB_IMAGE=pinned("web", "c"),
             INPUT_MIGRATOR_IMAGE=pinned("migrator", "c"),
             PREVIOUS_API_IMAGE=pinned("api", "b"),
+            GATED_API_IMAGE=pinned("api", "c"),
             GATED_WEB_IMAGE=pinned("web", "c"),
+            GATED_MIGRATOR_IMAGE=pinned("migrator", "c"),
         )
         self.assertEqual(self.jq_argv.read_text(encoding="utf-8"), "")
 
@@ -2737,6 +2819,251 @@ class RollbackDecisionPathTests(_ShellStepTestCase):
 
 
 # ---------------------------------------------------------------------------
+# Full workload migration gate (AWS #207).
+# ---------------------------------------------------------------------------
+
+
+class WorkloadMigrationWiringTests(unittest.TestCase):
+    def test_terraform_waits_for_a_create_time_gate_before_service_updates(self):
+        directory = TERRAFORM / "modules" / "compute"
+        migration = (directory / "migrations.tf").read_text(encoding="utf-8")
+        compute = (directory / "main.tf").read_text(encoding="utf-8")
+        for role in ("api", "web"):
+            with self.subTest(role=role):
+                (_, service), = hcl_blocks(compute, re.compile(rf'resource "aws_ecs_service" "{role}"\s*\{{'))
+                self.assertRegex(service, r"depends_on\s*=\s*\[[^]]*\bterraform_data\.migration\b")
+        (_, task), = hcl_blocks(migration, re.compile(r'resource "aws_ecs_task_definition" "migrator"\s*\{'))
+        (_, gate), = hcl_blocks(migration, re.compile(r'resource "terraform_data" "migration"\s*\{'))
+        self.assertRegex(task, r"\bimage\s*=\s*var\.migrator_image\b")
+        self.assertNotRegex(task, r"\btask_role_arn\s*=")
+        self.assertIn('provisioner "local-exec"', gate)
+        self.assertNotIn("on_failure", gate)
+        self.assertNotIn("when = destroy", gate)
+        (_, triggers), = hcl_blocks(gate, re.compile(r"triggers_replace\s*=\s*\{"))
+        for ref in (
+            "var.web_image", "var.migrator_image", "aws_ecs_task_definition.migrator.arn",
+            "var.migration_database", "var.migration_secret_versions",
+        ):
+            self.assertIn(ref, triggers)
+        self.assertRegex(triggers, r"\brun_id\s*=\s*var\.migration_run_id\b")
+        self.assertRegex(gate, r"\bMIGRATION_TASK_FAMILY\s*=\s*local\.migrator_family\b")
+        self.assertRegex(gate, r"\bMIGRATION_RUN_ID\s*=\s*var\.migration_run_id\b")
+        for environment in ("dev", "prod"):
+            root = (TERRAFORM / "environments" / environment / "workload" / "main.tf").read_text(encoding="utf-8")
+            self.assertRegex(root, r"migration_secret_versions\s*=\s*module\.runtime\.migration_secret_versions")
+            self.assertRegex(root, r"migration_database\s*=\s*module\.database\.migration_database")
+            self.assertRegex(root, r"migration_run_id\s*=\s*var\.migration_run_id")
+
+    def test_selected_migrator_is_bound_into_all_three_workload_plans(self):
+        jobs = yaml.safe_load((WORKFLOWS / "210-deploy.yml").read_text(encoding="utf-8"))["jobs"]
+        policy = jobs["policy-gates"]
+        self.assertEqual(policy["outputs"]["migrator_image"], "${{ steps.policy_images.outputs.migrator_image }}")
+        selection = workflow_step("210-deploy.yml", "plan", "Resolve and validate image references")
+        self.assertEqual(selection["env"]["GATED_MIGRATOR_IMAGE"], "${{ needs.policy-gates.outputs.migrator_image }}")
+        for job in ("plan", "apply_platform", "apply"):
+            with self.subTest(job=job):
+                plans = [step["run"] for step in jobs[job]["steps"]
+                         if "terraform plan " in step.get("run", "") and WORKLOAD_AI_MODE_ARGUMENT in step["run"]]
+                self.assertEqual(len(plans), 1)
+                self.assertIn('-var="migrator_image=${EFFECTIVE_MIGRATOR_IMAGE}"', plans[0])
+                self.assertIn('-var="migration_run_id=${GITHUB_RUN_ID}"', plans[0])
+                if job != "plan":
+                    self.assertEqual(jobs[job]["env"]["EFFECTIVE_MIGRATOR_IMAGE"], "${{ needs.plan.outputs.migrator_image }}")
+        for step in jobs["apply"]["steps"]:
+            self.assertNotIn("migrator-task-definition.json", step.get("run", ""))
+
+    def test_drift_plans_use_the_deployed_migrator(self):
+        for workflow in ("350-drift-dev.yml", "360-drift-prod.yml"):
+            with self.subTest(workflow=workflow):
+                jobs = yaml.safe_load((WORKFLOWS / workflow).read_text(encoding="utf-8"))["jobs"]
+                plans = [step["run"] for job in jobs.values() for step in job["steps"]
+                         if "terraform plan " in step.get("run", "") and WORKLOAD_AI_MODE_ARGUMENT in step["run"]]
+                self.assertEqual(len(plans), 1)
+                self.assertIn("""MIGRATOR_IMAGE=$(catalog_value '.migrator_image' "")""", plans[0])
+                self.assertIn('-var="migrator_image=${MIGRATOR_IMAGE}"', plans[0])
+                self.assertIn("""MIGRATION_RUN_ID=$(catalog_value '.workflow_run_id' "")""", plans[0])
+                self.assertIn('-var="migration_run_id=${MIGRATION_RUN_ID}"', plans[0])
+                self.assertNotIn("GITHUB_RUN_ID", plans[0])
+
+
+class MigrationAttemptGuardTests(_ShellStepTestCase):
+    def test_apply_and_catalog_jobs_require_attempt_one_without_relying_on_policy(self):
+        jobs = yaml.safe_load((WORKFLOWS / "210-deploy.yml").read_text(encoding="utf-8"))["jobs"]
+        for job in ("apply_platform", "apply", "verify"):
+            guard = jobs[job]["steps"][0]
+            self.assertEqual(guard["name"], "Require a fresh 210 run")
+            self.assertNotIn("if", guard)
+            self.assertNotIn("continue-on-error", guard)
+            for attempt in ("1", "2", ""):
+                with self.subTest(job=job, attempt=attempt):
+                    result = self.run_script(guard["run"], {"GITHUB_RUN_ATTEMPT": attempt})
+                    self.assertEqual(result.returncode, 0 if attempt == "1" else 1, result.stdout)
+                    if attempt != "1":
+                        self.assertIn("Start a fresh 210 workflow run", result.stdout)
+
+
+@unittest.skipUnless(shutil.which("jq"), "migration runner requires jq")
+class EcsMigratorRunnerTests(_ShellStepTestCase):
+    """Exercise the real waiter/exit gate with no AWS CLI on the execution path."""
+
+    def run_migrator(self, scenario, **overrides):
+        self.stub("aws", """\
+printf '%s\\n' "$*" >> "$CALLS"
+shift 2  # explicit --region
+case "$1 $2 $3" in
+  "rds wait db-instance-available")
+    [[ "$SCENARIO" != "db-unavailable" ]] ;;
+  "ecs list-tasks --cluster")
+    if [[ "$*" == *"--desired-status RUNNING"* ]]; then
+      case "$SCENARIO" in
+        list-denied) exit 254 ;;
+        list-malformed) echo '{}' ;;
+        prior-running|prior-missing|prior-describe-denied|prior-wait-lied)
+          printf '{"taskArns":["%s"]}\\n' "$PRIOR" ;;
+        *) echo '{"taskArns":[]}' ;;
+      esac
+    else
+      case "$SCENARIO" in
+        prior-stopping|prior-stopped) printf '{"taskArns":["%s"]}\\n' "$PRIOR" ;;
+        *) echo '{"taskArns":[]}' ;;
+      esac
+    fi ;;
+  "ecs run-task --cluster")
+    case "$SCENARIO" in
+      denied) exit 254 ;;
+      launch-failure) echo '{"tasks":[],"failures":[{"reason":"capacity"}]}' ;;
+      *) printf '{"tasks":[{"taskArn":"%s"}],"failures":[]}\\n' "$TASK" ;;
+    esac ;;
+  "ecs wait tasks-stopped")
+    if [[ "$*" == *"$PRIOR"* ]]; then
+      case "$SCENARIO" in
+        prior-running) exit 255 ;;
+        prior-stopping) touch "$PRIOR_DRAINED" ;;
+      esac
+    else
+      [[ "$SCENARIO" != "timeout" ]]
+    fi ;;
+  "ecs describe-tasks --cluster")
+    if [[ "$*" == *"$PRIOR"* ]]; then
+      desired=RUNNING
+      status=RUNNING
+      case "$SCENARIO" in
+        prior-missing) echo '{"tasks":[],"failures":[{"reason":"MISSING"}]}'; exit 0 ;;
+        prior-stopping)
+          desired=STOPPED
+          if [[ -f "$PRIOR_DRAINED" ]]; then status=STOPPED; else status=STOPPING; fi ;;
+        prior-stopped|prior-describe-denied) desired=STOPPED; status=STOPPED ;;
+      esac
+      printf '{"tasks":[{"taskArn":"%s","desiredStatus":"%s","lastStatus":"%s"}],"failures":[]}\\n' "$PRIOR" "$desired" "$status"
+      # An errored request must not pass even if it printed plausible JSON.
+      [[ "$SCENARIO" != "prior-describe-denied" ]]
+      exit "$?"
+    fi
+    case "$SCENARIO" in
+      nonzero) CODE=',"exitCode":1' ;;
+      no-exit) CODE='' ;;
+      wrong-revision) MIGRATION_TASK_DEFINITION=unapproved; CODE=',"exitCode":0' ;;
+      *) CODE=',"exitCode":0' ;;
+    esac
+    printf '{"tasks":[{"taskArn":"%s","taskDefinitionArn":"%s","lastStatus":"STOPPED","containers":[{"name":"cna-migrator"%s}]}],"failures":[]}\\n' "$TASK" "$MIGRATION_TASK_DEFINITION" "$CODE" ;;
+  "ecs stop-task --cluster") ;;
+  *) exit 111 ;;
+esac
+""")
+        calls = self.bin / "calls"
+        calls.write_text("", encoding="utf-8")
+        drained = self.bin / "prior-drained"
+        drained.unlink(missing_ok=True)
+        result = self.run_script('bash "$RUNNER"', {
+            "CALLS": str(calls),
+            "SCENARIO": scenario,
+            "RUNNER": str(ROOT / "scripts" / "ci" / "run_ecs_migrator.sh"),
+            "TASK": "arn:aws:ecs:us-east-1:111111111111:task/test/123",
+            "PRIOR": "arn:aws:ecs:us-east-1:111111111111:task/test/previous",
+            "PRIOR_DRAINED": str(drained),
+            "MIGRATION_REGION": "us-east-1",
+            "MIGRATION_CLUSTER": "test",
+            "MIGRATION_TASK_DEFINITION": "arn:aws:ecs:us-east-1:111111111111:task-definition/test:5",
+            "MIGRATION_TASK_FAMILY": "test",
+            "MIGRATION_RUN_ID": "123456",
+            "GITHUB_RUN_ID": "123456",
+            "GITHUB_RUN_ATTEMPT": "1",
+            "MIGRATION_DATABASE_ID": "test-db",
+            "MIGRATION_SUBNETS": "subnet-a,subnet-b",
+            "MIGRATION_SECURITY_GROUP": "sg-a",
+            "MIGRATION_PROJECT": "test",
+            "MIGRATION_LOG_GROUP": "/ecs/test/api",
+            "MIGRATION_TOKEN": "synthetic-id",
+            **overrides,
+        })
+        return result, calls.read_text(encoding="utf-8")
+
+    def test_only_successful_stopped_task_passes(self):
+        result, calls = self.run_migrator("success")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Database migration completed", result.stdout)
+        self.assertIn("ecs run-task --cluster test --launch-type FARGATE", calls)
+        self.assertIn("--task-definition arn:aws:ecs:us-east-1:111111111111:task-definition/test:5", calls)
+        self.assertIn("assignPublicIp=DISABLED", calls)
+        self.assertIn("--client-token synthetic-id", calls)
+        self.assertIn("--started-by 210-deploy-123456", calls)
+        self.assertLess(calls.index("rds wait"), calls.index("ecs run-task"))
+        for status in ("RUNNING", "STOPPED"):
+            query = f"ecs list-tasks --cluster test --family test --desired-status {status}"
+            self.assertLess(calls.index(query), calls.index("ecs run-task"))
+        self.assertLess(calls.index("ecs wait"), calls.index("ecs describe-tasks"))
+        self.assertNotIn("stop-task", calls)
+
+    def test_runner_checks_planned_id_against_first_attempt_context_before_aws(self):
+        for overrides in ({"GITHUB_RUN_ID": "123457"}, {"GITHUB_RUN_ATTEMPT": "2"}, {"GITHUB_RUN_ATTEMPT": ""}):
+            with self.subTest(overrides=overrides):
+                result, calls = self.run_migrator("success", **overrides)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("does not match a fresh GitHub Actions run", result.stderr)
+                self.assertEqual(calls, "")
+
+    def test_prior_task_with_desired_stopped_must_finish_stopping(self):
+        result, calls = self.run_migrator("prior-stopping")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("desired=STOPPED, last=STOPPING", result.stdout)
+        before_launch = calls.split("ecs run-task", 1)[0]
+        self.assertEqual(before_launch.count("ecs describe-tasks"), 2)
+        self.assertIn("ecs wait tasks-stopped", before_launch)
+        self.assertNotIn("stop-task", before_launch)
+
+    def test_terminal_prior_task_does_not_require_a_wait(self):
+        result, calls = self.run_migrator("prior-stopped")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        before_launch = calls.split("ecs run-task", 1)[0]
+        self.assertIn("ecs describe-tasks", before_launch)
+        self.assertNotIn("ecs wait tasks-stopped", before_launch)
+
+    def test_prior_active_or_unconfirmed_task_blocks_launch(self):
+        for scenario in ("prior-running", "prior-wait-lied", "prior-missing", "prior-describe-denied", "list-denied", "list-malformed"):
+            with self.subTest(scenario=scenario):
+                result, calls = self.run_migrator(scenario)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("ecs run-task", calls)
+                self.assertNotIn("ecs stop-task", calls)
+                if scenario in ("prior-running", "prior-wait-lied"):
+                    self.assertIn("still active", result.stderr)
+                    self.assertIn("migrator/cna-migrator/previous", result.stdout)
+
+    def test_failure_never_signals_success(self):
+        for scenario in ("db-unavailable", "denied", "launch-failure", "timeout", "nonzero", "no-exit", "wrong-revision"):
+            with self.subTest(scenario=scenario):
+                result, calls = self.run_migrator(scenario)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("Database migration completed", result.stdout)
+                if scenario == "db-unavailable":
+                    self.assertNotIn("ecs run-task", calls)
+                if scenario == "timeout":
+                    self.assertEqual(calls.count("ecs wait tasks-stopped"), 3)
+                    self.assertNotIn("ecs describe-tasks", calls)
+                    self.assertIn("ecs stop-task", calls)
+
+
+# ---------------------------------------------------------------------------
 # Irreversible-migration floor (AWS #168, after CORE #166 / core PR #258).
 #
 # Core cf4d389 dropped three Account columns; an image built before it fails
@@ -2919,6 +3246,82 @@ class WebTLSFloorWiringTests(unittest.TestCase):
         self.assertEqual(workflow_step(workflow, "refresh", name)["if"], "inputs.web_image != ''")
         step = workflow_step(workflow, "refresh", "Update cna-web image")
         self.assertEqual(step["env"]["EXPECTED_TASK_DEFINITION"], "${{ steps.web_tls_floor.outputs.task_definition }}")
+
+
+class WebMigrationGuardTests(unittest.TestCase):
+    def test_210_checks_the_catalog_pair_in_both_release_and_rollback(self):
+        workflow = "210-deploy.yml"
+        gate = "Verify web and migrator references were published together"
+        names = job_step_names(workflow, "policy-gates")
+        step = workflow_step(workflow, "policy-gates", gate)
+        self.assertLess(names.index(FLOOR_STEP), names.index(gate))
+        self.assertLess(names.index(gate), names.index("Set up Terraform"))
+        self.assertNotIn("if", step)
+        self.assertEqual(step["env"]["GH_TOKEN"], "${{ steps.core-token.outputs.token }}")
+        self.assertEqual(
+            step["run"],
+            'python3 "$GITHUB_WORKSPACE/scripts/ci/check_web_tls_floor.py" --release-pair "$EFFECTIVE_WEB_IMAGE" "$EFFECTIVE_MIGRATOR_IMAGE"',
+        )
+
+    def test_220_guards_the_web_input_even_when_api_is_also_requested(self):
+        workflow = "220-fast-redeploy.yml"
+        gate = "Refuse web images that may require the shared rate-limit migration"
+        names = job_step_names(workflow, "refresh")
+        step = workflow_step(workflow, "refresh", gate)
+        self.assertLess(names.index(FLOOR_STEP), names.index(gate))
+        self.assertLess(names.index(gate), names.index("Configure AWS credentials (OIDC)"))
+        for update in ("Update cna-api image", "Update cna-web image"):
+            self.assertLess(names.index(gate), names.index(update))
+        self.assertEqual(step["if"], "inputs.web_image != ''")
+        self.assertEqual(step["env"]["INPUT_WEB_IMAGE"], "${{ inputs.web_image }}")
+        self.assertEqual(step["env"]["GH_TOKEN"], "${{ steps.core-token.outputs.token }}")
+        self.assertEqual(step["run"], 'python3 scripts/ci/check_fast_web_redeploy.py "$INPUT_WEB_IMAGE"')
+
+    def test_only_published_ancestors_of_pre_migration_main_are_allowed(self):
+        env = {
+            "CORE_OWNER": "owner",
+            "CORE_REPO": "core",
+            "GH_TOKEN": "fixture",
+            "IMAGE_SIGNING_IDENTITY": "https://github.com/owner/core/.github/workflows/200-build-images.yml@refs/heads/main",
+        }
+        reference = pinned("web", "a")
+        cutoff = check_fast_web_redeploy.PRE_MIGRATION_MAIN
+        older = "a" * 40
+        for status, source, base, expected in (
+            ("identical", cutoff, cutoff, 0),
+            ("ahead", older, older, 0),
+            ("behind", older, cutoff, 1),
+            ("diverged", older, cutoff, 1),
+            ("ahead", older, cutoff, 1),
+        ):
+            with (
+                self.subTest(status=status, source=source, base=base),
+                patch.dict(os.environ, env),
+                patch("check_web_tls_floor.published_commit", return_value=source) as published,
+                patch(
+                    "check_rollback_schema_floor.GitHubCoreHistory._get",
+                    return_value={"status": status, "merge_base_commit": {"sha": base}},
+                ) as compare,
+            ):
+                self.assertEqual(check_fast_web_redeploy.main(reference), expected)
+                published.assert_called_once_with(reference, "owner", "core", None)
+                compare.assert_called_once_with(f"compare/{source}...{cutoff}?per_page=1")
+
+    def test_missing_digest_evidence_does_not_fall_back_to_the_tag(self):
+        env = {
+            "CORE_OWNER": "owner",
+            "CORE_REPO": "core",
+            "GH_TOKEN": "fixture",
+            "IMAGE_SIGNING_IDENTITY": "https://github.com/owner/core/.github/workflows/200-build-images.yml@refs/heads/main",
+        }
+        with (
+            patch.dict(os.environ, env),
+            patch("check_web_tls_floor.published_commit",
+                  side_effect=check_fast_web_redeploy.CannotVerify("no matching digest")),
+            patch("check_rollback_schema_floor.GitHubCoreHistory._get") as compare,
+        ):
+            self.assertEqual(check_fast_web_redeploy.main(pinned("web", "a")), 1)
+            compare.assert_not_called()
 
 
 class WebTLSFloorShellTests(_ShellStepTestCase):

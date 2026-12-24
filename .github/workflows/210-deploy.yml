@@ -1,8 +1,8 @@
 name: "210 · Deploy"
 
 # The AWS release: policy gates → Terraform plan (platform + workload) →
-# human-gated apply (prod runs under the `hub` environment) → database
-# migration → post-deploy verification → release-catalog commit. Same jobs,
+# human-gated apply (prod runs under `hub`, migration precedes service rollout)
+# → post-deploy verification → release-catalog commit. Same jobs,
 # same inputs and same artifact/catalog contract as the Azure appliance's 210,
 # step for step; only the cloud calls differ (OIDC role, S3/DynamoDB backend,
 # ECS/RDS/CloudFront in place of Container Apps/PostgreSQL Flexible
@@ -214,6 +214,8 @@ jobs:
     outputs:
       web_tls_mode: ${{ steps.web_tls_floor.outputs.mode }}
       web_image: ${{ steps.web_tls_floor.outputs.web_image }}
+      api_image: ${{ steps.policy_images.outputs.api_image }}
+      migrator_image: ${{ steps.policy_images.outputs.migrator_image }}
     steps:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
@@ -266,6 +268,7 @@ jobs:
       # refused; the same function (validate_image_ref) guards 220 and the plan
       # job below.
       - name: Resolve Docker Hub image defaults
+        id: policy_images
         env:
           DEPLOY_MODE: ${{ inputs.deploy_mode }}
           INPUT_API_IMAGE: ${{ inputs.api_image }}
@@ -308,10 +311,15 @@ jobs:
 
           # workflow_dispatch has no previous_migrator_image input (call-only, see
           # the NOTE at the inputs), so a rollback takes the migrator from the release-catalog
-          # record that deployed previous_api_image unless the caller passed it.
-          if [ "$DEPLOY_MODE" = "rollback" ] && [ -z "$PREVIOUS_MIGRATOR_IMAGE" ] && [ -n "$PREVIOUS_API_IMAGE" ]; then
-            PREVIOUS_MIGRATOR_IMAGE=$(jq -r --arg a "$PREVIOUS_API_IMAGE" 'select(.api_image == $a) | .migrator_image // empty' \
-              "$GITHUB_WORKSPACE"/.deployment-catalog/"$ENVIRONMENT"/*.json 2>/dev/null | head -1 || true)
+          # records that deployed both requested images unless the caller passed it.
+          if [[ "$DEPLOY_MODE" == "rollback" && -z "$PREVIOUS_MIGRATOR_IMAGE" && -n "$PREVIOUS_API_IMAGE" && -n "$PREVIOUS_WEB_IMAGE" ]]; then
+            if ! PREVIOUS_MIGRATOR_IMAGE=$(jq -sr --arg a "$PREVIOUS_API_IMAGE" --arg w "$PREVIOUS_WEB_IMAGE" \
+              '[.[] | select(.api_image == $a and .web_image == $w) | .migrator_image | strings | select(length > 0)]
+                | unique | if length == 1 then .[0] else error("expected one migrator for the requested rollback pair") end' \
+              "$GITHUB_WORKSPACE"/.deployment-catalog/"$ENVIRONMENT"/*.json); then
+              echo "::error::Could not find an unambiguous migrator for the requested API and web image pair."
+              exit 1
+            fi
           fi
 
           if [ "$DEPLOY_MODE" = "rollback" ]; then
@@ -325,7 +333,7 @@ jobs:
             WEB_IMAGE="${EFFECTIVE_WEB_IMAGE:-$PREVIOUS_WEB_IMAGE}"
             MIGRATOR_IMAGE="${EFFECTIVE_MIGRATOR_IMAGE:-$PREVIOUS_MIGRATOR_IMAGE}"
             if [[ -z "$API_IMAGE" || -z "$WEB_IMAGE" || -z "$MIGRATOR_IMAGE" ]]; then
-              echo "::error::Rollback could not determine a complete target. Leave EVERY previous_* reference empty to roll back to the newest approved, healthy, promotion-ready release older than the one deployed now, or supply previous_api_image AND previous_web_image — a half-filled rollback is refused rather than guessed at, including a workflow_call that passes previous_migrator_image on its own. The migrator comes from previous_migrator_image (workflow_call) or from the release-catalog record under .deployment-catalog/<env>/ whose api_image matches previous_api_image."
+              echo "::error::Rollback could not determine a complete target. Leave EVERY previous_* reference empty to roll back to the newest approved, healthy, promotion-ready release older than the one deployed now, or supply previous_api_image AND previous_web_image — a half-filled rollback is refused rather than guessed at, including a workflow_call that passes previous_migrator_image on its own. The migrator comes from previous_migrator_image (workflow_call) or from the release-catalog record under .deployment-catalog/<env>/ matching both requested image references."
               exit 1
             fi
           else
@@ -336,11 +344,23 @@ jobs:
           validate_image_ref api "$API_IMAGE"
           validate_image_ref web "$WEB_IMAGE"
           validate_image_ref migrator "$MIGRATOR_IMAGE"
+          # Core publishes these role tags from one commit. A pinned migrator
+          # from an older build can exit 0 without installing the web schema.
+          WEB_BUILD="${WEB_IMAGE##*:web-sha-}"
+          MIGRATOR_BUILD="${MIGRATOR_IMAGE##*:migrator-sha-}"
+          if [[ "${WEB_BUILD%%@*}" != "${MIGRATOR_BUILD%%@*}" ]]; then
+            echo "::error::Select web and migrator images from the same Core build (matching sha-<7> tags)."
+            exit 1
+          fi
           {
             echo "EFFECTIVE_API_IMAGE=$API_IMAGE"
             echo "EFFECTIVE_WEB_IMAGE=$WEB_IMAGE"
             echo "EFFECTIVE_MIGRATOR_IMAGE=$MIGRATOR_IMAGE"
           } >> "$GITHUB_ENV"
+          {
+            echo "api_image=$API_IMAGE"
+            echo "migrator_image=$MIGRATOR_IMAGE"
+          } >> "$GITHUB_OUTPUT"
           # A rollback launched with empty inputs targets whatever the catalog
           # said was previous. The operator must be able to see what they are
           # about to deploy, so the three references and where they came from
@@ -447,6 +467,13 @@ jobs:
             python3 "$GITHUB_WORKSPACE/scripts/ci/check_web_tls_floor.py" "$EFFECTIVE_WEB_IMAGE"
           fi
           printf 'mode=%s\nweb_image=%s\n' "$TF_VAR_web_tls_mode" "$EFFECTIVE_WEB_IMAGE" >> "$GITHUB_OUTPUT"
+
+      - name: Verify web and migrator references were published together
+        env:
+          GH_TOKEN: ${{ steps.core-token.outputs.token }}
+          CORE_OWNER: ${{ vars.CORE_OWNER }}
+          CORE_REPO: ${{ vars.CORE_REPO }}
+        run: python3 "$GITHUB_WORKSPACE/scripts/ci/check_web_tls_floor.py" --release-pair "$EFFECTIVE_WEB_IMAGE" "$EFFECTIVE_MIGRATOR_IMAGE"
 
       - name: Set up Terraform
         uses: ./.github/actions/setup-terraform
@@ -840,7 +867,9 @@ jobs:
           PREVIOUS_API_IMAGE: ${{ inputs.previous_api_image }}
           PREVIOUS_WEB_IMAGE: ${{ inputs.previous_web_image }}
           PREVIOUS_MIGRATOR_IMAGE: ${{ inputs.previous_migrator_image }}
+          GATED_API_IMAGE: ${{ needs.policy-gates.outputs.api_image }}
           GATED_WEB_IMAGE: ${{ needs.policy-gates.outputs.web_image }}
+          GATED_MIGRATOR_IMAGE: ${{ needs.policy-gates.outputs.migrator_image }}
         run: |
           set -euo pipefail
           # Shared across both appliances (T-701) — keep byte-identical.
@@ -870,10 +899,15 @@ jobs:
 
           # workflow_dispatch has no previous_migrator_image input (call-only, see
           # the NOTE at the inputs), so a rollback takes the migrator from the release-catalog
-          # record that deployed previous_api_image unless the caller passed it.
-          if [ "$DEPLOY_MODE" = "rollback" ] && [ -z "$PREVIOUS_MIGRATOR_IMAGE" ] && [ -n "$PREVIOUS_API_IMAGE" ]; then
-            PREVIOUS_MIGRATOR_IMAGE=$(jq -r --arg a "$PREVIOUS_API_IMAGE" 'select(.api_image == $a) | .migrator_image // empty' \
-              "$GITHUB_WORKSPACE"/.deployment-catalog/"$ENVIRONMENT"/*.json 2>/dev/null | head -1 || true)
+          # records that deployed both requested images unless the caller passed it.
+          if [[ "$DEPLOY_MODE" == "rollback" && -z "$PREVIOUS_MIGRATOR_IMAGE" && -n "$PREVIOUS_API_IMAGE" && -n "$PREVIOUS_WEB_IMAGE" ]]; then
+            if ! PREVIOUS_MIGRATOR_IMAGE=$(jq -sr --arg a "$PREVIOUS_API_IMAGE" --arg w "$PREVIOUS_WEB_IMAGE" \
+              '[.[] | select(.api_image == $a and .web_image == $w) | .migrator_image | strings | select(length > 0)]
+                | unique | if length == 1 then .[0] else error("expected one migrator for the requested rollback pair") end' \
+              "$GITHUB_WORKSPACE"/.deployment-catalog/"$ENVIRONMENT"/*.json); then
+              echo "::error::Could not find an unambiguous migrator for the requested API and web image pair."
+              exit 1
+            fi
           fi
 
           if [ "$DEPLOY_MODE" = "rollback" ]; then
@@ -891,6 +925,10 @@ jobs:
           validate_image_ref migrator "$MIGRATOR_IMG"
           if [ "$WEB_IMG" != "$GATED_WEB_IMAGE" ]; then
             echo "::error::The web image resolved for the plan differs from the policy-gated image."
+            exit 1
+          fi
+          if [[ "$MIGRATOR_IMG" != "$GATED_MIGRATOR_IMAGE" || "$API_IMG" != "$GATED_API_IMAGE" ]]; then
+            echo "::error::The API or migrator image resolved for the plan differs from the policy-gated image."
             exit 1
           fi
           {
@@ -1038,6 +1076,8 @@ jobs:
             -var="database_security_group_id=$(tf_out database_security_group_id)" \
             -var="api_image=${EFFECTIVE_API_IMAGE}" \
             -var="web_image=${EFFECTIVE_WEB_IMAGE}" \
+            -var="migrator_image=${EFFECTIVE_MIGRATOR_IMAGE}" \
+            -var="migration_run_id=${GITHUB_RUN_ID}" \
             -var="entra_tenant_id=${ENTRA_TENANT_ID}" \
             -var="entra_client_id=${ENTRA_CLIENT_ID}" \
             -var="nextauth_url=${NEXTAUTH_URL}" \
@@ -1207,6 +1247,16 @@ jobs:
       workload_state_lineage: ${{ steps.workload_plan.outputs.state_lineage }}
       workload_state_serial: ${{ steps.workload_plan.outputs.state_serial }}
     steps:
+      - name: Require a fresh 210 run
+        # Re-runs keep GITHUB_RUN_ID. Do not re-use a migration attempt ID
+        # or regenerate its approval after an earlier attempt may have applied.
+        working-directory: ${{ github.workspace }}
+        run: |
+          if [[ "${GITHUB_RUN_ATTEMPT:-}" != "1" ]]; then
+            echo "::error::Do not re-run 210 jobs. Start a fresh 210 workflow run for a new migration attempt and plan approval."
+            exit 1
+          fi
+
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
         with:
@@ -1407,6 +1457,8 @@ jobs:
             -var="database_security_group_id=$(tf_out database_security_group_id)" \
             -var="api_image=${EFFECTIVE_API_IMAGE}" \
             -var="web_image=${EFFECTIVE_WEB_IMAGE}" \
+            -var="migrator_image=${EFFECTIVE_MIGRATOR_IMAGE}" \
+            -var="migration_run_id=${GITHUB_RUN_ID}" \
             -var="entra_tenant_id=${ENTRA_TENANT_ID}" \
             -var="entra_client_id=${ENTRA_CLIENT_ID}" \
             -var="nextauth_url=${NEXTAUTH_URL}" \
@@ -1520,6 +1572,16 @@ jobs:
       nextauth_url: ${{ steps.export.outputs.nextauth_url }}
       web_target_group_arn: ${{ steps.export_ids.outputs.web_target_group_arn }}
     steps:
+      - name: Require a fresh 210 run
+        # Keep this in the apply job itself: re-running failed jobs can
+        # skip both the policy and platform jobs and consume their old outputs.
+        working-directory: ${{ github.workspace }}
+        run: |
+          if [[ "${GITHUB_RUN_ATTEMPT:-}" != "1" ]]; then
+            echo "::error::Do not re-run 210 jobs. Start a fresh 210 workflow run for a new migration attempt and plan approval."
+            exit 1
+          fi
+
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
         with:
@@ -1692,6 +1754,8 @@ jobs:
             -var="database_security_group_id=$(tf_out database_security_group_id)" \
             -var="api_image=${EFFECTIVE_API_IMAGE}" \
             -var="web_image=${EFFECTIVE_WEB_IMAGE}" \
+            -var="migrator_image=${EFFECTIVE_MIGRATOR_IMAGE}" \
+            -var="migration_run_id=${GITHUB_RUN_ID}" \
             -var="entra_tenant_id=${ENTRA_TENANT_ID}" \
             -var="entra_client_id=${ENTRA_CLIENT_ID}" \
             -var="nextauth_url=${NEXTAUTH_URL}" \
@@ -1762,6 +1826,9 @@ jobs:
         run: terraform show -json tfplan | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_destructive_plan.py"
 
       - name: Terraform apply (workload)
+        # Terraform runs the pinned migrator and checks its exit code before
+        # creating/updating either ECS service. A failed partial apply needs a
+        # fresh 210 plan/approval, not a retry of this saved plan against new state.
         id: tf_apply
         working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
         run: terraform apply -auto-approve tfplan
@@ -1773,143 +1840,8 @@ jobs:
           echo "ecs_cluster_name=$(terraform output -raw ecs_cluster_name)" >> "$GITHUB_OUTPUT"
           echo "alb_dns_name=$(terraform output -raw alb_dns_name)" >> "$GITHUB_OUTPUT"
           echo "db_address=$(terraform output -raw db_address)" >> "$GITHUB_OUTPUT"
-          echo "task_role_arn=$(terraform output -raw task_role_arn)" >> "$GITHUB_OUTPUT"
           echo "artifacts_bucket=$(terraform output -raw artifacts_bucket)" >> "$GITHUB_OUTPUT"
           echo "web_target_group_arn=$(terraform output -raw web_target_group_arn)" >> "$GITHUB_OUTPUT"
-
-      - name: Resolve migrator image from deployment manifest
-        id: resolve_migrator
-        run: |
-          MANIFEST="$GITHUB_WORKSPACE/.deployment-catalog/${ENVIRONMENT}/deployment-manifest.json"
-          mkdir -p "$(dirname "$MANIFEST")"
-
-      - name: Download deployment manifest for migrator image
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
-        with:
-          name: deployment-manifest-${{ inputs.environment }}
-          path: .deployment-catalog/${{ inputs.environment }}
-
-      - name: Validate and export migrator image
-        id: migrator_image
-        run: |
-          MANIFEST="$GITHUB_WORKSPACE/.deployment-catalog/${ENVIRONMENT}/deployment-manifest.json"
-          IMAGE=$(jq -r '.migrator_image // empty' "$MANIFEST" 2>/dev/null || echo "")
-          echo "Resolved migrator image from manifest: '${IMAGE}'"
-          if [[ -z "$IMAGE" ]]; then
-            echo "::error::migrator_image is empty in deployment manifest. The plan job must populate it."
-            exit 1
-          fi
-          if [[ "$IMAGE" == *"quickstart"* || "$IMAGE" == *"k8se"* ]]; then
-            echo "::error::migrator_image resolved to a placeholder image ('$IMAGE'). Supply the pinned migrator_image input (230 passes it; the core's latest-build.json has images.migrator + digests.migrator)."
-            exit 1
-          fi
-          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
-          echo "MIGRATOR_IMAGE=$IMAGE" >> "$GITHUB_ENV"
-
-      # The RDS identifier is deterministic from name_prefix (database module
-      # locals: <name_prefix>-psql), the same convention the observability module
-      # relies on for its alarms.
-      - name: Wait for PostgreSQL instance to be available
-        run: |
-          DB_ID="${NAME_PREFIX}-psql"
-          echo "Waiting for RDS instance $DB_ID to be available..."
-          aws rds wait db-instance-available --db-instance-identifier "$DB_ID"
-          STATUS=$(aws rds describe-db-instances --db-instance-identifier "$DB_ID" --query 'DBInstances[0].DBInstanceStatus' --output text)
-          echo "RDS instance $DB_ID status: $STATUS"
-
-      # ECS has no one-off "job" resource, so the migration runs as a Fargate
-      # task from a task definition registered here: the api task definition
-      # with its image swapped for the migrator image, its port mappings and
-      # health check removed, and only DATABASE_URL kept from its secrets. Use
-      # the non-discovery task role, the API's execution role, and the same app
-      # subnets and security group (the platform SG rule already allows 5432
-      # from the app SG), same awslogs group as the
-      # api with a `migrator` stream prefix. The definition is tagged
-      # Project=cna so the deploy role's tag-scoped ecs:* covers RunTask on it.
-      - name: Run database migrations
-        env:
-          CLUSTER: ${{ steps.export_ids.outputs.ecs_cluster_name }}
-          MIGRATOR_TASK_ROLE_ARN: ${{ steps.export_ids.outputs.task_role_arn }}
-        run: |
-          set -euo pipefail
-          : "${MIGRATOR_TASK_ROLE_ARN:?Missing non-discovery task role ARN}"
-          API_FAMILY="${NAME_PREFIX}-api"
-          MIGRATOR_FAMILY="${NAME_PREFIX}-migrator"
-
-          PLATFORM_OUT=$(terraform -chdir=. output -json)
-          SUBNETS=$(echo "$PLATFORM_OUT" | jq -r '.app_subnet_ids.value | join(",")')
-          APP_SG=$(echo "$PLATFORM_OUT" | jq -r '.app_security_group_id.value')
-
-          API_TD=$(aws ecs describe-task-definition --task-definition "$API_FAMILY" --query 'taskDefinition' --output json)
-          MIGRATOR_TD=$(echo "$API_TD" | jq --arg family "$MIGRATOR_FAMILY" --arg image "$MIGRATOR_IMAGE" --arg task_role "$MIGRATOR_TASK_ROLE_ARN" '
-            {
-              family: $family,
-              networkMode: .networkMode,
-              requiresCompatibilities: .requiresCompatibilities,
-              cpu: .cpu,
-              memory: .memory,
-              executionRoleArn: .executionRoleArn,
-              taskRoleArn: $task_role,
-              runtimePlatform: .runtimePlatform,
-              containerDefinitions: [
-                (.containerDefinitions[] | select(.name == "cna-api") | {
-                  name: "cna-migrator",
-                  image: $image,
-                  essential: true,
-                  environment: .environment,
-                  secrets: [ .secrets[]? | select(.name == "DATABASE_URL") ],
-                  repositoryCredentials: .repositoryCredentials,
-                  logConfiguration: (.logConfiguration | .options["awslogs-stream-prefix"] = "migrator")
-                } | with_entries(select(.value != null)))
-              ]
-            } | with_entries(select(.value != null))')
-          echo "$MIGRATOR_TD" > migrator-task-definition.json
-
-          TD_ARN=$(aws ecs register-task-definition \
-            --cli-input-json file://migrator-task-definition.json \
-            --tags key=Project,value=cna key=Environment,value="$ENVIRONMENT" \
-            --query 'taskDefinition.taskDefinitionArn' --output text)
-          echo "Registered migrator task definition: $TD_ARN"
-
-          TASK_ARN=$(aws ecs run-task \
-            --cluster "$CLUSTER" \
-            --launch-type FARGATE \
-            --task-definition "$TD_ARN" \
-            --network-configuration "awsvpcConfiguration={subnets=[$SUBNETS],securityGroups=[$APP_SG],assignPublicIp=DISABLED}" \
-            --started-by "210-deploy-${GITHUB_RUN_ID}" \
-            --tags key=Project,value=cna \
-            --query 'tasks[0].taskArn' --output text)
-          if [[ -z "$TASK_ARN" || "$TASK_ARN" == "None" ]]; then
-            echo "::error::ECS run-task returned no task ARN for the migrator."
-            exit 1
-          fi
-          echo "Migrator task: $TASK_ARN"
-
-          # tasks-stopped waits up to ~10 minutes; loop it so a slow first pull
-          # of the image does not fail the deploy on the waiter timeout alone.
-          for i in 1 2 3; do
-            if aws ecs wait tasks-stopped --cluster "$CLUSTER" --tasks "$TASK_ARN"; then break; fi
-            [ "$i" = "3" ] && { echo "::error::Migrator task did not stop within 30 minutes."; exit 1; }
-          done
-
-          TASK=$(aws ecs describe-tasks --cluster "$CLUSTER" --tasks "$TASK_ARN" --query 'tasks[0]' --output json)
-          EXIT_CODE=$(echo "$TASK" | jq -r '.containers[] | select(.name == "cna-migrator") | .exitCode // "none"')
-          STOP_REASON=$(echo "$TASK" | jq -r '.stoppedReason // ""')
-          echo "Migrator exit code: $EXIT_CODE ($STOP_REASON)"
-
-          LOG_GROUP="/ecs/${NAME_PREFIX}/api"
-          TASK_ID="${TASK_ARN##*/}"
-          echo "--- migrator logs ---"
-          aws logs get-log-events --log-group-name "$LOG_GROUP" --log-stream-name "migrator/cna-migrator/$TASK_ID" \
-            --start-from-head --query 'events[].message' --output text 2>/dev/null || echo "(no log events yet)"
-          echo "--- end of logs ---"
-
-          aws ecs deregister-task-definition --task-definition "$TD_ARN" --output text --query 'taskDefinition.status' >/dev/null || true
-          if [ "$EXIT_CODE" != "0" ]; then
-            echo "::error::Database migration failed (exit code $EXIT_CODE)."
-            exit 1
-          fi
-          echo "Database migration completed."
 
       # Secrets Manager values are read once at task start, so a rotated secret
       # or a new image only reaches running tasks through a new deployment —
@@ -2173,6 +2105,15 @@ jobs:
       AWS_REGION: ${{ vars.AWS_REGION }}
       AWS_REGION_SHORT: ${{ vars.AWS_REGION_SHORT }}
     steps:
+      # A verify-only rerun could otherwise publish an old migration run ID
+      # as the drift baseline after a newer release has already deployed.
+      - name: Require a fresh 210 run
+        run: |
+          if [[ "${GITHUB_RUN_ATTEMPT:-}" != "1" ]]; then
+            echo "::error::Start a fresh 210 workflow run; do not rerun old jobs."
+            exit 1
+          fi
+
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
         with:

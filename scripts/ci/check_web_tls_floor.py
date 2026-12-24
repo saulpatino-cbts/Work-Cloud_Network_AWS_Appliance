@@ -12,6 +12,7 @@ from check_rollback_schema_floor import CONTAINS, FULL_SHA, CannotVerify, GitHub
 TLS_FLOOR = "175b6a40-28810095-20d3819d-eb822976-3fed1e73".replace("-", "")
 CATALOG_PATH = ".deployment-catalog/latest-build.json"
 WEB_REFERENCE = re.compile(r"(docker\.io/[a-z0-9_-]+/cna):web-sha-([0-9a-f]{7})@(sha256:[0-9a-f]{64})")
+MIGRATOR_REFERENCE = re.compile(r"(docker\.io/[a-z0-9_-]+/cna):migrator-sha-([0-9a-f]{7})@(sha256:[0-9a-f]{64})")
 MAX_PAGES = 20
 CATALOG_QUERY = """
 query($owner: String!, $repo: String!, $start: String!, $path: String!, $after: String) {
@@ -57,13 +58,20 @@ def catalog_page(owner: str, repo: str, start: str, after: str | None) -> dict:
         raise CannotVerify(f"could not read Core catalog history ({type(error).__name__})") from None
 
 
-def matching_source(node: dict, tagged: str, pinned: str, short: str) -> str | None:
+def matching_source(node: dict, tagged: str, pinned: str, short: str, migrator: tuple[str, str] | None) -> str | None:
     blob = node["file"]["object"]
     if blob["isTruncated"] is not False:
         raise CannotVerify("GitHub returned a truncated Core catalog entry")
     manifest = json.loads(blob["text"])
     if manifest.get("images", {}).get("web") != tagged or manifest.get("digests", {}).get("web") != pinned:
         return None
+    if migrator is not None:
+        migrator_tag, migrator_digest = migrator
+        if (
+            manifest["images"].get("migrator") != migrator_tag
+            or manifest["digests"].get("migrator") != migrator_digest
+        ):
+            return None
     commit = manifest.get("commit")
     if (
         not isinstance(commit, str)
@@ -79,7 +87,7 @@ def matching_source(node: dict, tagged: str, pinned: str, short: str) -> str | N
     return commit
 
 
-def published_commit(reference: str, owner: str, repo: str) -> str:
+def published_commit(reference: str, owner: str, repo: str, migrator_reference: str | None = None) -> str:
     """Use Core main's catalog history, never a dispatch claim or an appliance commit."""
     match = WEB_REFERENCE.fullmatch(reference)
     if not match:
@@ -87,6 +95,12 @@ def published_commit(reference: str, owner: str, repo: str) -> str:
     image, short, digest = match.groups()
     tagged = f"{image}:web-sha-{short}"
     pinned = f"{image}@{digest}"
+    migrator = None
+    if migrator_reference is not None:
+        match = MIGRATOR_REFERENCE.fullmatch(migrator_reference)
+        if not match or match.groups()[:2] != (image, short):
+            raise CannotVerify("expected a digest-pinned migrator from the web image's Core build")
+        migrator = (f"{image}:migrator-sha-{short}", f"{image}@{match[3]}")
     start = "refs/heads/main"
     after = None
     for _ in range(MAX_PAGES):
@@ -100,7 +114,7 @@ def published_commit(reference: str, owner: str, repo: str) -> str:
             start = head  # Further pages must use the same immutable main snapshot.
             history = page["history"]
             for node in history["nodes"]:
-                commit = matching_source(node, tagged, pinned, short)
+                commit = matching_source(node, tagged, pinned, short, migrator)
                 if commit is not None:
                     return commit
             cursor = history["pageInfo"]
@@ -119,18 +133,38 @@ def published_commit(reference: str, owner: str, repo: str) -> str:
             raise CannotVerify("GitHub returned malformed Core catalog history") from None
     else:
         raise CannotVerify("Core catalog history limit reached without a matching web image")
+    if migrator is not None:
+        raise CannotVerify("Core main's catalog has no release with both exact web and migrator references")
     raise CannotVerify("Core main's catalog has no matching published web tag and digest")
+
+
+def verified_published_web_commit(
+    reference: str, history: GitHubCoreHistory, migrator_reference: str | None = None
+) -> str:
+    expected_identity = (
+        f"https://github.com/{history.owner}/{history.repo}/.github/workflows/200-build-images.yml@refs/heads/main"
+    )
+    if os.getenv("IMAGE_SIGNING_IDENTITY") != expected_identity:
+        raise CannotVerify("the configured Core catalog and image signing identity do not match")
+    return published_commit(reference, history.owner, history.repo, migrator_reference)
+
+
+def check_release_pair(web: str, migrator: str) -> int:
+    try:
+        history = GitHubCoreHistory(os.getenv("CORE_OWNER", ""), os.getenv("CORE_REPO", ""), os.getenv("GH_TOKEN", ""))
+        commit = verified_published_web_commit(web, history, migrator)
+    except CannotVerify as error:
+        print(f"::error::Web and migrator release refused: {annotation(error)}. "
+              "Use the published web and migrator references from the same Core release.", file=sys.stderr)
+        return 1
+    print(f"Verified the exact web and migrator references were published together from Core {commit[:7]}.")
+    return 0
 
 
 def main(reference: str) -> int:
     try:
         history = GitHubCoreHistory(os.getenv("CORE_OWNER", ""), os.getenv("CORE_REPO", ""), os.getenv("GH_TOKEN", ""))
-        expected_identity = (
-            f"https://github.com/{history.owner}/{history.repo}/.github/workflows/200-build-images.yml@refs/heads/main"
-        )
-        if os.getenv("IMAGE_SIGNING_IDENTITY") != expected_identity:
-            raise CannotVerify("the configured Core catalog and image signing identity do not match")
-        commit = published_commit(reference, history.owner, history.repo)
+        commit = verified_published_web_commit(reference, history)
         if history.relation(TLS_FLOOR, commit) != CONTAINS:
             raise CannotVerify(f"published Core commit {commit[:7]} does not contain the web TLS change")
     except CannotVerify as error:
@@ -145,6 +179,8 @@ def main(reference: str) -> int:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 4 and sys.argv[1] == "--release-pair":
+        sys.exit(check_release_pair(sys.argv[2], sys.argv[3]))
     if len(sys.argv) != 2:
         sys.exit("::error::Pass one digest-pinned web reference to check_web_tls_floor.py.")
     sys.exit(main(sys.argv[1]))

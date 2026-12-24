@@ -445,6 +445,7 @@ resource "aws_ecs_service" "api" {
   # deleted after your Amazon ECS service." Both lists are empty when
   # var.enable_service_connect_tls is false.
   depends_on = [
+    terraform_data.migration,
     aws_vpc_security_group_ingress_rule.app_to_api,
     aws_acmpca_certificate_authority_certificate.service_connect,
     aws_iam_role_policy_attachment.service_connect_tls,
@@ -503,6 +504,7 @@ resource "aws_ecs_service" "web" {
   # CreateService first — "the target group ... does not have an associated
   # load balancer" — failing the first deploy of an environment partway through.
   depends_on = [
+    terraform_data.migration,
     aws_ecs_service.api,
     aws_lb_listener.https,
     aws_lb_listener_rule.origin_verify,

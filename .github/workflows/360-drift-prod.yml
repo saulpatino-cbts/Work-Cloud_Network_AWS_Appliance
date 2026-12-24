@@ -249,12 +249,19 @@ jobs:
           # be measured against, so a catalog without an image fails the check.
           API_IMAGE=$(catalog_value '.api_image' "")
           WEB_IMAGE=$(catalog_value '.web_image' "")
-          for PAIR in "api=$API_IMAGE" "web=$WEB_IMAGE"; do
+          MIGRATOR_IMAGE=$(catalog_value '.migrator_image' "")
+          for PAIR in "api=$API_IMAGE" "web=$WEB_IMAGE" "migrator=$MIGRATOR_IMAGE"; do
             if [ -z "${PAIR#*=}" ]; then
               echo "::error::release catalog has no image for ${PAIR%%=*}; drift cannot be measured against a floating tag"
               exit 1
             fi
           done
+          # Compare with the last released attempt, not this drift job's run ID.
+          MIGRATION_RUN_ID=$(catalog_value '.workflow_run_id' "")
+          if [[ ! "$MIGRATION_RUN_ID" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::release catalog has no valid workflow_run_id for the deployed migration attempt"
+            exit 1
+          fi
           AI_MODE=$(catalog_value '.ai_mode' "saas")
           source "$GITHUB_WORKSPACE/scripts/ci/resolve_byo_ai_config.sh"
           resolve_byo_ai_config "$AI_MODE" "$VAR_AI_ENGINE_DEFAULT" "$VAR_BYO_AI_PROVIDERS"
@@ -302,6 +309,8 @@ jobs:
             -var="database_security_group_id=$(tf_out database_security_group_id)" \
             -var="api_image=${API_IMAGE}" \
             -var="web_image=${WEB_IMAGE}" \
+            -var="migrator_image=${MIGRATOR_IMAGE}" \
+            -var="migration_run_id=${MIGRATION_RUN_ID}" \
             -var="entra_tenant_id=${ENTRA_TENANT_ID}" \
             -var="entra_client_id=${ENTRA_CLIENT_ID}" \
             -var="nextauth_url=${NEXTAUTH_URL}" \

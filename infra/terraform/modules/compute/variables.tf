@@ -162,6 +162,32 @@ variable "web_image" {
   type        = string
 }
 
+variable "migrator_image" {
+  description = "Digest-pinned Core migrator image for the same build as web_image; null only on destroy plans."
+  type        = string
+}
+
+variable "migration_run_id" {
+  description = "GitHub run ID from 210 or the deployed release catalog; null only on destroy plans."
+  type        = string
+}
+
+variable "migration_database" {
+  description = "RDS instance identifier for the readiness waiter and physical resource ID for detecting a new database."
+  type = object({
+    identifier  = string
+    resource_id = string
+  })
+}
+
+variable "migration_secret_versions" {
+  description = "Secrets Manager version IDs to wait for and track for DATABASE_URL and optional Docker Hub credentials; never secret values."
+  type = object({
+    database_url = string
+    dockerhub    = string
+  })
+}
+
 # ─── Task sizing ──────────────────────────────────────────────────────────────
 variable "api_cpu" {
   description = "CPU units for the API task (1024 = 1 vCPU)."

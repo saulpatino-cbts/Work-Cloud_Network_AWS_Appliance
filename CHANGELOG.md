@@ -22,6 +22,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   acknowledgment before replacing existing trust.
 
 ### Changed
+- **Web rollout requires the matching database migration
+  ([#207](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/207)).**
+  Core #339 enforces each declared rate limit appliance-wide, not once per web
+  replica, so load-balanced traffic may hit the same limit sooner. `210` waits
+  for the matching migrator before advancing web. `220` cannot run that migration,
+  so it refuses web images not proven to predate it; use `210` for those images.
+  Core's `20261222000021_shared_rate_limit_bucket` migration is additive and
+  does not create an irreversible rollback floor.
 - **The web container's ECS liveness probe passes on a `503` from `/api/health`
   ([#189](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/189)).**
   `/api/health` returns 503 while the database is unreachable, and the probe failed on it,

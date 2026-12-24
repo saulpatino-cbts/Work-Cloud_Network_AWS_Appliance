@@ -16,6 +16,10 @@ output "kms_key_alias" {
 output "task_execution_role_arn" {
   description = "ARN of the ECS task execution role (image pull, log write, secret fetch). Passed to the compute module."
   value       = aws_iam_role.ecs_task_execution.arn
+  depends_on = [
+    aws_iam_role_policy_attachment.ecs_task_execution_managed,
+    aws_iam_role_policy.ecs_task_execution_secrets,
+  ]
 }
 
 output "task_execution_role_name" {

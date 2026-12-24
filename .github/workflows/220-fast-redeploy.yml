@@ -32,7 +32,7 @@ on:
         default: ""
         type: string
       web_image:
-        description: Web image reference (empty = leave unchanged)
+        description: Published web image from before the shared rate-limit migration (otherwise use 210; empty = leave unchanged)
         required: false
         default: ""
         type: string
@@ -203,6 +203,17 @@ jobs:
           [ -z "$INPUT_API_IMAGE" ] || REFS+=("$INPUT_API_IMAGE")
           [ -z "$INPUT_WEB_IMAGE" ] || REFS+=("$INPUT_WEB_IMAGE")
           python3 "$GITHUB_WORKSPACE/scripts/ci/check_rollback_schema_floor.py" "${REFS[@]}"
+
+      # 220 uses no migrator and cannot infer the database schema from the
+      # task definition or release catalog. Refuse before either service rolls.
+      - name: Refuse web images that may require the shared rate-limit migration
+        if: inputs.web_image != ''
+        env:
+          INPUT_WEB_IMAGE: ${{ inputs.web_image }}
+          GH_TOKEN: ${{ steps.core-token.outputs.token }}
+          CORE_OWNER: ${{ vars.CORE_OWNER }}
+          CORE_REPO: ${{ vars.CORE_REPO }}
+        run: python3 scripts/ci/check_fast_web_redeploy.py "$INPUT_WEB_IMAGE"
 
       - name: Validate AWS target inputs
         env:
