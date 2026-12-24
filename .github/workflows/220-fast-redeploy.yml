@@ -313,6 +313,57 @@ jobs:
           fi
           echo "task_definition=$task_definition" >> "$GITHUB_OUTPUT"
 
+      - name: Protect the deployed BYO AI configuration
+        id: ai_epoch
+        env:
+          CLUSTER: ${{ steps.names.outputs.cluster }}
+          API_SERVICE: ${{ steps.names.outputs.api_service }}
+          WEB_TASK_DEFINITION: ${{ steps.web_tls_floor.outputs.task_definition }}
+          INPUT_API_IMAGE: ${{ inputs.api_image }}
+          INPUT_WEB_IMAGE: ${{ inputs.web_image }}
+          GH_TOKEN: ${{ steps.core-token.outputs.token }}
+          CORE_OWNER: ${{ vars.CORE_OWNER }}
+          CORE_REPO: ${{ vars.CORE_REPO }}
+        run: |
+          set -euo pipefail
+          check_epoch() {
+            local role="$1" task_definition="$2" image="$3" mode
+            if [[ ! "$task_definition" =~ ^arn:[a-z0-9-]+:ecs:[a-z0-9-]+:[0-9]{12}:task-definition/[A-Za-z0-9_-]+:[1-9][0-9]*$ ]]; then
+              echo "::error::Cannot resolve the deployed $role task definition; use 210 · Deploy."
+              return 1
+            fi
+            if ! mode=$(aws ecs describe-task-definition --task-definition "$task_definition" \
+              --query 'taskDefinition.containerDefinitions' --output json \
+              | jq -er --arg name "cna-$role" '
+                map(select(.name == $name))
+                | if length != 1 then error("expected one application container") else .[0] end
+                | if ((.environmentFiles // []) | length) != 0
+                     or any(.secrets[]?; .name == "CNA_AI_MODE" or .name == "CNA_AI_CONFIG_EPOCH")
+                  then error("AI configuration cannot be read from the inline environment") else . end
+                | [.environment[]? | select(.name == "CNA_AI_MODE") | .value] as $modes
+                | [.environment[]? | select(.name == "CNA_AI_CONFIG_EPOCH") | .value] as $epochs
+                | if $modes == ["saas"] then "saas"
+                  elif $modes == ["byo-api"] and ($epochs | length) == 1
+                       and ($epochs[0] | strings | length > 0 and length <= 128
+                            and (test("[^A-Za-z0-9._:-]") | not)) then "byo-api"
+                  else error("missing, invalid or ambiguous AI mode or BYO epoch") end'); then
+              echo "::error::Cannot verify the deployed $role AI configuration; use 210 · Deploy."
+              return 1
+            fi
+            if [ "$mode" = "byo-api" ]; then
+              python3 "$GITHUB_WORKSPACE/scripts/ci/check_web_tls_floor.py" --ai-epoch "$image"
+            fi
+          }
+          if [ -n "$INPUT_WEB_IMAGE" ]; then
+            check_epoch web "$WEB_TASK_DEFINITION" "$INPUT_WEB_IMAGE"
+          fi
+          if [ -n "$INPUT_API_IMAGE" ]; then
+            api_task_definition=$(aws ecs describe-services --cluster "$CLUSTER" --services "$API_SERVICE" \
+              --query 'services[0].taskDefinition' --output text)
+            check_epoch api "$api_task_definition" "$INPUT_API_IMAGE"
+            echo "api_task_definition=$api_task_definition" >> "$GITHUB_OUTPUT"
+          fi
+
       # `az containerapp update --image` becomes: read the service's current
       # task definition, swap the application container's image, register it as
       # a new revision (tagged so the deploy role's tag-scoped ecs:* covers the
@@ -324,7 +375,10 @@ jobs:
           CLUSTER: ${{ steps.names.outputs.cluster }}
           SERVICE: ${{ steps.names.outputs.api_service }}
           CONTAINER: cna-api
-        run: bash "$GITHUB_WORKSPACE/scripts/ci/ecs_update_image.sh"
+          EXPECTED_TASK_DEFINITION: ${{ steps.ai_epoch.outputs.api_task_definition }}
+        run: |
+          : "${EXPECTED_TASK_DEFINITION:?AI configuration gate did not verify an API task definition}"
+          bash "$GITHUB_WORKSPACE/scripts/ci/ecs_update_image.sh"
 
       - name: Update cna-web image
         if: inputs.web_image != ''
@@ -404,7 +458,7 @@ jobs:
             if [ "$LAST_CODE" = "502" ]; then
               HINT="every request returned 502, which is almost always a missing HTTPS listener / certificate (CNA_ALB_CERTIFICATE_ARN) on the ALB rather than an unhealthy app"
             fi
-            echo "::error::cna-web did not answer at https://${EDGE_HOST}/api/health after $((MAX_ATTEMPTS * 15))s (last HTTP $LAST_CODE) — $HINT. The redeploy is not verified; roll back with a pinned previous image or run 210 · Deploy."
+            echo "::error::cna-web did not answer at https://${EDGE_HOST}/api/health after $((MAX_ATTEMPTS * 15))s (last HTTP $LAST_CODE) — $HINT. The redeploy is not verified; use 210 · Deploy for rollback so both services receive a fresh AI configuration epoch."
             exit 1
           fi
 

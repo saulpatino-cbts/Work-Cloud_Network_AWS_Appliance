@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import tf_source  # noqa: E402
 import check_fast_web_redeploy  # noqa: E402
+import check_web_tls_floor as image_compatibility  # noqa: E402
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -2886,6 +2887,152 @@ class WorkloadMigrationWiringTests(unittest.TestCase):
                 self.assertNotIn("GITHUB_RUN_ID", plans[0])
 
 
+class AIConfigEpochWiringTests(unittest.TestCase):
+    def test_both_workload_tiers_consume_the_same_mode_independent_epoch(self):
+        for environment in ("dev", "prod"):
+            with self.subTest(environment=environment):
+                directory = TERRAFORM / "environments" / environment / "workload"
+                locals_source = (directory / "locals.tf").read_text(encoding="utf-8")
+                main_source = (directory / "main.tf").read_text(encoding="utf-8")
+                (_, epoch), = hcl_blocks(locals_source, re.compile(r'resource "terraform_data" "ai_config_epoch"\s*\{'))
+                (_, triggers), = hcl_blocks(epoch, re.compile(r"triggers_replace\s*=\s*\{"))
+                self.assertRegex(triggers, r"\bmode\s*=\s*var\.ai_mode\b")
+                self.assertRegex(triggers, r"\bproviders\s*=\s*local\.effective_byo_ai_providers\b")
+                self.assertRegex(
+                    locals_source,
+                    r"effective_byo_ai_providers\s*=\s*local\.ai_saas \? \[\] : sort\(distinct\(var\.byo_ai_providers\)\)",
+                )
+                (_, shared), = hcl_blocks(locals_source, re.compile(r"ai_mode_env_vars\s*=\s*\{"))
+                self.assertRegex(shared, r"CNA_AI_CONFIG_EPOCH\s*=\s*terraform_data\.ai_config_epoch\.id\b")
+                (_, compute), = hcl_blocks(main_source, re.compile(r'module "compute"\s*\{'))
+                for role in ("web", "api"):
+                    self.assertRegex(compute, rf"\b{role}_environment\s*=\s*merge\([^)]*local\.ai_mode_env_vars\b")
+
+    def test_rollback_replaces_epoch_in_all_workload_plans_without_changing_release_plans(self):
+        for job, step_name in (
+            ("plan", "Terraform plan (workload)"),
+            ("apply_platform", "Terraform plan (workload) — post-platform"),
+            ("apply", "Terraform plan (workload) — post-platform"),
+        ):
+            with self.subTest(job=job):
+                step = workflow_step("210-deploy.yml", job, step_name)
+                self.assertEqual(step["env"]["DEPLOY_MODE"], "${{ inputs.deploy_mode }}")
+                script = step["run"]
+                self.assertRegex(
+                    script,
+                    r'if \[\[ "\$DEPLOY_MODE" == "rollback" \]\]; then\n'
+                    r' +OPTIONAL_TERRAFORM_ARGS\+=\("-replace=terraform_data\.ai_config_epoch"\)\nfi\n',
+                )
+                self.assertEqual(script.count("-replace=terraform_data.ai_config_epoch"), 1)
+                self.assertRegex(script, r'terraform plan -out=tfplan[\s\S]*"\$\{OPTIONAL_TERRAFORM_ARGS\[@\]\}"')
+
+    def test_legacy_byo_images_are_gated_before_planning_or_fast_mutation(self):
+        full = "Require epoch-aware images in BYO mode"
+        step = workflow_step("210-deploy.yml", "policy-gates", full)
+        self.assertEqual(step["if"], "inputs.ai_mode == 'byo-api'")
+        self.assertIn('--ai-epoch "$EFFECTIVE_API_IMAGE" "$EFFECTIVE_WEB_IMAGE"', step["run"])
+        names = job_step_names("210-deploy.yml", "policy-gates")
+        self.assertLess(names.index(full), names.index("Set up Terraform"))
+        fast = "Protect the deployed BYO AI configuration"
+        names = job_step_names("220-fast-redeploy.yml", "refresh")
+        self.assertLess(names.index("Verify the replacement web image against the deployed TLS mode"), names.index(fast))
+        for role in ("api", "web"):
+            self.assertLess(names.index(fast), names.index(f"Update cna-{role} image"))
+        gate = workflow_step("220-fast-redeploy.yml", "refresh", fast)
+        self.assertEqual(gate["env"]["WEB_TASK_DEFINITION"], "${{ steps.web_tls_floor.outputs.task_definition }}")
+        api = workflow_step("220-fast-redeploy.yml", "refresh", "Update cna-api image")
+        self.assertEqual(api["env"]["EXPECTED_TASK_DEFINITION"], "${{ steps.ai_epoch.outputs.api_task_definition }}")
+
+    def test_exact_published_digest_and_epoch_ancestry_are_required_per_role(self):
+        oldest = image_compatibility.AI_EPOCH_FLOOR
+        head = "c" * 40
+        env = {
+            "CORE_OWNER": "owner",
+            "CORE_REPO": "core",
+            "GH_TOKEN": "fixture",
+            "IMAGE_SIGNING_IDENTITY": "https://github.com/owner/core/.github/workflows/200-build-images.yml@refs/heads/main",
+        }
+        for role in ("api", "web"):
+            ref = pinned(role, "a")
+            tag, digest = ref.split("@")
+            with patch.dict(os.environ, env):
+                for published_digest, status, expected in ((digest, "ahead", 0), (digest, "behind", 1), ("sha256:" + "b" * 64, "ahead", 1)):
+                    with self.subTest(role=role, status=status, digest_matches=published_digest == digest):
+                        commit = "a" * 40
+                        manifest = {
+                            "images": {role: tag},
+                            "digests": {role: f"docker.io/{FIXTURE_NAMESPACE}/cna@{published_digest}"},
+                            "commit": commit,
+                            "sha_tag": "sha-aaaaaaa",
+                        }
+                        page = {"oid": head, "history": {
+                            "nodes": [{
+                                "file": {"object": {"isTruncated": False, "text": json.dumps(manifest)}},
+                                "parents": {"totalCount": 1, "nodes": [{"oid": commit}]},
+                            }],
+                            "pageInfo": {"hasNextPage": False},
+                        }}
+                        with (
+                            patch.object(image_compatibility, "catalog_page", return_value=page),
+                            patch("check_rollback_schema_floor.GitHubCoreHistory._get",
+                                  return_value={"status": status, "merge_base_commit": {"sha": oldest}}) as compare,
+                        ):
+                            self.assertEqual(image_compatibility.check_ai_epoch([ref]), expected)
+                            if published_digest == digest:
+                                compare.assert_called_once_with(f"compare/{oldest}...{commit}?per_page=1")
+                            else:
+                                compare.assert_not_called()
+
+
+class FastRedeployAIEpochTests(_ShellStepTestCase):
+    def test_byo_checks_the_image_and_refuses_missing_or_invalid_epoch(self):
+        if not shutil.which("jq"):
+            if os.environ.get("CI"):
+                self.fail("jq is required in CI")
+            self.skipTest("jq is not installed")
+        self.stub("aws", 'case "$2" in\n'
+                         '  describe-services) printf "%s\\n" "$TASK_DEFINITION" ;;\n'
+                         '  describe-task-definition) [[ "$4" == "$TASK_DEFINITION" ]] || exit 98\n'
+                         '    printf "%s\\n" "$CONTAINERS" ;;\n'
+                         '  *) exit 97 ;;\n'
+                         'esac\n')
+        self.stub("python3", '[[ "$2" == --ai-epoch && "$3" == "$INPUT_IMAGE" ]] || exit 99\n'
+                             'touch checked\nexit "$FLOOR_STATUS"\n')
+        step = workflow_step("220-fast-redeploy.yml", "refresh", "Protect the deployed BYO AI configuration")
+        for role in ("api", "web"):
+            arn = f"arn:aws:ecs:us-east-1:123456789012:task-definition/cna-{role}:42"
+            reference = pinned(role, "a")
+            for mode, epoch, floor_status, checked, status in (
+                ("saas", None, 7, False, 0),
+                ("byo-api", None, 0, False, 1),
+                ("byo-api", "invalid epoch", 0, False, 1),
+                ("byo-api", "a\n", 0, False, 1),
+                ("byo-api", "test-epoch", 7, True, 7),
+                ("byo-api", "test-epoch", 0, True, 0),
+            ):
+                with self.subTest(role=role, mode=mode, epoch=epoch, floor_status=floor_status):
+                    (self.bin / "checked").unlink(missing_ok=True)
+                    (self.bin / "gate.out").unlink(missing_ok=True)
+                    environment = [{"name": "CNA_AI_MODE", "value": mode}]
+                    if epoch is not None:
+                        environment.append({"name": "CNA_AI_CONFIG_EPOCH", "value": epoch})
+                    result = self.run_script(step["run"], {
+                        "CLUSTER": "test-cluster", "API_SERVICE": "test-api",
+                        "GITHUB_WORKSPACE": str(self.bin), "GITHUB_OUTPUT": "gate.out",
+                        "INPUT_API_IMAGE": reference if role == "api" else "",
+                        "INPUT_WEB_IMAGE": reference if role == "web" else "",
+                        "INPUT_IMAGE": reference, "FLOOR_STATUS": str(floor_status),
+                        "TASK_DEFINITION": arn, "WEB_TASK_DEFINITION": arn,
+                        "CONTAINERS": json.dumps([{"name": f"cna-{role}", "environment": environment}]),
+                    })
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    self.assertEqual((self.bin / "checked").exists(), checked)
+                    if role == "api" and status == 0:
+                        self.assertEqual((self.bin / "gate.out").read_text().strip(), f"api_task_definition={arn}")
+                    else:
+                        self.assertFalse((self.bin / "gate.out").exists())
+
+
 class MigrationAttemptGuardTests(_ShellStepTestCase):
     def test_apply_and_catalog_jobs_require_attempt_one_without_relying_on_policy(self):
         jobs = yaml.safe_load((WORKFLOWS / "210-deploy.yml").read_text(encoding="utf-8"))["jobs"]
@@ -3397,7 +3544,7 @@ class WebTLSFloorShellTests(_ShellStepTestCase):
             "EXPECTED_TASK_DEFINITION": self.arn.replace(":42", ":41"),
         })
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("changed after the TLS compatibility check", result.stderr)
+        self.assertIn("changed after the compatibility checks", result.stderr)
         self.assertFalse((self.bin / "mutation.log").exists())
 
 

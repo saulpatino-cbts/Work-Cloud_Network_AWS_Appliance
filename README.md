@@ -1217,6 +1217,22 @@ An environment that has never been deployed is never touched by `230`.
   references and their origin appear in the run summary in the policy-gates job, in time for the
   apply gate, naming the release that was excluded; on prod that job itself sits behind the `hub`
   reviewer, so it is the apply approval the summary informs.
+- **BYO AI consent:** `210` supplies the same `CNA_AI_CONFIG_EPOCH` to web and API in
+  both AI modes. Changing mode or the effective BYO provider set rotates it, even when
+  reverting to an earlier configuration; reordering the provider list and image-only
+  releases do not. An explicit `210` rollback always rotates it. Expect to confirm BYO
+  data egress again on the AI Engine page on the first epoch-aware rollout and after a
+  rotation. `210` refuses images that predate Core #332 in BYO mode, including on
+  rollback. Recovery to older images requires the existing human decision to switch
+  to SaaS mode, which disables BYO. `220` copies the live configuration unchanged:
+  it requires a valid deployed BYO epoch and an epoch-aware replacement in BYO mode.
+  Since `220` also refuses web images that may need the shared rate-limit migration,
+  BYO web updates use `210`. Start fresh runs from current `main`; do not re-run
+  `220` runs created before these guards. Use `210` for rollback, not direct
+  reactivation of an old ECS task definition. If workload state is restored outside
+  the workflow, keep traffic off until a fresh `210` rollback using the intended
+  pinned images has rolled both services; confirm their running revisions carry
+  the same fresh epoch before reopening traffic.
 - **Migration floor (AWS #168):** some core migrations cannot be undone, and an image built
   before one runs against a schema it does not understand. The first is core `cf4d389`
   (CORE #166, migration `20261213000017_audit_event_and_drop_oauth_tokens`), which drops three
