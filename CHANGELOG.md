@@ -31,6 +31,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `230`, the deploy-role ECR read and the `320` ECR path are follow-ups. Validated
   statically and by unit tests only; nothing was run against ECR.
 
+### Changed
+- **`320` publishes only an attested engagement bundle ([#225](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/225),
+  mirror of AZURE #167; core #351).** New `310 · Build Engagement Bundle` runs
+  `cna bundle create` from the default branch of a private repository with no
+  network and no AWS session, uploads
+  `engagement-bundle-<engagement_id>-<environment>` and attests it with
+  `actions/attest-build-provenance`. `320` replaces the `engagement_artifact`
+  input with a required `bundle_run_id` (the input contract shared with the
+  Azure sibling); before any AWS login it accepts only a successful `310` run
+  on the default branch, verifies the attestation (`--signer-workflow`,
+  `--source-ref refs/heads/main`, `--deny-self-hosted-runners`), verifies the
+  CLI signature and extracts with `cna bundle extract --expected-sha256` (no
+  network). The AWS login moved after those checks. The session reaches only
+  the publish container, as three variables passed by name; no credential
+  cache or file is mounted (the AWS reading of AZURE #168). Needs a CLI image
+  built from core 1a8024f or later.
+- **`320` reports the core's retention refusal as one ([#225](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/225),
+  mirror of AZURE #166; core #350).** A CLI exit 3 — the DD-019 90-day window
+  from the write-once first-delivery marker has closed, or the marker is
+  missing, malformed, foreign, future-dated or unreadable — fails the step
+  with exit 3 and "Retention window closed or first-delivery backfill needed"
+  instead of the generic CLI failure; other CLI exit statuses pass through
+  unchanged. The session policy gains `s3:ListBucket` on the bucket, bound by
+  an `s3:prefix` condition to the engagement, so a missing marker reads as
+  absent rather than forbidden; **the client's publishing role must allow
+  `s3:ListBucket` on the bucket too**. The README gains the backfill steps.
+  Needs a CLI image built from core d7d8b6e or later.
+
 ### Fixed
 - **CloudFront origin hostname ([#57](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/57), AWS R-004).**
   CloudFront reached the ALB by its `*.elb.amazonaws.com` name, which no customer

@@ -32,7 +32,11 @@
 # Design:
 #   - Uses OIDC (no long-lived AWS keys stored as secrets)
 #   - Engagement data is never checked into the repo
-#     (engagements/ is in .gitignore)
+#     (engagements/ is in .gitignore). It arrives only as the attested
+#     engagement-bundle-<engagement_id>-<environment> from a
+#     `310 · Build Engagement Bundle` run on the default branch, verified and
+#     extracted by the signed CLI before any AWS login (AWS #225, the mirror
+#     of AZURE #167)
 #   - The target environment is a dispatch choice input (dev or prod), never a
 #     value written at a call site; `prod` runs under the `hub` GitHub
 #     environment, where the production deployment reviewers attach
@@ -90,10 +94,15 @@ on:
         required: false
         default: ''
         type: string
-      engagement_artifact:
-        description: 'Optional GitHub Actions artifact name containing the engagements/ content'
-        required: false
-        default: ''
+      bundle_run_id:
+        # The run of `310-build-engagement-bundle` that produced and attested
+        # engagement-bundle-<engagement_id>-<environment>. 320 downloads from
+        # that run only, checks it is 310 on the default branch, verifies its
+        # build-provenance attestation and extracts it with the signed CLI --
+        # all before any AWS login (AWS #225, AZURE #167, core #351 contract
+        # item 6). Same name, type and contract as the Azure sibling's 320.
+        description: 'Run ID of the 310 · Build Engagement Bundle run for this engagement and environment'
+        required: true
         type: string
 
 # The exact Sigstore identity the core's 200-build-images signs with — from
@@ -118,6 +127,8 @@ env:
 permissions:
   contents: read
   id-token: write   # OIDC
+  actions: read     # download the bundle artifact from the 310 run
+  attestations: read  # gh attestation verify
 
 # One publish per engagement at a time — overlapping runs would race to write
 # the same portal output; a newer dispatch supersedes an in-flight one.
@@ -338,12 +349,81 @@ jobs:
           echo "CLI_IMAGE=${IMG}@${DIG##*@}" >> "$GITHUB_ENV"
           echo "Publishing with ${IMG}@${DIG##*@} (manifest sha_tag ${SHA_TAG})."
 
-      - name: Download engagement artifact
-        if: inputs.engagement_artifact != ''
+      # AWS #225 (AZURE #167 / core #351, contract item 6). The engagement
+      # content comes only from a `310 · Build Engagement Bundle` run of THIS
+      # repository on the default branch, and only after its build-provenance
+      # attestation verifies -- all before any AWS login, so nothing
+      # unverified ever runs next to a cloud session.
+      - name: Validate the bundle producer run
+        id: bundle_run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE_RUN_ID: ${{ inputs.bundle_run_id }}
+          ENGAGEMENT_ID: ${{ inputs.engagement_id }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PRODUCER_WORKFLOW_PATH: .github/workflows/310-build-engagement-bundle.yml
+        run: |
+          set -euo pipefail
+
+          if ! [[ "$BUNDLE_RUN_ID" =~ ^[1-9][0-9]{0,19}$ ]]; then
+            echo "::error::bundle_run_id must be the numeric run ID of a 310 · Build Engagement Bundle run."
+            exit 1
+          fi
+          # The core's BundleScope rules: the artifact name is built from them.
+          if ! [[ "$ENGAGEMENT_ID" =~ ^[A-Za-z0-9_-]{1,128}$ && "$ENVIRONMENT" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]]; then
+            echo "::error::engagement_id or environment is not a valid bundle scope."
+            exit 1
+          fi
+          if ! run_json="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${BUNDLE_RUN_ID}")"; then
+            echo "::error::Run ${BUNDLE_RUN_ID} was not found in ${GITHUB_REPOSITORY}."
+            exit 1
+          fi
+          if ! jq -e --arg repo "$GITHUB_REPOSITORY" --arg path "$PRODUCER_WORKFLOW_PATH" \
+              --arg branch "$DEFAULT_BRANCH" '
+              .repository.full_name == $repo and .head_repository.full_name == $repo
+              and .path == $path and .event == "workflow_dispatch"
+              and $branch != "" and .head_branch == $branch
+              and .status == "completed" and .conclusion == "success"
+            ' <<< "$run_json" > /dev/null; then
+            echo "::error::Run ${BUNDLE_RUN_ID} is not a successful ${PRODUCER_WORKFLOW_PATH} run on ${DEFAULT_BRANCH} in this repository; refusing its artifacts."
+            exit 1
+          fi
+          printf 'artifact_name=engagement-bundle-%s-%s\n' "$ENGAGEMENT_ID" "$ENVIRONMENT" >> "$GITHUB_OUTPUT"
+
+      - name: Download the engagement bundle
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: ${{ inputs.engagement_artifact }}
-          path: ${{ github.workspace }}/engagements
+          name: ${{ steps.bundle_run.outputs.artifact_name }}
+          run-id: ${{ inputs.bundle_run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/cna-bundle-download
+
+      # GitHub artifact attestations on a private repository need GitHub
+      # Enterprise Cloud; without it 310 cannot attest and this step refuses
+      # every bundle, which is the safe failure (README → Client portal).
+      - name: Verify the bundle attestation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: ${{ steps.bundle_run.outputs.artifact_name }}
+          PRODUCER_WORKFLOW_PATH: .github/workflows/310-build-engagement-bundle.yml
+        run: |
+          set -euo pipefail
+
+          download="$RUNNER_TEMP/cna-bundle-download"
+          archive="$download/${ARTIFACT_NAME}.tar.gz"
+          mapfile -t entries < <(find "$download" -mindepth 1)
+          if [[ "${#entries[@]}" != 1 || "${entries[0]}" != "$archive" || -L "$archive" || ! -f "$archive" ]]; then
+            echo "::error::The bundle artifact must hold exactly one regular file, ${ARTIFACT_NAME}.tar.gz."
+            exit 1
+          fi
+          if ! gh attestation verify "$archive" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "${GITHUB_REPOSITORY}/${PRODUCER_WORKFLOW_PATH}" \
+              --source-ref refs/heads/main --deny-self-hosted-runners > /dev/null; then
+            echo "::error::The bundle has no valid build-provenance attestation from ${PRODUCER_WORKFLOW_PATH} on refs/heads/main; refusing it."
+            exit 1
+          fi
+          read -r bundle_sha256 _ < <(sha256sum -- "$archive")
+          printf 'BUNDLE_ARCHIVE=%s\nBUNDLE_SHA256=%s\n' "$archive" "$bundle_sha256" >> "$GITHUB_ENV"
 
       - name: Validate AWS target inputs
         env:
@@ -379,8 +459,20 @@ jobs:
       #                                     above its 8 MiB threshold
       #   generate_presigned_url         -> s3:GetObject (the signer must hold
       #                                     the permission it signs for)
+      #   first-delivery marker          -> s3:GetObject/HeadObject and a
+      #     (DD-019, core #350)             conditional s3:PutObject on
+      #                                     <eid>/.cna-first-delivery.json
+      #                                     (PortalObjects covers both)
+      #   missing-marker check           -> s3:ListBucket on the bucket, only
+      #                                     for s3:prefix <eid>/ (AWS #225)
+      # Without any ListBucket, S3 answers a HEAD/GET for the missing marker of
+      # a first delivery with 403, not 404, and the core reads that as an
+      # unreadable marker and refuses every first delivery with exit 3
+      # (Amazon S3 API Reference, HeadObject "Permissions"). The s3:prefix
+      # condition keeps the list inside this engagement's prefix.
       # Nothing else: no s3:DeleteObject (RetentionEngine.delete_prefix is not
-      # reached by `publish run`), no ListBucket, no other service. The
+      # reached by `publish run`), no unconditioned ListBucket, no other
+      # service. The
       # "Verify target account" step below still works — sts:GetCallerIdentity
       # requires no permissions and succeeds even under an explicit deny.
       - name: Build the publish session scope
@@ -403,7 +495,7 @@ jobs:
           fi
           B="arn:aws:s3:::${PUBLISH_BUCKET}"
           printf 'session_policy=%s\n' \
-            "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Sid\":\"PortalObjects\",\"Effect\":\"Allow\",\"Action\":[\"s3:PutObject\",\"s3:GetObject\",\"s3:AbortMultipartUpload\",\"s3:ListMultipartUploadParts\"],\"Resource\":\"${B}/${ENGAGEMENT_ID}/*\"},{\"Sid\":\"PortalCors\",\"Effect\":\"Allow\",\"Action\":\"s3:PutBucketCORS\",\"Resource\":\"${B}\"}]}" \
+            "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Sid\":\"PortalObjects\",\"Effect\":\"Allow\",\"Action\":[\"s3:PutObject\",\"s3:GetObject\",\"s3:AbortMultipartUpload\",\"s3:ListMultipartUploadParts\"],\"Resource\":\"${B}/${ENGAGEMENT_ID}/*\"},{\"Sid\":\"PortalMarkerList\",\"Effect\":\"Allow\",\"Action\":\"s3:ListBucket\",\"Resource\":\"${B}\",\"Condition\":{\"StringLike\":{\"s3:prefix\":[\"${ENGAGEMENT_ID}/\",\"${ENGAGEMENT_ID}/*\"]}}},{\"Sid\":\"PortalCors\",\"Effect\":\"Allow\",\"Action\":\"s3:PutBucketCORS\",\"Resource\":\"${B}\"}]}" \
             >> "$GITHUB_OUTPUT"
 
       # How long the direct portal link lives (AWS #165). The CLI signs the
@@ -443,42 +535,6 @@ jobs:
           fi
           printf 'ttl_hours=%s\nsession_seconds=%s\n' "$TTL_HOURS" "$(( TTL_HOURS * 3600 ))" >> "$GITHUB_OUTPUT"
           echo "Portal link lifetime: ${TTL_HOURS} hour(s); requesting a role session of the same length."
-
-      # AWS OIDC — no long-lived keys; the client publishing role is scoped to
-      # the selected environment and the same configured target account, and the
-      # session is narrowed further by the policy built above.
-      - name: Configure AWS credentials (OIDC)
-        id: aws
-        uses: aws-actions/configure-aws-credentials@517a711dbcd0e402f90c77e7e2f81e849156e31d # v6
-        with:
-          role-to-assume: ${{ secrets.CNA_AWS_ROLE_ARN }}
-          aws-region: ${{ vars.AWS_REGION }}
-          role-session-name: cna-publish-${{ github.run_id }}
-          # The container never receives a session wider than this.
-          inline-session-policy: ${{ steps.scope.outputs.session_policy }}
-          # As long as the link it signs (AWS #165); the action's default is one hour.
-          role-duration-seconds: ${{ steps.link_ttl.outputs.session_seconds }}
-          # Needed only for `aws-expiration`: the STS session's real end, which
-          # the CLI receives as --expires-at (AWS #211). The action masks the
-          # credential outputs it sets alongside it.
-          output-credentials: true
-
-      - name: Explain a refused session length
-        if: failure() && steps.aws.outcome == 'failure' && steps.link_ttl.outputs.ttl_hours != '1'
-        env:
-          TTL_HOURS: ${{ steps.link_ttl.outputs.ttl_hours }}
-        run: |
-          echo "::error::The publishing role session could not be assumed for ${TTL_HOURS} hour(s). If STS refused the duration, either lower CNA_PORTAL_LINK_TTL_HOURS or have the client raise the role's MaxSessionDuration to at least ${TTL_HOURS} hour(s). The role's default maximum is 1 hour."
-
-      - name: Verify target account
-        env:
-          EXPECTED_ACCOUNT_ID: ${{ vars.AWS_TARGET_ACCOUNT_ID }}
-        run: |
-          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
-          if [[ ! "$EXPECTED_ACCOUNT_ID" =~ ^[0-9]{12}$ || "$ACCOUNT_ID" != "$EXPECTED_ACCOUNT_ID" ]]; then
-            echo "::error::Authenticated to account $ACCOUNT_ID, but AWS_TARGET_ACCOUNT_ID expects $EXPECTED_ACCOUNT_ID."
-            exit 1
-          fi
 
       - name: Log in to Docker Hub
         uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4.4.0
@@ -527,14 +583,71 @@ jobs:
             fi
           done
 
-      - name: Validate publish inputs
+      # The signed CLI re-checks the bundle against the digest the attestation
+      # proved and refuses (exit 3, nothing left behind) any unsafe member,
+      # link, device, size, manifest or scope mismatch. No network, no cloud
+      # credentials in the container: the AWS session does not exist yet.
+      - name: Extract the verified bundle
         env:
-          CLOUD: aws
           ENGAGEMENT_ID: ${{ inputs.engagement_id }}
         run: |
-          if [ ! -d "${{ github.workspace }}/engagements/$ENGAGEMENT_ID" ]; then
-            echo "::error::Expected engagement content under ${{ github.workspace }}/engagements/$ENGAGEMENT_ID."
-            echo "::error::Provide the files in the runner workspace or set engagement_artifact to a previously uploaded artifact."
+          set -euo pipefail
+
+          dest="$(mktemp -d "$RUNNER_TEMP/cna-bundle.XXXXXX")"
+          extract_status=0
+          docker run --rm --log-driver=none --network=none \
+              --user="$(id -u):$(id -g)" \
+              -v "$(dirname -- "$BUNDLE_ARCHIVE"):/bundle:ro" \
+              -v "$dest:/dest:rw" \
+              "$CLI_IMAGE" \
+              bundle extract --archive "/bundle/$(basename -- "$BUNDLE_ARCHIVE")" \
+              --engagement-id "$ENGAGEMENT_ID" --environment "$ENVIRONMENT" \
+              --expected-sha256 "$BUNDLE_SHA256" --dest /dest/engagements || extract_status=$?
+          if [ "$extract_status" != 0 ]; then
+            echo "::error::The signed CLI refused the engagement bundle (exit ${extract_status}); nothing was published."
+            exit "$extract_status"
+          fi
+          if [ ! -d "$dest/engagements/$ENGAGEMENT_ID" ]; then
+            echo "::error::The verified bundle holds no content for ${ENGAGEMENT_ID}."
+            exit 1
+          fi
+          printf 'ENGAGEMENTS_DIR=%s\n' "$dest/engagements" >> "$GITHUB_ENV"
+
+      # AWS OIDC — minted only after the bundle and the CLI image are both
+      # verified (AWS #225, AZURE #167). No long-lived keys; the client
+      # publishing role is scoped to the selected environment and the same
+      # configured target account, and the session is narrowed further by the
+      # policy built above.
+      - name: Configure AWS credentials (OIDC)
+        id: aws
+        uses: aws-actions/configure-aws-credentials@517a711dbcd0e402f90c77e7e2f81e849156e31d # v6
+        with:
+          role-to-assume: ${{ secrets.CNA_AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: cna-publish-${{ github.run_id }}
+          # The container never receives a session wider than this.
+          inline-session-policy: ${{ steps.scope.outputs.session_policy }}
+          # As long as the link it signs (AWS #165); the action's default is one hour.
+          role-duration-seconds: ${{ steps.link_ttl.outputs.session_seconds }}
+          # Needed only for `aws-expiration`: the STS session's real end, which
+          # the CLI receives as --expires-at (AWS #211). The action masks the
+          # credential outputs it sets alongside it.
+          output-credentials: true
+
+      - name: Explain a refused session length
+        if: failure() && steps.aws.outcome == 'failure' && steps.link_ttl.outputs.ttl_hours != '1'
+        env:
+          TTL_HOURS: ${{ steps.link_ttl.outputs.ttl_hours }}
+        run: |
+          echo "::error::The publishing role session could not be assumed for ${TTL_HOURS} hour(s). If STS refused the duration, either lower CNA_PORTAL_LINK_TTL_HOURS or have the client raise the role's MaxSessionDuration to at least ${TTL_HOURS} hour(s). The role's default maximum is 1 hour."
+
+      - name: Verify target account
+        env:
+          EXPECTED_ACCOUNT_ID: ${{ vars.AWS_TARGET_ACCOUNT_ID }}
+        run: |
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          if [[ ! "$EXPECTED_ACCOUNT_ID" =~ ^[0-9]{12}$ || "$ACCOUNT_ID" != "$EXPECTED_ACCOUNT_ID" ]]; then
+            echo "::error::Authenticated to account $ACCOUNT_ID, but AWS_TARGET_ACCOUNT_ID expects $EXPECTED_ACCOUNT_ID."
             exit 1
           fi
 
@@ -574,11 +687,11 @@ jobs:
           fi
 
           # The CLI writes its access record into --data-dir, so it gets a
-          # private writable copy of the engagements; the checkout stays
-          # read-only and untouched.
+          # private writable copy of the engagements; the extracted bundle
+          # stays read-only and untouched.
           publish_dir="$(mktemp -d "$RUNNER_TEMP/cna-portal.XXXXXX")"
           trap 'rm -rf -- "$publish_dir"' EXIT
-          cp -R --no-preserve=mode -- "$GITHUB_WORKSPACE/engagements" "$publish_dir/engagements"
+          cp -R --no-preserve=mode -- "$ENGAGEMENTS_DIR" "$publish_dir/engagements"
 
           ARGS=(publish run --engagement-id "$ENGAGEMENT_ID" --cloud "$CLOUD" --ttl-hours "$TTL_HOURS")
           ARGS+=(--bucket "$PUBLISH_BUCKET" --expires-at "$session_expires_at")
@@ -586,16 +699,31 @@ jobs:
 
           # The CLI prints the bearer link, so its output never reaches the
           # log: it is captured, read for the one URL, and discarded with the
-          # staging directory, on failure as on success.
-          if ! docker run --rm --log-driver=none \
+          # staging directory, on failure as on success. The session reaches
+          # the container only as the three variables named below, read from
+          # this step's environment: no host credential cache or file is
+          # mounted, so there is nothing of it left to clean up (AWS #225,
+          # the AWS reading of the sibling's credential-handoff criteria).
+          cli_status=0
+          docker run --rm --log-driver=none \
             --user="$(id -u):$(id -g)" \
             -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN \
-            -v "$GITHUB_WORKSPACE/engagements:/app/engagements:ro" \
+            -v "$ENGAGEMENTS_DIR:/app/engagements:ro" \
             -v "$publish_dir:/portal-state:rw" \
             "$CLI_IMAGE" \
-            "${ARGS[@]}" > "$publish_dir/cli-output" 2>&1; then
+            "${ARGS[@]}" > "$publish_dir/cli-output" 2>&1 || cli_status=$?
+          # Exit 3 is the core's DD-019 retention refusal (core #350): the
+          # 90-day window from the immutable first-delivery marker has closed,
+          # or the marker is missing, malformed, foreign, future-dated or
+          # unreadable. It is a delivery decision, not an infrastructure fault,
+          # so it is reported as one and its status passed through unchanged.
+          if [ "$cli_status" = 3 ]; then
+            echo "::error::Retention window closed or first-delivery backfill needed (core DD-019, exit 3); no direct link was delivered. Do not retry: see the README's client-portal retention steps."
+            exit 3
+          fi
+          if [ "$cli_status" != 0 ]; then
             echo "::error::The portal CLI failed; no direct link was delivered. Its output is withheld because it can carry the link."
-            exit 1
+            exit "$cli_status"
           fi
 
           # The expiry reported is the one the CLI recorded, not an estimate.
