@@ -644,11 +644,25 @@ if ($TfstateLockTable -notmatch '^[A-Za-z0-9_.-]{3,255}$') {
 # role (AmazonECSTaskExecutionRolePolicy reaches ECR), the RDS monitoring role
 # and the VPC flow-logs role need; a prefix missing here becomes AccessDenied
 # at deploy time, so it is deliberately generous. The control is the IAM half.
+#
+# The document sits close to IAM's 6144-character limit, so it carries no
+# optional metadata: the ceiling statement has no Sid, and the spliced-in
+# scoped statements lose theirs (Remove-StatementSid). A Sid changes nothing
+# about what a statement allows or denies.
+function Remove-StatementSid {
+    param([object[]]$Statements)
+    foreach ($statement in $Statements) {
+        $copy = [ordered]@{}
+        foreach ($key in $statement.Keys) {
+            if ($key -ne "Sid") { $copy[$key] = $statement[$key] }
+        }
+        $copy
+    }
+}
 $boundaryPolicyDocument = [ordered]@{
     Version   = "2012-10-17"
     Statement = @(
         [ordered]@{
-            Sid      = "ServiceCeiling"
             Effect   = "Allow"
             Action   = @(
                 "ec2:*", "ecs:*", "ecr:*", "elasticloadbalancing:*", "rds:*",
@@ -731,16 +745,16 @@ $boundaryPolicyDocument = [ordered]@{
             # purge the Terraform state - not by an action in its own policy,
             # and not by a policy the deploy role rewrites through
             # IamManagedPolicyLifecycle. Only the owner, who is not bounded,
-            # can delete a state version or the bucket, or add a lifecycle
-            # rule that expires versions. An explicit Deny also beats any
-            # bucket policy. One trailing-wildcard resource covers the bucket
-            # and its objects, and the statement carries no Sid: this
-            # document sits within ~30 characters of IAM's 6144 limit. The
-            # lock table is not listed: it holds no state, and 000 recreates
-            # it.
+            # can delete a state version or the bucket, add a lifecycle rule
+            # that expires versions, or write a bucket policy (which could
+            # hand version deletion to an unbounded principal). An explicit
+            # Deny also beats any bucket-policy grant. The resources are the
+            # exact bucket and its objects, so a bucket whose name merely
+            # starts with the state bucket's is not caught. The lock table is
+            # not listed: it holds no state, and 000 recreates it.
             Effect   = "Deny"
-            Action   = @("s3:DeleteObjectVersion", "s3:DeleteBucket", "s3:PutLifecycleConfiguration")
-            Resource = @("arn:${partition}:s3:::$TfstateBucket*")
+            Action   = @("s3:DeleteObjectVersion", "s3:DeleteBucket", "s3:PutLifecycleConfiguration", "s3:PutBucketPolicy", "s3:DeleteBucketPolicy")
+            Resource = @("arn:${partition}:s3:::$TfstateBucket", "arn:${partition}:s3:::$TfstateBucket/*")
         }
         if ($VendorHostedDiscovery) {
             [ordered]@{
@@ -750,7 +764,7 @@ $boundaryPolicyDocument = [ordered]@{
                 Condition = @{ StringEquals = @{ "aws:ResourceOrgID" = '${aws:PrincipalOrgID}' } }
             }
         }
-    ) + $iamScopedStatements + $certificateValidationStatements
+    ) + @(Remove-StatementSid -Statements ($iamScopedStatements + $certificateValidationStatements))
 }
 $otherLockTableVariable = "CNA_TFSTATE_LOCK_TABLE_$($otherEnvironment.ToUpperInvariant())"
 if (-not $SkipGitHub) {

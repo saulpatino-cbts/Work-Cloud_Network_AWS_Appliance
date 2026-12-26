@@ -486,14 +486,20 @@ jobs:
       # emergency-only and bypasses Terraform and `.deployment-catalog/`, so
       # the dispatcher owns a follow-up 210 with the intended digests. It runs
       # on failure too (`!cancelled()`), because a failed health check can
-      # follow a completed image swap; `Summary` above does not run then.
+      # follow a completed image swap; `Summary` above does not run then. A
+      # failure may also come before any service was updated, so the notice
+      # lists the *requested* images and has the owner read the live task
+      # definitions before choosing to keep or roll back.
       - name: Follow-up 210 release required
         if: ${{ !cancelled() }}
         env:
           INPUT_API_IMAGE: ${{ inputs.api_image }}
           INPUT_WEB_IMAGE: ${{ inputs.web_image }}
+          CLUSTER: ${{ steps.names.outputs.cluster || '<cluster>' }}
+          API_SERVICE: ${{ steps.names.outputs.api_service || '<prefix>-api' }}
+          WEB_SERVICE: ${{ steps.names.outputs.web_service || '<prefix>-web' }}
         run: |
-          echo "::warning::Emergency image swap: Terraform and the release catalog may now be out of date for ${ENVIRONMENT}. ${GITHUB_ACTOR} owns the follow-up 210-deploy with the intended digests: to keep this swap, the swapped digests; to roll it back, the previous ones from the release catalog. 210 takes all three (api, web, migrator) and the ai_mode recorded in the release catalog."
+          echo "::warning::Emergency image swap requested: Terraform and the release catalog may now be out of date for ${ENVIRONMENT}. The run may have stopped before, during or after updating a service, so check the live task definitions first. ${GITHUB_ACTOR} owns the follow-up 210-deploy with the intended digests: to keep what is live, its digests; to roll back, the previous ones from the release catalog. 210 takes all three (api, web, and the migrator from the same build as the intended web image) and the ai_mode recorded in the release catalog."
           {
             echo ""
             echo "### Follow-up required"
@@ -501,16 +507,24 @@ jobs:
             echo "This run bypassed Terraform and \`.deployment-catalog/\`. Owner: @${GITHUB_ACTOR}."
             echo "Run \`210-deploy\` for \`${ENVIRONMENT}\` with the **intended** digests as soon as the incident allows:"
             echo ""
-            echo "- **Keep this swap:** the swapped digest below for each image this run changed."
-            echo "- **Roll it back:** the previous digests recorded in the release catalog (\`.deployment-catalog/\`)."
+            echo "1. **See what is live.** This run may have failed before any service was updated, so the table below lists what was *requested*, not what was swapped. Read each service's running image:"
             echo ""
-            echo "| Image | Swapped by this run |"
-            echo "|-------|---------------------|"
+            echo '```bash'
+            echo "for SVC in '${API_SERVICE}' '${WEB_SERVICE}'; do"
+            echo "  TD=\$(aws ecs describe-services --cluster '${CLUSTER}' --services \"\$SVC\" --query 'services[0].taskDefinition' --output text)"
+            echo "  aws ecs describe-task-definition --task-definition \"\$TD\" --query 'taskDefinition.containerDefinitions[].image' --output text"
+            echo "done"
+            echo '```'
+            echo ""
+            echo "2. **Keep what is live:** the digests step 1 shows. **Roll it back:** the previous digests recorded in the release catalog (\`.deployment-catalog/\`)."
+            echo ""
+            echo "| Image | Requested by this run |"
+            echo "|-------|-----------------------|"
             echo "| api | \`${INPUT_API_IMAGE:-unchanged}\` |"
             echo "| web | \`${INPUT_WEB_IMAGE:-unchanged}\` |"
             echo "| migrator | unchanged (220 never swaps it) |"
             echo ""
-            echo "210 needs **all three** digests. Take any image this run left unchanged, and the migrator that matches the api, from the core's \`.deployment-catalog/latest-build.json\` or this repository's release catalog for the same build — never mix builds."
+            echo "210 needs **all three** digests. The api digest is chosen on its own. The migrator must come from the **same build as the intended web image** — \`210\` refuses a migrator from another build — so take it, and any image you are not changing, from the core's \`.deployment-catalog/latest-build.json\` or this repository's release catalog for that build."
             echo "Set \`ai_mode\` to the value recorded in the release catalog for \`${ENVIRONMENT}\`, not the dialog's default: flipping it creates or destroys the cloud AI resources."
             echo ""
             echo "Until then the drift checks (\`350\`/\`360\`) will report the difference."

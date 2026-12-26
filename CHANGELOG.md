@@ -23,19 +23,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `s3:DeleteObjectVersion` and the `DeleteEnvironmentStateBackend` statement,
   so it can no longer purge state; a guard test refuses any purge right on the
   state backend, and the permissions boundary explicitly denies
-  `s3:DeleteObjectVersion`, `s3:DeleteBucket` and `s3:PutLifecycleConfiguration`
-  on the state bucket so the role cannot re-grant them to itself. A backend
+  `s3:DeleteObjectVersion`, `s3:DeleteBucket`, `s3:PutLifecycleConfiguration`,
+  `s3:PutBucketPolicy` and `s3:DeleteBucketPolicy` on exactly the state bucket
+  and its objects so the role cannot re-grant them to itself or to an outside
+  principal. The boundary drops its statement `Sid`s to stay under IAM's 6144
+  characters with the longest inputs, which the size regression now counts. A backend
   name inside the `<prefix>-artifacts-`/`-logs-` bucket patterns is refused by
   the bootstrap and the identity module. `330` clears
   only the current state objects (versions kept) and first refuses a state
   bucket that is not versioned or expires versions; refuses any
   deletion-protected `cna-<env>-*` RDS instance instead of lifting the
   protection; force-deletes scheduled secrets in dev only and, for prod, also
-  reports the pending KMS key with `cancel-key-deletion` guidance. Backend
+  reports the pending KMS key with `cancel-key-deletion` guidance, even after a
+  failed destroy, and how to restore secrets without losing their values
+  (import the versions and pin the generated values before `210`). Backend
   deletion is now owner-only: `destroy_tfstate_backend=true` deletes nothing and
-  prints the owner's commands. `220` ends every non-cancelled run with a
-  warning naming the dispatcher as owner of the follow-up `210` with the
-  intended digests (all three, plus the release catalog's `ai_mode`).
+  prints the owner's commands (this environment's prefix only, a whole-bucket
+  emptiness check, then bucket and lock table chained). `220` ends every
+  non-cancelled run with a warning naming the dispatcher as owner of the
+  follow-up `210` with the intended digests: it lists the requested images and
+  how to read the live task definitions, and takes the migrator from the
+  intended web image's build (plus the release catalog's `ai_mode`).
   No dispatch input changed. Existing installs: re-run the bootstrap script and
   `210` to drop the old grant from both policy copies.
 

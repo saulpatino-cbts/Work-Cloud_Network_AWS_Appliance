@@ -6585,6 +6585,9 @@ class FastRedeployFollowUpNoticeTests(_ShellStepTestCase):
                 "GITHUB_STEP_SUMMARY": str(summary),
                 "INPUT_API_IMAGE": api,
                 "INPUT_WEB_IMAGE": web,
+                "CLUSTER": "cna-dev-use1-cluster",
+                "API_SERVICE": "cna-dev-use1-api",
+                "WEB_SERVICE": "cna-dev-use1-web",
             },
         )
         return result, summary.read_text(encoding="utf-8")
@@ -6596,7 +6599,13 @@ class FastRedeployFollowUpNoticeTests(_ShellStepTestCase):
         self.assertNotIn("${{", step["run"])
         self.assertEqual(
             step["env"],
-            {"INPUT_API_IMAGE": "${{ inputs.api_image }}", "INPUT_WEB_IMAGE": "${{ inputs.web_image }}"},
+            {
+                "INPUT_API_IMAGE": "${{ inputs.api_image }}",
+                "INPUT_WEB_IMAGE": "${{ inputs.web_image }}",
+                "CLUSTER": "${{ steps.names.outputs.cluster || '<cluster>' }}",
+                "API_SERVICE": "${{ steps.names.outputs.api_service || '<prefix>-api' }}",
+                "WEB_SERVICE": "${{ steps.names.outputs.web_service || '<prefix>-web' }}",
+            },
         )
 
     def test_a_failed_health_check_after_the_swap_still_reaches_the_notice(self):
@@ -6615,10 +6624,25 @@ class FastRedeployFollowUpNoticeTests(_ShellStepTestCase):
         self.assertEqual(survivors, [self.STEP])
         result, summary = self.notice(web=self.WEB)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("::warning::Emergency image swap", result.stdout)
+        self.assertIn("::warning::Emergency image swap requested", result.stdout)
         self.assertIn("synthetic-operator owns the follow-up 210-deploy with the intended digests", result.stdout)
         self.assertIn(self.WEB, summary)
         self.assertIn("| api | `unchanged` |", summary)
+
+    def test_a_failure_before_any_update_is_not_reported_as_a_swap(self):
+        # A run can fail in validation, before either service changed; the
+        # notice must not claim a swap and must send the owner to the live
+        # task definitions before they keep or roll back anything.
+        result, summary = self.notice(api=self.API, web=self.WEB)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("check the live task definitions first", result.stdout)
+        self.assertIn("| Image | Requested by this run |", summary)
+        self.assertNotIn("Swapped by this run", summary)
+        self.assertIn(
+            "aws ecs describe-services --cluster 'cna-dev-use1-cluster' --services \"$SVC\"", summary
+        )
+        self.assertIn("for SVC in 'cna-dev-use1-api' 'cna-dev-use1-web'; do", summary)
+        self.assertIn("aws ecs describe-task-definition --task-definition \"$TD\"", summary)
 
     def test_the_summary_names_both_digests_and_the_release(self):
         result, summary = self.notice(api=self.API, web=self.WEB)
@@ -6632,15 +6656,19 @@ class FastRedeployFollowUpNoticeTests(_ShellStepTestCase):
         result, summary = self.notice(web=self.WEB)
         self.assertEqual(result.returncode, 0, result.stderr)
         for expected in (
-            "**Keep this swap:**",
+            "**Keep what is live:**",
             "**Roll it back:**",
             "| migrator | unchanged (220 never swaps it) |",
             "**all three** digests",
+            # 210 refuses a migrator from another build than the web image.
+            "same build as the intended web image",
+            "The api digest is chosen on its own.",
             "`.deployment-catalog/latest-build.json`",
             "`ai_mode` to the value recorded in the release catalog",
         ):
             self.assertIn(expected, summary)
-        self.assertIn("api, web, migrator", result.stdout)
+        self.assertNotIn("matches the api", summary)
+        self.assertIn("the migrator from the same build as the intended web image", result.stdout)
         self.assertIn("ai_mode recorded in the release catalog", result.stdout)
 
 
@@ -6789,7 +6817,10 @@ class TeardownRecoverabilityTests(_ShellStepTestCase):
             "purge-scheduled-secrets",
             "Force-delete secrets under the environment prefix (dev only)",
         )
-        self.assertEqual(purge.get("if"), "github.event.inputs.environment == 'dev'")
+        self.assertEqual(
+            purge.get("if"),
+            "github.event.inputs.environment == 'dev' && needs.terraform-destroy.result == 'success'",
+        )
         report = workflow_step(
             self.FILE,
             "purge-scheduled-secrets",
@@ -6802,6 +6833,34 @@ class TeardownRecoverabilityTests(_ShellStepTestCase):
             self.assertFalse(line.strip().startswith("aws kms schedule-key-deletion"), line)
         self.assertIn("aws kms cancel-key-deletion", report["run"])
         self.assertIn("aws kms enable-key", report["run"])
+        # Restoring a secret container alone loses the generated values:
+        # 210 would mint a new credential key the restored database cannot use.
+        for expected in (
+            "aws_secretsmanager_secret_version",
+            "CNA_CREDENTIAL_ENCRYPTION_KEY",
+            "random_password",
+        ):
+            self.assertIn(expected, report["run"])
+
+    def test_the_prod_report_runs_after_a_failed_destroy_but_the_dev_purge_does_not(self):
+        job = self.jobs()["purge-scheduled-secrets"]
+        condition = job["if"].removeprefix("${{").removesuffix("}}").strip()
+        for env, result, runs in (
+            ("prod", "success", True),
+            ("prod", "failure", True),
+            ("prod", "skipped", False),
+            ("dev", "success", True),
+            ("dev", "failure", False),
+        ):
+            expression = (
+                condition.replace("!cancelled()", "True")
+                .replace("needs.terraform-destroy.result", repr(result))
+                .replace("github.event.inputs.environment", repr(env))
+                .replace("&&", " and ")
+                .replace("||", " or ")
+            )
+            with self.subTest(env=env, result=result):
+                self.assertEqual(eval(expression), runs)  # noqa: S307 - fixed, local expression
 
     def test_the_deploy_role_never_purges_the_state_backend(self):
         # The boundary denies the version-destroying actions to the deploy
@@ -6839,15 +6898,21 @@ class TeardownRecoverabilityTests(_ShellStepTestCase):
             )
         text = summary.read_text(encoding="utf-8")
         for expected in (
-            "arn:aws:s3:::cna-tfstate-synthetic/*",
-            "arn:aws:s3:::cna-tfstate-synthetic;",
-            "table/cna-tflock-synthetic",
-            "aws s3api delete-bucket --bucket 'cna-tfstate-synthetic'",
+            # Cleanup is limited to this environment's prefix, as the count is.
+            "aws s3api list-object-versions --bucket 'cna-tfstate-synthetic' --prefix 'dev/'",
+            # 1000 entries across versions AND delete markers, not versions only.
+            "[(.Versions // [])[], (.DeleteMarkers // [])[]] | .[:1000]",
+            # A separate whole-bucket inventory must be empty before delete-bucket.
+            "aws s3api list-object-versions --bucket 'cna-tfstate-synthetic' --output json | jq",
+            "this must print 0",
+            # The lock table goes only once the bucket is gone.
+            "aws s3api delete-bucket --bucket 'cna-tfstate-synthetic' && "
             "aws dynamodb delete-table --table-name 'cna-tflock-synthetic'",
             "000-bootstrap-backend",
             "owner's own credentials",
         ):
             self.assertIn(expected, text)
+        self.assertNotIn("--max-items", text)
 
     def test_backend_handoff_requires_both_names(self):
         argv = self._aws_stub({})

@@ -726,9 +726,15 @@ backend**: no `s3:DeleteObjectVersion`, `s3:DeleteBucket`,
 #162). Because the role may publish new versions of its own managed policies, an
 Allow guard alone is not enough: the bootstrap-owned permissions boundary, which
 the role cannot edit, also carries an explicit **Deny** of `s3:DeleteObjectVersion`,
-`s3:DeleteBucket` and `s3:PutLifecycleConfiguration` on the state bucket and its
-objects (`test_the_boundary_denies_purging_state_versions`); an explicit Deny
-also beats any bucket-policy grant. The guard reads every configurable ARN
+`s3:DeleteBucket`, `s3:PutLifecycleConfiguration`, `s3:PutBucketPolicy` and
+`s3:DeleteBucketPolicy` on exactly the state bucket and `<bucket>/*` — no trailing
+wildcard, so no neighbouring bucket is caught
+(`test_the_boundary_denies_purging_state_versions`). Denying the bucket-policy
+writes stops the role from handing version deletion to a principal outside the
+boundary; an explicit Deny also beats any bucket-policy grant. To stay inside
+IAM's 6144-character limit with the longest inputs (63-character bucket name,
+vendor-hosted discovery, the certificate grant), the boundary carries no
+statement `Sid`s; the size regression counts the worst case. The guard reads every configurable ARN
 part as a wildcard, and both the bootstrap and the identity module refuse a
 backend name inside the `<prefix>-artifacts-` / `-logs-` patterns, which carry
 `s3:*` and are swept by `330`
@@ -835,19 +841,27 @@ configure the required controls, and verify the effective settings (see board is
      creates a *new* key that cannot read them. For prod, `330` lists a pending `<prefix>-key`
      with its deletion date. To recover, run `aws kms cancel-key-deletion --key-id <arn>` and
      then `aws kms enable-key --key-id <arn>` before that date, and import the key, the restored
-     secrets and the database restored from the snapshot before the next `210`.
+     secrets (as below) and the database restored from the snapshot before the next `210`.
    - **Prod secrets stay in their 30-day recovery window.** The force-delete-without-recovery
      backstop runs for dev only (dev already uses a 0-day window); for prod the job lists the
-     pending names and how to restore or deliberately purge them.
+     pending names and how to restore or deliberately purge them. The prod report also runs when
+     the destroy failed part-way. Restoring is more than `aws secretsmanager restore-secret`:
+     before the next `210`, import each `aws_secretsmanager_secret` **and** its current
+     `aws_secretsmanager_secret_version` (`<arn>|<version-id>`), and pin the generated values by
+     setting `CNA_POSTGRES_ADMIN_PASSWORD`, `CNA_NEXTAUTH_SECRET` and
+     `CNA_CREDENTIAL_ENCRYPTION_KEY` to the restored values (or importing the `random_password` /
+     `random_bytes` resources by value). Otherwise `210` mints a fresh credential key, and the
+     credentials the restored database holds can no longer be decrypted.
    - **Backend deletion is an owner action, with the owner's own credentials.** The deploy role
      cannot purge state, and its permissions boundary explicitly denies it (see the
      least-privilege section above), so no temporary grant to that role can work either.
      `destroy_tfstate_backend=true` still runs its isolation checks and counts the state
      versions, then deletes nothing: it fails with an `::error::` and a step summary holding the
-     exact commands for the owner — delete every version and delete marker of
-     `arn:aws:s3:::<bucket>/*` (`s3:DeleteObjectVersion`), delete `arn:aws:s3:::<bucket>`
-     (`s3:DeleteBucket`), delete the lock table `arn:aws:dynamodb:<region>:<account>:table/<table>`
-     (`dynamodb:DeleteTable`) — and to re-run `000` afterwards. The input is unchanged.
+     exact commands for the owner — delete every version and delete marker under
+     `<bucket>/<env>/` only (`s3:DeleteObjectVersion`, up to 1000 versions and markers per
+     call), confirm that the **whole** bucket now lists zero versions and markers, then
+     `delete-bucket && delete-table`, so the lock table goes only once the bucket is gone —
+     and to re-run `000` afterwards. The input is unchanged.
    - **Azure's AI tombstone/purge does not apply.** Bedrock creates no soft-deleted,
      name-reserving resource, so there is nothing to purge before a redeploy.
    - **No break-glass local admin is seeded.** Azure made its local-admin seeding opt-in; this
@@ -866,12 +880,15 @@ configure the required controls, and verify the effective settings (see board is
    still attached; the wider inline grant otherwise remains effective.
 6. `220 · Fast Redeploy` is emergency-only: it swaps ECS images and bypasses Terraform and the
    release catalog. Every run that is not cancelled — including one whose health check failed
-   after the swap — ends with a `::warning::` and a *Follow-up required* summary naming the
-   dispatcher as owner of a follow-up `210-deploy` with the *intended* digests (mirroring Azure
-   #139): the swapped digests to keep the swap, or the previous ones from the release catalog to
-   roll it back. `210` needs all three (api, web **and** migrator from the same build — take the
-   unchanged ones from the core's `.deployment-catalog/latest-build.json` or the release
-   catalog) and the `ai_mode` recorded in the release catalog, never the dialog default.
+   after the swap, or that failed before any service was updated — ends with a `::warning::` and
+   a *Follow-up required* summary naming the dispatcher as owner of a follow-up `210-deploy`
+   with the *intended* digests (mirroring Azure #139). The summary lists the *requested* images
+   and the commands that read each service's live task definition; check those first, then pass
+   the live digests to keep the swap, or the previous ones from the release catalog to roll it
+   back. `210` needs all three: the api is chosen on its own, and the migrator must come from
+   the same build as the intended **web** image (`210` refuses any other), taken from the core's
+   `.deployment-catalog/latest-build.json` or the release catalog; plus the `ai_mode` recorded in
+   the release catalog, never the dialog default.
 
 ### Where runtime secrets live
 

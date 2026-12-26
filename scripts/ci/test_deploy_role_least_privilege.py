@@ -619,7 +619,8 @@ PLACEHOLDER_WIDTHS = {
     "<prefix>": len("project-prod-apse4"),
     "<project>": len("project"),
     "<env>": len("prod"),
-    "<statebucket>": len("project-prod-tfstate-123456789012-apse4-a1b2c3d4"),
+    # The S3 maximum: the boundary names this bucket twice (AWS #200).
+    "<statebucket>": 63,
     "<locktable>": len("project-prod-tfstate-123456789012-apse4-a1b2c3d4"),
     "<zone>": 32,
     "<domain>": len("customer-portal.engagement.example.com"),
@@ -1398,7 +1399,7 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
                     "statement that went missing.",
                 )
 
-    def _rendered_size(self, sts):
+    def _rendered_size(self, sts, count_sids=True):
         """Estimated length of the compact JSON these statements render to.
 
         Built from the parsed content, not from source characters: the
@@ -1414,7 +1415,11 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
         total = len('{"Version":"2012-10-17","Statement":[]}')
         for st in sts:
             total += len('{"Sid":"","Effect":"","Action":[],"Resource":[]},')
-            total += len(st.sid or "") + len(st.effect or "")
+            if count_sids:
+                total += len(st.sid or "")
+            else:
+                total -= len('"Sid":"",')
+            total += len(st.effect or "")
             total += sum(len(a) + 3 for a in st.actions)
             total += sum(_widened(r) + 3 for r in self._resources(st))
             if st.condition_raw:
@@ -1474,19 +1479,25 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
                 statements("powershell", self.ps_bootstrap_region) + scoped,
                 INLINE_POLICY_CHAR_LIMIT,
             ),
+        )
+        boundary_own = statements("powershell", self._boundary_region())
+        cases = [(label, self._rendered_size(sts), limit) for label, sts, limit in cases]
+        # The boundary splices the scoped statements in without their Sids
+        # (Remove-StatementSid); its own statements are counted as written.
+        cases.append(
             (
                 "the permissions boundary ($boundaryPolicyDocument)",
-                statements("powershell", self._boundary_region()) + scoped,
+                self._rendered_size(boundary_own)
+                + self._rendered_size(scoped, count_sids=False)
+                - len('{"Version":"2012-10-17","Statement":[]}'),
                 MANAGED_POLICY_CHAR_LIMIT,
-            ),
+            )
         )
-        for label, sts, limit in cases:
-            estimate = self._rendered_size(sts)
+        for label, estimate, limit in cases:
             self.assertLess(
                 estimate,
                 limit,
-                f"{label} renders to roughly {estimate} characters across "
-                f"{len(sts)} statements, at or over AWS's {limit}-character "
+                f"{label} renders to roughly {estimate} characters, at or over AWS's {limit}-character "
                 "limit. Neither `terraform validate` nor the managed-policy "
                 "check above catches this; the bootstrap run fails with "
                 "LimitExceeded on iam put-role-policy or iam create-policy.",
@@ -1795,9 +1806,14 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
         of its own managed policies, and the boundary's ceiling allows `s3:*`,
         so a removed grant could be put back. The owner-controlled boundary
         therefore carries an explicit Deny of the version-destroying actions
-        on the state bucket and every object in it.
+        on the state bucket and every object in it, and of the bucket-policy
+        writes that could hand those actions to a principal outside the
+        boundary. The Deny names the exact bucket: a trailing wildcard would
+        also catch any bucket whose name starts with the state bucket's.
         """
-        required = {"s3:deleteobjectversion", "s3:deletebucket", "s3:putlifecycleconfiguration"}
+        required = {
+            a.lower() for a in STATE_BACKEND_PURGE_ACTIONS if a.startswith("s3:")
+        }
         bucket, state_object = STATE_BACKEND_SAMPLE_ARNS[0], STATE_BACKEND_SAMPLE_ARNS[1]
         bucket = bucket.replace("<statebucket>", "cna-dev-tfstate")
         state_object = state_object.replace("<statebucket>", "cna-dev-tfstate")
@@ -1806,6 +1822,12 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
             if st.effect != "Deny" or st.condition_raw:
                 continue
             patterns = [r.replace("<statebucket>", "cna-dev-tfstate") for r in self._resources(st)]
+            for neighbour in ("cna-dev-tfstate-artifacts-x", "cna-dev-tfstatex"):
+                self.assertFalse(
+                    any(fnmatch.fnmatchcase(f"arn:<partition>:s3:::{neighbour}", p) for p in patterns),
+                    f"a boundary Deny on the state bucket also matches the bucket "
+                    f"{neighbour!r}; name the bucket and `<bucket>/*` exactly.",
+                )
             if all(any(fnmatch.fnmatchcase(arn, p) for p in patterns) for arn in (bucket, state_object)):
                 covered |= {a.lower() for a in st.actions}
         self.assertEqual(

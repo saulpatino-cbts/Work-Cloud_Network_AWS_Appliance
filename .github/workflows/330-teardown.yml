@@ -676,17 +676,23 @@ jobs:
   #     a secret created before that default; routine dev teardown stays
   #     ungated.
   #   - prod: nothing is force-deleted. The job lists what is pending deletion;
-  #     the owner either restores it (`restore-secret`, then import) or
-  #     deliberately runs `delete-secret --force-delete-without-recovery`
-  #     before a redeploy inside the 30 days. No dispatch input does this:
+  #     the owner either restores it or deliberately runs
+  #     `delete-secret --force-delete-without-recovery` before a redeploy
+  #     inside the 30 days. Restoring means restore-secret, then - before
+  #     the next 210 - importing each secret AND its current version, and
+  #     pinning the generated values (the CNA_POSTGRES_ADMIN_PASSWORD,
+  #     CNA_NEXTAUTH_SECRET and CNA_CREDENTIAL_ENCRYPTION_KEY overrides, or
+  #     the random_* resources imported by value). Otherwise 210 mints a new
+  #     credential key that cannot decrypt what the restored database holds. No dispatch input does this:
   #     an irreversible purge is never a checkbox on a routine teardown.
   #   - prod, the key: the same destroy schedules deletion of the
   #     customer-managed KMS key that encrypts those secrets and the RDS
   #     final snapshot. A restored secret or snapshot is unreadable once the
   #     key is gone, so the job also lists CNA keys pending deletion and the
   #     recovery path: `aws kms cancel-key-deletion`, then `aws kms enable-key`
-  #     before the deletion date, and import the key, the restored secrets and
-  #     the database restored from the snapshot before the next 210.
+  #     before the deletion date, and import the key, the restored secrets
+  #     (with their versions and pinned values, above) and the database
+  #     restored from the snapshot before the next 210.
   # Bedrock leaves nothing soft-deleted behind (model access and inference
   # profiles reserve no name), so Azure's AI tombstone purge has no AWS twin.
   purge-scheduled-secrets:
@@ -694,6 +700,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     needs: terraform-destroy
+    # The dev purge needs a successful destroy. The prod report is read-only
+    # and matters most after a destroy that failed part-way (the key and some
+    # secrets may already be scheduled for deletion), so it also runs then.
+    if: ${{ !cancelled() && (needs.terraform-destroy.result == 'success' || (needs.terraform-destroy.result == 'failure' && github.event.inputs.environment != 'dev')) }}
     environment: ${{ github.event.inputs.environment == 'prod' && 'hub' || github.event.inputs.environment }}
     env:
       AWS_REGION: ${{ vars.AWS_REGION }}
@@ -735,7 +745,7 @@ jobs:
           fi
 
       - name: Force-delete secrets under the environment prefix (dev only)
-        if: github.event.inputs.environment == 'dev'
+        if: github.event.inputs.environment == 'dev' && needs.terraform-destroy.result == 'success'
         env:
           PREFIX: ${{ needs.terraform-destroy.outputs.name_prefix }}
         run: |
@@ -786,7 +796,7 @@ jobs:
             fi
           done
           if [[ -n "$KEYS" ]]; then
-            echo "::warning::CNA KMS key(s) are scheduled for deletion. They encrypt the kept secrets and the RDS final snapshot; once deleted, neither can be read. To keep them recoverable, run aws kms cancel-key-deletion --key-id <arn> and then aws kms enable-key --key-id <arn> before the deletion date, and import the key, restored secrets and restored database before the next 210 (AWS #200)."
+            echo "::warning::CNA KMS key(s) are scheduled for deletion. They encrypt the kept secrets and the RDS final snapshot; once deleted, neither can be read. To keep them recoverable, run aws kms cancel-key-deletion --key-id <arn> and then aws kms enable-key --key-id <arn> before the deletion date, and import the key, the restored secrets (with their versions and pinned values) and the restored database before the next 210 (AWS #200)."
             {
               echo "### KMS keys scheduled for deletion"
               echo ""
@@ -802,13 +812,15 @@ jobs:
             echo "No secrets under $PREFIX/ are pending deletion."
             exit 0
           fi
-          echo "::warning::Secrets under $PREFIX/ are kept in their recovery window and are NOT force-deleted (AWS #200). A redeploy inside the window fails on these names until the owner restores them (aws secretsmanager restore-secret) or deliberately purges them (aws secretsmanager delete-secret --force-delete-without-recovery)."
+          echo "::warning::Secrets under $PREFIX/ are kept in their recovery window and are NOT force-deleted (AWS #200). A redeploy inside the window fails on these names until the owner restores them or deliberately purges them (aws secretsmanager delete-secret --force-delete-without-recovery). To restore: restore the secret (aws secretsmanager restore-secret), then before the next 210 import each aws_secretsmanager_secret and its current aws_secretsmanager_secret_version (<arn>|<version-id>) and pin the generated values: set CNA_POSTGRES_ADMIN_PASSWORD, CNA_NEXTAUTH_SECRET and CNA_CREDENTIAL_ENCRYPTION_KEY to the restored values (or import the random_password/random_bytes resources by value). Importing the secret alone is not enough: 210 would generate a fresh credential key and the restored database's stored credentials could no longer be decrypted (AWS #200)."
           {
             echo "### Secrets kept in their recovery window"
             echo ""
             for NAME in $PENDING; do echo "- \`$NAME\`"; done
             echo ""
             echo "Recoverable until the window elapses. Purging is a deliberate owner action, never part of a routine teardown."
+            echo ""
+            echo "To restore before the next \`210\`: \`aws secretsmanager restore-secret\`; import each \`aws_secretsmanager_secret\` **and** its current \`aws_secretsmanager_secret_version\` (\`<arn>|<version-id>\`); and pin the generated values — set the \`CNA_POSTGRES_ADMIN_PASSWORD\`, \`CNA_NEXTAUTH_SECRET\` and \`CNA_CREDENTIAL_ENCRYPTION_KEY\` environment secrets to the restored values (or import the \`random_password\`/\`random_bytes\` resources by value). Without the pinned values, \`210\` mints a fresh credential key and the restored database's stored credentials can no longer be decrypted."
           } >> "$GITHUB_STEP_SUMMARY"
 
   # ── Optional: wipe this environment's isolated TF state backend ──────────────
@@ -893,14 +905,15 @@ jobs:
             echo "Nothing was deleted. With the **owner's own credentials** (not the deploy role), in account \`$(aws sts get-caller-identity --query Account --output text)\`, region \`$AWS_REGION\`:"
             echo ""
             echo '```bash'
-            echo "# 1. Every version and delete marker of every state object (arn:aws:s3:::$BUCKET/*; needs s3:DeleteObjectVersion)"
-            echo "aws s3api list-object-versions --bucket '$BUCKET' --max-items 1000 --output json \\"
-            echo "  --query '{Objects: [Versions[].{Key:Key,VersionId:VersionId}, DeleteMarkers[].{Key:Key,VersionId:VersionId}][], Quiet: \`true\`}' > state-versions.json"
-            echo "aws s3api delete-objects --bucket '$BUCKET' --delete file://state-versions.json  # repeat while versions remain (1000 per call); check .Errors"
-            echo "# 2. The bucket itself (arn:aws:s3:::$BUCKET; needs s3:DeleteBucket)"
-            echo "aws s3api delete-bucket --bucket '$BUCKET'"
-            echo "# 3. The lock table (arn:aws:dynamodb:$AWS_REGION:<account>:table/$TABLE; needs dynamodb:DeleteTable)"
-            echo "aws dynamodb delete-table --table-name '$TABLE'"
+            echo "# 1. This environment's state only: every version and delete marker under $ENVIRONMENT/ (needs s3:DeleteObjectVersion)."
+            echo "#    Up to 1000 entries per call, counted across versions and delete markers together; repeat until 'Objects' is empty."
+            echo "aws s3api list-object-versions --bucket '$BUCKET' --prefix '$ENVIRONMENT/' --output json \\"
+            echo "  | jq '{Objects: ([(.Versions // [])[], (.DeleteMarkers // [])[]] | .[:1000] | map({Key, VersionId})), Quiet: true}' > state-versions.json"
+            echo "aws s3api delete-objects --bucket '$BUCKET' --delete file://state-versions.json  # check .Errors"
+            echo "# 2. Only if the WHOLE bucket is now empty: this must print 0. Anything else is not this environment's state - stop and investigate."
+            echo "aws s3api list-object-versions --bucket '$BUCKET' --output json | jq '[(.Versions // [])[], (.DeleteMarkers // [])[]] | length'"
+            echo "# 3. The bucket, then the lock table only if the bucket is gone (needs s3:DeleteBucket and dynamodb:DeleteTable)"
+            echo "aws s3api delete-bucket --bucket '$BUCKET' && aws dynamodb delete-table --table-name '$TABLE'"
             echo '```'
             echo ""
             echo "Then run 000-bootstrap-backend (or scripts/Initialize-CnaAwsGitHubSecrets.ps1) to recreate the backend."
