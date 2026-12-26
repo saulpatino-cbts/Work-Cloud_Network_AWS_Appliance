@@ -6574,7 +6574,7 @@ class FastRedeployFollowUpNoticeTests(_ShellStepTestCase):
     def step(self):
         return workflow_step(self.FILE, "refresh", self.STEP)
 
-    def notice(self, api="", web=""):
+    def notice(self, api="", web="", cluster="cna-dev-use1-cluster"):
         summary = self.bin / "summary.md"
         summary.write_text("", encoding="utf-8", newline="\n")
         result = self.run_script(
@@ -6585,7 +6585,7 @@ class FastRedeployFollowUpNoticeTests(_ShellStepTestCase):
                 "GITHUB_STEP_SUMMARY": str(summary),
                 "INPUT_API_IMAGE": api,
                 "INPUT_WEB_IMAGE": web,
-                "CLUSTER": "cna-dev-use1-cluster",
+                "CLUSTER": cluster,
                 "API_SERVICE": "cna-dev-use1-api",
                 "WEB_SERVICE": "cna-dev-use1-web",
             },
@@ -6638,61 +6638,104 @@ class FastRedeployFollowUpNoticeTests(_ShellStepTestCase):
         self.assertIn("check the images in the RUNNING tasks first", result.stdout)
         self.assertIn("| Image | Requested by this run |", summary)
         self.assertNotIn("Swapped by this run", summary)
-        self.assertIn("for SVC in 'cna-dev-use1-api' 'cna-dev-use1-web'; do", summary)
+        self.assertIn("for SVC in cna-dev-use1-api cna-dev-use1-web; do", summary)
         # The desired revision is not what runs: a stalled rollout never starts it.
         self.assertNotIn("describe-services", summary)
         self.assertNotIn("describe-task-definition", summary)
 
-    def run_live_check(self, tasks, containers):
-        """Run the summary's live-image script against a stub `aws`."""
-        _, summary = self.notice(api=self.API, web=self.WEB)
+    def run_live_check(self, tasks, containers, status=("0", "0"), cluster="cna-dev-use1-cluster"):
+        """Run the summary's live-image script against a stub `aws`.
+
+        `status` is the (list-tasks, describe-tasks) exit code for both services.
+        """
+        _, summary = self.notice(api=self.API, web=self.WEB, cluster=cluster)
         script = summary.split("```bash\n", 1)[1].split("```", 1)[0]
         self.assertIn("--desired-status RUNNING", script)
         self.assertIn(
-            "tasks[?lastStatus=='RUNNING'].containers[] | [?name=='cna-api' || name=='cna-web'].[name, image, imageDigest]",
+            "tasks[?lastStatus=='RUNNING'].containers[] | [?name=='cna-api' || name=='cna-web'].[name, image]",
             script,
         )
         self.stub(
             "aws",
+            'printf "%s\\n" "$*" >> "$MOCK_AWS_ARGV"\n'
             'svc=api; [[ "$*" == *"use1-web "* || "$*" == *task/web-* ]] && svc=web\n'
             'case "$1 $2" in\n'
-            '  "ecs list-tasks") v="MOCK_TASKS_$svc"; printf "%s\\n" "${!v}" ;;\n'
-            '  "ecs describe-tasks") v="MOCK_CONTAINERS_$svc"; printf "%b\\n" "${!v}" ;;\n'
+            '  "ecs list-tasks") v="MOCK_TASKS_$svc"; printf "%s\\n" "${!v}"; exit "$MOCK_LIST_STATUS" ;;\n'
+            '  "ecs describe-tasks") v="MOCK_CONTAINERS_$svc"; printf "%b\\n" "${!v}"; exit "$MOCK_DESCRIBE_STATUS" ;;\n'
             "  *) exit 64 ;;\n"
             "esac\n",
         )
+        argv = self.bin / "aws-argv"
+        argv.write_text("", encoding="utf-8", newline="\n")
         env = {"MOCK_TASKS_api": tasks[0], "MOCK_TASKS_web": tasks[1]}
         env.update({"MOCK_CONTAINERS_api": containers[0], "MOCK_CONTAINERS_web": containers[1]})
+        env.update({"MOCK_LIST_STATUS": status[0], "MOCK_DESCRIBE_STATUS": status[1], "MOCK_AWS_ARGV": str(argv)})
         result = self.run_script(script, env)
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.live_argv = argv.read_text(encoding="utf-8")
         return [line.split() for line in result.stdout.splitlines() if line.strip()]
 
     def test_the_live_check_reads_running_tasks_and_shows_mixed_or_empty_services(self):
-        old = "cna-api\\tdocker.io/ns/cna:api-sha-1111111\\tsha256:aaa"
-        new = "cna-api\\tdocker.io/ns/cna:api-sha-2222222\\tsha256:bbb"
+        old = "cna-api\\tdocker.io/ns/cna:api-sha-1111111@sha256:aaa"
+        new = "cna-api\\tdocker.io/ns/cna:api-sha-2222222@sha256:bbb"
         rows = self.run_live_check(
             ("task/api-1 task/api-2 task/api-3", "None"),
             (f"{old}\\n{old}\\n{new}", ""),
         )
         # Mixed: two distinct api images, counted; web has nothing running.
-        self.assertIn(["2", "cna-api", "docker.io/ns/cna:api-sha-1111111", "sha256:aaa"], rows)
-        self.assertIn(["1", "cna-api", "docker.io/ns/cna:api-sha-2222222", "sha256:bbb"], rows)
+        self.assertIn(["2", "cna-api", "docker.io/ns/cna:api-sha-1111111@sha256:aaa"], rows)
+        self.assertIn(["1", "cna-api", "docker.io/ns/cna:api-sha-2222222@sha256:bbb"], rows)
         self.assertIn(["cna-dev-use1-web:", "no", "RUNNING", "tasks"], rows)
         _, summary = self.notice(api=self.API, web=self.WEB)
         self.assertIn("**More than one line** means a mixed or stalled rollout", summary)
         self.assertIn("**no RUNNING tasks** means nothing is serving", summary)
 
     def test_the_live_check_reports_a_settled_service_once(self):
-        web = "cna-web\\tdocker.io/ns/cna:web-sha-3333333\\tsha256:ccc"
-        api = "cna-api\\tdocker.io/ns/cna:api-sha-3333333\\tsha256:ddd"
+        web = "cna-web\\tdocker.io/ns/cna:web-sha-3333333@sha256:ccc"
+        api = "cna-api\\tdocker.io/ns/cna:api-sha-3333333@sha256:ddd"
         rows = self.run_live_check(("task/api-1", "task/web-1 task/web-2"), (api, f"{web}\\n{web}"))
         self.assertEqual(
             rows,
             [
-                ["1", "cna-api", "docker.io/ns/cna:api-sha-3333333", "sha256:ddd"],
-                ["2", "cna-web", "docker.io/ns/cna:web-sha-3333333", "sha256:ccc"],
+                ["1", "cna-api", "docker.io/ns/cna:api-sha-3333333@sha256:ddd"],
+                ["2", "cna-web", "docker.io/ns/cna:web-sha-3333333@sha256:ccc"],
             ],
         )
+
+    def test_the_live_check_tells_failures_and_pending_tasks_from_an_empty_service(self):
+        # A failed call or tasks still starting say nothing about the image,
+        # and must never read as "no RUNNING tasks".
+        listed = ("task/api-1", "task/web-1")
+        for status, containers, expected in (
+            (("1", "0"), ("", ""), "list-tasks FAILED"),
+            (("0", "1"), ("", ""), "describe-tasks FAILED"),
+            (("0", "0"), ("", "None"), "none is RUNNING yet"),
+        ):
+            with self.subTest(expected=expected):
+                rows = self.run_live_check(listed, containers, status=status)
+                lines = [" ".join(row) for row in rows]
+                self.assertEqual(len(lines), 2, lines)
+                for line in lines:
+                    self.assertIn(expected, line)
+                    self.assertNotIn("no RUNNING tasks", line)
+        _, summary = self.notice(api=self.API, web=self.WEB)
+        self.assertIn("A **FAILED** line means the check itself did not work", summary)
+
+    def test_a_hostile_cluster_override_stays_one_argument(self):
+        # `cluster` is a free-text dispatch input pasted into the owner's shell.
+        hostile = "x'; touch PWNED; echo '$(touch PWNED2)`touch PWNED3`"
+        self.run_live_check(("", ""), ("", ""), cluster=hostile)
+        for marker in ("PWNED", "PWNED2", "PWNED3"):
+            self.assertFalse((self.bin / marker).exists())
+        first = self.live_argv.splitlines()[0]
+        self.assertEqual(first.split(" --cluster ", 1)[1].split(" --service-name ", 1)[0], hostile)
+
+    def test_the_owner_is_told_to_use_the_full_pinned_image_reference(self):
+        _, summary = self.notice(web=self.WEB)
+        self.assertIn("the full pinned reference", summary)
+        self.assertIn("never a bare `sha256:` digest", summary)
+        script = summary.split("```bash\n", 1)[1].split("```", 1)[0]
+        self.assertNotIn("imageDigest", script)
 
     def test_the_summary_names_both_digests_and_the_release(self):
         result, summary = self.notice(api=self.API, web=self.WEB)
@@ -6949,6 +6992,100 @@ class TeardownRecoverabilityTests(_ShellStepTestCase):
             self.jobs()["terraform-destroy"]["outputs"]["destroy_started"],
             "${{ steps.destroy_started.outputs.started }}",
         )
+
+    RECORD = "Record the deployed names from workload state"
+    KEY_ARN = "arn:aws:kms:us-east-1:000000000000:key/0000aaaa-0000-0000-0000-000000000000"
+
+    def record_deployed(self, outputs, name_prefix):
+        self.stub("terraform", 'printf "%s\\n" "$MOCK_TF_OUTPUT"\n')
+        out = self.bin / "github-output"
+        out.write_text("", encoding="utf-8", newline="\n")
+        step = workflow_step(self.FILE, "terraform-destroy", self.RECORD)
+        result = self.run_script(
+            step["run"],
+            {
+                "ENVIRONMENT": "prod",
+                "NAME_PREFIX": name_prefix,
+                "GITHUB_OUTPUT": str(out),
+                "MOCK_TF_OUTPUT": json.dumps(outputs),
+            },
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        values = dict(line.split("=", 1) for line in out.read_text(encoding="utf-8").splitlines() if line)
+        return result, values
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is not installed (GitHub-hosted runners have it)")
+    def test_the_recovery_report_uses_the_prefix_and_key_from_workload_state(self):
+        # A valid but wrong region_short override must not send the report to
+        # another prefix while the real key and secrets are scheduled.
+        result, values = self.record_deployed(
+            {
+                "ecs_cluster_name": {"value": "cna-prod-use1-cluster"},
+                "kms_key_arn": {"value": self.KEY_ARN},
+            },
+            name_prefix="cna-prod-usw2",
+        )
+        self.assertEqual(values, {"prefix": "cna-prod-use1", "kms_key_arn": self.KEY_ARN})
+        self.assertIn("deployed as cna-prod-use1, not cna-prod-usw2", result.stdout)
+        # Unreadable or foreign values are dropped, never passed on.
+        result, values = self.record_deployed(
+            {"ecs_cluster_name": {"value": "cna-dev-use1-cluster"}, "kms_key_arn": {"value": "x; y"}},
+            name_prefix="cna-prod-use1",
+        )
+        self.assertEqual(values, {"prefix": "", "kms_key_arn": ""})
+        self.assertIn("falls back to cna-prod-use1", result.stdout)
+
+    def test_the_deployed_names_are_read_before_the_destroy_and_used_by_the_report(self):
+        steps = job_step_names(self.FILE, "terraform-destroy")
+        self.assertLess(steps.index(self.RECORD), steps.index("Mark the destroy as started"))
+        self.assertGreater(steps.index(self.RECORD), steps.index("Terraform plan -destroy (workload)"))
+        record = workflow_step(self.FILE, "terraform-destroy", self.RECORD)
+        self.assertEqual(record.get("if"), "steps.plan_workload.outputs.planned == 'true'")
+        outputs = self.jobs()["terraform-destroy"]["outputs"]
+        self.assertEqual(outputs["deployed_prefix"], "${{ steps.deployed.outputs.prefix }}")
+        self.assertEqual(outputs["kms_key_arn"], "${{ steps.deployed.outputs.kms_key_arn }}")
+        prefix = (
+            "${{ needs.terraform-destroy.outputs.deployed_prefix || needs.terraform-destroy.outputs.name_prefix }}"
+        )
+        for name in (
+            "Force-delete secrets under the environment prefix (dev only)",
+            "Report secrets kept in their recovery window (prod)",
+        ):
+            self.assertEqual(workflow_step(self.FILE, "purge-scheduled-secrets", name)["env"]["PREFIX"], prefix)
+        report = workflow_step(self.FILE, "purge-scheduled-secrets", "Report secrets kept in their recovery window (prod)")
+        self.assertEqual(report["env"]["KMS_KEY_ARN"], "${{ needs.terraform-destroy.outputs.kms_key_arn }}")
+
+    def test_the_report_checks_the_key_from_state_even_when_its_tag_lookup_finds_nothing(self):
+        argv = self._aws_stub(
+            {
+                "resourcegroupstaggingapi get-resources": ("MOCK_NONE", "MOCK_ZERO"),
+                "kms describe-key": ("MOCK_WHEN", "MOCK_ZERO"),
+                "secretsmanager list-secrets": ("MOCK_PENDING", "MOCK_ZERO"),
+            }
+        )
+        summary = self.bin / "summary.md"
+        summary.write_text("", encoding="utf-8", newline="\n")
+        report = workflow_step(self.FILE, "purge-scheduled-secrets", "Report secrets kept in their recovery window (prod)")
+        result = self.run_script(
+            report["run"],
+            {
+                "PREFIX": "cna-prod-use1",
+                "KMS_KEY_ARN": self.KEY_ARN,
+                "GITHUB_STEP_SUMMARY": str(summary),
+                "MOCK_NONE": "None",
+                "MOCK_WHEN": "2027-01-30T00:00:00+00:00",
+                "MOCK_PENDING": "cna-prod-use1/nextauth-secret",
+                "MOCK_ZERO": "0",
+                "MOCK_AWS_ARGV": str(argv),
+            },
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        text = summary.read_text(encoding="utf-8")
+        self.assertIn(f"`{self.KEY_ARN}` — deleted on 2027-01-30T00:00:00+00:00", text)
+        self.assertIn("`cna-prod-use1/nextauth-secret`", text)
+        calls = argv.read_text(encoding="utf-8")
+        self.assertIn(f"kms describe-key --key-id {self.KEY_ARN}", calls)
+        self.assertIn("Values=cna-prod-use1/", calls)
 
     def test_the_deploy_role_never_purges_the_state_backend(self):
         # The boundary denies the version-destroying actions to the deploy

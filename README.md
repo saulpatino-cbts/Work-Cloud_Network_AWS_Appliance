@@ -846,7 +846,9 @@ configure the required controls, and verify the effective settings (see board is
    - **The KMS key must be kept for anything to be restored.** The destroy schedules deletion of
      the customer-managed key that encrypts the kept secrets and the final snapshot; a redeploy
      creates a *new* key that cannot read them. For prod, `330` lists a pending `<prefix>-key`
-     with its deletion date. To recover, run `aws kms cancel-key-deletion --key-id <arn>` and
+     with its deletion date. The prefix and key ARN come from workload state, read before the
+     destroy, so a wrong `region_short` override does not hide them (it falls back to the
+     dispatched prefix only when state cannot be read). To recover, run `aws kms cancel-key-deletion --key-id <arn>` and
      then `aws kms enable-key --key-id <arn>` before that date, and import the key, the restored
      secrets (as below) and the database restored from the snapshot before the next `210`.
    - **Prod secrets stay in their 30-day recovery window.** The force-delete-without-recovery
@@ -891,9 +893,12 @@ configure the required controls, and verify the effective settings (see board is
    a *Follow-up required* summary naming the dispatcher as owner of a follow-up `210-deploy`
    with the *intended* digests (mirroring Azure #139). The summary lists the *requested* images
    and the commands that read the `cna-api`/`cna-web` image in each service's **RUNNING** tasks
-   (not its desired revision, which a stalled rollout never starts), flagging a mixed rollout or a
-   service with no running task; check those first, then pass the single running digests to keep the swap, or the previous ones from the release catalog to roll it
-   back. `210` needs all three: the api is chosen on its own, and the migrator must come from
+   (not its desired revision, which a stalled rollout never starts), flagging a mixed rollout, a
+   service with no running task, tasks still starting, and a failed `list-tasks`/`describe-tasks`
+   call (never read as "no tasks"). Its names are shell-quoted, since `cluster` is free text. Check
+   those first, then pass the single running `image` — the full pinned reference `210` takes, not
+   a bare `sha256:` digest — to keep the swap, or the previous ones from the release catalog to
+   roll it back. `210` needs all three: the api is chosen on its own, and the migrator must come from
    the same build as the intended **web** image (`210` refuses any other), taken from the core's
    `.deployment-catalog/latest-build.json` or the release catalog; plus the `ai_mode` recorded in
    the release catalog, never the dialog default.
