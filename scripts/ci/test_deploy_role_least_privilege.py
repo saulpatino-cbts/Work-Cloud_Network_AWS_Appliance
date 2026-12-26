@@ -2003,9 +2003,19 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
                         ),
                         f"{label}: no unconditioned Allow covers {action} on the edge log bucket.",
                     )
+                    # The AWS #200 boundary Deny on bucket-policy writes is
+                    # scoped to the state bucket; only a Deny that reaches the
+                    # edge log bucket blocks this grant.
                     self.assertFalse(
-                        any(self._covers(s.actions, action) for s in denies),
-                        f"{label}: a Deny covers {action}.",
+                        any(
+                            self._covers(s.actions, action)
+                            and any(
+                                fnmatch.fnmatchcase(self.EDGE_LOG_BUCKET, r)
+                                for r in self._resources(s)
+                            )
+                            for s in denies
+                        ),
+                        f"{label}: a Deny covers {action} on the edge log bucket.",
                     )
 
     def test_the_identity_module_names_the_v2_actions_it_relies_on(self):
