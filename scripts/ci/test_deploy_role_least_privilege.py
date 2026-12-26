@@ -240,8 +240,6 @@ APPLICATION_BUCKET_FAMILIES = ("artifacts", "logs", "static")
 _APPLICATION_BUCKET = re.compile(
     r"^arn:<partition>:s3:::<prefix>-(?:%s)-" % "|".join(APPLICATION_BUCKET_FAMILIES)
 )
-_S3_RESOURCE = re.compile(r"^arn:[^:]*:s3:::")
-_DYNAMODB_TABLE = re.compile(r"^arn:[^:]*:dynamodb:[^:]*:[^:]*:table/")
 
 
 def _granted_purge_actions(actions):
@@ -261,17 +259,22 @@ def _targets_state_backend(resource):
     few sample names is not enough: `arn:aws:s3:::customer-*` and a prod
     table pattern would slip past. Any S3 resource is therefore read as
     reaching the backend unless it sits inside an application-bucket family
-    that validation refuses as a backend name, and any table resource is read
-    as reaching the lock table.
+    that validation refuses as a backend name, and any resource DynamoDB
+    could own -- wildcard partition, service or resource included, as in
+    `arn:aws-us-gov:dynamodb:*:*:*` -- is read as reaching the lock table.
     """
     if "<statebucket>" in resource or "<locktable>" in resource:
         return True
     pattern = _PLACEHOLDER.sub("*", resource)
     if any(fnmatch.fnmatchcase(arn, pattern) for arn in STATE_BACKEND_CONCRETE_ARNS):
         return True
-    if _S3_RESOURCE.match(pattern):
+    fields = pattern.split(":", 5)
+    service = fields[2] if len(fields) > 2 else "*"
+    if fnmatch.fnmatchcase("dynamodb", service):
+        return True
+    if fnmatch.fnmatchcase("s3", service):
         return not _APPLICATION_BUCKET.match(resource)
-    return bool(_DYNAMODB_TABLE.match(pattern))
+    return False
 
 
 #: The services allowed to appear in `iam:AWSServiceName`. Each creates its
@@ -1809,6 +1812,9 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
             ("dynamodb:DeleteTable", "arn:aws:dynamodb:*:*:table/*"),
             # Names no sample carries: a prod table and a custom backend bucket.
             ("dynamodb:DeleteTable", "arn:aws:dynamodb:*:*:table/cna-prod-tfstate-*"),
+            ("dynamodb:DeleteTable", "arn:aws-us-gov:dynamodb:*:*:*"),
+            ("dynamodb:DeleteTable", "arn:aws:*:*:*:*"),
+            ("dynamodb:DeleteTable", "*"),
             ("s3:DeleteBucket", "arn:aws:s3:::customer-*"),
             ("s3:PutBucketPolicy", "arn:aws:s3:::customer-state"),
             # A leading wildcard is not confined to an application family.
