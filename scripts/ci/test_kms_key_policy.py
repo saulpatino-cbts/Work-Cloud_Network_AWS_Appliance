@@ -640,8 +640,8 @@ def cmk_iam_grant_problems(text):
 # principal", https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/encrypt-log-data-kms.html,
 # retrieved 2026-12-21, re-checked 2026-12-26): these five actions, on the key ARN, with
 # kms:ViaService = logs.<region>.amazonaws.com. The guard pins that shape
-# exactly — the actions, the one key, the one service — and that none of the
-# four actions beyond kms:Decrypt is granted anywhere else in the document
+# exactly — the actions, the one key, the one service — and that no KMS
+# action other than kms:Decrypt is granted anywhere else in the document
 # without the condition. It does not prove a log line lands: that is a
 # first-deploy check.
 
@@ -657,40 +657,30 @@ EXECUTION_LOGS_ACTIONS = frozenset(
 )
 CONDITION = re.compile(r"^\s*condition\s*\{", re.MULTILINE)
 KEY_ARN_ONLY = re.compile(r"^\s*aws_kms_key\.\w+\.arn\s*,?\s*$")
-# The Region must be interpolated: a literal Region would pass in one
-# deployment and silently deny in every other.
-LOGS_VIA_SERVICE = re.compile(r"^logs\.\$\{[^}]+\}\.amazonaws\.com$")
-NEGATED_FIELD = re.compile(r"^\s*not_(?:actions|resources)\s*=", re.MULTILINE)
-# The concrete KMS operations the five documented families expand to. IAM
-# matches action names case-insensitively, so an unconditioned
-# `KMS:generatedatakey` is the same grant as `kms:GenerateDataKey`.
-EXECUTION_LOGS_FAMILY_MEMBERS = frozenset(
-    {
-        "kms:encrypt",
-        "kms:reencryptfrom",
-        "kms:reencryptto",
-        "kms:generatedatakey",
-        "kms:generatedatakeypair",
-        "kms:generatedatakeywithoutplaintext",
-        "kms:generatedatakeypairwithoutplaintext",
-        "kms:describekey",
-        "kms:describecustomkeystores",
-    }
+# The Region must be the module's own Region reference: a literal Region
+# would pass in one deployment and silently deny in every other, and any other
+# interpolation (an account id, a name prefix) can never name CloudWatch Logs.
+LOGS_VIA_SERVICE = re.compile(
+    r"^logs\.\$\{data\.aws_region\.\w+\.(?:name|region)\}\.amazonaws\.com$"
 )
+NEGATED_FIELD = re.compile(r"^\s*not_(?:actions|resources)\s*=", re.MULTILINE)
+# A document that merges others carries statements this guard cannot see.
+COMPOSED_DOCUMENT = re.compile(
+    r"^\s*(source_policy_documents|override_policy_documents|source_json|override_json)\s*=",
+    re.MULTILINE,
+)
+TEMPLATE_MARKER = re.compile(r"[$%]\{")
 
 
-def _reaches_a_logs_only_action(action):
-    """True when an action outside the kms:ViaService statement could cover
-    one of the four logs-only families. Any KMS wildcard counts, partial ones
-    such as `kms:Gen*` included: the only unconditioned KMS action this
-    document may hold is the literal kms:Decrypt."""
-    lowered = action.lower()
-    service = lowered.partition(":")[0]
+def _unconditioned_kms_overreach(action):
+    """True when an action outside the kms:ViaService statement reaches KMS
+    beyond the literal kms:Decrypt. IAM matches action names case-insensitively
+    and expands wildcards in both halves, so `KMS:generatedatakey`, `kms:Gen*`
+    and `km*:CreateGrant` all count; only kms:Decrypt itself is exempt."""
+    service, _, name = action.lower().partition(":")
     if not fnmatch.fnmatchcase("kms", service):
         return False
-    if "*" in lowered or "?" in lowered:
-        return True
-    return lowered in EXECUTION_LOGS_FAMILY_MEMBERS
+    return service != "kms" or name != "decrypt"
 
 
 def _statement_conditions(statement):
@@ -706,52 +696,25 @@ def _statement_conditions(statement):
     return found
 
 
-def execution_role_log_kms_problems(text):
-    """The execution role's kms:ViaService-scoped grant for encrypted logs."""
-    documents = {name: body for (name,), body in blocks(text, POLICY_DOCUMENT)}
-    prefix = f"data.aws_iam_policy_document.{EXECUTION_LOGS_DOCUMENT}"
-    body = documents.get(EXECUTION_LOGS_DOCUMENT)
-    if body is None:
-        return [
-            f"{prefix} is not declared in this module; it carries the execution "
-            "role's KMS grant for the CMK-encrypted log groups (AWS #83)"
-        ]
-    problems, scoped = [], []
-    for _, statement in blocks(body, STATEMENT):
-        if NEGATED_FIELD.search(statement):
-            problems.append(
-                f"{prefix}: a statement uses `not_actions` or `not_resources`; this "
-                "document is pinned by positive lists only, so the guard refuses it"
-            )
-            continue
-        effect = literal_scalar(statement, "effect") or "Allow"
-        actions = literal_string_list(statement, "actions")
-        if effect is NON_LITERAL or actions is NON_LITERAL:
-            problems.append(
-                f"{prefix}: CANNOT VERIFY — a statement has a non-literal `effect` or `actions`"
-            )
-            continue
-        if str(effect).lower() != "allow":
-            continue
-        actions = set(actions or [])
-        conditions = _statement_conditions(statement)
-        via_service = [c for c in conditions if c[1] == "kms:ViaService"]
-        if via_service:
-            scoped.append((actions, statement, conditions))
-            continue
-        wide = sorted(a for a in actions if _reaches_a_logs_only_action(a))
-        if wide:
-            problems.append(
-                f"{prefix}: {', '.join(wide)} granted without the kms:ViaService "
-                "condition; only the logs-scoped statement may carry them"
-            )
-    if len(scoped) != 1:
-        problems.append(
-            f"{prefix}: expected exactly one Allow statement conditioned on "
-            f"kms:ViaService (the encrypted-log-group grant, AWS #83), found {len(scoped)}"
+def _unverifiable_statement(statement):
+    """Why a statement cannot be read literally, or None."""
+    if NEGATED_FIELD.search(statement):
+        return (
+            "a statement uses `not_actions` or `not_resources`; this document is "
+            "pinned by positive lists only, so the guard refuses it"
         )
-        return problems
-    actions, statement, conditions = scoped[0]
+    effect = literal_scalar(statement, "effect")
+    actions = literal_string_list(statement, "actions")
+    if effect is NON_LITERAL or actions is NON_LITERAL:
+        return "CANNOT VERIFY — a statement has a non-literal `effect` or `actions`"
+    templated = [v for v in [effect or "", *(actions or [])] if TEMPLATE_MARKER.search(v)]
+    if templated:
+        return f"CANNOT VERIFY — a statement interpolates its `effect` or `actions`: {templated}"
+    return None
+
+
+def _logs_grant_shape_problems(prefix, actions, statement, conditions):
+    problems = []
     if actions != EXECUTION_LOGS_ACTIONS:
         problems.append(
             f"{prefix}: the kms:ViaService statement grants {sorted(actions)}; the "
@@ -776,10 +739,58 @@ def execution_role_log_kms_problems(text):
     if values is NON_LITERAL or not values or len(values) != 1 or not LOGS_VIA_SERVICE.match(values[0]):
         problems.append(
             f"{prefix}: kms:ViaService must be exactly one value, "
-            '"logs.${<region reference>}.amazonaws.com" (Region interpolated, never '
-            f"hardcoded, no other service), not {values if values is not NON_LITERAL else 'a non-literal'}"
+            '"logs.${data.aws_region.<name>.name}.amazonaws.com" (the module\'s Region, '
+            "never hardcoded, no other service), not "
+            f"{values if values is not NON_LITERAL else 'a non-literal'}"
         )
     return problems
+
+
+def execution_role_log_kms_problems(text):
+    """The execution role's kms:ViaService-scoped grant for encrypted logs.
+
+    Comments are stripped first: a commented-out condition is no condition."""
+    text = tf_source.strip_comments(text)
+    documents = {name: body for (name,), body in blocks(text, POLICY_DOCUMENT)}
+    prefix = f"data.aws_iam_policy_document.{EXECUTION_LOGS_DOCUMENT}"
+    body = documents.get(EXECUTION_LOGS_DOCUMENT)
+    if body is None:
+        return [
+            f"{prefix} is not declared in this module; it carries the execution "
+            "role's KMS grant for the CMK-encrypted log groups (AWS #83)"
+        ]
+    problems, scoped = [], []
+    composed = COMPOSED_DOCUMENT.search(body)
+    if composed:
+        problems.append(
+            f"{prefix}: CANNOT VERIFY — `{composed.group(1)}` merges statements this "
+            "guard cannot read; the document must be written out inline"
+        )
+    for _, statement in blocks(body, STATEMENT):
+        unverifiable = _unverifiable_statement(statement)
+        if unverifiable:
+            problems.append(f"{prefix}: {unverifiable}")
+            continue
+        if (literal_scalar(statement, "effect") or "Allow").lower() != "allow":
+            continue
+        actions = set(literal_string_list(statement, "actions") or [])
+        conditions = _statement_conditions(statement)
+        if any(c[1] == "kms:ViaService" for c in conditions):
+            scoped.append((actions, statement, conditions))
+            continue
+        wide = sorted(a for a in actions if _unconditioned_kms_overreach(a))
+        if wide:
+            problems.append(
+                f"{prefix}: {', '.join(wide)} granted without the kms:ViaService "
+                "condition; the only unconditioned KMS action allowed is kms:Decrypt"
+            )
+    if len(scoped) != 1:
+        problems.append(
+            f"{prefix}: expected exactly one Allow statement conditioned on "
+            f"kms:ViaService (the encrypted-log-group grant, AWS #83), found {len(scoped)}"
+        )
+        return problems
+    return problems + _logs_grant_shape_problems(prefix, *scoped[0])
 
 
 class RuntimeSecretScopeTests(unittest.TestCase):
@@ -1609,6 +1620,77 @@ class ExecutionRoleLogsGrantGuardTests(unittest.TestCase):
             "  }\n"
         )
         self.assertEqual(execution_role_log_kms_problems(logs_grant_document(extra=extra)), [])
+
+    def test_an_unconditioned_kms_action_outside_the_families_is_refused(self):
+        # PR #220 review: CreateGrant delegates key use without the Logs scope.
+        for action in ("kms:CreateGrant", "kms:ScheduleKeyDeletion", "km*:Decrypt"):
+            with self.subTest(action=action):
+                extra = (
+                    "  statement {\n"
+                    f'    actions   = ["{action}"]\n'
+                    "    resources = [aws_kms_key.this.arn]\n"
+                    "  }\n"
+                )
+                problems = execution_role_log_kms_problems(logs_grant_document(extra=extra))
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("without the kms:ViaService", problems[0])
+
+    def test_a_commented_out_condition_is_no_condition(self):
+        for opening, closing in (("/*\n", "*/\n"), ("", "")):
+            with self.subTest(form=opening or "line comments"):
+                condition = logs_grant_document.__defaults__[2]
+                if opening:
+                    commented = opening + condition + closing
+                else:
+                    commented = "".join("#" + line + "\n" for line in condition.splitlines())
+                problems = execution_role_log_kms_problems(
+                    logs_grant_document(condition=commented)
+                )
+                self.assertTrue(any("found 0" in p for p in problems), problems)
+
+    def test_a_commented_out_grant_is_no_grant(self):
+        source = logs_grant_document()
+        start = source.index('  statement {\n    actions   = ["kms:Encrypt"')
+        end = source.index("\n  }\n", start) + len("\n  }\n")
+        source = source[:start] + "/*\n" + source[start:end] + "*/\n" + source[end:]
+        problems = execution_role_log_kms_problems(source)
+        self.assertTrue(any("found 0" in p for p in problems), problems)
+
+    def test_a_composed_document_is_refused(self):
+        for field in ("source_policy_documents", "override_policy_documents"):
+            with self.subTest(field=field):
+                extra = f"  {field} = [data.aws_iam_policy_document.ecs_task_app.json]\n"
+                problems = execution_role_log_kms_problems(logs_grant_document(extra=extra))
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn(field, problems[0])
+
+    def test_an_interpolated_action_or_effect_is_unverifiable(self):
+        for line in (
+            '    actions   = ["${local.kms_action}"]\n',
+            '    effect    = "${local.effect}"\n    actions   = ["kms:Decrypt"]\n',
+        ):
+            with self.subTest(line=line):
+                extra = (
+                    "  statement {\n"
+                    f"{line}"
+                    "    resources = [aws_kms_key.this.arn]\n"
+                    "  }\n"
+                )
+                problems = execution_role_log_kms_problems(logs_grant_document(extra=extra))
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("CANNOT VERIFY", problems[0])
+
+    def test_catches_a_non_region_interpolation(self):
+        condition = (
+            "    condition {\n"
+            '      test     = "StringEquals"\n'
+            '      variable = "kms:ViaService"\n'
+            '      values   = ["logs.${data.aws_caller_identity.current.account_id}.amazonaws.com"]\n'
+            "    }\n"
+        )
+        problems = execution_role_log_kms_problems(logs_grant_document(condition=condition))
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("the module's Region", problems[0])
 
     def test_a_deny_statement_is_not_read_as_the_grant(self):
         source = logs_grant_document().replace(

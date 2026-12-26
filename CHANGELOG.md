@@ -737,19 +737,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   policy's `EnableIamUserPermissions` statement delegates to IAM, and the
   deploy boundary's `ServiceCeiling` allows `kms:*`, so neither caps the grant.
   `test_kms_key_policy.py` now pins the statement (exact actions, the one key,
-  exactly one `StringEquals` `kms:ViaService` value with an interpolated
-  Region, and none of the four non-Decrypt actions granted elsewhere without
-  the condition), and `test_terraform_guard_mutations.py` gains two cases —
+  exactly one `StringEquals` `kms:ViaService` value naming the module's
+  `data.aws_region` Region, and no KMS action other than `kms:Decrypt` granted
+  elsewhere without the condition), and `test_terraform_guard_mutations.py` gains two cases —
   the condition dropped and the resource widened to `*` — each turning only
   that guard red. Two guard gaps from the PR #192 review are closed:
   `cmk_iam_grant_problems` now ignores conditioned statements, so the
   logs-scoped `kms:Decrypt` cannot stand in for the unconditioned
-  `DecryptWithCmk` grant the secrets need; and the check for the logs-only
-  actions outside the `kms:ViaService` statement now matches IAM action names
-  case-insensitively and refuses every KMS wildcard there, partial ones such as
-  `kms:Gen*` included. Three more mutations (`DecryptWithCmk` removed, an
-  unconditioned `kms:Gen*`, an unconditioned `KMS:generatedatakey`) prove each
-  fires. Not verified live: on the first deploy confirm a container
+  `DecryptWithCmk` grant the secrets need; and the check for KMS actions
+  outside the `kms:ViaService` statement now matches IAM action names
+  case-insensitively and allows only the literal `kms:Decrypt` there, so
+  partial wildcards such as `kms:Gen*` and non-family actions such as
+  `kms:CreateGrant` go red. The PR #220 review closed four more: the guard
+  strips comments first (a commented-out condition or grant is none), refuses
+  a document composed with `source_policy_documents` /
+  `override_policy_documents`, reports an interpolated `effect` or `actions` as
+  CANNOT VERIFY, and requires the Region interpolation to be a
+  `data.aws_region` reference. Five more mutations (`DecryptWithCmk` removed,
+  an unconditioned `kms:Gen*`, `KMS:generatedatakey` and `kms:CreateGrant`,
+  and the condition wrapped in `/* */`) prove each fires. Not verified live: on the first deploy confirm a container
   line actually lands in its `/ecs/<name_prefix>/…` group. Related to AWS
   R-011 ([#64](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/64)):
   IAM least privilege still awaiting account-backed verification; the deploy

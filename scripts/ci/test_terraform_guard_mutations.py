@@ -531,6 +531,20 @@ def _mutation_an_unconditioned_kms_action_changes_case(base):
     _unconditioned_kms_action_added(base, "KMS:generatedatakey")
 
 
+def _mutation_an_unconditioned_create_grant_appears(base):
+    """AWS #83 (PR #220 review). kms:CreateGrant delegates use of the key
+    without the Logs restriction; it is not a logs family member, so only an
+    allow-list of the one unconditioned action catches it."""
+    _unconditioned_kms_action_added(base, "kms:CreateGrant")
+
+
+def _mutation_the_via_service_condition_is_block_commented(base):
+    """AWS #83 (PR #220 review). A /* */ around the condition leaves the text
+    in place, but Terraform applies the grant unconditioned."""
+    condition = _VIA_SERVICE_CONDITION.rstrip("\n")
+    _logs_grant_mutation(base, condition, "/*\n" + condition + "\n*/")
+
+
 MUTATIONS = (
     (
         "a /* */ hides a permissions boundary",
@@ -650,6 +664,16 @@ MUTATIONS = (
     (
         "the execution role gains an unconditioned KMS:generatedatakey",
         _mutation_an_unconditioned_kms_action_changes_case,
+        {"test_kms_key_policy.py"},
+    ),
+    (
+        "the execution role gains an unconditioned kms:CreateGrant",
+        _mutation_an_unconditioned_create_grant_appears,
+        {"test_kms_key_policy.py"},
+    ),
+    (
+        "the execution role's kms:ViaService condition is block-commented",
+        _mutation_the_via_service_condition_is_block_commented,
         {"test_kms_key_policy.py"},
     ),
     (
