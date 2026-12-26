@@ -12,6 +12,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- **320 portal link ([#211](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/211)).**
+  `320-publish-portal` caps the core CLI at the role session's real STS expiry
+  (`--expires-at`) and reports the expiry the CLI writes to its URL-free
+  `--record-file`, refusing a CLI without core #333. The CLI's output is
+  captured, never logged; the bearer link is masked and delivered only as a
+  private one-day run artifact, and the workflow refuses a public repository.
+  It still does not issue the UI's 30-day `/api/portal/<token>` link. Mirrors
+  Azure #148/#169 (core #317/#333).
 - **BYO AI consent ([#205](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/205)).**
   Deploy a shared configuration epoch to web and API, rotating it on AI mode or
   effective provider-set changes and on explicit rollbacks, so reverting a change

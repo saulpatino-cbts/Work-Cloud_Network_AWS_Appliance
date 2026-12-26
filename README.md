@@ -1270,20 +1270,24 @@ An environment that has never been deployed is never touched by `230`.
   portal. It issues no `/api/portal/` token, so a `320` run produces no 30-day link. The 30-day
   link a client receives comes from the appliance UI's own publishing flow: it is the web tier's
   `/api/portal/<token>` route (core #260), which answers with a 302 to a 300-second presigned URL
-  and marks it `no-store`. The direct link `320` prints is
+  and marks it `no-store`. **This workflow does not produce the UI's 30-day link.** The direct
+  link `320` creates is
   **short-lived** (#165): it is signed with the run's OIDC role session, and "the presigned URL
   expires when the role session expires, even if you specify a longer expiration time"
   ([Amazon S3: using presigned URLs](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html),
   read 2026-12-21). Its lifetime is `CNA_PORTAL_LINK_TTL_HOURS` (1–12 hours, default 1). `320`
-  requests a role session of the same length and prints when the link stops working. A value
+  requests a role session of the same length. A value
   above the publishing role's `MaxSessionDuration` (1 hour unless the client raised it; STS
   never allows more than 12,
   [AssumeRoleWithWebIdentity](https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRoleWithWebIdentity.html))
-  fails the run before anything is published. The `Expires` time that `cna publish run` prints, and
-  writes into the portal page, is publish time plus `--ttl-hours`. The core CLI has no option to
-  take the session's real end, so that time is later than the real end by the time between the
-  session's issue and the publish. Trust the "no later than" time in `320`'s notice and step
-  summary instead. Use that link to check a publish. Give clients the `/api/portal/<token>` link
+  fails the run before anything is published. Since #211 (the mirror of Azure #169) `320`
+  passes the session's real STS expiry to `cna publish run --expires-at`, and the expiry its
+  notice and step summary report is the one the CLI writes to its URL-free `--record-file`
+  access record, not an estimate. Both options come from core #333; `320` asks the verified
+  image for them first and refuses an older CLI. The CLI's output is captured, never logged; the
+  one link in it is masked and delivered only as the run's private `cna-portal-link-<attempt>`
+  artifact, kept one day, and `320` refuses to run from a public repository. Use that link to
+  check a publish. Give clients the `/api/portal/<token>` link
   from the appliance UI. Because each `/api/portal/` 302 is per client, CloudFront must send that
   route to the ALB origin under CachingDisabled, and the ALB to the web service; a cached 302 would
   hand one client another client's URL and outlive revocation.
@@ -1784,7 +1788,7 @@ Configuration comes from three places, in this order of authority:
 | Variable | `CNA_CUSTOM_DOMAIN_NAME`, `CNA_CLOUDFRONT_CERTIFICATE_ARN` | Optional together; certificate must be in the same target account and `us-east-1` |
 | Variable | `CNA_ROUTE53_ZONE_ID` | Optional, in place of `CNA_CLOUDFRONT_CERTIFICATE_ARN`: the Route 53 public hosted zone for `CNA_CUSTOM_DOMAIN_NAME` in the target account. Terraform then issues and DNS-validates the us-east-1 certificate itself |
 | Variable | `CNA_ALARM_NOTIFICATION_EMAIL` | Optional: the address CloudWatch alarms are emailed to. Unset, the alarm SNS topic is still created and every alarm still points at it — the alarms fire and are visible in CloudWatch, nobody is emailed. Set, `210` and the drift workflows pass it as `-var="alarm_notification_email=..."` and Terraform subscribes it; AWS then emails the address a confirmation link that a human must accept before the first alarm is delivered. Prefer a monitored distribution list over an individual |
-| Variable | `CNA_PORTAL_LINK_TTL_HOURS` | Optional: lifetime of the direct link `320` prints, in whole hours from 1 to 12; unset means 1. `320` requests a role session of the same length, so the client's publishing role needs a `MaxSessionDuration` at least that long, or the run fails before publishing. `320` issues no `/api/portal/` token; the 30-day client link comes from the appliance UI's own publishing flow |
+| Variable | `CNA_PORTAL_LINK_TTL_HOURS` | Optional: lifetime of the direct link `320` delivers as a private one-day artifact, in whole hours from 1 to 12; unset means 1. `320` requests a role session of the same length, so the client's publishing role needs a `MaxSessionDuration` at least that long, or the run fails before publishing. `320` issues no `/api/portal/` token; the 30-day client link comes from the appliance UI's own publishing flow |
 | Variable | `CNA_AZURE_MCP_ENDPOINT`, `CNA_AZURE_MCP_TRANSPORT`, `CNA_AWS_MCP_ENDPOINT`, `CNA_AWS_MCP_TRANSPORT`, `CNA_DRAWIO_MCP_URL` | Optional MCP integrations (transports default to `streamable-http`) |
 | Environment variables | `CNA_AI_ENGINE_DEFAULT`, `CNA_BYO_AI_PROVIDERS` | Set in `dev` and `hub` when using BYO; the default engine must be in the non-empty JSON allowlist (e.g. `["anthropic"]`). Empty `[]` is the fail-closed placeholder and is rejected for a BYO plan |
 | Environment variable | `CNA_BEDROCK_MODEL_ID` | Required for `ai_mode: saas` in each environment; choose a current Region-supported on-demand model ID, or a system-defined inference profile as its ARN or bare ID. No product/model default is assumed; Terraform validates the input shape and the deployment probe checks live invocation |

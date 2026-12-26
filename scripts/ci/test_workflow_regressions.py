@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from unittest.mock import patch
 
@@ -3702,19 +3703,24 @@ class PublishDigestReassertionTests(unittest.TestCase):
     @staticmethod
     def run_step():
         return publish_step(
-            lambda step: "docker run" in str(step.get("run", "")),
+            lambda step: step.get("name") == "Run cna publish",
             "that runs the CLI container",
         )
 
     def prelude(self):
-        """Everything the run step does before it builds the CLI arguments."""
+        """Everything the run step does before it reads the session expiry."""
         body = self.run_step()["run"]
         lines = body.splitlines()
         cut = next(
-            (index for index, line in enumerate(lines) if line.strip().startswith("ARGS=(")),
+            (
+                index
+                for index, line in enumerate(lines)
+                if line.strip().startswith('session_expiration="')
+            ),
             None,
         )
-        self.assertIsNotNone(cut, "the run step no longer builds ARGS=( ... )")
+        self.assertIsNotNone(cut, "the run step no longer reads the session expiry")
+        self.assertIn("ARGS=(", "\n".join(lines[cut:]), "the run step no longer builds ARGS=( ... )")
         self.assertIn(
             "CLI_IMAGE",
             "\n".join(lines[:cut]),
@@ -3969,75 +3975,53 @@ class PublishLinkLifetimeTests(unittest.TestCase):
         self.assertIn("failure()", step["if"])
         self.assertIn("MaxSessionDuration", step["run"])
 
-    def test_the_real_expiry_is_printed(self):
-        """The expiry is the session's issue time plus its duration. The issue
-        time is recorded in the step right after the credentials step, so it
-        is an upper bound that is never later than the real expiry by more
-        than that step's own runtime (review F2: "now" at the publish step
-        came after login, cosign and pull, so it overstated the expiry)."""
-        steps = publish_steps()
-        ids = [step.get("id") for step in steps]
-        self.assertIn("aws", ids)
-        self.assertEqual(
-            ids[ids.index("aws") + 1],
-            "session_clock",
-            "the session issue time is not recorded directly after the credentials step",
+    def test_the_cli_is_capped_at_the_real_session_expiry(self):
+        """AWS #211: the cap is the STS session's own Expiration, read from
+        the credentials action, not an issue time plus a duration."""
+        login = PublishSessionPolicyTests.login_step()
+        self.assertIs(
+            login["with"].get("output-credentials"),
+            True,
+            "without output-credentials the action sets no aws-expiration output",
         )
-        clock = steps[ids.index("session_clock")]
-        self.assertNotIn("if", clock, "the issue time must be recorded unconditionally")
-        self.assertIn("date -u +%s", clock["run"])
-        self.assertIn("issued_at=", clock["run"])
-
         step = PublishDigestReassertionTests.run_step()
         self.assertEqual(
-            step["env"].get("SESSION_ISSUED_AT"),
-            "${{ steps.session_clock.outputs.issued_at }}",
+            step["env"].get("SESSION_EXPIRATION"), "${{ steps.aws.outputs.aws-expiration }}"
         )
         body = step["run"]
-        self.assertIn("SESSION_ISSUED_AT + SESSION_SECONDS", body)
-        self.assertIsNone(
-            re.search(r"\$\(date -u \+%s\)\s*\+\s*SESSION_SECONDS", body),
-            "the expiry is computed from the publish step's clock again",
-        )
-        self.assertIn("::notice::", body)
-        self.assertIn("no later than", body)
-        self.assertIn("LINK_EXPIRES_BY", body.split("docker run", 1)[1])
+        self.assertIn('--expires-at "$session_expires_at"', body)
+        self.assertNotIn("date -u +%s", body)
+        self.assertNotIn("session_clock", [s.get("id") for s in publish_steps()])
 
-    def test_the_notice_is_truthful_about_what_this_run_produces(self):
-        """Review of #186: 320 publishes a direct-S3 portal and issues no
-        /api/portal/ token, so it must not present the 30-day link as its
-        own. The core CLI's "Expires" is publish time plus the TTL, later
-        than the session's end; the notice must say which time to trust."""
-        after = PublishDigestReassertionTests.run_step()["run"].split("docker run", 1)[1]
-        notice = next(line for line in after.splitlines() if "::notice::" in line)
-        # The summary starts at its own heading, so neither the notice nor the
-        # shell comments above it can satisfy the summary's assertions.
-        heading = "### Portal link lifetime"
-        self.assertIn(heading, after)
-        summary = after[after.index(heading) :].split("GITHUB_STEP_SUMMARY", 1)[0]
-        self.assertNotIn("::notice::", summary)
-        self.assertNotIn(heading, notice)
-        for text in (notice, summary):
-            with self.subTest(text=text[:40]):
-                self.assertIn("no /api/portal/ token" if text is notice else "no \\`/api/portal/\\` token", text)
-                self.assertIn("appliance UI's own publishing flow", text)
-                self.assertIn("publish time plus", text)
-                self.assertNotIn("web tier's /api/portal/<token> route", text)
-                self.assertNotIn("Give clients the web tier", text)
+    @staticmethod
+    def expiry_snippet():
+        """The run step's session-expiry normalisation, on its own."""
+        lines = PublishDigestReassertionTests.run_step()["run"].splitlines()
+        start = next(i for i, line in enumerate(lines) if line.strip().startswith('session_expiration="'))
+        end = next(i for i, line in enumerate(lines) if "mktemp -d" in line)
+        return "set -euo pipefail\n" + "\n".join(lines[start:end]) + '\nprintf "%s" "$session_expires_at"\n'
 
     @unittest.skipUnless(BASH, "no bash that can execute a script")
-    def test_the_printed_expiry_is_the_issue_time_plus_the_session(self):
-        body = PublishDigestReassertionTests.run_step()["run"]
-        computation = next(
-            line.strip() for line in body.splitlines() if line.strip().startswith("LINK_EXPIRES_BY=")
-        )
-        completed, _ = run_shell(
-            "set -euo pipefail\n" + computation + '\nprintf "%s" "$LINK_EXPIRES_BY"\n',
-            {"SESSION_ISSUED_AT": "1798000000", "SESSION_SECONDS": "3600"},
-        )
-        self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
-        # 1798000000 + 3600 = 2026-12-23T05:26:40Z, independent of the host clock.
-        self.assertEqual(completed.stdout.strip(), "2026-12-23T05:26:40Z")
+    def test_the_session_expiry_is_normalised_or_refused(self):
+        cases = {
+            '"2026-12-26T09:02:07.000Z"': "2026-12-26T09:02:07Z",
+            "2026-12-26T09:02:07.999Z": "2026-12-26T09:02:07Z",
+            "2026-12-26T09:02:07Z": "2026-12-26T09:02:07Z",
+            "": None,
+            "garbage": None,
+            '"2026-02-31T09:02:07.000Z"': None,
+            "2026-12-26T09:02:07+01:00": None,
+            "2026-12-26T09:02:07Z\n2030-01-01T00:00:00Z": None,
+        }
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                completed, _ = run_shell(self.expiry_snippet(), {"SESSION_EXPIRATION": raw})
+                if expected is None:
+                    self.assertNotEqual(completed.returncode, 0, f"{raw!r} was accepted")
+                    self.assertIn("::error::The role session's expiry", completed.stdout)
+                else:
+                    self.assertEqual(completed.returncode, 0, completed.stderr or completed.stdout)
+                    self.assertEqual(completed.stdout.strip(), expected)
 
     @unittest.skipUnless(BASH, "no bash that can execute a script")
     def test_unset_means_one_hour(self):
@@ -4069,6 +4053,229 @@ class PublishLinkLifetimeTests(unittest.TestCase):
                 self.assertIn("::error::", completed.stdout)
                 self.assertNotIn("session_seconds", output)
 
+
+@unittest.skipUnless(BASH, "no bash that can execute a script")
+class PublishPortalLinkDeliveryTests(unittest.TestCase):
+    """The bearer link never reaches the log, an output or the summary (AWS #211).
+
+    `cna publish run` prints the direct S3 link. 320 captures the CLI's
+    output, masks the one link it finds, hands it on only as a private
+    one-day artifact, and reports the expiry from the CLI's URL-free access
+    record -- the mirror of Azure #169. These tests run the workflow's own
+    shell against a stubbed `docker` with synthetic output.
+    """
+
+    URL = (
+        f"https://{FIXTURE_BUCKET}.s3.us-east-1.amazonaws.com/{FIXTURE_ENGAGEMENT}/index.html"
+        "?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Expires=3600&X-Amz-Signature=fixture%3D"
+    )
+    PATH_STYLE_URL = (
+        f"https://s3.us-east-1.amazonaws.com/{FIXTURE_BUCKET}/{FIXTURE_ENGAGEMENT}/index.html"
+        "?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=fixture"
+    )
+    RECORD = '{"expires_at":"2030-01-02T03:04:05+00:00","storage_location":"not-for-summary"}'
+
+    def setUp(self):
+        steps = publish_steps()
+        names = [step.get("name") for step in steps]
+        self.visibility = publish_step(
+            lambda s: s.get("name") == "Require private link delivery", "that requires a private repository"
+        )
+        self.gate = publish_step(
+            lambda s: s.get("name") == "Require a CLI with expiry and access-record support",
+            "that checks the CLI's options",
+        )
+        self.publish = PublishDigestReassertionTests.run_step()
+        self.upload = publish_step(
+            lambda s: str(s.get("uses", "")).startswith("actions/upload-artifact@"), "that uploads the link"
+        )
+        self.cleanup = publish_step(
+            lambda s: s.get("name") == "Remove local portal link file", "that removes the link file"
+        )
+        login = steps.index(PublishSessionPolicyTests.login_step())
+        order = [steps.index(s) for s in (self.visibility, self.gate, self.publish, self.upload, self.cleanup)]
+        self.assertLess(order[0], login, "a public repository must be refused before the session exists")
+        self.assertLess(names.index("Pull CNA image"), order[1])
+        self.assertEqual(order, sorted(order))
+
+    def test_public_or_unknown_visibility_refuses_to_publish(self):
+        self.assertEqual(
+            self.visibility["env"]["REPOSITORY_IS_PRIVATE"], "${{ github.event.repository.private }}"
+        )
+        for value in ("true", "false", ""):
+            with self.subTest(value=value):
+                completed, _ = run_shell(
+                    self.visibility["run"] + "\nprintf 'publish reached\\n'\n",
+                    {"REPOSITORY_IS_PRIVATE": value},
+                )
+                self.assertEqual(completed.returncode == 0, value == "true")
+                self.assertEqual("publish reached" in completed.stdout, value == "true")
+
+    def test_the_link_artifact_is_private_short_lived_and_cleaned_up(self):
+        self.assertEqual(self.upload["with"]["path"], "${{ runner.temp }}/cna-portal-link.txt")
+        self.assertEqual(self.upload["with"]["retention-days"], 1)
+        self.assertEqual(self.upload["with"]["if-no-files-found"], "error")
+        self.assertEqual(self.upload["with"]["name"], "cna-portal-link-${{ github.run_attempt }}")
+        self.assertEqual(self.cleanup["if"], "always()")
+        self.assertIn("output-credentials", PublishSessionPolicyTests.login_step()["with"])
+
+    def test_a_cli_without_the_options_is_refused_before_publishing(self):
+        stub = textwrap.dedent(
+            """\
+            docker() {
+              [[ " $* " == *" --network none "* && " $* " != *" -e "* ]] || return 3
+              [[ "$FIXTURE_EXIT" == 0 ]] || return "$FIXTURE_EXIT"
+              printf '%s\\n' "$FIXTURE_HELP"
+            }
+            """
+        )
+        full = "  --expires-at TEXT\n  --record-file FILE\n  --ttl-hours INTEGER"
+        cases = (
+            (full, "0", True),
+            ("  --ttl-hours INTEGER\n  --record-file FILE", "0", False),
+            ("  --ttl-hours INTEGER\n  --expires-at TEXT", "0", False),
+            (full, "2", False),
+        )
+        for help_text, status, accepted in cases:
+            with self.subTest(help=help_text, status=status):
+                completed, _ = run_shell(
+                    stub + self.gate["run"],
+                    {"CLI_IMAGE": "fixture", "FIXTURE_HELP": help_text, "FIXTURE_EXIT": status},
+                )
+                self.assertEqual(completed.returncode == 0, accepted, completed.stdout + completed.stderr)
+                if not accepted:
+                    self.assertIn("::error::", completed.stdout)
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is not installed (GitHub-hosted runners have it)")
+    def test_only_one_valid_link_with_a_recorded_expiry_is_delivered(self):
+        docker = textwrap.dedent(
+            """\
+            docker() {
+              local arg state="" ttl="" data="" record="" expires="" source_mounted=0 no_docker_log=0
+              while (( $# )); do
+                arg=$1; shift
+                case "$arg" in
+                  -v)
+                    case "$1" in
+                      *:/portal-state:rw) state=${1%:/portal-state:rw} ;;
+                      ./engagements:/app/engagements:ro) source_mounted=1 ;;
+                    esac
+                    shift ;;
+                  --ttl-hours) ttl=$1; shift ;;
+                  --expires-at) expires=$1; shift ;;
+                  --data-dir) data=$1; shift ;;
+                  --record-file) record=$1; shift ;;
+                  --log-driver=none) no_docker_log=1 ;;
+                esac
+              done
+              [[ "$ttl" == 1 && "$expires" == 2030-01-02T04:00:00Z &&
+                 "$data" == /portal-state/engagements &&
+                 "$record" == /portal-state/record.json && "$source_mounted" == 1 &&
+                 "$no_docker_log" == 1 &&
+                 -f "$state/engagements/$ENGAGEMENT_ID/deliverable.txt" ]] || return 2
+              printf '{}\\n' > "$state/engagements/$ENGAGEMENT_ID/access_record.json"
+              [[ "$FIXTURE_RECORD" == missing ]] ||
+                printf '%s\\n' "$FIXTURE_RECORD" > "$state/record.json"
+              printf '   Expires: 2030-01-02T03:04:05+00:00\\n'
+              printf '   Portal URL: %s\\n' "$FIXTURE_URL"
+              [[ -z "$FIXTURE_EXTRA" ]] || printf '   Portal URL: %s\\n' "$FIXTURE_EXTRA"
+              printf 'CLI private diagnostic: %s\\n' "$FIXTURE_URL" >&2
+              return "$FIXTURE_EXIT"
+            }
+            """
+        )
+        url, record = self.URL, self.RECORD
+        good = ((record, "0", url, ""), (record, "0", self.PATH_STYLE_URL, ""))
+        bad = (
+            ("missing", "0", url, ""),
+            ("{}", "0", url, ""),
+            ('{"expires_at":"not-a-timestamp"}', "0", url, ""),
+            ('{"expires_at":"2030-02-31T03:04:05+00:00"}', "0", url, ""),
+            (record, "2", url, ""),
+            (record, "0", url.replace(FIXTURE_BUCKET, "other-bucket"), ""),
+            (record, "0", url.replace(f"/{FIXTURE_ENGAGEMENT}/", "/other-engagement/"), ""),
+            (record, "0", url.replace("https://", "http://"), ""),
+            (record, "0", url.split("&X-Amz-Signature=")[0], ""),
+            (record, "0", f"{url}&X-Amz-Signature=duplicate", ""),
+            (record, "0", url, url),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            original = root / "engagements" / FIXTURE_ENGAGEMENT
+            original.mkdir(parents=True)
+            (original / "deliverable.txt").touch()
+            (root / "temp").mkdir()
+            summary = root / "summary"
+            link_file = root / "temp" / "cna-portal-link.txt"
+            for fixture, status, fixture_url, extra in good + bad:
+                with self.subTest(record=fixture, status=status, url=fixture_url, extra=bool(extra)):
+                    summary.write_text("", encoding="utf-8")
+                    result = subprocess.run(
+                        [BASH, "-c", docker + self.publish["run"]],
+                        cwd=directory,
+                        env={
+                            **os.environ,
+                            "GITHUB_WORKSPACE": ".",
+                            "RUNNER_TEMP": "temp",
+                            "GITHUB_STEP_SUMMARY": summary.name,
+                            "GITHUB_RUN_ATTEMPT": "1",
+                            "ENGAGEMENT_ID": FIXTURE_ENGAGEMENT,
+                            "CLOUD": "aws",
+                            "PUBLISH_BUCKET": FIXTURE_BUCKET,
+                            "TTL_HOURS": "1",
+                            "SESSION_EXPIRATION": '"2030-01-02T04:00:00.000Z"',
+                            "CLI_IMAGE": "docker.io/ns/cna:sha-0123abc@sha256:" + "a" * 64,
+                            "FIXTURE_RECORD": fixture,
+                            "FIXTURE_EXIT": status,
+                            "FIXTURE_URL": fixture_url,
+                            "FIXTURE_EXTRA": extra,
+                        },
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    contents = summary.read_text(encoding="utf-8")
+                    mask = f"::add-mask::{fixture_url.replace('%', '%25')}"
+                    if (fixture, status, fixture_url, extra) in good:
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                        self.assertIn(mask, result.stdout.splitlines())
+                        self.assertIn("::notice::", result.stdout)
+                        self.assertIn("2030-01-02T03:04:05Z", result.stdout)
+                        self.assertIn("2030-01-02T03:04:05Z", contents)
+                        self.assertIn("/api/portal/<token>", contents)
+                        self.assertNotIn("not-for-summary", contents)
+                        self.assertEqual(link_file.read_text(encoding="utf-8"), f"{fixture_url}\n")
+                    else:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertEqual(contents, "")
+                        self.assertNotIn("::notice::", result.stdout)
+                        self.assertNotIn("::add-mask::", result.stdout)
+                        self.assertFalse(link_file.exists())
+                        if status != "0":
+                            self.assertIn("The portal CLI failed", result.stdout)
+                        elif fixture != record:
+                            self.assertIn("no valid expiry", result.stdout)
+                        else:
+                            self.assertIn("no direct link was delivered", result.stdout)
+                    transcript = "\n".join(line for line in result.stdout.splitlines() if line != mask)
+                    self.assertNotIn(fixture_url, transcript + contents + result.stderr)
+                    self.assertNotIn("CLI private diagnostic", result.stdout + result.stderr)
+                    self.assertFalse((original / "access_record.json").exists())
+                    self.assertEqual(
+                        [p.name for p in (root / "temp").iterdir() if p.name != "cna-portal-link.txt"],
+                        [],
+                        "the staging directory survived the step",
+                    )
+                    cleanup = subprocess.run(
+                        [BASH, "-c", self.cleanup["run"]],
+                        cwd=directory,
+                        env={**os.environ, "RUNNER_TEMP": "temp"},
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    self.assertEqual(cleanup.returncode, 0, cleanup.stderr)
+                    self.assertEqual(list((root / "temp").iterdir()), [])
 
 # ---------------------------------------------------------------------------
 # 320's target environment is chosen, not written at a call site (board AWS
