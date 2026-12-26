@@ -363,6 +363,8 @@ if ($SkipGitHub) {
                         if ($originName -notmatch '^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$') { Add-Failure "CNA_ALB_ORIGIN_DOMAIN_NAME must be a DNS hostname in your zone (for example origin.<your-domain>)." }
                         elseif ($covered) { Add-Pass "CNA_ALB_CERTIFICATE_ARN covers the origin hostname CNA_ALB_ORIGIN_DOMAIN_NAME" }
                         else { Add-Failure "CNA_ALB_CERTIFICATE_ARN does not cover CNA_ALB_ORIGIN_DOMAIN_NAME ($originName); CloudFront would fail every origin TLS handshake (502)." }
+                    } elseif ($acm.Ok) {
+                        Add-Failure "Could not read CNA_ALB_ORIGIN_DOMAIN_NAME from the $deployEnvironment environment or the repository; certificate coverage of the origin hostname is unverified."
                     }
                 } elseif ($cert.Ok) {
                     Add-Failure "CNA_ALB_CERTIFICATE_ARN must be an ACM certificate ARN in $Region and account $accountId."
