@@ -134,6 +134,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   assumption and refresh, and an immediate job failure if a probe succeeds.
 
 ### Changed
+- **`230` compares every pinned image
+  ([#207](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/207)).**
+  An environment is now behind when any of its recorded API, web or migrator
+  references (tag and digest) differs from the published set, not only the API
+  build, so a web or migrator left stale by a `220` swap or partial rollback is
+  updated. A catalog missing a reference counts as behind; never-deployed
+  environments are still skipped. Shared with the Azure appliance (Azure #164).
 - **Web rollout requires the matching database migration
   ([#207](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/207)).**
   Core #339 enforces each declared rate limit appliance-wide, not once per web

@@ -1421,6 +1421,104 @@ class RetiredWorkerTests(unittest.TestCase):
                     self.assertEqual(outputs["migrator_image"], image("migrator") + "@sha256:" + "3" * 64)
                     self.assertNotIn("worker_image", outputs)
 
+    def run_compare(self, directory, manifest, catalogs, force="false"):
+        """Run 230's compare step against `manifest` and per-env `catalogs`."""
+        if BASH is None:
+            self.skipTest("no bash on this host that can start a process")
+        path = Path(directory) / "latest-build.json"
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        for env_name, catalog in catalogs.items():
+            target = Path(directory) / ".deployment-catalog" / env_name
+            target.mkdir(parents=True)
+            (target / "latest.json").write_text(json.dumps(catalog), encoding="utf-8")
+        output = Path(directory) / "output"
+        script = self.compare_step()
+        self.assertIn("M=/tmp/latest-build.json", script)
+        result = subprocess.run(
+            [BASH, "-e", "-o", "pipefail", "-c", script.replace("M=/tmp/latest-build.json", f"M='{path.as_posix()}'")],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            cwd=directory,
+            env={
+                **os.environ,
+                "CORE_OWNER": "acme-core",
+                "CORE_REPO": "cna-core",
+                "DOCKERHUB_NAMESPACE": "example",
+                "FORCE": force,
+                "GITHUB_OUTPUT": str(output),
+            },
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return github_output(output.read_text(encoding="utf-8"))
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is not installed (GitHub-hosted runners have it)")
+    def test_image_update_compares_all_three_pinned_references(self):
+        # AWS #207 / AZURE #164: 230 compared only the API sha tag, so an
+        # environment whose web or migrator had been swapped (220) or rolled
+        # back on its own was never reported behind.
+        def ref(role, tag, digit):
+            return f"docker.io/example/cna:{role}-{tag}@sha256:{digit * 64}"
+
+        manifest = {
+            "sha_tag": "sha-abcdef1",
+            "run_id": "1",
+            "images": {role: f"docker.io/example/cna:{role}-sha-abcdef1" for role in ("api", "web", "migrator")},
+            "digests": {
+                "api": "docker.io/example/cna@sha256:" + "1" * 64,
+                "web": "docker.io/example/cna@sha256:" + "2" * 64,
+                "migrator": "docker.io/example/cna@sha256:" + "3" * 64,
+            },
+        }
+        current = {
+            "ai_mode": "byo-api",
+            "api_image": ref("api", "sha-abcdef1", "1"),
+            "web_image": ref("web", "sha-abcdef1", "2"),
+            "migrator_image": ref("migrator", "sha-abcdef1", "3"),
+        }
+
+        def variant(**changes):
+            catalog = dict(current)
+            for key, value in changes.items():
+                if value is None:
+                    del catalog[key]
+                else:
+                    catalog[key] = value
+            return catalog
+
+        cases = (
+            ("all three match", current, "false"),
+            ("stale web tag", variant(web_image=ref("web", "sha-0000000", "9")), "true"),
+            ("web same tag, other digest", variant(web_image=ref("web", "sha-abcdef1", "9")), "true"),
+            ("stale migrator", variant(migrator_image=ref("migrator", "sha-0000000", "9")), "true"),
+            ("catalog predates migrator", variant(migrator_image=None), "true"),
+            ("catalog migrator empty", variant(migrator_image=""), "true"),
+            ("web recorded without digest", variant(web_image="docker.io/example/cna:web-sha-abcdef1"), "true"),
+            ("stale api", variant(api_image=ref("api", "sha-0000000", "9")), "true"),
+        )
+        for label, catalog, expected in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as directory:
+                outputs = self.run_compare(directory, manifest, {"dev": catalog, "prod": catalog})
+                self.assertEqual(outputs["dev_behind"], expected)
+                self.assertEqual(outputs["prod_behind"], expected)
+                # ai_mode is passed through unchanged whether or not it is behind.
+                self.assertEqual(outputs["dev_ai_mode"], "byo-api")
+                self.assertEqual(outputs["prod_ai_mode"], "byo-api")
+
+        with self.subTest(case="never deployed stays skipped"), tempfile.TemporaryDirectory() as directory:
+            outputs = self.run_compare(directory, manifest, {"dev": current}, force="true")
+            self.assertEqual(outputs["dev_behind"], "true")
+            self.assertEqual(outputs["prod_behind"], "false")
+            self.assertEqual(outputs["prod_ai_mode"], "saas")
+
+        with self.subTest(case="manifest without migrator"), tempfile.TemporaryDirectory() as directory:
+            no_migrator = json.loads(json.dumps(manifest))
+            del no_migrator["images"]["migrator"]
+            del no_migrator["digests"]["migrator"]
+            outputs = self.run_compare(directory, no_migrator, {"dev": variant(migrator_image=None)})
+            self.assertEqual(outputs["dev_behind"], "false")
+            self.assertEqual(outputs["migrator_image"], "")
+
     def test_no_workflow_script_or_template_references_a_worker(self):
         paths = [
             *sorted(WORKFLOWS.glob("*.yml")),

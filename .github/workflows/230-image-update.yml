@@ -239,17 +239,35 @@ jobs:
           emit "$GITHUB_OUTPUT" source_run_id  "$SOURCE_RUN_ID"  "$RE_RUN_ID"
 
           # An environment is "behind" when it has been deployed at least once
-          # and its catalog records a different sha than the manifest. Never-
-          # deployed environments are left alone (no auto first deploy, no issue).
+          # and any of the three exact pinned references its catalog records
+          # (api_image, web_image, migrator_image: tag AND digest) differs from
+          # the reference composed from the manifest above. Comparing only the
+          # API build missed an environment whose web or migrator had been
+          # swapped or rolled back on its own (AWS #207, AZURE #164). A catalog that
+          # predates a field, or records a tag without its digest, cannot show
+          # that it runs the manifest's image, so a missing reference counts as
+          # different. A manifest without a migrator has nothing to compare that
+          # role against. Never-deployed environments are left alone (no auto
+          # first deploy, no issue).
           for ENV_NAME in dev prod; do
             CATALOG=".deployment-catalog/${ENV_NAME}/latest.json"
             BEHIND=false
             AI_MODE=saas
             if [ -f "$CATALOG" ]; then
-              CURRENT=$(jq -r '.api_image // ""' "$CATALOG" | sed -E 's/.*:api-(sha-[0-9a-f]+)(@sha256:[0-9a-f]+)?$/\1/')
               AI_MODE=$(jq -r '.ai_mode // "saas"' "$CATALOG")
-              if [ "$CURRENT" != "$SHA_TAG" ] || [ "$FORCE" = "true" ]; then BEHIND=true; fi
-              echo "${ENV_NAME}: deployed=${CURRENT:-unknown} manifest=${SHA_TAG} ai_mode=${AI_MODE} behind=${BEHIND}"
+              STALE=""
+              for ROLE in api web migrator; do
+                case "$ROLE" in
+                  api) WANT="$API_IMAGE" ;;
+                  web) WANT="$WEB_IMAGE" ;;
+                  migrator) WANT="$MIGRATOR_IMAGE" ;;
+                esac
+                [ -z "$WANT" ] && continue
+                HAVE=$(jq -r --arg k "${ROLE}_image" '.[$k] // "" | strings' "$CATALOG")
+                if [ "$HAVE" != "$WANT" ]; then STALE="${STALE:+${STALE},}${ROLE}"; fi
+              done
+              if [ -n "$STALE" ] || [ "$FORCE" = "true" ]; then BEHIND=true; fi
+              echo "${ENV_NAME}: differs=${STALE:-none} manifest=${SHA_TAG} ai_mode=${AI_MODE} behind=${BEHIND}"
             else
               echo "${ENV_NAME}: no release catalog yet — skipped (deploy it once with 210-deploy first)"
             fi
