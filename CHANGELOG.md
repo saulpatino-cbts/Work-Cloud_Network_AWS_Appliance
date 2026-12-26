@@ -24,7 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so it can no longer purge state; a guard test refuses any purge right on the
   state backend, and the permissions boundary explicitly denies
   `s3:DeleteObjectVersion`, `s3:DeleteBucket` and `s3:PutLifecycleConfiguration`
-  on the state bucket so the role cannot re-grant them to itself. `330` clears
+  on the state bucket so the role cannot re-grant them to itself. A backend
+  name inside the `<prefix>-artifacts-`/`-logs-` bucket patterns is refused by
+  the bootstrap and the identity module. `330` clears
   only the current state objects (versions kept) and first refuses a state
   bucket that is not versioned or expires versions; refuses any
   deletion-protected `cna-<env>-*` RDS instance instead of lifting the

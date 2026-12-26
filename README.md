@@ -728,7 +728,11 @@ Allow guard alone is not enough: the bootstrap-owned permissions boundary, which
 the role cannot edit, also carries an explicit **Deny** of `s3:DeleteObjectVersion`,
 `s3:DeleteBucket` and `s3:PutLifecycleConfiguration` on the state bucket and its
 objects (`test_the_boundary_denies_purging_state_versions`); an explicit Deny
-also beats any bucket-policy grant. The role keeps `s3:DeleteObject` (a delete
+also beats any bucket-policy grant. The guard reads every configurable ARN
+part as a wildcard, and both the bootstrap and the identity module refuse a
+backend name inside the `<prefix>-artifacts-` / `-logs-` patterns, which carry
+`s3:*` and are swept by `330`
+(`test_the_backend_cannot_be_named_into_an_application_bucket_pattern`). The role keeps `s3:DeleteObject` (a delete
 marker on the versioned bucket — the prior versions survive) and
 `s3:PutBucketVersioning`, which `000` uses to turn versioning **on** on every
 run. That leaves one residual right: the role *could* suspend versioning, after

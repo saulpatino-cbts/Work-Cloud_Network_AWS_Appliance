@@ -209,13 +209,27 @@ STATE_BACKEND_PURGE_ACTIONS = (
     "dynamodb:DeleteTable",
 )
 
-#: Concrete, canonical ARNs of the state backend, matched against every Allow
-#: statement's resource patterns so a wildcard resource is caught too.
+#: Canonical ARNs of the state backend; the boundary-Deny test reads the
+#: first two.
 STATE_BACKEND_SAMPLE_ARNS = (
     "arn:<partition>:s3:::<statebucket>",
     "arn:<partition>:s3:::<statebucket>/<env>/platform.tfstate",
     "arn:<partition>:dynamodb:<region>:<account>:table/<locktable>",
 )
+
+#: Concrete ARNs a real backend can have: the bootstrap's generated bucket and
+#: table name, both state keys, and a literal partition. A resource is matched
+#: against these after every `<placeholder>` in it becomes `*`, so a value
+#: that is configurable (partition, region, account, prefix, bucket) is read
+#: as "could be anything" rather than as the literal placeholder text.
+_STATE_BACKEND_NAME = "cna-dev-tfstate-123456789012-use1-0a1b2c3d"
+STATE_BACKEND_CONCRETE_ARNS = (
+    f"arn:aws:s3:::{_STATE_BACKEND_NAME}",
+    f"arn:aws:s3:::{_STATE_BACKEND_NAME}/dev/platform.tfstate",
+    f"arn:aws:s3:::{_STATE_BACKEND_NAME}/dev/workload.tfstate",
+    f"arn:aws:dynamodb:us-east-1:123456789012:table/{_STATE_BACKEND_NAME}",
+)
+_PLACEHOLDER = re.compile(r"<[^<>]+>")
 
 
 def _granted_purge_actions(actions):
@@ -232,7 +246,8 @@ def _targets_state_backend(resource):
     """True when a canonical resource names, or wildcards onto, the backend."""
     if "<statebucket>" in resource or "<locktable>" in resource:
         return True
-    return any(fnmatch.fnmatchcase(arn, resource) for arn in STATE_BACKEND_SAMPLE_ARNS)
+    pattern = _PLACEHOLDER.sub("*", resource)
+    return any(fnmatch.fnmatchcase(arn, pattern) for arn in STATE_BACKEND_CONCRETE_ARNS)
 
 
 #: The services allowed to appear in `iam:AWSServiceName`. Each creates its
@@ -1753,10 +1768,25 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
             ("s3:DeleteObjectVersion", objects),
             ("s3:*", "*"),
             ("dynamodb:Delete*", table),
+            ("s3:DeleteBucket", "arn:aws:s3:::*"),
+            ("s3:DeleteBucket", f"arn:{partition}:s3:::*-tfstate-*"),
+            ("s3:DeleteObjectVersion", f"arn:{partition}:s3:::*/${{var.environment}}/workload.tfstate"),
+            ("dynamodb:DeleteTable", "arn:aws:dynamodb:*:*:table/*"),
         ):
             with self.subTest(action=action, resource=resource):
                 self.assertTrue(self._state_purge_grants([statement(action, resource)]))
         self.assertEqual(self._state_purge_grants([statement("s3:DeleteObject", objects)]), [])
+
+    def test_the_backend_cannot_be_named_into_an_application_bucket_pattern(self):
+        """AWS #200: DeploymentBuckets grants s3:* on <prefix>-artifacts-* and
+        -logs-*, which this guard does not attribute to the backend. Both
+        inputs must therefore refuse a backend name inside those patterns."""
+        ps1 = read(SCRIPT, "bootstrap script")
+        tf = read(IDENTITY_TF.parent / "variables.tf", "identity variables")
+        for suffix in ("artifacts", "logs"):
+            with self.subTest(suffix=suffix):
+                self.assertIn(f'"$ProjectName-$Environment-$RegionShort-{suffix}-"', ps1)
+                self.assertIn(f'startswith(var.tfstate_bucket_name, "${{var.name_prefix}}-{suffix}-")', tf)
 
     def test_the_boundary_denies_purging_state_versions(self):
         """AWS #200: the Allow guard above is not enough on its own.
