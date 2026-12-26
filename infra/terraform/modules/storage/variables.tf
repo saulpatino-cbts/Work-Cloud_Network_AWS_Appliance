@@ -28,7 +28,7 @@ variable "deliverable_retention_days" {
 }
 
 variable "edge_access_log_retention_days" {
-  description = "Days before objects in the edge access-log bucket (CloudFront standard logs) expire. Kept short and separate from log_retention_days because a CloudFront log line records the request path, and the client portal link GET /api/portal/<token> carries a bearer token in it (AWS #167). Between 1 and 30."
+  description = "Days before objects in the edge access-log bucket (CloudFront standard logging v2) expire. Kept short and separate from log_retention_days: v2 leaves the request path out, but the objects hold client IPs, and a legacy log written before v2 holds the client portal token from GET /api/portal/<token> in its path (AWS #167). Between 1 and 30."
   type        = number
   default     = 7
   nullable    = false

@@ -63,21 +63,39 @@ WHAT THIS GUARD ASSERTS, against every `.tf` file under `infra/terraform`:
 4. ALB. No `aws_lb`/`aws_alb` declares `access_logs` or `connection_logs`: an
    ALB access log records the request line, and nothing here keeps the token
    out of it. Adding ALB logs needs its own decision, recorded on #167.
-5. STANDARD LOGGING V2. Any `aws_cloudwatch_log_delivery` sets
-   `record_fields` to a literal list of string literals (read in full, across
-   lines, HCL escapes such as `\\u0063` decoded) that does not name
-   `cs-uri-stem`. A reference such as `local.x`, a function call, an
-   undefined escape, or a list followed by more expression is refused: this
-   guard cannot see what it resolves to.
+5. STANDARD LOGGING V2. Every `aws_cloudwatch_log_delivery` sets
+   `record_fields` to a non-empty literal list of string literals (read in
+   full, across lines, HCL escapes such as `\\u0063` decoded) that names none
+   of FORBIDDEN_RECORD_FIELDS: `cs-uri-stem` (the path, so the token),
+   `cs-uri-query`, `cs(Referer)` (a browser can send the portal page's own
+   URL) and `cs(Cookie)` (the session cookie), compared case-insensitively. A
+   reference such as `local.x`, a function call, an undefined escape, or a
+   list followed by more expression is refused: this guard cannot see what it
+   resolves to. An omitted or empty list is refused too: AWS then delivers
+   every default field, path included.
+6. ACCESS LOG SOURCE. The tree declares at least one
+   `aws_cloudwatch_log_delivery_source` with `log_type = "ACCESS_LOGS"` and a
+   `resource_arn` on an `aws_cloudfront_distribution`; every such source uses
+   `provider = aws.us_east_1` (CloudFront's v2 API is us-east-1 only), and an
+   `aws_cloudwatch_log_delivery` on the same provider names it through
+   `delivery_source_name = aws_cloudwatch_log_delivery_source.<name>[0].name`
+   (or without the index), so the field selection of item 5 is the one the
+   distribution's logs go through.
+7. NO LEGACY LOGS. No `aws_cloudfront_distribution` declares `logging_config`,
+   static or dynamic: legacy standard logging has no field selection, and
+   enabling v2 does not disable it. No `aws_cloudfront_realtime_log_config`
+   is declared: its fields include the path, and it needs its own decision.
 
 The label local is read from `modules/security/locals.tf` and must match the
 documented label rules: characters `[0-9A-Za-z_\\-:]`, no reserved namespace.
 
 WHAT IT DOES NOT PROVE: anything live. It does not show that WAF accepted the
 filter, that a dropped record is really dropped, or the web ACL's WCU total
-(no CheckCapacity call). It says nothing about the web ACL's own request
+(no CheckCapacity call). It does not show that AWS accepts the v2 field names,
+that the delivery writes to the bucket, or that an edge log line really lacks
+the path. It says nothing about the web ACL's own request
 samples (up to 3 hours, readable with wafv2:GetSampledRequests), the Referer
-header of the request that follows the redirect, or the web container's own request
+header the browser sends to the core, or the web container's own request
 logging, which is the core's.
 
 Standard library only; no Terraform, no cloud.
@@ -174,6 +192,14 @@ WEB_ACL = _header("resource", "aws_wafv2_web_acl")
 LOGGING_CONFIGURATION = _header("resource", "aws_wafv2_web_acl_logging_configuration")
 LOAD_BALANCER = _header("resource", r"aws_(?:lb|alb)")
 LOG_DELIVERY = _header("resource", "aws_cloudwatch_log_delivery")
+LOG_DELIVERY_SOURCE = _header("resource", "aws_cloudwatch_log_delivery_source")
+DISTRIBUTION = _header("resource", "aws_cloudfront_distribution")
+REALTIME_LOG_CONFIG = _header("resource", "aws_cloudfront_realtime_log_config")
+#: v2 record fields that must never be delivered, lower-cased.
+FORBIDDEN_RECORD_FIELDS = ("cs-uri-stem", "cs-uri-query", "cs(referer)", "cs(cookie)")
+DELIVERY_SOURCE_REFERENCE = re.compile(
+    r"^aws_cloudwatch_log_delivery_source\.(?P<name>[A-Za-z0-9_-]+)(?:\[0\])?\.name$"
+)
 LIFECYCLE = _header("resource", "aws_s3_bucket_lifecycle_configuration")
 MODULE = re.compile(r'(?m)^[ \t]*module[ \t]+"(?P<second>[^"]+)"[ \t]*\{')
 VARIABLE = re.compile(r'(?m)^[ \t]*variable[ \t]+"(?P<second>[^"]+)"[ \t]*\{')
@@ -757,12 +783,78 @@ def alb_and_delivery_findings(files):
             if fields is None:
                 findings.append(
                     f"{where}: record_fields {reason}. It must be a literal list of field "
-                    "names without cs-uri-stem, so this guard can see the token is left out."
+                    "names without cs-uri-stem, cs-uri-query, cs(Referer) or cs(Cookie), so "
+                    "this guard can see the token is left out."
                 )
-            elif any(field.lower() == "cs-uri-stem" for field in fields):
+                continue
+            if not fields:
                 findings.append(
-                    f"{where}: record_fields includes cs-uri-stem, which holds the portal token."
+                    f"{where}: record_fields is empty; AWS then delivers every default "
+                    "field, cs-uri-stem included."
                 )
+            for field in fields:
+                if field.lower() in FORBIDDEN_RECORD_FIELDS:
+                    findings.append(
+                        f"{where}: record_fields includes {field}, which can hold the "
+                        "portal token or the session cookie."
+                    )
+    return findings
+
+
+def edge_access_log_findings(files):
+    """Items 6 and 7: the distribution's access logs go through a v2 delivery
+    (and its field selection), and never through legacy or real-time logs."""
+    findings = []
+    sources_by_name = {}
+    deliveries = []
+    for path, text in files.items():
+        for match, body in blocks(text, DISTRIBUTION):
+            if re.search(r'(?m)^[ \t]*(?:dynamic[ \t]+")?logging_config"?[ \t]*\{', body):
+                findings.append(
+                    f"{path}: aws_cloudfront_distribution.{match.group('second')} declares "
+                    "logging_config. Legacy standard logs have no field selection, so they "
+                    "record the portal token in cs-uri-stem; use standard logging v2."
+                )
+        for match, _ in blocks(text, REALTIME_LOG_CONFIG):
+            findings.append(
+                f"{path}: aws_cloudfront_realtime_log_config.{match.group('second')} is "
+                "declared; real-time log fields include the path. Decide on #167 first."
+            )
+        for match, body in blocks(text, LOG_DELIVERY_SOURCE):
+            if string_value(body, "log_type") != "ACCESS_LOGS":
+                continue
+            resource_arn = attribute(body, "resource_arn") or ""
+            if not re.match(r"^aws_cloudfront_distribution\.", resource_arn):
+                continue
+            sources_by_name[match.group("second")] = (path, _provider_of(body))
+        for match, body in blocks(text, LOG_DELIVERY):
+            deliveries.append(
+                (attribute(body, "delivery_source_name") or "", _provider_of(body))
+            )
+    if not sources_by_name:
+        findings.append(
+            "no aws_cloudwatch_log_delivery_source with log_type = \"ACCESS_LOGS\" on an "
+            "aws_cloudfront_distribution found under infra/terraform: CloudFront access "
+            "logs must go through standard logging v2 and its field selection."
+        )
+    for name, (path, provider) in sorted(sources_by_name.items()):
+        where = f"{path}: aws_cloudwatch_log_delivery_source.{name}"
+        if provider != EDGE_PROVIDER:
+            findings.append(
+                f"{where} must use provider = {EDGE_PROVIDER}; CloudFront's standard "
+                f"logging v2 API is {EDGE_REGION} only."
+            )
+        consumed = any(
+            (reference := DELIVERY_SOURCE_REFERENCE.match(source_name))
+            and reference.group("name") == name
+            and delivery_provider == EDGE_PROVIDER
+            for source_name, delivery_provider in deliveries
+        )
+        if not consumed:
+            findings.append(
+                f"{where} has no aws_cloudwatch_log_delivery on provider = {EDGE_PROVIDER} "
+                f"whose delivery_source_name references it, so its field selection is unseen."
+            )
     return findings
 
 
@@ -819,6 +911,7 @@ def all_findings(files):
     findings.extend(edge_provider_findings(files))
     findings.extend(retention_findings(files))
     findings.extend(alb_and_delivery_findings(files))
+    findings.extend(edge_access_log_findings(files))
     return findings
 
 
@@ -1186,6 +1279,84 @@ class SelfTests(unittest.TestCase):
         self.assertEqual(list_literal("  x = []\n", "x"), ([], None))
         self.assertIsNone(list_literal("  y = 1\n", "x")[0])
         self.assertIsNone(list_literal('  x = ["a" "b"]\n', "x")[0])
+
+    # ─── standard logging v2 (AWS #167) ──────────────────────────────────────
+
+    def test_every_token_bearing_field_is_refused(self):
+        for field in ("cs-uri-stem", "cs-uri-query", "cs(Referer)", "cs(Cookie)", "CS(REFERER)"):
+            with self.subTest(field=field):
+                findings = self.delivery_findings(f'["date", "{field}"]')
+                self.assertTrue(any(f"includes {field}" in f for f in findings), findings)
+
+    def test_an_empty_or_missing_field_list_is_refused(self):
+        self.assertTrue(any("is empty" in f for f in self.delivery_findings("[]")), "empty")
+        files = dict(self.files)
+        files["modules/security/zz_delivery.tf"] = (
+            'resource "aws_cloudwatch_log_delivery" "edge" {\n'
+            '  delivery_source_name     = "edge"\n'
+            '  delivery_destination_arn = "arn"\n'
+            "}\n"
+        )
+        findings = all_findings(files)
+        self.assertTrue(any("record_fields is not set" in f for f in findings), findings)
+
+    def test_the_tree_selects_cs_uri_query_is_caught(self):
+        findings = self.mutated(
+            "modules/security/main.tf",
+            '    "cs(Host)",\n',
+            '    "cs(Host)",\n    "cs-uri-query",\n',
+        )
+        self.assertTrue(any("includes cs-uri-query" in f for f in findings), findings)
+
+    def test_legacy_logging_config_is_caught(self):
+        for block in ("logging_config {", 'dynamic "logging_config" {'):
+            with self.subTest(block=block):
+                findings = self.mutated(
+                    "modules/security/main.tf",
+                    "  restrictions {\n    geo_restriction {",
+                    f"  {block}\n    bucket = \"x\"\n  }}\n\n"
+                    "  restrictions {\n    geo_restriction {",
+                )
+                self.assertTrue(any("declares logging_config" in f for f in findings), findings)
+
+    def test_a_realtime_log_config_is_caught(self):
+        files = dict(self.files)
+        files["modules/security/zz_realtime.tf"] = (
+            'resource "aws_cloudfront_realtime_log_config" "edge" {\n'
+            '  name   = "x"\n'
+            '  fields = ["cs-uri-stem"]\n'
+            "}\n"
+        )
+        findings = all_findings(files)
+        self.assertTrue(any("aws_cloudfront_realtime_log_config.edge" in f for f in findings), findings)
+
+    def test_a_delivery_source_in_the_default_region_is_caught(self):
+        findings = self.mutated(
+            "modules/security/main.tf",
+            'resource "aws_cloudwatch_log_delivery_source" "edge_access" {\n'
+            "  count    = local.edge_access_logging ? 1 : 0\n"
+            "  provider = aws.us_east_1\n",
+            'resource "aws_cloudwatch_log_delivery_source" "edge_access" {\n'
+            "  count    = local.edge_access_logging ? 1 : 0\n"
+            "  provider = aws\n",
+        )
+        self.assertTrue(any("must use provider = aws.us_east_1" in f for f in findings), findings)
+
+    def test_a_source_no_delivery_reads_is_caught(self):
+        findings = self.mutated(
+            "modules/security/main.tf",
+            "  delivery_source_name     = aws_cloudwatch_log_delivery_source.edge_access[0].name\n",
+            '  delivery_source_name     = "${var.name_prefix}-cf-access"\n',
+        )
+        self.assertTrue(any("whose delivery_source_name references it" in f for f in findings), findings)
+
+    def test_a_missing_access_log_source_is_caught(self):
+        findings = self.mutated(
+            "modules/security/main.tf",
+            '  log_type     = "ACCESS_LOGS"\n',
+            '  log_type     = "CONNECTION_LOGS"\n',
+        )
+        self.assertTrue(any('log_type = "ACCESS_LOGS"' in f for f in findings), findings)
 
 
 if __name__ == "__main__":

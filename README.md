@@ -1497,13 +1497,48 @@ An environment that has never been deployed is never touched by `230`.
     [logging filters](https://docs.aws.amazon.com/waf/latest/developerguide/logging-management-configure.html),
     [Count and labels](https://docs.aws.amazon.com/waf/latest/developerguide/waf-rule-action.html),
     [LoggingFilter](https://docs.aws.amazon.com/waf/latest/APIReference/API_LoggingFilter.html).
-  - **CloudFront standard logs:** legacy standard logging has no field selection, so the path is
-    still written. The edge log bucket now expires objects after
-    `edge_access_log_retention_days` (default **7**, 1–30, separate from `log_retention_days`).
-    Moving to standard logging v2 and leaving out `cs-uri-stem` is the recorded follow-up. It
-    removes the path from every request and needs a new delivery path that cannot be verified
-    offline
-    ([standard logging v2](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/standard-logging.html)).
+  - **CloudFront access logs: standard logging v2 (#167).** Legacy standard logging
+    (`logging_config`) has no field selection, so it wrote the path, and the token, for every
+    portal request. The distribution no longer has `logging_config`. Its access logs go through
+    CloudWatch Logs vended log delivery instead: a delivery source (`ACCESS_LOGS` on the
+    distribution), an S3 delivery destination (the same edge log bucket, prefix
+    `cloudfront_log_prefix`, default `cloudfront-v2`, `w3c` format) and a delivery. All three
+    are in us-east-1 through the edge provider alias, because CloudFront accepts the v2 API
+    calls only there. The delivery's `record_fields` is a literal allow-list that **leaves out
+    `cs-uri-stem` (the path), `cs-uri-query`, `cs(Referer)` and `cs(Cookie)`**, for every
+    request, not only portal ones. The edge logs keep the time, edge location, client IP, method,
+    host, status, user agent, bytes, timings, TLS details, country and the matched cache
+    behaviour's path pattern. They no longer show which path was requested; the WAF log still
+    does for non-portal requests.
+    - The bucket gets a bucket policy with AWS's `AWSLogDeliveryWrite` statement:
+      `delivery.logs.amazonaws.com` may `s3:PutObject` with `bucket-owner-full-control`, only
+      for this account (`aws:SourceAccount`) and this delivery source (`aws:SourceArn`).
+    - v2 needs no bucket ACL, so the bucket's object ownership is now `BucketOwnerEnforced`
+      (ACLs disabled). S3 still accepts the `bucket-owner-full-control` ACL the delivery sends.
+    - The bucket stays SSE-S3, so no KMS key policy is needed.
+    - The deploy role already holds the actions this needs (`logs:*` and `cloudfront:*` on
+      `*`, `s3:*` on `<prefix>-logs-*`). `scripts/ci/test_deploy_role_least_privilege.py` now
+      checks each one by name, including `cloudfront:AllowVendedLogDeliveryForResource`, in
+      the bootstrap copy, the Terraform copy and the boundary.
+    - Settings can take up to 12 hours to take effect. The output format cannot be changed
+      after the destination exists.
+    - **Before applying this to an environment that already ran legacy logging:** CloudFront
+      added an `awslogsdelivery` grant to the bucket's ACL, and S3 refuses
+      `BucketOwnerEnforced` while the bucket ACL grants access outside the account. Reset the
+      bucket ACL to private first (`aws s3api put-bucket-acl --bucket <logs bucket> --acl
+      private`). Legacy objects stay under `cloudfront/` until the lifecycle expires them.
+
+    Sources (read 2026-12-26):
+    [standard logging v2](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/standard-logging.html),
+    [vended logs to S3](https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/AWS-logs-infrastructure-V2-S3.html),
+    [object ownership](https://docs.aws.amazon.com/AmazonS3/latest/userguide/about-object-ownership.html),
+    [CloudFront actions](https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazoncloudfront.html),
+    and the `aws_cloudwatch_log_delivery*` resources of hashicorp/aws v5.100.0, the version in
+    every `.terraform.lock.hcl`.
+
+    The edge log bucket expires objects after `edge_access_log_retention_days` (default
+    **7**, 1–30, separate from `log_retention_days`). The objects hold client IPs, and any
+    legacy log written before v2 holds portal tokens.
 
     `edge_access_log_retention_days` is the earliest a log can go, not a deletion deadline:
     - The bucket is versioned, so expiration only adds a delete marker. The log becomes a
@@ -1523,8 +1558,15 @@ An environment that has never been deployed is never touched by `230`.
   - **ALB:** no access or connection logs are configured. The web container's own request
     logging belongs to the core.
   - **What is left:**
-    - The edge logs hold portal tokens for the retention period plus up to about 2 days, and
-      possibly longer while S3 lifecycle catches up.
+    - **Live checks (owner, not done here):** the web ACL accepts the 63-WCU portal rule; a
+      sentinel portal request leaves no WAF record and an edge log line without its path; the
+      v2 delivery writes objects under `cloudfront-v2/`; and CloudWatch Logs does not rewrite
+      the Terraform-managed bucket policy (it may add its own statement when the caller can
+      `s3:PutBucketPolicy`, which would show as drift on the next plan).
+    - Legacy edge logs written before v2 hold portal tokens for the retention period plus up
+      to about 2 days, and possibly longer while S3 lifecycle catches up.
+    - The core's log sinks are tracked in
+      [Core #320](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/320).
     - The web ACL's request samples can show a portal path for up to 3 hours to anyone with
       `wafv2:GetSampledRequests`. Redaction and logging filters do not apply to samples.
     - **X-Ray (unverified):** `enable_xray` defaults to `true`, and the sampling rule matches
@@ -1538,10 +1580,10 @@ An environment that has never been deployed is never touched by `230`.
       `awslogs` sends them to CloudWatch Logs with that log group's retention.
     - **Referer (unverified):** a browser may send the portal page's URL, token included, in
       the `Referer` header of the requests that page makes for its own resources. Those
-      requests carry no portal path, so they are not labelled: WAF logs record their headers,
-      and CloudFront standard logs record `cs(Referer)`. Preventing that needs
-      `Referrer-Policy: no-referrer` from the core; whether the core sets it is not verified
-      here.
+      requests carry no portal path, so they are not labelled: WAF logs record their headers.
+      CloudFront's edge logs no longer record `cs(Referer)` (standard logging v2). Preventing
+      it at the source needs `Referrer-Policy: no-referrer` from the core; whether the core
+      sets it is not verified here.
     If a token may have leaked, **revoke it** in the application. The web tier checks
     revocation on every exchange, so a logged token stops working at once.
     `scripts/ci/test_portal_token_log_protection.py` fails the build if any of these

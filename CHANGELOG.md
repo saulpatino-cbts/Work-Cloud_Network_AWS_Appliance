@@ -31,6 +31,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   private one-day run artifact, and the workflow refuses a public repository.
   It still does not issue the UI's 30-day `/api/portal/<token>` link. Mirrors
   Azure #148/#169 (core #317/#333).
+- **CloudFront access logs no longer record the request path, query, Referer or cookie
+  ([#167](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/167)).**
+  The distribution moves from legacy standard logging (`logging_config`, no field selection)
+  to standard logging v2: a CloudWatch Logs delivery source, S3 destination and delivery in
+  us-east-1, writing `w3c` objects to the existing edge log bucket under the new
+  `cloudfront-v2` prefix. `record_fields` is a literal allow-list without `cs-uri-stem`,
+  `cs-uri-query`, `cs(Referer)` and `cs(Cookie)`, so the portal token in
+  `/api/portal/<token>` no longer reaches the edge logs.
+  - The edge log bucket gets a bucket policy for `delivery.logs.amazonaws.com`, scoped by
+    `aws:SourceAccount` and the delivery source's ARN, and its object ownership becomes
+    `BucketOwnerEnforced` (ACLs disabled). Retention, SSE-S3 and versioning are unchanged.
+  - The security module's `log_bucket_domain_name` input becomes `log_bucket_arn` and
+    `log_bucket_id`; the storage module's `logs_bucket_domain_name` output is removed.
+  - `test_portal_token_log_protection.py` fails if any of those four fields is selected, if
+    `record_fields` is not a non-empty literal list, if `logging_config` or a real-time log
+    config returns, or if the access-log source is missing or outside us-east-1. Three new
+    guard mutation cases. `test_deploy_role_least_privilege.py` checks each v2 action
+    (including `cloudfront:AllowVendedLogDeliveryForResource`) in all three policy copies;
+    no deploy-role grant changed.
+  - **Before applying to an environment that ran legacy logging,** reset the edge log
+    bucket's ACL to private (README). Not applied or verified in an account; the live checks
+    are listed in the README. Cloud-specific; no sibling file changed.
 - **BYO AI consent ([#205](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/205)).**
   Deploy a shared configuration epoch to web and API, rotating it on AI mode or
   effective provider-set changes and on explicit rollbacks, so reverting a change
