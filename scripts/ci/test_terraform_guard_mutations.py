@@ -80,6 +80,8 @@ TERRAFORM_GUARDS = (
 #: has to be placed in one list or the other.
 NON_TERRAFORM_GUARDS = (
     "test_assessment_role_least_privilege.py",
+    # Reads only check_alb_origin_certificate.py and workflow files (AWS #57).
+    "test_check_alb_origin_certificate.py",
     # Reads only check_rollback_schema_floor.py and a faked GitHub API (AWS #168).
     "test_check_rollback_schema_floor.py",
     # Reads only the two workload roots' own files, through

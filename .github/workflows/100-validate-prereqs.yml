@@ -138,6 +138,7 @@ jobs:
           CNA_CUSTOM_DOMAIN_NAME:  ${{ vars.CNA_CUSTOM_DOMAIN_NAME }}
           CNA_CLOUDFRONT_CERTIFICATE_ARN: ${{ vars.CNA_CLOUDFRONT_CERTIFICATE_ARN }}
           CNA_ROUTE53_ZONE_ID: ${{ vars.CNA_ROUTE53_ZONE_ID }}
+          CNA_ALB_ORIGIN_DOMAIN_NAME: ${{ vars.CNA_ALB_ORIGIN_DOMAIN_NAME }}
         run: |
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "## Variable Check" >> "$GITHUB_STEP_SUMMARY"
@@ -182,6 +183,7 @@ jobs:
           check_var "CORE_OWNER"          "$CORE_OWNER"
           check_var "AWS_TARGET_ACCOUNT_ID" "$AWS_TARGET_ACCOUNT_ID"
           check_var "CNA_ALB_CERTIFICATE_ARN" "$CNA_ALB_CERTIFICATE_ARN"
+          check_var "CNA_ALB_ORIGIN_DOMAIN_NAME" "$CNA_ALB_ORIGIN_DOMAIN_NAME"
           if [[ ! "$AWS_TARGET_ACCOUNT_ID" =~ ^[0-9]{12}$ ]]; then
             echo "::error::AWS_TARGET_ACCOUNT_ID must be exactly 12 digits."
             FAILED=1
@@ -319,6 +321,17 @@ jobs:
         with:
           role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
+
+      # AWS #57: CloudFront validates the origin certificate against the origin
+      # hostname, so the ALB certificate must be ISSUED and cover it, or every
+      # edge request fails with 502 while the targets read healthy.
+      - name: Verify the ALB certificate covers the origin hostname
+        env:
+          ALB_CERTIFICATE_ARN: ${{ vars.CNA_ALB_CERTIFICATE_ARN }}
+          ALB_ORIGIN_DOMAIN_NAME: ${{ vars.CNA_ALB_ORIGIN_DOMAIN_NAME }}
+        run: |
+          aws acm describe-certificate --certificate-arn "$ALB_CERTIFICATE_ARN" --output json \
+            | python3 "$GITHUB_WORKSPACE/scripts/ci/check_alb_origin_certificate.py" "$ALB_ORIGIN_DOMAIN_NAME"
 
       - name: Verify AWS access
         env:

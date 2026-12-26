@@ -361,9 +361,11 @@ module "security" {
     aws.us_east_1 = aws.us_east_1
   }
 
-  name_prefix         = local.name_prefix
-  tags                = local.tags
-  alb_dns_name        = module.compute.alb_dns_name
+  name_prefix = local.name_prefix
+  tags        = local.tags
+  # AWS #57: the origin is the customer's certificate-matched hostname that
+  # resolves to the ALB, not the ALB's own DNS name.
+  alb_dns_name        = var.alb_origin_domain_name != null ? lower(var.alb_origin_domain_name) : module.compute.alb_dns_name
   waf_override_action = var.waf_override_action
   custom_domain_name  = var.custom_domain_name
   acm_certificate_arn = var.acm_certificate_arn
