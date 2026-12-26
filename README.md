@@ -1014,7 +1014,10 @@ default that decision proposes is the DNS allowlist below. When confirmed, confi
 `CNA_BYO_AI_PROVIDERS` as a non-empty JSON allowlist such as `["anthropic"]` or
 `["anthropic","openai"]`, and set `CNA_AI_ENGINE_DEFAULT` to one of the listed providers. Missing,
 malformed, unsupported, duplicate, or inconsistent settings fail Terraform/workflow preflight;
-the Terraform default is the empty placeholder `[]`. Existing AWS BYO deployments fail closed in
+the Terraform default is the empty placeholder `[]`. In `saas` mode the variable is not used, but
+if it is set it must still be one well-formed JSON array of unique `anthropic`/`openai` entries
+(unset or `[]` is fine); a malformed value fails preflight instead of being ignored (AWS #52, as
+the Azure appliance does). Existing AWS BYO deployments fail closed in
 the app until this variable is configured and the deployment applies it to both `web` and `api`.
 This application allowlist does **not** constrain SDK network egress by itself; that is the job of
 the DNS allowlist below, which limits names, not IP addresses. Enter API keys only on the
@@ -1230,7 +1233,10 @@ Region and backend variables are written by the initializer in step 3.
    permissions boundary, a versioned SSE-KMS state bucket and a DynamoDB lock table, and writes
    `AWS_DEPLOY_ROLE_ARN` and the target/backend variables to `dev` or `hub`. Every workflow,
    including `000`, assumes that role, which does not exist on a cold account; without this step
-   `000` fails on "could not assume role".
+   `000` fails on "could not assume role". A re-run that would point `dev` or `hub` at a
+   different state bucket or lock table than the one already recorded there stops before
+   creating anything, because that backend starts empty (AWS #52); keep the recorded names, or
+   move the state first and pass `-ReplaceTfstateBackend`.
 4. **`000 · Bootstrap Backend`** — an idempotent confirm-and-converge pass over the backend the
    script made. Use the bucket and table the initializer printed:
 

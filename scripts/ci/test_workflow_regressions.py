@@ -957,6 +957,73 @@ class WorkspaceCheckoutTests(unittest.TestCase):
         self.assertEqual(len(pins), 1, sorted(pins))
 
 
+class DeployWorkflowPermissionTests(unittest.TestCase):
+    """AWS #52: 210 grants least privilege at the top and widens per job.
+
+    The workflow-level block used to grant `actions`, `contents`,
+    `security-events` and `attestations` write to every job. Azure's 210 grants
+    only `contents: read` and `id-token: write` there; the one job that pushes
+    the release catalog (`verify`) asks for `contents: write` itself.
+    """
+
+    def setUp(self):
+        self.workflow = yaml.safe_load(
+            (WORKFLOWS / "210-deploy.yml").read_text(encoding="utf-8")
+        )
+
+    def test_top_level_permissions_are_minimal(self):
+        self.assertEqual(
+            self.workflow.get("permissions"),
+            {"contents": "read", "id-token": "write"},
+        )
+
+    def test_only_verify_widens_and_only_to_contents_write(self):
+        widened = {
+            name: job["permissions"]
+            for name, job in self.workflow["jobs"].items()
+            if "permissions" in job
+        }
+        self.assertEqual(
+            widened, {"verify": {"contents": "write", "id-token": "write"}}
+        )
+
+    def test_the_catalog_push_runs_in_the_job_granted_contents_write(self):
+        for name, job in self.workflow["jobs"].items():
+            pushes = any(
+                re.search(r"\bgit push\b", step.get("run") or "")
+                for step in job.get("steps") or []
+            )
+            if pushes:
+                with self.subTest(job=name):
+                    self.assertEqual(
+                        (job.get("permissions") or {}).get("contents"), "write"
+                    )
+
+
+class InstallerStateBackendRepointTests(unittest.TestCase):
+    """AWS #52: the installer never silently re-points an environment's backend."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.text = (ROOT / "scripts" / "Initialize-CnaAwsGitHubSecrets.ps1").read_text(
+            encoding="utf-8"
+        )
+
+    def test_the_recorded_backend_is_compared_before_anything_is_created(self):
+        guard = self.text.index("Get-RegisteredEnvironmentVariable -RepoName $Repo")
+        first_creation = self.text.index('"iam", "create-open-id-connect-provider"')
+        self.assertLess(guard, first_creation)
+        for name in ("TFSTATE_BUCKET", "TFSTATE_LOCK_TABLE"):
+            with self.subTest(variable=name):
+                self.assertIn(f'@("{name}", $Tfstate', self.text[guard - 400 : guard])
+
+    def test_a_mismatch_throws_unless_replacement_is_explicit(self):
+        start = self.text.index("# AWS #52: never silently point")
+        block = self.text[start : self.text.index("# ─── -RemoveBootstrapPolicy", start)]
+        self.assertRegex(block, r"if \(-not \$ReplaceTfstateBackend\) \{\s*throw ")
+        self.assertIn("[switch]$ReplaceTfstateBackend", self.text)
+
+
 class ManifestValueInjectionTests(unittest.TestCase):
     """AWS ARCH-15: no value out of the core's manifest may forge a workflow key."""
 

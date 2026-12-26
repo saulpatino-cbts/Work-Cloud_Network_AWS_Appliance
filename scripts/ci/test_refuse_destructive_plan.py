@@ -76,8 +76,10 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 
 import yaml
@@ -255,6 +257,103 @@ class DestructivePlanTests(unittest.TestCase):
         refuse every no-op deploy. `planned_values` is present even then.
         """
         result = self.run_guard_on(dict(PLAN_MARKERS))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_unknown_plan_format_versions_are_refused(self):
+        """AWS #52 (Azure #153): only the schema the pinned CLI emits."""
+        for version in (None, "", 1, 1.2, [], {}, "1.0", "1.1", "1.3", "2.0"):
+            with self.subTest(version=version):
+                result = self.run_guard_on({**PLAN_MARKERS, "format_version": version})
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("format_version", result.stderr)
+
+    def test_planned_values_requires_a_root_module_object(self):
+        documents = [{**PLAN_MARKERS, "planned_values": value} for value in (None, "", 1, [])]
+        documents.append({**PLAN_MARKERS, "planned_values": {}})
+        documents.extend(
+            {**PLAN_MARKERS, "planned_values": {"root_module": root_module}}
+            for root_module in (None, [], "", 1)
+        )
+        for document in documents:
+            with self.subTest(document=document):
+                result = self.run_guard_on(document)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("planned_values", result.stderr)
+
+
+# ── The accepted plan schema is tied to the pinned Terraform CLI ─────────────
+SETUP_TERRAFORM_ACTION = ROOT / ".github" / "actions" / "setup-terraform" / "action.yml"
+#: The plan `format_version` each pinned CLI was confirmed to emit. Bumping the
+#: pin in setup-terraform/action.yml fails this guard until someone confirms
+#: the new CLI's format (`terraform show -json` on any saved plan) and records
+#: it here; if it changed, refuse_destructive_plan.PLAN_FORMAT_VERSION moves too.
+CONFIRMED_PLAN_FORMAT_BY_TERRAFORM = {"1.17.3": "1.2"}
+
+
+def pinned_terraform_version():
+    action = yaml.safe_load(SETUP_TERRAFORM_ACTION.read_text(encoding="utf-8"))
+    for step in action["runs"]["steps"]:
+        if "hashicorp/setup-terraform" in str(step.get("uses", "")):
+            return str(step["with"]["terraform_version"])
+    raise AssertionError("setup-terraform/action.yml installs no Terraform")
+
+
+def guard_plan_format_version():
+    match = re.search(
+        r'(?m)^PLAN_FORMAT_VERSION = "([^"]+)"$', GUARD.read_text(encoding="utf-8")
+    )
+    if not match:
+        raise AssertionError("refuse_destructive_plan.py declares no PLAN_FORMAT_VERSION")
+    return match.group(1)
+
+
+class PlanFormatPinTests(unittest.TestCase):
+    """AWS #52: the guard's plan schema moves only with the CLI pin."""
+
+    def test_the_pinned_cli_has_a_confirmed_plan_format(self):
+        pin = pinned_terraform_version()
+        self.assertIn(
+            pin,
+            CONFIRMED_PLAN_FORMAT_BY_TERRAFORM,
+            f"Terraform pin {pin} has no confirmed plan format_version; confirm "
+            "it and update CONFIRMED_PLAN_FORMAT_BY_TERRAFORM (and the guard's "
+            "PLAN_FORMAT_VERSION if it changed) before every apply refuses.",
+        )
+
+    def test_the_guard_constant_matches_the_pinned_cli(self):
+        expected = CONFIRMED_PLAN_FORMAT_BY_TERRAFORM.get(pinned_terraform_version())
+        self.assertEqual(guard_plan_format_version(), expected)
+        self.assertEqual(PLAN_FORMAT_VERSION, expected)
+
+    def test_the_local_cli_emits_the_accepted_format_when_it_is_the_pin(self):
+        """Real evidence when the pinned CLI is on PATH; skipped otherwise."""
+        terraform = shutil.which("terraform")
+        if not terraform:
+            self.skipTest("terraform is not on PATH")
+        reported = json.loads(
+            subprocess.run(
+                [terraform, "version", "-json"], capture_output=True, text=True, check=True, timeout=60
+            ).stdout
+        )["terraform_version"]
+        if reported != pinned_terraform_version():
+            self.skipTest(f"local terraform {reported} is not the pin")
+        with tempfile.TemporaryDirectory(dir=ROOT) as work:
+            Path(work, "main.tf").write_text('output "x" {\n  value = 1\n}\n', encoding="utf-8")
+            env = {**os.environ, "TF_IN_AUTOMATION": "1", "TF_DATA_DIR": str(Path(work, ".tf"))}
+            for args in (["init", "-input=false"], ["plan", "-input=false", "-out=tfplan"]):
+                subprocess.run(
+                    [terraform, f"-chdir={work}", *args], env=env, capture_output=True, check=True, timeout=120
+                )
+            plan = subprocess.run(
+                [terraform, f"-chdir={work}", "show", "-json", "tfplan"],
+                env=env, capture_output=True, text=True, check=True, timeout=60,
+            ).stdout
+        self.assertEqual(json.loads(plan)["format_version"], guard_plan_format_version())
+        result = subprocess.run(
+            [sys.executable, str(GUARD)],
+            input=plan, text=True, capture_output=True, timeout=10,
+            env={**os.environ, "PROTECTED_RESOURCE_TYPES": PROTECTED_TYPES},
+        )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 

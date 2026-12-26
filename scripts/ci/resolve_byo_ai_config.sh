@@ -9,6 +9,16 @@ resolve_byo_ai_config() {
 
   case "$mode" in
     saas)
+      # AWS #52: the provider list is unused in saas mode but must still be
+      # well formed (unset/empty counts as []), matching the Azure appliance's
+      # validate_client_config.sh rule, so a malformed value fails closed.
+      if ! printf '%s' "${configured_providers:-[]}" | jq -se '
+        length == 1 and (.[0] | type == "array" and length == (unique | length)
+        and all(.[]; . == "anthropic" or . == "openai"))
+      ' >/dev/null 2>&1; then
+        echo "::error::CNA_BYO_AI_PROVIDERS must be one JSON array of unique anthropic/openai providers."
+        return 1
+      fi
       export AI_ENGINE_DEFAULT="bedrock"
       export BYO_AI_PROVIDERS_JSON="[]"
       return 0
@@ -18,12 +28,13 @@ resolve_byo_ai_config() {
         echo "::error::CNA_AI_ENGINE_DEFAULT must be anthropic or openai when ai_mode is byo-api."
         return 1
       fi
-      if ! providers_json=$(jq -ce '
-        if type == "array"
-          and length > 0
-          and all(.[]; . == "anthropic" or . == "openai")
-          and (unique | length) == length
-        then .
+      if ! providers_json=$(jq -sce '
+        if length == 1
+          and (.[0] | type == "array"
+            and length > 0
+            and all(.[]; . == "anthropic" or . == "openai")
+            and (unique | length) == length)
+        then .[0]
         else error("expected a non-empty array of unique anthropic/openai providers")
         end
       ' <<<"$configured_providers"); then
