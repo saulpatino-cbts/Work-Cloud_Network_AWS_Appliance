@@ -2119,6 +2119,8 @@ Configuration comes from three places, in this order of authority:
 | Variable | `IMAGE_SIGNING_IDENTITY` | The upstream core signing identity, `https://github.com/<core-owner>/<core-repo>/.github/workflows/200-build-images.yml@refs/heads/main` — `210` and `220` verify against this trust anchor |
 | Variable | `REQUIRE_SIGNED_IMAGE_ROLE` | Optional, default `false` (unset). `true` makes `scripts/ci/verify_image_signature.sh` (in `210`, `220` and `320`) also require the core's signed `role=<role>` annotation (`cosign verify -a role=<role>`, core #207, [AWS #125](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/125)); unset, empty or `false` leaves it off and the tag-prefix role check alone applies. **Any other value (`True`, `yes`, `1`) fails every verification** before cosign runs. It is not treated as off. **Do not set it to `true` until the oldest digest this appliance can still roll back to carries the annotation** — every digest signed before core #207 has none, so it would no longer verify, deploy or roll back. Record how that was determined on AWS #125 before flipping. Needs `COSIGN_VERSION` ≥ v3.0.3 |
 | Variable | `DOCKERHUB_NAMESPACE` | Docker Hub namespace of the `cna` images |
+| Variable | `VENDOR_ECR_REPOSITORY` | Optional. The vendor ECR repository the core mirrors every digest into (catalog v2 `registries.ecr`, core #355, [AWS #174](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/174)), `<12-digit account>.dkr.ecr.<region>.amazonaws.com/<name>`. Set, `210` and `220` pull from it by digest and verify the copy there; unset, they keep pulling from Docker Hub. See [Image registry](#image-registry-catalog-v2) |
+| Variable | `IMAGE_REGISTRY_FALLBACK` | Optional. Only the literal `dockerhub` makes `210`, `220` and `320` use Docker Hub while `VENDOR_ECR_REPOSITORY` is set — the contract's bounded, explicit fallback. Unset is off; any other value fails the run |
 | Variable | `AUTO_UPDATE_DEV` | `false` freezes dev; anything else lets `230` redeploy it |
 | Variable | `ALLOW_DIRECT_ALB_INGRESS` | Optional escape hatch. The literal `true` reopens 80 and 443 to `0.0.0.0/0` on the ALB; unset, empty or anything else keeps the CloudFront-only restriction. Resolved to `-var="restrict_alb_ingress_to_cloudfront=..."` on every platform plan and destroy (`210`, `330`, `350`, `360`) |
 | Repository variables | `CNA_AWS_TARGET_ACCOUNT_ID_DEV`, `CNA_AWS_TARGET_ACCOUNT_ID_PROD` | Required exact account IDs; all AWS workflows fail before credentials if either is missing, malformed, mismatched, or shared |
@@ -2142,8 +2144,51 @@ The core's `.env.example` is the complete inventory of every runtime variable th
 
 ---
 
-## Repository conventions
+### Image registry (catalog v2)
 
+The core's build catalog v2 (core #355) keeps every v1 field and adds
+`schema_version: 2`, `registries{}` (`dockerhub` always; `ecr` once the vendor
+mirror has copied a build) and `evidence{}`. A digest is the image's identity in
+every registry, so the appliance keeps the canonical Docker Hub reference
+(`docker.io/<ns>/cna:<role>-sha-<7>@sha256:<64>`) in its inputs, catalog and
+Terraform, and pulls `<VENDOR_ECR_REPOSITORY>:<role>-sha-<7>@sha256:<64>` when the
+variable is set ([AWS #174](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/174)).
+
+- **Verification, per role, on the ECR copy** (`scripts/ci/image_registry.sh`):
+  the manifest bytes ECR returns must hash to the pinned digest (compared, never
+  assumed); the image index must carry the BuildKit SPDX SBOM; and
+  `verify_image_signature.sh` checks the signer, the SLSA provenance and — when
+  `REQUIRE_SIGNED_IMAGE_ROLE` is `true` — the role annotation against the ECR
+  reference itself, because the signatures are stored as registry-scoped OCI
+  referrers. Any failure stops the run; nothing falls back to Docker Hub on its own.
+- **Pull identity.** With a repository set, Terraform drops the task
+  definitions' Docker Hub `repositoryCredentials` and the ECS task execution role
+  gets `ecr:BatchGetImage`, `ecr:GetDownloadUrlForLayer` and
+  `ecr:BatchCheckLayerAvailability` on that one repository ARN (derived from the
+  variable, never hardcoded) plus `ecr:GetAuthorizationToken`; the AWS managed
+  execution policy is replaced by this inline one.
+- **Rollback.** A release records the repository it deployed from
+  (`image_repository` in its manifest). A rollback reads the record of the release
+  it restores: a release from before AWS #174 has none and is restored from
+  Docker Hub, with the signatures it was released with (including ones without a
+  role annotation, under `REQUIRE_SIGNED_IMAGE_ROLE` unset).
+- **`220`** swaps an image only within the registry the live task already pulls
+  from; changing registries is a `210` release.
+- **`320`** reads v2 (and refuses malformed v2) but still pulls the CLI from Docker
+  Hub — its session is S3-only — so it requires `IMAGE_REGISTRY_FALLBACK=dockerhub`
+  while `VENDOR_ECR_REPOSITORY` is set.
+
+**Owner actions before setting `VENDOR_ECR_REPOSITORY`** (none of them is made
+by this repository): the vendor repository policy must allow pull
+(`ecr:BatchGetImage`, `ecr:GetDownloadUrlForLayer`,
+`ecr:BatchCheckLayerAvailability`) to this account's deploy role and to each
+environment's ECS task execution role (cross-account pulls need both sides); the
+deploy role needs ECR read for verification (`ecr:GetAuthorizationToken`,
+`ecr:BatchGetImage`, `ecr:GetDownloadUrlForLayer`, `ecr:DescribeImages`), which
+is not yet in its policy; and a repository encrypted with a customer-managed KMS
+key needs a grant for both roles. Until then the ECR path fails closed at login.
+
+## Repository conventions
 - **Three documents, one wiki, one board.** `README.md`, `CHANGELOG.md` and `CLAUDE.md`;
   `scripts/validate_documentation_model.py` enforces it in `300`. Long-form documentation lives in
   the core's Wiki; the backlog lives on the CNA Total Workboard.

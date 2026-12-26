@@ -2903,7 +2903,14 @@ class WorkloadMigrationWiringTests(unittest.TestCase):
                 self.assertRegex(service, r"depends_on\s*=\s*\[[^]]*\bterraform_data\.migration\b")
         (_, task), = hcl_blocks(migration, re.compile(r'resource "aws_ecs_task_definition" "migrator"\s*\{'))
         (_, gate), = hcl_blocks(migration, re.compile(r'resource "terraform_data" "migration"\s*\{'))
-        self.assertRegex(task, r"\bimage\s*=\s*var\.migrator_image\b")
+        # The pull reference is the verified migrator digest, rewritten to the
+        # vendor ECR repository only when catalog v2 selected one (AWS #174).
+        self.assertRegex(task, r"\bimage\s*=\s*local\.pull_migrator_image\b")
+        locals_tf = (directory / "locals.tf").read_text(encoding="utf-8")
+        self.assertRegex(
+            locals_tf,
+            r'pull_migrator_image\s*=\s*var\.image_repository == "" \|\| var\.migrator_image == null \? var\.migrator_image :',
+        )
         self.assertNotRegex(task, r"\btask_role_arn\s*=")
         self.assertIn('provisioner "local-exec"', gate)
         self.assertNotIn("on_failure", gate)
@@ -7483,6 +7490,195 @@ class CredentialKeyringWiringTests(unittest.TestCase):
     def test_the_guard_regression_tests_run_in_300_validate(self):
         text = (WORKFLOWS / "300-validate.yml").read_text(encoding="utf-8")
         self.assertIn("python3 scripts/ci/test_refuse_credential_keyring_plan.py", text)
+
+
+class RegistryCatalogV2Tests(_ShellStepTestCase):
+    """AWS #174: the core's digest-only registry catalog v2 (core #355).
+
+    With VENDOR_ECR_REPOSITORY set, 210 and 220 pull from the vendor ECR
+    repository and verify the copy there; Docker Hub is used only when it is
+    unset or by the explicit IMAGE_REGISTRY_FALLBACK=dockerhub. These guard the
+    wiring; scripts/ci/test_image_registry.sh covers the script itself.
+    """
+
+    ECR = "123456789012.dkr.ecr.us-east-1.amazonaws.com/vendor/cna"
+    DOCKERHUB_STEPS = ("Validate Docker Hub image pull access", "Verify image signatures and provenance")
+
+    def test_210_picks_one_registry_and_verifies_the_images_in_it(self):
+        names = job_step_names("210-deploy.yml", "policy-gates")
+        resolve = workflow_step("210-deploy.yml", "policy-gates", "Resolve the image registry (catalog v2)")
+        self.assertEqual(resolve["env"]["VENDOR_ECR_REPOSITORY"], "${{ vars.VENDOR_ECR_REPOSITORY }}")
+        self.assertEqual(resolve["env"]["IMAGE_REGISTRY_FALLBACK"], "${{ vars.IMAGE_REGISTRY_FALLBACK }}")
+        for name in self.DOCKERHUB_STEPS:
+            with self.subTest(step=name):
+                self.assertLess(names.index(resolve["name"]), names.index(name))
+                step = workflow_step("210-deploy.yml", "policy-gates", name)
+                self.assertEqual(step["if"], "steps.image_registry.outputs.repository == ''")
+        ecr = workflow_step("210-deploy.yml", "policy-gates", "Verify the ECR copies, SBOMs, signatures and provenance")
+        self.assertEqual(ecr["if"], "steps.image_registry.outputs.repository != ''")
+        for role in ("api", "web", "migrator"):
+            self.assertRegex(ecr["run"], rf'"\$REGISTRY" verify {role}\s+"\$EFFECTIVE_{role.upper()}_IMAGE"')
+
+    def test_210_plans_and_records_the_verified_registry(self):
+        steps = (
+            ("plan", "${{ needs.policy-gates.outputs.image_repository }}"),
+            ("apply_platform", "${{ needs.plan.outputs.image_repository }}"),
+            ("apply", "${{ needs.plan.outputs.image_repository }}"),
+        )
+        workflow = yaml.safe_load((WORKFLOWS / "210-deploy.yml").read_text(encoding="utf-8"))
+        for job, source in steps:
+            with self.subTest(job=job):
+                plans = [s for s in workflow["jobs"][job]["steps"] if "TF_VAR_image_repository" in str(s.get("run", ""))]
+                self.assertEqual(len(plans), 1)
+                for step in plans:
+                    self.assertEqual(step["env"]["IMAGE_REPOSITORY"], source)
+                    self.assertIn('export TF_VAR_image_repository="$IMAGE_REPOSITORY"', step["run"])
+        manifest = next(
+            s for j in workflow["jobs"].values() for s in j.get("steps", []) if s.get("name") == "Create deployment manifest"
+        )
+        self.assertIn("image_repository: $image_repository", manifest["run"])
+
+    def test_drift_plans_use_the_recorded_registry(self):
+        for name in ("350-drift-dev.yml", "360-drift-prod.yml"):
+            with self.subTest(workflow=name):
+                text = (WORKFLOWS / name).read_text(encoding="utf-8")
+                self.assertIn("export TF_VAR_image_repository=\"$(catalog_value '.image_repository' \"\")\"", text)
+
+    def test_220_resolves_the_registry_and_swaps_the_verified_reference(self):
+        file = "220-fast-redeploy.yml"
+        names = job_step_names(file, "refresh")
+        resolve = "Resolve the image registry (catalog v2)"
+        pull = "Verify the ECR copies and resolve the pull references"
+        self.assertLess(names.index(resolve), names.index("Verify image signatures and provenance"))
+        hub = workflow_step(file, "refresh", "Verify image signatures and provenance")
+        self.assertEqual(hub["if"], "steps.image_registry.outputs.repository == ''")
+        for before in ("Configure AWS credentials (OIDC)", "Protect the deployed BYO AI configuration",
+                       "Verify the replacement web image against the deployed TLS mode"):
+            self.assertLess(names.index(before), names.index(pull))
+        for role in ("api", "web"):
+            self.assertLess(names.index(pull), names.index(f"Update cna-{role} image"))
+            update = workflow_step(file, "refresh", f"Update cna-{role} image")
+            self.assertEqual(update["env"]["IMAGE"], f"${{{{ steps.pull_refs.outputs.{role}_image }}}}")
+
+    def pull_refs(self, repository, live_api, *, api="", web=""):
+        workspace = self.bin / "ws"
+        (workspace / "scripts" / "ci").mkdir(parents=True, exist_ok=True)
+        calls = self.bin / "calls.log"
+        calls.unlink(missing_ok=True)
+        registry = workspace / "scripts" / "ci" / "image_registry.sh"
+        registry.write_text(
+            "#!/usr/bin/env bash\n"
+            f'echo "$*" >> "{calls.as_posix()}"\n'
+            'if [ "$1" = effective-ref ]; then\n'
+            '  if [ -n "$3" ]; then echo "$3:${2#*/cna:}"; else echo "$2"; fi\n'
+            "fi\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        registry.chmod(0o755)
+        self.stub(
+            "aws",
+            "printf '[{\"name\":\"cna-api\",\"image\":\"%s\"},{\"name\":\"cna-web\",\"image\":\"%s\"}]' "
+            f"'{live_api}' '{live_api.replace('api-', 'web-')}'\n",
+        )
+        output = self.bin / "out"
+        output.write_text("", encoding="utf-8")
+        result = self.run_script(
+            workflow_step("220-fast-redeploy.yml", "refresh", "Verify the ECR copies and resolve the pull references")["run"],
+            {
+                "GITHUB_WORKSPACE": workspace.as_posix(),
+                "GITHUB_OUTPUT": output.as_posix(),
+                "IMAGE_REPOSITORY": repository,
+                "INPUT_API_IMAGE": api,
+                "INPUT_WEB_IMAGE": web,
+                "API_TASK_DEFINITION": "arn:aws:ecs:us-east-1:123456789012:task-definition/api:1",
+                "WEB_TASK_DEFINITION": "arn:aws:ecs:us-east-1:123456789012:task-definition/web:1",
+            },
+        )
+        log = calls.read_text(encoding="utf-8") if calls.exists() else ""
+        return result, output.read_text(encoding="utf-8"), log
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is not installed (GitHub-hosted runners have it)")
+    def test_220_pull_references_follow_the_live_registry(self):
+        api = pinned("api", "a")
+        tail = api.split("/cna:", 1)[1]
+        with self.subTest("docker hub to docker hub"):
+            result, out, log = self.pull_refs("", api, api=api)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn(f"api_image={api}", out)
+            self.assertNotIn("verify", log)
+        with self.subTest("ecr to ecr is verified"):
+            result, out, log = self.pull_refs(self.ECR, f"{self.ECR}:{tail}", api=api)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn(f"api_image={self.ECR}:{tail}", out)
+            self.assertIn(f"login {self.ECR}", log)
+            self.assertIn(f"verify api {api} {self.ECR}", log)
+        with self.subTest("docker hub to ecr is refused"):
+            result, out, log = self.pull_refs(self.ECR, api, api=api)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("api_image=", out)
+        with self.subTest("ecr to docker hub is refused"):
+            result, out, _ = self.pull_refs("", f"{self.ECR}:{tail}", api=api)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("api_image=", out)
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is not installed (GitHub-hosted runners have it)")
+    def test_320_reads_v2_and_refuses_a_malformed_one(self):
+        namespace = "example"
+        image = f"docker.io/{namespace}/cna:sha-abcdef1"
+        v2 = {
+            "schema_version": 2,
+            "sha_tag": "sha-abcdef1",
+            "images": {"cli": image},
+            "digests": {"cli": f"docker.io/{namespace}/cna@sha256:" + "1" * 64},
+            "registries": {"dockerhub": f"docker.io/{namespace}/cna", "ecr": self.ECR},
+            "evidence": {
+                "role_annotation": True,
+                "provenance": "slsaprovenance02",
+                "sbom": "buildkit-spdx",
+                "signature_storage": "oci-referrers",
+            },
+        }
+
+        def variant(change):
+            manifest = json.loads(json.dumps(v2))
+            change(manifest)
+            return manifest
+
+        cases = (
+            ("v2", v2, {}, 0),
+            ("v2 without ecr", variant(lambda m: m["registries"].pop("ecr")), {}, 0),
+            ("v3", variant(lambda m: m.__setitem__("schema_version", 3)), {}, 1),
+            ("no sbom evidence", variant(lambda m: m["evidence"].pop("sbom")), {}, 1),
+            ("foreign dockerhub", variant(lambda m: m["registries"].__setitem__("dockerhub", "docker.io/attacker/cna")), {}, 1),
+            ("bad ecr", variant(lambda m: m["registries"].__setitem__("ecr", "ecr.example.com/cna")), {}, 1),
+            ("unknown registry", variant(lambda m: m["registries"].__setitem__("gcr", "gcr.io/x/cna")), {}, 1),
+            ("ecr configured, no fallback", v2, {"VENDOR_ECR_REPOSITORY": self.ECR}, 1),
+            ("ecr configured, explicit fallback", v2,
+             {"VENDOR_ECR_REPOSITORY": self.ECR, "IMAGE_REGISTRY_FALLBACK": "dockerhub"}, 0),
+        )
+        workflow = yaml.safe_load((WORKFLOWS / "320-publish-portal.yml").read_text(encoding="utf-8"))
+        script = next(s for s in workflow["jobs"]["publish"]["steps"] if s.get("id") == "resolve")["run"]
+        for label, manifest, extra, expected in cases:
+            with self.subTest(manifest=label):
+                path = self.bin / "latest-build.json"
+                path.write_text(json.dumps(manifest), encoding="utf-8")
+                github_env = self.bin / "github_env"
+                github_env.write_text("", encoding="utf-8")
+                result = self.run_script(
+                    script,
+                    {
+                        "MANIFEST_PATH": path.as_posix(),
+                        "DOCKERHUB_NAMESPACE": namespace,
+                        "IMAGE_REPOSITORY": "cna",
+                        "REQUESTED_TAG": "",
+                        "GITHUB_ENV": github_env.as_posix(),
+                        "VENDOR_ECR_REPOSITORY": "",
+                        "IMAGE_REGISTRY_FALLBACK": "",
+                        **extra,
+                    },
+                )
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
 
 
 if __name__ == "__main__":

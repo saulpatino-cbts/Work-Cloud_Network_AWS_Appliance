@@ -135,3 +135,15 @@ variable "aws_discovery_role_name" {
     error_message = "Keyless AWS discovery requires the root-path CNA-Assessment-Scanner role."
   }
 }
+
+variable "image_repository" {
+  description = "The core's catalog v2 vendor ECR repository (<12-digit account>.dkr.ecr.<region>.amazonaws.com/<name>) the images are pulled from by digest, or \"\" for Docker Hub (AWS #174). Set by 210 from VENDOR_ECR_REPOSITORY, or from the release record on a rollback."
+  type        = string
+  default     = ""
+  nullable    = false
+
+  validation {
+    condition     = var.image_repository == "" || can(regex("^[0-9]{12}\\.dkr\\.ecr\\.[a-z0-9-]+\\.amazonaws\\.com/[a-z0-9._/-]+$", var.image_repository))
+    error_message = "image_repository must be \"\" (Docker Hub) or an ECR repository URL: <12-digit account>.dkr.ecr.<region>.amazonaws.com/<name>."
+  }
+}

@@ -216,6 +216,7 @@ jobs:
       web_image: ${{ steps.web_tls_floor.outputs.web_image }}
       api_image: ${{ steps.policy_images.outputs.api_image }}
       migrator_image: ${{ steps.policy_images.outputs.migrator_image }}
+      image_repository: ${{ steps.image_registry.outputs.repository }}
     steps:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
@@ -402,6 +403,28 @@ jobs:
               echo "| migrator | \`${MIGRATOR_IMAGE}\` |"
             } >> "$GITHUB_STEP_SUMMARY"
           fi
+
+      # Registry catalog v2 (core CORE #355, AWS #174). The references above
+      # stay the canonical docker.io form the core publishes; this decides
+      # which registry the tasks pull the same tag and digest from. The vendor
+      # ECR repository (repository variable VENDOR_ECR_REPOSITORY, the core's
+      # `registries.ecr`) wins when it is set; Docker Hub is used when it is
+      # unset or when IMAGE_REGISTRY_FALLBACK is the literal `dockerhub` -- the
+      # contract's explicit, bounded fallback; there is no automatic one. A
+      # rollback deploys from the registry its release record names, and a
+      # record from before catalog v2 names none, so it comes from Docker Hub.
+      - name: Resolve the image registry (catalog v2)
+        id: image_registry
+        env:
+          DEPLOY_MODE: ${{ inputs.deploy_mode }}
+          VENDOR_ECR_REPOSITORY: ${{ vars.VENDOR_ECR_REPOSITORY }}
+          IMAGE_REGISTRY_FALLBACK: ${{ vars.IMAGE_REGISTRY_FALLBACK }}
+          CATALOG_DIR: ${{ github.workspace }}/.deployment-catalog/${{ inputs.environment }}
+        run: |
+          set -euo pipefail
+          REPOSITORY="$("$GITHUB_WORKSPACE"/scripts/ci/image_registry.sh resolve-repository)"
+          echo "repository=${REPOSITORY}" >> "$GITHUB_OUTPUT"
+          echo "Image registry: ${REPOSITORY:-docker.io (Docker Hub)}" >> "$GITHUB_STEP_SUMMARY"
 
       # Irreversible-migration floor (AWS #168, after CORE #166). Either deploy
       # mode can name an image built before a core migration that cannot be
@@ -676,6 +699,7 @@ jobs:
           exit "$FAILED"
 
       - name: Validate Docker Hub image pull access
+        if: steps.image_registry.outputs.repository == ''
         env:
           DOCKERHUB_NAMESPACE: ${{ vars.DOCKERHUB_NAMESPACE }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -708,11 +732,33 @@ jobs:
       # foreign image stops the release here, before any plan. Runs right after
       # the pull-access step so cosign reuses its `docker login`.
       - name: Verify image signatures and provenance
+        if: steps.image_registry.outputs.repository == ''
         run: |
           set -euo pipefail
           "$GITHUB_WORKSPACE"/scripts/ci/verify_image_signature.sh api      "$EFFECTIVE_API_IMAGE"
           "$GITHUB_WORKSPACE"/scripts/ci/verify_image_signature.sh web      "$EFFECTIVE_WEB_IMAGE"
           "$GITHUB_WORKSPACE"/scripts/ci/verify_image_signature.sh migrator "$EFFECTIVE_MIGRATOR_IMAGE"
+
+      # Catalog v2, ECR (AWS #174). The copy in the vendor repository is
+      # checked where the tasks will pull it: each manifest's digest is
+      # compared with the pinned one, a BuildKit SPDX SBOM must be attached,
+      # and verify_image_signature.sh checks the signer identity, the SLSA
+      # provenance and (when REQUIRE_SIGNED_IMAGE_ROLE is `true`) the role
+      # annotation against the ECR reference -- signatures are referrers and
+      # are scoped to the registry that stores them. The deploy role needs ECR
+      # read on that repository and the vendor's repository policy must allow
+      # it (README, Image registry). Nothing falls back to Docker Hub here.
+      - name: Verify the ECR copies, SBOMs, signatures and provenance
+        if: steps.image_registry.outputs.repository != ''
+        env:
+          IMAGE_REPOSITORY: ${{ steps.image_registry.outputs.repository }}
+        run: |
+          set -euo pipefail
+          REGISTRY="$GITHUB_WORKSPACE/scripts/ci/image_registry.sh"
+          "$REGISTRY" login "$IMAGE_REPOSITORY"
+          "$REGISTRY" verify api      "$EFFECTIVE_API_IMAGE"      "$IMAGE_REPOSITORY"
+          "$REGISTRY" verify web      "$EFFECTIVE_WEB_IMAGE"      "$IMAGE_REPOSITORY"
+          "$REGISTRY" verify migrator "$EFFECTIVE_MIGRATOR_IMAGE" "$IMAGE_REPOSITORY"
 
       - name: Resolve Terraform backend targets
         env:
@@ -832,6 +878,7 @@ jobs:
       web_image: ${{ steps.resolve_images.outputs.web_image }}
       migrator_image: ${{ steps.resolve_images.outputs.migrator_image }}
       web_tls_mode: ${{ needs.policy-gates.outputs.web_tls_mode }}
+      image_repository: ${{ needs.policy-gates.outputs.image_repository }}
     steps:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
@@ -1062,6 +1109,7 @@ jobs:
           TF_VAR_github_token: ${{ steps.app-token.outputs.token }}
           # Keep the policy-gated mode even if the variable changes during the run.
           VAR_WEB_TLS_MODE: ${{ needs.policy-gates.outputs.web_tls_mode }}
+          IMAGE_REPOSITORY: ${{ needs.policy-gates.outputs.image_repository }}
           DEPLOY_MODE: ${{ inputs.deploy_mode }}
           AI_MODE: ${{ inputs.ai_mode }}
           BEDROCK_MODEL_ID: ${{ vars.CNA_BEDROCK_MODEL_ID }}
@@ -1087,6 +1135,8 @@ jobs:
         run: |
           # Only the exact literal opts in; anything else, unset included, is off.
           if [ "$VAR_WEB_TLS_MODE" = "self-signed" ]; then export TF_VAR_web_tls_mode=self-signed; else export TF_VAR_web_tls_mode=off; fi
+          # AWS #174: the registry policy-gates verified the images in.
+          export TF_VAR_image_repository="$IMAGE_REPOSITORY"
           optional_var() {
             local VALUE="$1"
             if [[ -z "$VALUE" || "$VALUE" == "none" ]]; then
@@ -1175,6 +1225,9 @@ jobs:
           AI_MODE: ${{ inputs.ai_mode }}
           SOURCE_REPO: ${{ inputs.source_repo }}
           SOURCE_MANIFEST_RUN_ID: ${{ inputs.source_manifest_run_id }}
+          # AWS #174: empty = Docker Hub. A rollback reads it back to pull the
+          # release from the registry it was verified and deployed from.
+          IMAGE_REPOSITORY: ${{ needs.policy-gates.outputs.image_repository }}
         run: |
           set -euo pipefail
           CATALOG_DIR="$GITHUB_WORKSPACE/.deployment-catalog/${ENVIRONMENT}"
@@ -1189,6 +1242,7 @@ jobs:
             --arg api_image "$EFFECTIVE_API_IMAGE" \
             --arg web_image "$EFFECTIVE_WEB_IMAGE" \
             --arg migrator_image "$EFFECTIVE_MIGRATOR_IMAGE" \
+            --arg image_repository "$IMAGE_REPOSITORY" \
             --arg commit_sha "$GITHUB_SHA" \
             --arg workflow_run_id "$GITHUB_RUN_ID" \
             --arg bedrock_check "$BEDROCK_CHECK" \
@@ -1201,6 +1255,7 @@ jobs:
               api_image: $api_image,
               web_image: $web_image,
               migrator_image: $migrator_image,
+              image_repository: $image_repository,
               commit_sha: $commit_sha,
               workflow_run_id: $workflow_run_id,
               approval_status: "pending",
@@ -1454,6 +1509,7 @@ jobs:
           TF_VAR_github_token: ${{ steps.app-token.outputs.token }}
           # Keep the policy-gated mode even if the variable changes during the run.
           VAR_WEB_TLS_MODE: ${{ needs.plan.outputs.web_tls_mode }}
+          IMAGE_REPOSITORY: ${{ needs.plan.outputs.image_repository }}
           DEPLOY_MODE: ${{ inputs.deploy_mode }}
           AI_MODE: ${{ inputs.ai_mode }}
           BEDROCK_MODEL_ID: ${{ vars.CNA_BEDROCK_MODEL_ID }}
@@ -1477,6 +1533,8 @@ jobs:
         run: |
           # Only the exact literal opts in; anything else, unset included, is off.
           if [ "$VAR_WEB_TLS_MODE" = "self-signed" ]; then export TF_VAR_web_tls_mode=self-signed; else export TF_VAR_web_tls_mode=off; fi
+          # AWS #174: the registry policy-gates verified the images in.
+          export TF_VAR_image_repository="$IMAGE_REPOSITORY"
           optional_var() {
             local VALUE="$1"
             if [[ -z "$VALUE" || "$VALUE" == "none" ]]; then
@@ -1774,6 +1832,7 @@ jobs:
           TF_VAR_github_token: ${{ steps.app-token.outputs.token }}
           # Keep the policy-gated mode even if the variable changes during the run.
           VAR_WEB_TLS_MODE: ${{ needs.plan.outputs.web_tls_mode }}
+          IMAGE_REPOSITORY: ${{ needs.plan.outputs.image_repository }}
           DEPLOY_MODE: ${{ inputs.deploy_mode }}
           AI_MODE: ${{ inputs.ai_mode }}
           BEDROCK_MODEL_ID: ${{ vars.CNA_BEDROCK_MODEL_ID }}
@@ -1797,6 +1856,8 @@ jobs:
         run: |
           # Only the exact literal opts in; anything else, unset included, is off.
           if [ "$VAR_WEB_TLS_MODE" = "self-signed" ]; then export TF_VAR_web_tls_mode=self-signed; else export TF_VAR_web_tls_mode=off; fi
+          # AWS #174: the registry policy-gates verified the images in.
+          export TF_VAR_image_repository="$IMAGE_REPOSITORY"
           optional_var() {
             local VALUE="$1"
             if [[ -z "$VALUE" || "$VALUE" == "none" ]]; then

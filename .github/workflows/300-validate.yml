@@ -81,6 +81,13 @@ jobs:
           bash -n scripts/ci/verify_image_signature.sh
           bash -n scripts/ci/test_verify_image_signature.sh
           bash scripts/ci/test_verify_image_signature.sh
+      - name: Image registry selection and ECR copy verification cases
+        # AWS #174: catalog v2 digest-only ECR mirror. Offline; docker, aws
+        # and the signature verifier are mocks.
+        run: |
+          bash -n scripts/ci/image_registry.sh
+          bash -n scripts/ci/test_image_registry.sh
+          bash scripts/ci/test_image_registry.sh
       - name: Upstream source guard syntax
         # Its behaviour is covered by test_workflow_regressions.py below; this
         # only catches a syntax error before three workflows inherit it.

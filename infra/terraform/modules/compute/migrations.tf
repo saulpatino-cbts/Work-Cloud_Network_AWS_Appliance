@@ -19,7 +19,7 @@ resource "aws_ecs_task_definition" "migrator" {
     merge(
       {
         name      = "cna-migrator"
-        image     = var.migrator_image
+        image     = local.pull_migrator_image
         essential = true
         secrets   = [{ name = "DATABASE_URL", valueFrom = var.api_secrets["DATABASE_URL"] }]
         logConfiguration = {
