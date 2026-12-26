@@ -278,7 +278,8 @@ if (-not $awsAvailable) {
 $requiredSecrets = @("CNA_ENTRA_CLIENT_SECRET", "DOCKERHUB_TOKEN", "GH_APP_ID", "GH_APP_PRIVATE_KEY")
 $requiredVariables = @(
     "CORE_OWNER", "CORE_REPO", "IMAGE_SIGNING_IDENTITY", "DOCKERHUB_NAMESPACE",
-    "CNA_ENTRA_TENANT_ID", "CNA_ENTRA_CLIENT_ID", "CNA_ALB_CERTIFICATE_ARN"
+    "CNA_ENTRA_TENANT_ID", "CNA_ENTRA_CLIENT_ID", "CNA_ALB_CERTIFICATE_ARN",
+    "CNA_ALB_ORIGIN_DOMAIN_NAME"
 )
 if ($AiMode -eq "saas") { $requiredVariables += "CNA_BEDROCK_MODEL_ID" }
 $deployEnvironment = if ($Environment -eq "prod") { "hub" } else { "dev" }
@@ -345,6 +346,24 @@ if ($SkipGitHub) {
                     $acm = Invoke-ReadOnlyAws -Arguments @("acm", "describe-certificate", "--certificate-arn", $cert.Output)
                     if ($acm.Ok -and [string]$acm.Body.Certificate.Status -eq "ISSUED") { Add-Pass "CNA_ALB_CERTIFICATE_ARN is an issued ACM certificate in $Region" }
                     else { Add-Failure "CNA_ALB_CERTIFICATE_ARN is not an ISSUED ACM certificate readable in $Region and account $accountId." }
+                    # AWS #57: CloudFront validates the ALB certificate against the
+                    # origin hostname, so the certificate must cover it exactly or by
+                    # a one-label wildcard; otherwise every edge request is a 502.
+                    $origin = Invoke-ReadOnlyGh -Arguments @("api", "repos/$Repo/environments/$deployEnvironment/variables/CNA_ALB_ORIGIN_DOMAIN_NAME", "--jq", ".value")
+                    if (-not $origin.Ok) { $origin = Invoke-ReadOnlyGh -Arguments @("api", "repos/$Repo/actions/variables/CNA_ALB_ORIGIN_DOMAIN_NAME", "--jq", ".value") }
+                    if ($acm.Ok -and $origin.Ok) {
+                        $originName = ([string]$origin.Output).Trim().ToLowerInvariant()
+                        $certNames = @([string]$acm.Body.Certificate.DomainName) + @($acm.Body.Certificate.SubjectAlternativeNames | ForEach-Object { [string]$_ })
+                        $covered = $false
+                        foreach ($certName in $certNames) {
+                            $n = $certName.Trim().ToLowerInvariant().TrimEnd(".")
+                            if ($n -eq $originName) { $covered = $true }
+                            elseif ($n.StartsWith("*.") -and $originName -match '^[^.]+\.(.+)$' -and $Matches[1] -eq $n.Substring(2)) { $covered = $true }
+                        }
+                        if ($originName -notmatch '^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$') { Add-Failure "CNA_ALB_ORIGIN_DOMAIN_NAME must be a DNS hostname in your zone (for example origin.<your-domain>)." }
+                        elseif ($covered) { Add-Pass "CNA_ALB_CERTIFICATE_ARN covers the origin hostname CNA_ALB_ORIGIN_DOMAIN_NAME" }
+                        else { Add-Failure "CNA_ALB_CERTIFICATE_ARN does not cover CNA_ALB_ORIGIN_DOMAIN_NAME ($originName); CloudFront would fail every origin TLS handshake (502)." }
+                    }
                 } elseif ($cert.Ok) {
                     Add-Failure "CNA_ALB_CERTIFICATE_ARN must be an ACM certificate ARN in $Region and account $accountId."
                 }

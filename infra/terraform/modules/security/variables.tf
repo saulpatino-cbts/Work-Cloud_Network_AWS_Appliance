@@ -11,7 +11,7 @@ variable "tags" {
 }
 
 variable "alb_dns_name" {
-  description = "ALB DNS name (from the compute module) used as the CloudFront custom origin."
+  description = "Hostname CloudFront uses as the custom origin for the ALB: the root passes the customer's certificate-matched origin hostname (AWS #57), or the ALB DNS name when none is set."
   type        = string
 }
 

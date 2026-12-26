@@ -11,6 +11,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **CloudFront origin hostname ([#57](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/57), AWS R-004).**
+  CloudFront reached the ALB by its `*.elb.amazonaws.com` name, which no customer
+  certificate can cover, so the HTTPS-only origin hop could never validate and every
+  edge request would have returned 502. The new required environment variable
+  `CNA_ALB_ORIGIN_DOMAIN_NAME` names a hostname in the customer's zone that resolves
+  to the ALB; it becomes the CloudFront origin. `100`, `210` and the drift workflows
+  refuse to plan unless `CNA_ALB_CERTIFICATE_ARN` is `ISSUED` and covers it
+  (`scripts/ci/check_alb_origin_certificate.py`), the clone preflight checks the same,
+  and `210` prints the origin DNS record the customer must create.
+
 ### Security
 - **BYO AI consent ([#205](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/205)).**
   Deploy a shared configuration epoch to web and API, rotating it on AI mode or

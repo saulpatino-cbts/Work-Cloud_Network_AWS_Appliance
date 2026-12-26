@@ -533,9 +533,17 @@ jobs:
           CUSTOM_DOMAIN_NAME: ${{ vars.CNA_CUSTOM_DOMAIN_NAME }}
           CLOUDFRONT_CERTIFICATE_ARN: ${{ vars.CNA_CLOUDFRONT_CERTIFICATE_ARN }}
           ROUTE53_ZONE_ID: ${{ vars.CNA_ROUTE53_ZONE_ID }}
+          ALB_ORIGIN_DOMAIN_NAME: ${{ vars.CNA_ALB_ORIGIN_DOMAIN_NAME }}
         run: |
           if [[ ! "$ALB_CERTIFICATE_ARN" =~ ^arn:[a-z0-9-]+:acm:${AWS_REGION}:${ACCOUNT_ID}:certificate/[0-9a-f-]{36}$ ]]; then
             echo "::error::CNA_ALB_CERTIFICATE_ARN must be an ACM certificate in AWS_REGION and the verified target account."
+            exit 1
+          fi
+          # AWS #57: CloudFront validates the origin certificate against the origin
+          # hostname, so the ALB certificate must be ISSUED and cover it, or every
+          # edge request fails with 502 while the targets read healthy.
+          if ! aws acm describe-certificate --certificate-arn "$ALB_CERTIFICATE_ARN" --output json \
+              | python3 "$GITHUB_WORKSPACE/scripts/ci/check_alb_origin_certificate.py" "$ALB_ORIGIN_DOMAIN_NAME"; then
             exit 1
           fi
           if [[ -n "$ROUTE53_ZONE_ID" ]]; then
@@ -1023,6 +1031,7 @@ jobs:
           CUSTOM_DOMAIN_NAME: ${{ vars.CNA_CUSTOM_DOMAIN_NAME }}
           CLOUDFRONT_CERTIFICATE_ARN: ${{ vars.CNA_CLOUDFRONT_CERTIFICATE_ARN }}
           ROUTE53_ZONE_ID: ${{ vars.CNA_ROUTE53_ZONE_ID }}
+          ALB_ORIGIN_DOMAIN_NAME: ${{ vars.CNA_ALB_ORIGIN_DOMAIN_NAME }}
           ALARM_NOTIFICATION_EMAIL: ${{ vars.CNA_ALARM_NOTIFICATION_EMAIL }}
           TFSTATE_BUCKET: ${{ vars.TFSTATE_BUCKET }}
           TFSTATE_LOCK_TABLE: ${{ vars.TFSTATE_LOCK_TABLE }}
@@ -1072,6 +1081,10 @@ jobs:
           if [[ -n "$ROUTE53_ZONE_ID" ]]; then
             export TF_VAR_route53_zone_id="$ROUTE53_ZONE_ID"
           fi
+          # AWS #57: CloudFront reaches the ALB by the customer's origin hostname,
+          # the name the regional ALB certificate covers. Input validation has
+          # already required it and checked the certificate covers it.
+          export TF_VAR_alb_origin_domain_name="$ALB_ORIGIN_DOMAIN_NAME"
 
           terraform plan -out=tfplan \
             -var="region=$AWS_REGION" \
@@ -1409,6 +1422,7 @@ jobs:
           CUSTOM_DOMAIN_NAME: ${{ vars.CNA_CUSTOM_DOMAIN_NAME }}
           CLOUDFRONT_CERTIFICATE_ARN: ${{ vars.CNA_CLOUDFRONT_CERTIFICATE_ARN }}
           ROUTE53_ZONE_ID: ${{ vars.CNA_ROUTE53_ZONE_ID }}
+          ALB_ORIGIN_DOMAIN_NAME: ${{ vars.CNA_ALB_ORIGIN_DOMAIN_NAME }}
           ALARM_NOTIFICATION_EMAIL: ${{ vars.CNA_ALARM_NOTIFICATION_EMAIL }}
           ENTRA_TENANT_ID: ${{ vars.CNA_ENTRA_TENANT_ID }}
           ENTRA_CLIENT_ID: ${{ vars.CNA_ENTRA_CLIENT_ID }}
@@ -1458,6 +1472,10 @@ jobs:
           if [[ -n "$ROUTE53_ZONE_ID" ]]; then
             export TF_VAR_route53_zone_id="$ROUTE53_ZONE_ID"
           fi
+          # AWS #57: CloudFront reaches the ALB by the customer's origin hostname,
+          # the name the regional ALB certificate covers. Input validation has
+          # already required it and checked the certificate covers it.
+          export TF_VAR_alb_origin_domain_name="$ALB_ORIGIN_DOMAIN_NAME"
 
           terraform plan -out=tfplan \
             -var="region=$AWS_REGION" \
@@ -1711,6 +1729,7 @@ jobs:
           CUSTOM_DOMAIN_NAME: ${{ vars.CNA_CUSTOM_DOMAIN_NAME }}
           CLOUDFRONT_CERTIFICATE_ARN: ${{ vars.CNA_CLOUDFRONT_CERTIFICATE_ARN }}
           ROUTE53_ZONE_ID: ${{ vars.CNA_ROUTE53_ZONE_ID }}
+          ALB_ORIGIN_DOMAIN_NAME: ${{ vars.CNA_ALB_ORIGIN_DOMAIN_NAME }}
           ALARM_NOTIFICATION_EMAIL: ${{ vars.CNA_ALARM_NOTIFICATION_EMAIL }}
           ENTRA_TENANT_ID: ${{ vars.CNA_ENTRA_TENANT_ID }}
           ENTRA_CLIENT_ID: ${{ vars.CNA_ENTRA_CLIENT_ID }}
@@ -1760,6 +1779,10 @@ jobs:
           if [[ -n "$ROUTE53_ZONE_ID" ]]; then
             export TF_VAR_route53_zone_id="$ROUTE53_ZONE_ID"
           fi
+          # AWS #57: CloudFront reaches the ALB by the customer's origin hostname,
+          # the name the regional ALB certificate covers. Input validation has
+          # already required it and checked the certificate covers it.
+          export TF_VAR_alb_origin_domain_name="$ALB_ORIGIN_DOMAIN_NAME"
 
           terraform plan -out=tfplan \
             -var="region=$AWS_REGION" \
@@ -1902,6 +1925,8 @@ jobs:
         # The deploy identity has no Microsoft Graph rights, so the deploy does not
         # (and must not) update the app. This step only surfaces the value.
         working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
+        env:
+          ALB_ORIGIN_DOMAIN_NAME: ${{ vars.CNA_ALB_ORIGIN_DOMAIN_NAME }}
         run: |
           EDGE_HOST=$(terraform output -raw cloudfront_domain_name 2>/dev/null || echo "")
           if [ -z "$EDGE_HOST" ]; then
@@ -1911,6 +1936,13 @@ jobs:
           echo "NextAuth redirect URI for the 'CNA Assessment Tool' Entra app:"
           echo "  https://${EDGE_HOST}/api/auth/callback/microsoft-entra-id"
           echo "Ensure it is present on the NextAuth app, and that CNA_NEXTAUTH_URL is https://${EDGE_HOST}."
+          # AWS #57: the customer owns the zone, so the deploy never writes this
+          # record. Until it resolves, CloudFront cannot reach the origin (502).
+          ALB_HOST=$(terraform output -raw alb_dns_name 2>/dev/null || echo "")
+          if [ -n "$ALB_HOST" ] && [ -n "$ALB_ORIGIN_DOMAIN_NAME" ]; then
+            echo "Origin DNS record required in your zone (CNAME, or a Route 53 alias to the ALB):"
+            echo "  ${ALB_ORIGIN_DOMAIN_NAME} -> ${ALB_HOST}"
+          fi
 
       - name: Export platform outputs
         id: export
@@ -2238,7 +2270,7 @@ jobs:
           # targets do NOT mean the site works, so do not let a persistent 502
           # fall through and be recorded as a healthy deploy.
           if [ $REACHABLE -eq 0 ] && [ "$LAST_CODE" = "502" ]; then
-            echo "::error::CloudFront endpoint https://$EDGE_HOST/ returned HTTP 502 on every request across the full poll and fallback window and never reached a healthy status. This is almost always a missing HTTPS listener / certificate (CNA_ALB_CERTIFICATE_ARN) on the ALB — not an unhealthy app. ALB target-group health reading 'healthy' does NOT mean the site works: the tasks are up but the edge cannot complete a request. Failing the deploy. Set CNA_ALB_CERTIFICATE_ARN (see the AWS-F-02 prerequisite warning) and re-run."
+            echo "::error::CloudFront endpoint https://$EDGE_HOST/ returned HTTP 502 on every request across the full poll and fallback window and never reached a healthy status. This is almost always a missing HTTPS listener / certificate (CNA_ALB_CERTIFICATE_ARN) on the ALB, or an origin hostname (CNA_ALB_ORIGIN_DOMAIN_NAME) that does not yet resolve to the ALB in your DNS zone — not an unhealthy app. ALB target-group health reading 'healthy' does NOT mean the site works: the tasks are up but the edge cannot complete a request. Failing the deploy. Set CNA_ALB_CERTIFICATE_ARN (see the AWS-F-02 prerequisite warning), create the origin DNS record the apply job printed, and re-run."
             exit 1
           fi
 

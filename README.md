@@ -131,10 +131,13 @@ or files.
   hostnames pass preflight; Terraform lowercases only the CloudFront alias.
   Terraform checks the viewer hostname/certificate pair and its format, not issuance or SAN
   coverage. For the HTTPS-only CloudFront-to-ALB hop, the ALB certificate must cover the hostname
-  CloudFront actually uses to contact the origin. The current origin is the AWS-generated ALB
-  hostname and the viewer Host is not forwarded. Merely supplying a valid ACM ARN for a customer
-  domain does not resolve that mismatch; do not expect a healthy edge until a certificate-matched
-  origin hostname is wired and verified. Domain and DNS ownership remain the customer's.
+  CloudFront actually uses to contact the origin, and the ALB's own `*.elb.amazonaws.com` name
+  can never be on a customer certificate. So the origin is a hostname in your zone,
+  `CNA_ALB_ORIGIN_DOMAIN_NAME` (for example `origin.<your-domain>`), that resolves to the ALB and
+  that the regional ALB certificate covers; the viewer Host is not forwarded. `100`, `210` and the
+  drift workflows read the certificate from ACM and refuse to plan unless it is `ISSUED` and
+  covers that name (AWS R-004, [#57](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/57)).
+  Domain, zone and records remain the customer's: the deploy never writes the origin record.
 - Viewer TLS floor on the CloudFront distribution, and when it is TLSv1. Without a custom domain
   and certificate the distribution serves its `*.cloudfront.net` name on the default CloudFront
   certificate, and **AWS fixes the viewer security policy at `TLSv1`** — so the appliance accepts
@@ -1022,6 +1025,7 @@ workflow input or a `-var`.
 | `CNA_ENTRA_TENANT_ID`, `CNA_ENTRA_CLIENT_ID` | `dev` and `hub` environment variables | The Entra application's tenant and client IDs |
 | `CNA_ENTRA_CLIENT_SECRET` | `dev` and `hub` environment secrets | Issued by Entra |
 | `CNA_ALB_CERTIFICATE_ARN` | `dev` and `hub` environment variables | An `ISSUED` ACM certificate in that account and Region; you own its domain and DNS |
+| `CNA_ALB_ORIGIN_DOMAIN_NAME` | `dev` and `hub` environment variables | The origin hostname, e.g. `origin-dev.<your-domain>`; the ALB certificate must cover it. You create its DNS record in step 8 |
 | `CNA_BEDROCK_MODEL_ID` | `dev` and `hub` environment variables | `ai_mode: saas` only (see step 7) |
 | `CNA_CUSTOM_DOMAIN_NAME`, `CNA_CLOUDFRONT_CERTIFICATE_ARN` | Environment variables, optional, together | Certificate in `us-east-1`; DNS is yours |
 | `CNA_ROUTE53_ZONE_ID` | Environment variable, optional, replaces `CNA_CLOUDFRONT_CERTIFICATE_ARN` | Hosted zone for `CNA_CUSTOM_DOMAIN_NAME` in the target account; re-run the bootstrap script with `-Route53ZoneId` first |
@@ -1138,7 +1142,12 @@ Region and backend variables are written by the initializer in step 3.
    image it rolls. The verifier accepts cosign's direct statement and DSSE-envelope output while
    enforcing the same image-digest and trusted-builder checks. An image the core did not build and
    sign is refused, whatever its tag says.
-8. **Finish the sign-in wiring.** The apply job prints the NextAuth redirect URI,
+8. **Point the origin hostname at the ALB, then finish the sign-in wiring.** The apply job's
+   *Report NextAuth redirect URI* step prints the origin record to create in your zone,
+   `<CNA_ALB_ORIGIN_DOMAIN_NAME> -> <alb-dns-name>` (a CNAME, or a Route 53 alias A/AAAA record to
+   the ALB). Create it as soon as it is printed; until it resolves CloudFront cannot reach the
+   origin, and the first run's `verify` job fails on a persistent 502. Confirm with
+   `Resolve-DnsName <CNA_ALB_ORIGIN_DOMAIN_NAME>` (or `dig +short`). The apply job also prints the NextAuth redirect URI,
    `https://<cloudfront-domain>/api/auth/callback/microsoft-entra-id`. Add it to the Entra
    application (the deploy identity has no Microsoft Graph rights, so this is yours), set
    `gh variable set CNA_NEXTAUTH_URL -R <owner>/<deployment-repo> --env dev --body "https://<cloudfront-domain>"`,
@@ -1781,6 +1790,7 @@ Configuration comes from three places, in this order of authority:
 | Environment variables | `AWS_TARGET_ACCOUNT_ID`, `TFSTATE_BUCKET`, `TFSTATE_LOCK_TABLE`, `AWS_REGION`, `AWS_REGION_SHORT` | Required per `dev` and `hub` environment; `hub` carries prod's separate account, region and isolated backend |
 | Variable | `CNA_ENTRA_TENANT_ID`, `CNA_ENTRA_CLIENT_ID`, `CNA_NEXTAUTH_URL` | Environment wiring (the tenant is a variable here because AWS has no Azure OIDC secret to read it from) |
 | Variable | `CNA_ALB_CERTIFICATE_ARN` | Required ACM certificate in the target account and deployment region; without it the HTTPS-only origin cannot serve requests |
+| Variable | `CNA_ALB_ORIGIN_DOMAIN_NAME` | Required origin hostname in your DNS zone (for example `origin.<your-domain>`) that resolves to the ALB and that `CNA_ALB_CERTIFICATE_ARN` covers, exactly or by a one-label wildcard. CloudFront connects to the origin by this name. `100`, `210` and the drift workflows refuse to plan unless the certificate is `ISSUED` and covers it; it reaches Terraform as `TF_VAR_alb_origin_domain_name` (AWS R-004, #57) |
 | Variable | `CNA_CUSTOM_DOMAIN_NAME`, `CNA_CLOUDFRONT_CERTIFICATE_ARN` | Optional together; certificate must be in the same target account and `us-east-1` |
 | Variable | `CNA_ROUTE53_ZONE_ID` | Optional, in place of `CNA_CLOUDFRONT_CERTIFICATE_ARN`: the Route 53 public hosted zone for `CNA_CUSTOM_DOMAIN_NAME` in the target account. Terraform then issues and DNS-validates the us-east-1 certificate itself |
 | Variable | `CNA_ALARM_NOTIFICATION_EMAIL` | Optional: the address CloudWatch alarms are emailed to. Unset, the alarm SNS topic is still created and every alarm still points at it — the alarms fire and are visible in CloudWatch, nobody is emailed. Set, `210` and the drift workflows pass it as `-var="alarm_notification_email=..."` and Terraform subscribes it; AWS then emails the address a confirmation link that a human must accept before the first alarm is delivered. Prefer a monitored distribution list over an individual |

@@ -392,6 +392,17 @@ variable "alb_certificate_arn" {
   default     = null
 }
 
+variable "alb_origin_domain_name" {
+  description = "Hostname in the customer's DNS zone that resolves to the ALB and that the alb_certificate_arn certificate covers (board AWS R-004, #57). CloudFront connects to the origin by this name and validates the ALB certificate against it; the ALB's own elb.amazonaws.com name can never be on a customer certificate. Required by 210 and the drift workflows; null falls back to the ALB DNS name, which only a plan without a working edge (teardown) may use."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.alb_origin_domain_name == null || can(regex("^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\\.)+[A-Za-z]{2,63}$", var.alb_origin_domain_name))
+    error_message = "alb_origin_domain_name must be a DNS hostname without a scheme, wildcard, port, path, or trailing dot."
+  }
+}
+
 variable "acm_certificate_arn" {
   description = "ACM certificate ARN in us-east-1 for the CloudFront custom domain. Null uses the default CloudFront certificate."
   type        = string
