@@ -573,7 +573,7 @@ resource "aws_iam_policy" "deploy_write" {
       {
         Sid      = "StateBucketAdministration"
         Effect   = "Allow"
-        Action   = ["s3:CreateBucket", "s3:GetBucketLocation", "s3:PutBucketVersioning", "s3:PutEncryptionConfiguration", "s3:PutPublicAccessBlock"]
+        Action   = ["s3:CreateBucket", "s3:GetBucketLocation", "s3:GetBucketVersioning", "s3:GetLifecycleConfiguration", "s3:PutBucketVersioning", "s3:PutEncryptionConfiguration", "s3:PutPublicAccessBlock"]
         Resource = [local.state_bucket_arn]
       },
       {
@@ -588,8 +588,10 @@ resource "aws_iam_policy" "deploy_write" {
         # No s3:DeleteObjectVersion (AWS #200, mirroring Azure #162): the
         # steady-state role can replace and delete the CURRENT state object
         # (330 clears it with a delete marker) but cannot purge a version, so
-        # every earlier state stays recoverable. Backend deletion needs a
-        # temporary, owner-attached grant; see 330's destroy-backend job.
+        # every earlier state stays recoverable. Backend deletion is an owner
+        # action with the owner's own credentials (330's destroy-backend job);
+        # the bootstrap-owned permissions boundary also denies the
+        # version-destroying actions to every bounded role.
         Sid      = "ReadWriteEnvironmentState"
         Effect   = "Allow"
         Action   = ["s3:GetObject", "s3:GetObjectVersion", "s3:PutObject", "s3:DeleteObject"]

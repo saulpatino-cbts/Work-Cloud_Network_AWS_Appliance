@@ -6616,9 +6616,9 @@ class FastRedeployFollowUpNoticeTests(_ShellStepTestCase):
         result, summary = self.notice(web=self.WEB)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("::warning::Emergency image swap", result.stdout)
-        self.assertIn("synthetic-operator owns the follow-up 210-deploy", result.stdout)
+        self.assertIn("synthetic-operator owns the follow-up 210-deploy with the intended digests", result.stdout)
         self.assertIn(self.WEB, summary)
-        self.assertIn("api: `unchanged by this run`", summary)
+        self.assertIn("| api | `unchanged` |", summary)
 
     def test_the_summary_names_both_digests_and_the_release(self):
         result, summary = self.notice(api=self.API, web=self.WEB)
@@ -6626,18 +6626,38 @@ class FastRedeployFollowUpNoticeTests(_ShellStepTestCase):
         for expected in ("### Follow-up required", "`210-deploy`", "@synthetic-operator", self.API, self.WEB):
             self.assertIn(expected, summary)
 
+    def test_the_notice_says_how_to_build_a_complete_210(self):
+        # 210 takes api, web AND migrator plus ai_mode; a notice that names
+        # only the swapped image invites a mixed build or a flipped ai_mode.
+        result, summary = self.notice(web=self.WEB)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for expected in (
+            "**Keep this swap:**",
+            "**Roll it back:**",
+            "| migrator | unchanged (220 never swaps it) |",
+            "**all three** digests",
+            "`.deployment-catalog/latest-build.json`",
+            "`ai_mode` to the value recorded in the release catalog",
+        ):
+            self.assertIn(expected, summary)
+        self.assertIn("api, web, migrator", result.stdout)
+        self.assertIn("ai_mode recorded in the release catalog", result.stdout)
+
 
 class TeardownRecoverabilityTests(_ShellStepTestCase):
     """AWS #200, the AWS half of Azure #139 / #162.
 
     Teardown refuses a deletion-protected database instead of lifting the
-    protection, clears only the current state object (prior versions stay
-    recoverable), purges scheduled secrets only in dev, and stops loudly when
-    backend deletion is refused rather than looping.
+    protection, refuses a state bucket that could not keep cleared state,
+    clears only the current state object (prior versions stay recoverable),
+    purges scheduled secrets only in dev, and never purges the state backend
+    under the deploy role: that is handed to the owner.
     """
 
     FILE = "330-teardown.yml"
     REFUSE = "Refuse a deletion-protected database"
+    BUCKET_GUARD = "Refuse an unrecoverable state bucket"
+    BACKEND = "Delete Terraform state backend resources"
 
     def jobs(self):
         return yaml.safe_load((WORKFLOWS / self.FILE).read_text(encoding="utf-8"))["jobs"]
@@ -6647,23 +6667,25 @@ class TeardownRecoverabilityTests(_ShellStepTestCase):
             s.get("run", "") for job in self.jobs().values() for s in job.get("steps", [])
         )
 
-    def refuse(self, describe_output, describe_status):
-        self.stub(
-            "aws",
-            'printf "%s\\n" "$*" >> "$MOCK_AWS_ARGV"\n'
-            'case "$1 $2" in\n'
-            '  "rds describe-db-instances") printf "%s\\n" "$MOCK_OUT"; exit "$MOCK_STATUS" ;;\n'
-            "  *) exit 64 ;;\n"
-            "esac\n",
-        )
+    def _aws_stub(self, cases):
+        """Stub `aws` dispatching on its first two words; record every call."""
+        body = 'printf "%s\\n" "$*" >> "$MOCK_AWS_ARGV"\ncase "$1 $2" in\n'
+        for words, (out_var, status_var) in cases.items():
+            body += f'  "{words}") printf "%s\\n" "${out_var}"; exit "${status_var}" ;;\n'
+        body += "  *) exit 64 ;;\nesac\n"
+        self.stub("aws", body)
         argv = self.bin / "aws-argv"
         argv.write_text("", encoding="utf-8", newline="\n")
+        return argv
+
+    def refuse(self, describe_output, describe_status):
+        argv = self._aws_stub({"rds describe-db-instances": ("MOCK_OUT", "MOCK_STATUS")})
         step = workflow_step(self.FILE, "terraform-destroy", self.REFUSE)
         self.assertNotIn("${{", step["run"])
         result = self.run_script(
             step["run"],
             {
-                "NAME_PREFIX": "cna-dev-use1",
+                "ENVIRONMENT": "dev",
                 "MOCK_OUT": describe_output,
                 "MOCK_STATUS": str(describe_status),
                 "MOCK_AWS_ARGV": str(argv),
@@ -6671,6 +6693,30 @@ class TeardownRecoverabilityTests(_ShellStepTestCase):
         )
         calls = [line for line in argv.read_text(encoding="utf-8").splitlines() if line]
         self.assertTrue(all(c.startswith("rds describe-db-instances") for c in calls), calls)
+        return result, calls
+
+    def bucket_guard(self, versioning, lifecycle="", lifecycle_status=0):
+        argv = self._aws_stub(
+            {
+                "s3api get-bucket-versioning": ("MOCK_VERSIONING", "MOCK_ZERO"),
+                "s3api get-bucket-lifecycle-configuration": ("MOCK_LIFECYCLE", "MOCK_LC_STATUS"),
+            }
+        )
+        step = workflow_step(self.FILE, "terraform-destroy", self.BUCKET_GUARD)
+        self.assertNotIn("${{", step["run"])
+        result = self.run_script(
+            step["run"],
+            {
+                "TFSTATE_BUCKET": "cna-tfstate-synthetic",
+                "MOCK_VERSIONING": versioning,
+                "MOCK_ZERO": "0",
+                "MOCK_LIFECYCLE": lifecycle,
+                "MOCK_LC_STATUS": str(lifecycle_status),
+                "MOCK_AWS_ARGV": str(argv),
+            },
+        )
+        calls = [line for line in argv.read_text(encoding="utf-8").splitlines() if line]
+        self.assertTrue(all(c.startswith("s3api get-bucket-") for c in calls), calls)
         return result
 
     def test_protection_is_never_lifted_by_the_workflow(self):
@@ -6680,23 +6726,51 @@ class TeardownRecoverabilityTests(_ShellStepTestCase):
                 f"330 lifts a deletion guard instead of refusing: {line.strip()}",
             )
         names = job_step_names(self.FILE, "terraform-destroy")
-        self.assertLess(names.index(self.REFUSE), names.index("Lift deletion guards (bucket contents)"))
-        self.assertLess(names.index(self.REFUSE), names.index("Terraform plan -destroy (workload)"))
+        for guard in (self.REFUSE, self.BUCKET_GUARD):
+            self.assertLess(names.index(guard), names.index("Lift deletion guards (bucket contents)"))
+            self.assertLess(names.index(guard), names.index("Terraform plan -destroy (workload)"))
 
     def test_a_protected_database_stops_the_teardown(self):
-        result = self.refuse("True", 0)
+        result, calls = self.refuse("cna-dev-use1-psql", 0)
         self.assertEqual(result.returncode, 1)
         self.assertIn("::error::RDS cna-dev-use1-psql has deletion protection enabled", result.stdout)
+        # The scan is by environment prefix, not one derived identifier, so a
+        # wrong region_short override cannot hide the database.
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("--db-instance-identifier", calls[0])
+        self.assertIn("starts_with(DBInstanceIdentifier, 'cna-dev-')", calls[0])
 
     def test_an_unprotected_or_absent_database_continues(self):
-        self.assertEqual(self.refuse("False", 0).returncode, 0)
-        absent = "An error occurred (DBInstanceNotFound) when calling the DescribeDBInstances operation"
-        self.assertEqual(self.refuse(absent, 254).returncode, 0)
+        for output in ("", "None"):
+            result, _ = self.refuse(output, 0)
+            self.assertEqual(result.returncode, 0, result.stdout)
 
     def test_an_unreadable_protection_flag_fails_closed(self):
-        result = self.refuse("An error occurred (AccessDenied)", 254)
+        result, _ = self.refuse("An error occurred (AccessDenied)", 254)
         self.assertEqual(result.returncode, 1)
         self.assertIn("::error::Could not read deletion protection", result.stdout)
+
+    def test_a_versioned_bucket_without_expiry_continues(self):
+        missing = "An error occurred (NoSuchLifecycleConfiguration) when calling GetBucketLifecycleConfiguration"
+        for lifecycle, status in (("", 0), ("None", 0), (missing, 254)):
+            result = self.bucket_guard("Enabled", lifecycle, status)
+            self.assertEqual(result.returncode, 0, result.stdout)
+
+    def test_an_unversioned_or_suspended_bucket_stops_the_teardown(self):
+        for versioning in ("Suspended", "None"):
+            result = self.bucket_guard(versioning)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("not Enabled, so clearing state would not be recoverable", result.stdout)
+
+    def test_an_expiring_lifecycle_rule_stops_the_teardown(self):
+        result = self.bucket_guard("Enabled", "expire-old-state")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("lifecycle rule(s) that expire state versions (expire-old-state)", result.stdout)
+
+    def test_an_unreadable_lifecycle_fails_closed(self):
+        result = self.bucket_guard("Enabled", "An error occurred (AccessDenied)", 254)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("::error::Could not read the lifecycle configuration", result.stdout)
 
     def test_routine_teardown_keeps_every_prior_state_version(self):
         run = workflow_step(
@@ -6722,17 +6796,69 @@ class TeardownRecoverabilityTests(_ShellStepTestCase):
             "Report secrets kept in their recovery window (prod)",
         )
         self.assertEqual(report.get("if"), "github.event.inputs.environment != 'dev'")
-        # The prod path only names the purge command in its guidance text.
+        # The prod path only names the purge and key commands in its guidance text.
         for line in report["run"].splitlines():
             self.assertFalse(line.strip().startswith("aws secretsmanager delete-secret"), line)
+            self.assertFalse(line.strip().startswith("aws kms schedule-key-deletion"), line)
+        self.assertIn("aws kms cancel-key-deletion", report["run"])
+        self.assertIn("aws kms enable-key", report["run"])
 
-    def test_a_refused_backend_purge_fails_instead_of_looping(self):
-        run = workflow_step(self.FILE, "destroy-backend", "Delete Terraform state backend resources")["run"]
-        self.assertIn("RESULT=$(aws s3api delete-objects", run)
-        self.assertIn(".Errors // []", run)
-        self.assertRegex(run, r'if \[ "\$FAILED" != "0" \]; then\n[^\n]*\n[^\n]*GRANT_HINT[^\n]*\n\s*exit 1')
-        for grant in ("s3:DeleteObjectVersion", "s3:DeleteBucket", "dynamodb:DeleteTable"):
-            self.assertIn(grant, run)
+    def test_the_deploy_role_never_purges_the_state_backend(self):
+        # The boundary denies the version-destroying actions to the deploy
+        # role, so the job hands the owner the commands and fails instead.
+        argv = self._aws_stub(
+            {
+                "s3api list-object-versions": ("MOCK_COUNT", "MOCK_ZERO"),
+                "sts get-caller-identity": ("MOCK_ACCOUNT", "MOCK_ZERO"),
+            }
+        )
+        summary = self.bin / "summary.md"
+        summary.write_text("", encoding="utf-8", newline="\n")
+        step = workflow_step(self.FILE, "destroy-backend", self.BACKEND)
+        self.assertNotIn("${{", step["run"])
+        result = self.run_script(
+            step["run"],
+            {
+                "ENVIRONMENT": "dev",
+                "AWS_REGION": "us-east-1",
+                "TFSTATE_BUCKET": "cna-tfstate-synthetic",
+                "TFSTATE_LOCK_TABLE": "cna-tflock-synthetic",
+                "GITHUB_STEP_SUMMARY": str(summary),
+                "MOCK_COUNT": "7",
+                "MOCK_ACCOUNT": "000000000000",
+                "MOCK_ZERO": "0",
+                "MOCK_AWS_ARGV": str(argv),
+            },
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("::error::Not deleted: purging the state backend is an owner action", result.stdout)
+        calls = [line for line in argv.read_text(encoding="utf-8").splitlines() if line]
+        for call in calls:
+            self.assertTrue(
+                call.startswith(("s3api list-object-versions", "sts get-caller-identity")), call
+            )
+        text = summary.read_text(encoding="utf-8")
+        for expected in (
+            "arn:aws:s3:::cna-tfstate-synthetic/*",
+            "arn:aws:s3:::cna-tfstate-synthetic;",
+            "table/cna-tflock-synthetic",
+            "aws s3api delete-bucket --bucket 'cna-tfstate-synthetic'",
+            "aws dynamodb delete-table --table-name 'cna-tflock-synthetic'",
+            "000-bootstrap-backend",
+            "owner's own credentials",
+        ):
+            self.assertIn(expected, text)
+
+    def test_backend_handoff_requires_both_names(self):
+        argv = self._aws_stub({})
+        step = workflow_step(self.FILE, "destroy-backend", self.BACKEND)
+        result = self.run_script(
+            step["run"],
+            {"TFSTATE_BUCKET": "cna-tfstate-synthetic", "TFSTATE_LOCK_TABLE": "", "MOCK_AWS_ARGV": str(argv)},
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("must both be configured", result.stdout)
+        self.assertEqual(argv.read_text(encoding="utf-8"), "")
 
 
 if __name__ == "__main__":

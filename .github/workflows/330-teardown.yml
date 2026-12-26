@@ -185,25 +185,60 @@ jobs:
       # on; it never lifts the protection itself. Prod enables it by default
       # (db_deletion_protection), so a prod teardown needs the owner to lift it
       # deliberately first; dev disables it, so routine dev teardown is
-      # unchanged. This runs before the first irreversible step below. A read
-      # that fails for any reason other than "no such instance" fails closed.
+      # unchanged. This runs before the first irreversible step below, and a
+      # failed read fails closed.
+      #
+      # The check covers every instance under `cna-<env>-`, not only
+      # `${NAME_PREFIX}-psql`: NAME_PREFIX honours the dispatcher's
+      # region_short override, and a wrong override must not make the real
+      # protected database look absent while the next step empties buckets.
       - name: Refuse a deletion-protected database
         run: |
-          DB_ID="${NAME_PREFIX}-psql"
-          if ! PROTECTED=$(aws rds describe-db-instances --db-instance-identifier "$DB_ID" \
-            --query 'DBInstances[0].DeletionProtection' --output text 2>&1); then
-            if printf '%s' "$PROTECTED" | grep -q 'DBInstanceNotFound'; then
-              echo "RDS $DB_ID does not exist; nothing to check."
-              exit 0
+          ENV_PREFIX="cna-${ENVIRONMENT}-"
+          if ! PROTECTED=$(aws rds describe-db-instances \
+            --query "DBInstances[?starts_with(DBInstanceIdentifier, '${ENV_PREFIX}') && DeletionProtection].DBInstanceIdentifier" \
+            --output text 2>&1); then
+            echo "::error::Could not read deletion protection for RDS instances under ${ENV_PREFIX}: $PROTECTED"
+            exit 1
+          fi
+          if [ -n "$PROTECTED" ] && [ "$PROTECTED" != "None" ]; then
+            for DB_ID in $PROTECTED; do
+              echo "::error::RDS $DB_ID has deletion protection enabled. Teardown refuses protected resources instead of removing the protection (AWS #200). If the owner intends to destroy this database, confirm its final snapshot, lift the protection deliberately outside this workflow (aws rds modify-db-instance --db-instance-identifier $DB_ID --no-deletion-protection --apply-immediately), then re-run 330."
+            done
+            exit 1
+          fi
+          echo "No RDS instance under ${ENV_PREFIX} has deletion protection."
+
+      # AWS #200: teardown clears the current state objects and relies on the
+      # bucket's version history to keep them recoverable. 000 enables
+      # versioning and adds no lifecycle rule, but it reuses an existing
+      # bucket as found, so check here, before anything is destroyed: refuse
+      # a bucket whose versioning is not Enabled (a delete would then remove
+      # the null version for good) or that carries an enabled rule expiring
+      # current or noncurrent versions.
+      - name: Refuse an unrecoverable state bucket
+        run: |
+          if ! VERSIONING=$(aws s3api get-bucket-versioning --bucket "$TFSTATE_BUCKET" --query Status --output text 2>&1); then
+            echo "::error::Could not read versioning on state bucket $TFSTATE_BUCKET: $VERSIONING"
+            exit 1
+          fi
+          if [ "$VERSIONING" != "Enabled" ]; then
+            echo "::error::State bucket $TFSTATE_BUCKET has versioning '$VERSIONING', not Enabled, so clearing state would not be recoverable (AWS #200). Re-run 000-bootstrap-backend to re-enable versioning, then re-run 330."
+            exit 1
+          fi
+          if ! EXPIRING=$(aws s3api get-bucket-lifecycle-configuration --bucket "$TFSTATE_BUCKET" \
+            --query "Rules[?Status=='Enabled' && (Expiration || NoncurrentVersionExpiration)].ID" --output text 2>&1); then
+            if ! printf '%s' "$EXPIRING" | grep -q 'NoSuchLifecycleConfiguration'; then
+              echo "::error::Could not read the lifecycle configuration of state bucket $TFSTATE_BUCKET: $EXPIRING"
+              exit 1
             fi
-            echo "::error::Could not read deletion protection for RDS $DB_ID: $PROTECTED"
+            EXPIRING=""
+          fi
+          if [ -n "$EXPIRING" ] && [ "$EXPIRING" != "None" ]; then
+            echo "::error::State bucket $TFSTATE_BUCKET has lifecycle rule(s) that expire state versions ($EXPIRING), so cleared state would not stay recoverable (AWS #200). The owner must remove those rules before teardown."
             exit 1
           fi
-          if [ "$PROTECTED" != "False" ]; then
-            echo "::error::RDS $DB_ID has deletion protection enabled (DeletionProtection=$PROTECTED). Teardown refuses protected resources instead of removing the protection (AWS #200). If the owner intends to destroy this database, confirm its final snapshot, lift the protection deliberately outside this workflow (aws rds modify-db-instance --db-instance-identifier $DB_ID --no-deletion-protection --apply-immediately), then re-run 330."
-            exit 1
-          fi
-          echo "RDS $DB_ID has no deletion protection."
+          echo "State bucket $TFSTATE_BUCKET is versioned with no expiring lifecycle rule."
 
       # The guard Terraform cannot lift itself: the application buckets are
       # versioned with no force_destroy, so every object version must go
@@ -645,6 +680,13 @@ jobs:
   #     deliberately runs `delete-secret --force-delete-without-recovery`
   #     before a redeploy inside the 30 days. No dispatch input does this:
   #     an irreversible purge is never a checkbox on a routine teardown.
+  #   - prod, the key: the same destroy schedules deletion of the
+  #     customer-managed KMS key that encrypts those secrets and the RDS
+  #     final snapshot. A restored secret or snapshot is unreadable once the
+  #     key is gone, so the job also lists CNA keys pending deletion and the
+  #     recovery path: `aws kms cancel-key-deletion`, then `aws kms enable-key`
+  #     before the deletion date, and import the key, the restored secrets and
+  #     the database restored from the snapshot before the next 210.
   # Bedrock leaves nothing soft-deleted behind (model access and inference
   # profiles reserve no name), so Azure's AI tombstone purge has no AWS twin.
   purge-scheduled-secrets:
@@ -712,7 +754,9 @@ jobs:
           fi
           # The customer-managed KMS key is scheduled for deletion by Terraform
           # (kms_deletion_window_days) and cannot be purged early — its alias
-          # is released when the schedule elapses; a redeploy creates a new key.
+          # is released when the schedule elapses. A redeploy creates a new key
+          # that cannot read anything the old one encrypted, so prod reports the
+          # pending key below with `aws kms cancel-key-deletion` (AWS #200).
 
       - name: Report secrets kept in their recovery window (prod)
         if: github.event.inputs.environment != 'dev'
@@ -722,6 +766,35 @@ jobs:
           if [[ -z "$PREFIX" ]]; then
             echo "::warning::Name prefix unavailable — cannot list secrets pending deletion."
             exit 0
+          fi
+          # The key that encrypts the kept secrets and the final snapshot.
+          # identity/main.tf tags it Name=<prefix>-key; the alias is gone by now.
+          # A read failure only loses this report, never the teardown.
+          KEYS=""
+          KEY_ARNS=$(aws resourcegroupstaggingapi get-resources --resource-type-filters kms:key \
+            --tag-filters Key=Name,Values="$PREFIX-key" \
+            --query 'ResourceTagMappingList[].ResourceARN' --output text 2>&1) || {
+            echo "::warning::Could not look up the $PREFIX-key KMS key: $KEY_ARNS"
+            KEY_ARNS=""
+          }
+          for ARN in $KEY_ARNS; do
+            [[ "$ARN" == "None" ]] && continue
+            WHEN=$(aws kms describe-key --key-id "$ARN" \
+              --query "KeyMetadata.KeyState=='PendingDeletion' && KeyMetadata.DeletionDate" --output text 2>/dev/null) || WHEN=""
+            if [[ -n "$WHEN" && "$WHEN" != "False" && "$WHEN" != "None" ]]; then
+              KEYS="$KEYS $ARN@$WHEN"
+            fi
+          done
+          if [[ -n "$KEYS" ]]; then
+            echo "::warning::CNA KMS key(s) are scheduled for deletion. They encrypt the kept secrets and the RDS final snapshot; once deleted, neither can be read. To keep them recoverable, run aws kms cancel-key-deletion --key-id <arn> and then aws kms enable-key --key-id <arn> before the deletion date, and import the key, restored secrets and restored database before the next 210 (AWS #200)."
+            {
+              echo "### KMS keys scheduled for deletion"
+              echo ""
+              for K in $KEYS; do echo "- \`${K%@*}\` — deleted on ${K#*@} unless cancelled (\`aws kms cancel-key-deletion\`, then \`aws kms enable-key\`)"; done
+              echo ""
+              echo "These keys encrypt the secrets kept below and the RDS final snapshot. Cancel the deletion before that date to keep them usable."
+              echo ""
+            } >> "$GITHUB_STEP_SUMMARY"
           fi
           PENDING=$(aws secretsmanager list-secrets --include-planned-deletion --filters Key=name,Values="$PREFIX/" \
             --query 'SecretList[?DeletedDate!=`null`].Name' --output text)
@@ -791,52 +864,45 @@ jobs:
             exit 1
           fi
 
-      # AWS #200, mirroring Azure #162: the steady-state deploy role holds no
-      # s3:DeleteObjectVersion, s3:DeleteBucket or dynamodb:DeleteTable on the
-      # state backend, so this job FAILS at the first version delete unless
-      # the owner has attached a temporary policy granting exactly those three
-      # actions on this environment's bucket, objects and lock table for this
-      # one run — and removes it afterwards. That is deliberate: wiping every
-      # state version is irreversible, and the identity that deploys every
-      # day should not be able to do it.
+      # AWS #200, mirroring Azure #162: wiping every state version is
+      # irreversible, so the identity that deploys every day cannot do it.
+      # The deploy role holds no s3:DeleteObjectVersion, s3:DeleteBucket or
+      # dynamodb:DeleteTable on the backend, and its permissions boundary —
+      # which the owner controls and the role cannot edit — explicitly denies
+      # the version-destroying actions on the state bucket, so no temporary
+      # grant to this role can work either. This job therefore checks what
+      # it can, then hands the owner the exact commands to run with their own
+      # credentials, and fails so the run does not read as "backend deleted".
       - name: Delete Terraform state backend resources
         run: |
-          echo "WARNING: Deleting the Terraform state backend. All state will be permanently lost."
           BUCKET="$TFSTATE_BUCKET"
           TABLE="$TFSTATE_LOCK_TABLE"
           if [ -z "$BUCKET" ] || [ -z "$TABLE" ]; then
             echo "::error::TFSTATE_BUCKET and TFSTATE_LOCK_TABLE must both be configured; refusing partial backend deletion."
             exit 1
           fi
-          GRANT_HINT="The steady-state deploy role cannot purge the state backend (AWS #200). Attach a temporary policy granting s3:DeleteObjectVersion and s3:DeleteBucket on '$BUCKET' and dynamodb:DeleteTable on '$TABLE' for this run only, re-run, then remove it."
-          if [ -n "$BUCKET" ]; then
-            while :; do
-              BATCH=$(aws s3api list-object-versions --bucket "$BUCKET" --prefix "$ENVIRONMENT/" --max-items 1000 --output json \
-                --query '{Objects: [Versions[].{Key:Key,VersionId:VersionId}, DeleteMarkers[].{Key:Key,VersionId:VersionId}][] }' 2>/dev/null || echo '{"Objects":null}')
-              COUNT=$(echo "$BATCH" | jq '.Objects | length // 0')
-              if [ "$COUNT" = "0" ] || [ "$COUNT" = "null" ]; then break; fi
-              echo "$BATCH" | jq '{Objects: .Objects[:1000], Quiet: true}' > /tmp/delete.json
-              # delete-objects exits 0 even when every key is refused; the
-              # refusals are in .Errors. Without this check a missing grant
-              # would loop here until the job timeout.
-              # Quiet mode prints nothing on full success, hence `jq -s`.
-              RESULT=$(aws s3api delete-objects --bucket "$BUCKET" --delete file:///tmp/delete.json --output json)
-              FAILED=$(printf '%s' "$RESULT" | jq -s '[.[] | (.Errors // [])[]] | length')
-              if [ "$FAILED" != "0" ]; then
-                CODE=$(printf '%s' "$RESULT" | jq -r -s '[.[] | (.Errors // [])[]][0].Code // "unknown"')
-                echo "::error::$FAILED state object version(s) could not be deleted (first error: $CODE). $GRANT_HINT"
-                exit 1
-              fi
-            done
-            if ! aws s3api delete-bucket --bucket "$BUCKET"; then
-              echo "::error::Failed to delete state bucket '$BUCKET'; preserving lock table '$TABLE' because the backend may still be in use. $GRANT_HINT"
-              exit 1
-            fi
+          if ! VERSIONS=$(aws s3api list-object-versions --bucket "$BUCKET" --prefix "$ENVIRONMENT/" \
+            --query 'length([Versions[], DeleteMarkers[]][])' --output text 2>&1); then
+            echo "::error::Could not list state versions in '$BUCKET': $VERSIONS"
+            exit 1
           fi
-          if [ -n "$TABLE" ]; then
-            if ! aws dynamodb delete-table --table-name "$TABLE" > /dev/null; then
-              echo "::error::Failed to delete lock table '$TABLE'. $GRANT_HINT"
-              exit 1
-            fi
-          fi
-          echo "State backend deletion initiated. Run 000-bootstrap-backend (or scripts/Initialize-CnaAwsGitHubSecrets.ps1) to recreate."
+          echo "::error::Not deleted: purging the state backend is an owner action (AWS #200). '$BUCKET' holds $VERSIONS state version(s) and delete marker(s) under $ENVIRONMENT/. The deploy role's permissions boundary denies s3:DeleteObjectVersion and s3:DeleteBucket on it; run the commands in this job's summary with the owner's own credentials."
+          {
+            echo "### State backend kept — owner action required"
+            echo ""
+            echo "Nothing was deleted. With the **owner's own credentials** (not the deploy role), in account \`$(aws sts get-caller-identity --query Account --output text)\`, region \`$AWS_REGION\`:"
+            echo ""
+            echo '```bash'
+            echo "# 1. Every version and delete marker of every state object (arn:aws:s3:::$BUCKET/*; needs s3:DeleteObjectVersion)"
+            echo "aws s3api list-object-versions --bucket '$BUCKET' --max-items 1000 --output json \\"
+            echo "  --query '{Objects: [Versions[].{Key:Key,VersionId:VersionId}, DeleteMarkers[].{Key:Key,VersionId:VersionId}][], Quiet: \`true\`}' > state-versions.json"
+            echo "aws s3api delete-objects --bucket '$BUCKET' --delete file://state-versions.json  # repeat while versions remain (1000 per call); check .Errors"
+            echo "# 2. The bucket itself (arn:aws:s3:::$BUCKET; needs s3:DeleteBucket)"
+            echo "aws s3api delete-bucket --bucket '$BUCKET'"
+            echo "# 3. The lock table (arn:aws:dynamodb:$AWS_REGION:<account>:table/$TABLE; needs dynamodb:DeleteTable)"
+            echo "aws dynamodb delete-table --table-name '$TABLE'"
+            echo '```'
+            echo ""
+            echo "Then run 000-bootstrap-backend (or scripts/Initialize-CnaAwsGitHubSecrets.ps1) to recreate the backend."
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 1

@@ -197,8 +197,9 @@ MUST_BE_BOUNDED = frozenset(
 #: Actions that would let the steady-state deploy role destroy the recoverable
 #: history of the Terraform state backend (AWS #200, the AWS twin of Azure
 #: #162): purge an object version, delete the bucket or lock table, or rewrite
-#: the controls that keep versions (lifecycle expiry, bucket policy). 330's
-#: destroy-backend needs a temporary owner-attached grant for these instead.
+#: the controls that keep versions (lifecycle expiry, bucket policy). Backend
+#: deletion is an owner action with the owner's own credentials (see 330's
+#: destroy-backend); the boundary denies the version-destroying ones outright.
 STATE_BACKEND_PURGE_ACTIONS = (
     "s3:DeleteObjectVersion",
     "s3:DeleteBucket",
@@ -1728,8 +1729,8 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
             self._state_purge_grants(self.all_statements),
             [],
             "an Allow statement lets the deploy role purge the Terraform state "
-            "backend. Backend deletion is a deliberate owner action with a "
-            "temporary grant (see 330 destroy-backend); remove the action.",
+            "backend. Backend deletion is a deliberate owner action with the "
+            "owner's own credentials (see 330 destroy-backend); remove the action.",
         )
 
     def test_the_state_purge_guard_catches_a_reintroduced_grant(self):
@@ -1756,6 +1757,34 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
             with self.subTest(action=action, resource=resource):
                 self.assertTrue(self._state_purge_grants([statement(action, resource)]))
         self.assertEqual(self._state_purge_grants([statement("s3:DeleteObject", objects)]), [])
+
+    def test_the_boundary_denies_purging_state_versions(self):
+        """AWS #200: the Allow guard above is not enough on its own.
+
+        IamManagedPolicyLifecycle lets the deploy role publish a new version
+        of its own managed policies, and the boundary's ceiling allows `s3:*`,
+        so a removed grant could be put back. The owner-controlled boundary
+        therefore carries an explicit Deny of the version-destroying actions
+        on the state bucket and every object in it.
+        """
+        required = {"s3:deleteobjectversion", "s3:deletebucket", "s3:putlifecycleconfiguration"}
+        bucket, state_object = STATE_BACKEND_SAMPLE_ARNS[0], STATE_BACKEND_SAMPLE_ARNS[1]
+        bucket = bucket.replace("<statebucket>", "cna-dev-tfstate")
+        state_object = state_object.replace("<statebucket>", "cna-dev-tfstate")
+        covered = set()
+        for st in statements("powershell", self._boundary_region()):
+            if st.effect != "Deny" or st.condition_raw:
+                continue
+            patterns = [r.replace("<statebucket>", "cna-dev-tfstate") for r in self._resources(st)]
+            if all(any(fnmatch.fnmatchcase(arn, p) for p in patterns) for arn in (bucket, state_object)):
+                covered |= {a.lower() for a in st.actions}
+        self.assertEqual(
+            required - covered,
+            set(),
+            "the permissions boundary no longer denies these state-purge "
+            "actions on the state bucket and its objects; the deploy role "
+            "could re-grant them to itself through its own managed policies.",
+        )
 
     def test_state_lock_operations_require_one_of_the_four_exact_keys(self):
         expected = {

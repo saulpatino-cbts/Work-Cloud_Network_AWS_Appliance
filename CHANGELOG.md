@@ -22,11 +22,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (Terraform `deploy_write` and the bootstrap inline copy) loses
   `s3:DeleteObjectVersion` and the `DeleteEnvironmentStateBackend` statement,
   so it can no longer purge state; a guard test refuses any purge right on the
-  state backend. `330` clears only the current state objects (versions kept),
-  refuses a deletion-protected RDS instance instead of lifting the protection,
-  force-deletes scheduled secrets in dev only, and fails clearly when backend
-  deletion lacks the owner's temporary grant. `220` ends every non-cancelled
-  run with a warning naming the dispatcher as owner of the follow-up `210`.
+  state backend, and the permissions boundary explicitly denies
+  `s3:DeleteObjectVersion`, `s3:DeleteBucket` and `s3:PutLifecycleConfiguration`
+  on the state bucket so the role cannot re-grant them to itself. `330` clears
+  only the current state objects (versions kept) and first refuses a state
+  bucket that is not versioned or expires versions; refuses any
+  deletion-protected `cna-<env>-*` RDS instance instead of lifting the
+  protection; force-deletes scheduled secrets in dev only and, for prod, also
+  reports the pending KMS key with `cancel-key-deletion` guidance. Backend
+  deletion is now owner-only: `destroy_tfstate_backend=true` deletes nothing and
+  prints the owner's commands. `220` ends every non-cancelled run with a
+  warning naming the dispatcher as owner of the follow-up `210` with the
+  intended digests (all three, plus the release catalog's `ai_mode`).
   No dispatch input changed. Existing installs: re-run the bootstrap script and
   `210` to drop the old grant from both policy copies.
 

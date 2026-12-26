@@ -615,6 +615,20 @@ $certificateValidationStatements = @(
     }
 )
 
+# Resolved before the boundary, which names the state backend (AWS #200).
+if ([string]::IsNullOrWhiteSpace($TfstateBucket)) {
+    $TfstateBucket = "$ProjectName-$Environment-tfstate-$accountId-$RegionShort-$repoHash"
+}
+if ([string]::IsNullOrWhiteSpace($TfstateLockTable)) {
+    $TfstateLockTable = "$ProjectName-$Environment-tfstate-$accountId-$RegionShort-$repoHash"
+}
+if ($TfstateBucket -notmatch '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$') {
+    throw "TfstateBucket must be a valid 3-63 character S3 bucket name; use an explicit customer-unique name if the generated default is unavailable."
+}
+if ($TfstateLockTable -notmatch '^[A-Za-z0-9_.-]{3,255}$') {
+    throw "TfstateLockTable must be a 3-255 character DynamoDB table name using letters, digits, '.', '_' or '-'."
+}
+
 # The ceiling every role in this stack is capped by. A role the deploy role
 # creates gets permissions = its own policy INTERSECTED with this document, so
 # attaching AdministratorAccess to a new role yields no more than this - and
@@ -704,6 +718,22 @@ $boundaryPolicyDocument = [ordered]@{
             Effect   = "Deny"
             Action   = @("sts:AssumeRole")
             Resource = @("arn:${partition}:iam::${accountId}:role/*")
+        },
+        [ordered]@{
+            # AWS #200, mirroring Azure #162: no role under this ceiling can
+            # purge the Terraform state - not by an action in its own policy,
+            # and not by a policy the deploy role rewrites through
+            # IamManagedPolicyLifecycle. Only the owner, who is not bounded,
+            # can delete a state version or the bucket, or add a lifecycle
+            # rule that expires versions. An explicit Deny also beats any
+            # bucket policy. One trailing-wildcard resource covers the bucket
+            # and its objects, and the statement carries no Sid: this
+            # document sits within ~30 characters of IAM's 6144 limit. The
+            # lock table is not listed: it holds no state, and 000 recreates
+            # it.
+            Effect   = "Deny"
+            Action   = @("s3:DeleteObjectVersion", "s3:DeleteBucket", "s3:PutLifecycleConfiguration")
+            Resource = @("arn:${partition}:s3:::$TfstateBucket*")
         }
         if ($VendorHostedDiscovery) {
             [ordered]@{
@@ -714,18 +744,6 @@ $boundaryPolicyDocument = [ordered]@{
             }
         }
     ) + $iamScopedStatements + $certificateValidationStatements
-}
-if ([string]::IsNullOrWhiteSpace($TfstateBucket)) {
-    $TfstateBucket = "$ProjectName-$Environment-tfstate-$accountId-$RegionShort-$repoHash"
-}
-if ([string]::IsNullOrWhiteSpace($TfstateLockTable)) {
-    $TfstateLockTable = "$ProjectName-$Environment-tfstate-$accountId-$RegionShort-$repoHash"
-}
-if ($TfstateBucket -notmatch '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$') {
-    throw "TfstateBucket must be a valid 3-63 character S3 bucket name; use an explicit customer-unique name if the generated default is unavailable."
-}
-if ($TfstateLockTable -notmatch '^[A-Za-z0-9_.-]{3,255}$') {
-    throw "TfstateLockTable must be a 3-255 character DynamoDB table name using letters, digits, '.', '_' or '-'."
 }
 $otherLockTableVariable = "CNA_TFSTATE_LOCK_TABLE_$($otherEnvironment.ToUpperInvariant())"
 if (-not $SkipGitHub) {
@@ -1015,7 +1033,7 @@ $bootstrapPolicy = [ordered]@{
         [ordered]@{
             Sid      = "StateBucketAdministration"
             Effect   = "Allow"
-            Action   = @("s3:CreateBucket", "s3:GetBucketLocation", "s3:PutBucketVersioning", "s3:PutEncryptionConfiguration", "s3:PutPublicAccessBlock")
+            Action   = @("s3:CreateBucket", "s3:GetBucketLocation", "s3:GetBucketVersioning", "s3:GetLifecycleConfiguration", "s3:PutBucketVersioning", "s3:PutEncryptionConfiguration", "s3:PutPublicAccessBlock")
             Resource = @("arn:${partition}:s3:::${TfstateBucket}")
         },
         [ordered]@{
