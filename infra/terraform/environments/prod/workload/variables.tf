@@ -247,6 +247,35 @@ variable "credential_encryption_key" {
   }
 }
 
+variable "credential_encryption_keys_previous" {
+  description = "Retired, decrypt-only credential keys (AWS #181, CORE #165): comma-separated canonical standard Base64 of exactly 32 bytes each, no spaces. Empty (the default) means none. Set from the optional CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS environment secret; see README 'Credential encryption key rotation'."
+  type        = string
+  sensitive   = true
+  default     = ""
+  nullable    = false
+
+  # Canonical: 42 free characters, then one whose two low bits are zero (the
+  # unused padding bits of a 32-byte value), then the single '=' pad. A
+  # non-canonical spelling decodes to the same bytes, so it would be a second
+  # name for one key that duplicate detection cannot see.
+  validation {
+    condition     = var.credential_encryption_keys_previous == "" || alltrue([for k in split(",", var.credential_encryption_keys_previous) : can(regex("^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$", k))])
+    error_message = "credential_encryption_keys_previous must be empty or a comma-separated list (no spaces, no empty entries) of canonical standard Base64 keys of exactly 32 bytes each."
+  }
+
+  validation {
+    condition     = length(distinct(split(",", var.credential_encryption_keys_previous))) == length(split(",", var.credential_encryption_keys_previous))
+    error_message = "credential_encryption_keys_previous lists the same key more than once."
+  }
+
+  # The generated current key is checked by modules/runtime's precondition;
+  # this catches the supplied one before any plan work.
+  validation {
+    condition     = var.credential_encryption_key == "" || !contains(split(",", var.credential_encryption_keys_previous), var.credential_encryption_key)
+    error_message = "credential_encryption_keys_previous contains the current credential key (credential_encryption_key). The list holds only retired keys."
+  }
+}
+
 variable "dockerhub_username" {
   description = "Docker Hub username for private image pulls. Empty disables the Docker Hub secret."
   type        = string

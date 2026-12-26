@@ -87,12 +87,46 @@ resource "aws_secretsmanager_secret" "credential_encryption_key" {
   tags = merge(var.tags, { Name = "${var.name_prefix}-credential-encryption-key" })
 }
 
+# The current key is managed (no ignore_changes, AWS #181): the workload root's
+# value -- the CNA_CREDENTIAL_ENCRYPTION_KEY override, or the generated key when
+# it is unset -- is the only source, so a rotation is a GitHub secret edit plus a
+# 210 deploy, never an out-of-band put-secret-value. Overwriting a key that still
+# protects stored data would make that data unreadable, so 210 runs
+# scripts/ci/refuse_credential_keyring_plan.py on every workload plan: a change
+# of this value must keep the outgoing key in the previous-keys list, and the
+# incoming key must already be staged there by an earlier deploy.
 resource "aws_secretsmanager_secret_version" "credential_encryption_key" {
   secret_id     = aws_secretsmanager_secret.credential_encryption_key.id
   secret_string = var.credential_encryption_key
+}
+
+# Retired, decrypt-only credential keys (AWS #181, CORE #165): the app reads
+# CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS as a comma-separated list of Base64 32-byte
+# keys. The secret always exists, even with no previous keys, so retiring the
+# last key never schedules a deletion: a secret pending deletion blocks the next
+# rotation from re-creating the name for the recovery window, and a task
+# definition revision that still names it keeps resolving. With no previous keys
+# it holds the sentinel below and the workload root injects nothing.
+resource "aws_secretsmanager_secret" "credential_encryption_keys_previous" {
+  name                    = "${var.name_prefix}/credential-encryption-keys-previous"
+  description             = "Comma-separated retired AES-256 credential keys (decrypt-only); '${local.credential_keys_previous_none}' when there are none"
+  recovery_window_in_days = local.recovery_window
+  kms_key_id              = var.kms_key_arn
+
+  tags = merge(var.tags, { Name = "${var.name_prefix}-credential-encryption-keys-previous" })
+}
+
+resource "aws_secretsmanager_secret_version" "credential_encryption_keys_previous" {
+  secret_id     = aws_secretsmanager_secret.credential_encryption_keys_previous.id
+  secret_string = var.credential_encryption_keys_previous == "" ? local.credential_keys_previous_none : var.credential_encryption_keys_previous
 
   lifecycle {
-    ignore_changes = [secret_string]
+    # Repeats the workload root's check at the module boundary: a list holding
+    # the current key makes the app refuse the keyring.
+    precondition {
+      condition     = !contains(split(",", var.credential_encryption_keys_previous), var.credential_encryption_key)
+      error_message = "CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS contains the current credential key. The previous-keys list holds only retired keys; see README 'Credential encryption key rotation'."
+    }
   }
 }
 

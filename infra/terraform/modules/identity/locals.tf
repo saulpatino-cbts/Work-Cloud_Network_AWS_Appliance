@@ -11,6 +11,7 @@ locals {
   app_secret_names = [
     "api-token",
     "credential-encryption-key",
+    "credential-encryption-keys-previous",
     "database-url",
     "entra-client-secret",
     "nextauth-secret",

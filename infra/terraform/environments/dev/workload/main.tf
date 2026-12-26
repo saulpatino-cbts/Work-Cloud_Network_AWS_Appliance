@@ -223,8 +223,10 @@ module "runtime" {
   nextauth_secret           = local.nextauth_secret
   entra_client_secret       = var.entra_client_secret
   credential_encryption_key = local.credential_encryption_key
-  dockerhub_username        = var.dockerhub_username
-  dockerhub_token           = var.dockerhub_token
+  # AWS #181: retired, decrypt-only keys; empty stores the module's sentinel.
+  credential_encryption_keys_previous = var.credential_encryption_keys_previous
+  dockerhub_username                  = var.dockerhub_username
+  dockerhub_token                     = var.dockerhub_token
 
   # AWS ARCH-13: both origin-verify slots are generated here. Only the rotation
   # ids travel in; the values never do.
@@ -237,6 +239,15 @@ module "runtime" {
 }
 
 # ─── Compute (ECS Fargate + ALB + Autoscaling) ────────────────────────────────
+locals {
+  # CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS (AWS #181, CORE #165) goes wherever
+  # CREDENTIAL_ENCRYPTION_KEY goes, and only while the list is non-empty: the
+  # app reads an absent variable as no previous keys, and the empty-list
+  # sentinel in Secrets Manager is not a key. Whether the list is empty is not
+  # itself secret, so it may decide the shape of the task definition.
+  credential_keys_previous_secret = nonsensitive(var.credential_encryption_keys_previous != "") ? { CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS = module.runtime.credential_encryption_keys_previous_secret_arn } : {}
+}
+
 module "compute" {
   source = "../../../modules/compute"
 
@@ -337,6 +348,7 @@ module "compute" {
       CNA_API_TOKEN = module.runtime.api_token_secret_arn
     },
     local.ai_saas ? {} : { CREDENTIAL_ENCRYPTION_KEY = module.runtime.credential_encryption_key_secret_arn },
+    local.ai_saas ? {} : local.credential_keys_previous_secret,
   )
 
   web_secrets = merge(
@@ -347,6 +359,7 @@ module "compute" {
       CREDENTIAL_ENCRYPTION_KEY = module.runtime.credential_encryption_key_secret_arn
       CNA_API_TOKEN             = module.runtime.api_token_secret_arn
     },
+    local.credential_keys_previous_secret,
     # The password key of the same Secrets Manager secret ECS pulls with
     # (repositoryCredentials); the execution role already reads it.
     var.dockerhub_username != "" ? { CNA_IMAGE_REGISTRY_TOKEN = "${module.runtime.dockerhub_secret_arn}:password::" } : {},

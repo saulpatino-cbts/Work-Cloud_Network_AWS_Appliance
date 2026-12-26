@@ -54,6 +54,14 @@ variable "credential_encryption_key" {
   sensitive   = true
 }
 
+variable "credential_encryption_keys_previous" {
+  description = "Comma-separated retired (decrypt-only) Base64 32-byte credential keys, already validated by the workload root (AWS #181). Empty means none."
+  type        = string
+  sensitive   = true
+  default     = ""
+  nullable    = false
+}
+
 variable "dockerhub_username" {
   description = "Docker Hub username for private image pulls. Empty string disables the Docker Hub secret."
   type        = string

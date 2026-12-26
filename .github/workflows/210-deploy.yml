@@ -592,12 +592,20 @@ jobs:
       # override is set must stay the same for the environment's lifetime:
       # ignore_changes protects the live value, so toggling one later diverges
       # Terraform's value from the deployed one (README 'Where runtime secrets
-      # live').
+      # live'). The credential encryption key is the exception (AWS #181): its
+      # secret follows the value, so setting, changing or unsetting the
+      # override is a key rotation, refused later by
+      # refuse_credential_keyring_plan.py unless the outgoing key is kept in
+      # CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS. That optional list is checked
+      # here too, against the floor the workload variable validation enforces:
+      # comma-separated canonical Base64 of exactly 32 bytes, no repeats, never
+      # the current override. No value is ever echoed.
       - name: Check the optional generated-secret overrides
         env:
           PG_PASSWORD: ${{ secrets.CNA_POSTGRES_ADMIN_PASSWORD }}
           NEXTAUTH_SECRET_OVERRIDE: ${{ secrets.CNA_NEXTAUTH_SECRET }}
           CREDENTIAL_KEY_OVERRIDE: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
+          CREDENTIAL_KEYS_PREVIOUS: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS }}
         run: |
           FAILED=0
           is_placeholder() {
@@ -606,7 +614,10 @@ jobs:
           }
           check_override() {
             local name="$1" value="$2" min="$3" pattern="$4"
-            if [[ -z "$value" ]]; then
+            if [[ -z "$value" && "$name" == CNA_CREDENTIAL_ENCRYPTION_KEY ]]; then
+              echo "$name not set: Terraform generates the value and stores it in Secrets Manager. Setting it later rotates the key; follow README 'Credential encryption key rotation'."
+              return 0
+            elif [[ -z "$value" ]]; then
               echo "$name not set: Terraform generates the value and stores it in Secrets Manager. Adding this override after the first apply is ignored; do not."
               return 0
             fi
@@ -626,6 +637,39 @@ jobs:
           check_override CNA_POSTGRES_ADMIN_PASSWORD "$PG_PASSWORD" 8 ""
           check_override CNA_NEXTAUTH_SECRET "$NEXTAUTH_SECRET_OVERRIDE" 32 ""
           check_override CNA_CREDENTIAL_ENCRYPTION_KEY "$CREDENTIAL_KEY_OVERRIDE" 44 '^[A-Za-z0-9+/]{43}=$'
+          if [[ -z "$CREDENTIAL_KEYS_PREVIOUS" ]]; then
+            echo "CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS not set: no previous credential key is decrypt-only."
+          else
+            KEYRING_ENTRIES=()
+            IFS=',' read -r -a KEYRING_ENTRIES <<< "$CREDENTIAL_KEYS_PREVIOUS"
+            if [[ "$CREDENTIAL_KEYS_PREVIOUS" == *, ]]; then KEYRING_ENTRIES+=(""); fi
+            declare -A KEYRING_SEEN=()
+            KEYRING_BAD=0
+            KEYRING_DUP=0
+            KEYRING_CURRENT=0
+            for entry in "${KEYRING_ENTRIES[@]}"; do
+              if [[ ! "$entry" =~ ^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$ ]]; then
+                KEYRING_BAD=$((KEYRING_BAD + 1))
+                continue
+              fi
+              if [[ -n "${KEYRING_SEEN[$entry]:-}" ]]; then KEYRING_DUP=1; fi
+              KEYRING_SEEN[$entry]=1
+              if [[ -n "$CREDENTIAL_KEY_OVERRIDE" && "$entry" == "$CREDENTIAL_KEY_OVERRIDE" ]]; then KEYRING_CURRENT=1; fi
+            done
+            if [[ "$KEYRING_BAD" -gt 0 ]]; then
+              echo "::error::CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS has $KEYRING_BAD entries that are not canonical standard Base64 of exactly 32 bytes (comma-separated, no spaces, no trailing comma)."
+              FAILED=1
+            fi
+            if [[ "$KEYRING_DUP" -eq 1 ]]; then
+              echo "::error::CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS lists a key more than once."
+              FAILED=1
+            fi
+            if [[ "$KEYRING_CURRENT" -eq 1 ]]; then
+              echo "::error::CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS contains CNA_CREDENTIAL_ENCRYPTION_KEY. A key is either current or previous, never both."
+              FAILED=1
+            fi
+            echo "CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS: ${#KEYRING_ENTRIES[@]} entries checked."
+          fi
           if [[ "$PG_PASSWORD" == *[@:/?#%\[\]]* ]]; then
             echo "::notice::CNA_POSTGRES_ADMIN_PASSWORD contains URL-special characters -- they will be percent-encoded by Terraform urlencode() in the connection string."
           fi
@@ -1014,6 +1058,7 @@ jobs:
           TF_VAR_nextauth_secret: ${{ secrets.CNA_NEXTAUTH_SECRET }}
           TF_VAR_dockerhub_token: ${{ secrets.DOCKERHUB_TOKEN }}
           TF_VAR_credential_encryption_key: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
+          TF_VAR_credential_encryption_keys_previous: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS }}
           TF_VAR_github_token: ${{ steps.app-token.outputs.token }}
           # Keep the policy-gated mode even if the variable changes during the run.
           VAR_WEB_TLS_MODE: ${{ needs.policy-gates.outputs.web_tls_mode }}
@@ -1405,6 +1450,7 @@ jobs:
           TF_VAR_nextauth_secret: ${{ secrets.CNA_NEXTAUTH_SECRET }}
           TF_VAR_dockerhub_token: ${{ secrets.DOCKERHUB_TOKEN }}
           TF_VAR_credential_encryption_key: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
+          TF_VAR_credential_encryption_keys_previous: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS }}
           TF_VAR_github_token: ${{ steps.app-token.outputs.token }}
           # Keep the policy-gated mode even if the variable changes during the run.
           VAR_WEB_TLS_MODE: ${{ needs.plan.outputs.web_tls_mode }}
@@ -1519,6 +1565,18 @@ jobs:
           PROTECTED_RESOURCE_TYPES: aws_cloudwatch_log_group,aws_db_instance,aws_s3_bucket
           PLAN_LABEL: ${{ inputs.environment }}/workload
         run: terraform show -json tfplan | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_destructive_plan.py"
+
+      # AWS #181: a plan may not change the current credential key without
+      # keeping the outgoing one decrypt-only, promote a key no replica has
+      # yet, or drop a previous key unless this environment's
+      # CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION names the keyring
+      # version the clean re-encryption dry run ran against.
+      - name: Refuse a workload plan that loses a credential key
+        working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
+        env:
+          PLAN_LABEL: ${{ inputs.environment }}/workload
+          CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION: ${{ vars.CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION }}
+        run: terraform show -json tfplan | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_credential_keyring_plan.py"
 
       # The binding itself (AWS #68). The digest covers the planned values and
       # the plan's own variables as well as the addresses and actions, so a
@@ -1712,6 +1770,7 @@ jobs:
           TF_VAR_nextauth_secret: ${{ secrets.CNA_NEXTAUTH_SECRET }}
           TF_VAR_dockerhub_token: ${{ secrets.DOCKERHUB_TOKEN }}
           TF_VAR_credential_encryption_key: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
+          TF_VAR_credential_encryption_keys_previous: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS }}
           TF_VAR_github_token: ${{ steps.app-token.outputs.token }}
           # Keep the policy-gated mode even if the variable changes during the run.
           VAR_WEB_TLS_MODE: ${{ needs.plan.outputs.web_tls_mode }}
@@ -1870,6 +1929,18 @@ jobs:
           PROTECTED_RESOURCE_TYPES: aws_cloudwatch_log_group,aws_db_instance,aws_s3_bucket
           PLAN_LABEL: ${{ inputs.environment }}/workload
         run: terraform show -json tfplan | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_destructive_plan.py"
+
+      # AWS #181: a plan may not change the current credential key without
+      # keeping the outgoing one decrypt-only, promote a key no replica has
+      # yet, or drop a previous key unless this environment's
+      # CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION names the keyring
+      # version the clean re-encryption dry run ran against.
+      - name: Refuse a workload plan that loses a credential key
+        working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
+        env:
+          PLAN_LABEL: ${{ inputs.environment }}/workload
+          CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION: ${{ vars.CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION }}
+        run: terraform show -json tfplan | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_credential_keyring_plan.py"
 
       - name: Terraform apply (workload)
         # Terraform runs the pinned migrator and checks its exit code before
