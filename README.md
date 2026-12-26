@@ -70,6 +70,7 @@ Four documents plus `CLAUDE.md`; everything long-form is in the core's Wiki.
 ├── 220-fast-redeploy.yml       Image-only rollout for emergencies (does not update the catalog)
 ├── 230-image-update.yml        Picks up new core images: auto-deploys dev, opens the prod request
 ├── 300-validate.yml            CI for this repository: secrets scan, docs guard, terraform fmt/validate
+├── 310-build-engagement-bundle.yml  Build and attest an engagement bundle for 320 (default branch only; no cloud session)
 ├── 320-publish-portal.yml      Publish an engagement's client portal to Amazon S3
 ├── 330-teardown.yml            Destroy an environment (typed confirmation required)
 ├── 350-drift-dev.yml           Daily drift detection against the dev release catalog
@@ -1550,7 +1551,22 @@ An environment that has never been deployed is never touched by `230`.
   environment no longer exists — opens (or updates) one issue assigned to the repository owner.
 - **Teardown:** `330` — type `DESTROY`; optionally also destroy the state backend.
 - **Client portal:** `320` publishes an engagement's deliverables to Amazon S3 as a direct-S3
-  portal. It issues no `/api/portal/` token, so a `320` run produces no 30-day link. The 30-day
+  portal. Its content comes only from an engagement bundle (AWS #225, the mirror of AZURE #167;
+  core #351): first run `310 · Build Engagement Bundle` from the default branch with the
+  engagement ID, environment, pinned CLI image and the run ID and name of an artifact in this
+  repository holding the `<engagement_id>/` tree. `310` refuses a public repository, runs `cna
+  bundle create` with no network and no AWS session, uploads
+  `engagement-bundle-<engagement_id>-<environment>` for seven days and attests it with
+  `actions/attest-build-provenance`. Then dispatch `320` with that `310` run's ID as
+  `bundle_run_id`. Before any AWS login `320` refuses anything but a successful `310` run on the
+  default branch, verifies the attestation with `gh attestation verify --signer-workflow …
+  --source-ref refs/heads/main --deny-self-hosted-runners`, verifies the CLI image signature and
+  extracts the bundle with `cna bundle extract --expected-sha256` (no network); any refusal
+  publishes nothing. The attestation proves what `310` packed and how, not where the source
+  artifact's files were first produced. Artifact attestations in a private repository need
+  GitHub Enterprise Cloud. The AWS session reaches only the publish container, and only as
+  `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` passed by name: no host
+  credential cache or file is mounted, so a failed run leaves nothing of it behind. It issues no `/api/portal/` token, so a `320` run produces no 30-day link. The 30-day
   link a client receives comes from the appliance UI's own publishing flow: it is the web tier's
   `/api/portal/<token>` route (core #260), which answers with a 302 to a 300-second presigned URL
   and marks it `no-store`. **This workflow does not produce the UI's 30-day link.** The direct
@@ -1697,6 +1713,22 @@ An environment that has never been deployed is never touched by `230`.
     revocation on every exchange, so a logged token stops working at once.
     `scripts/ci/test_portal_token_log_protection.py` fails the build if any of these
     protections is removed. It cannot see the deployed web ACL.
+- **Client-portal retention (DD-019, core #350, AWS #225):** the CLI writes a write-once
+  `.cna-first-delivery.json` marker under `<bucket>/<engagement_id>/` after the first successful
+  portal upload and never rewrites it; republishing does not restart the 90-day window. When `320`
+  fails with **exit 3** ("Retention window closed or first-delivery backfill needed"), the window
+  has closed or the marker is missing, malformed, names another engagement, is future-dated or
+  could not be read. Do not retry and do not delete the marker. For an engagement delivered
+  before this change, run `cna publish backfill-first-delivery --cloud aws --bucket <bucket>
+  --evidence <RFC3339>` (a dry run) from the pinned CLI image, record the evidence and the
+  decision on a board issue, then repeat it with `--apply --board-decision <issue>`; it never
+  overwrites an existing marker. Retention cleanup keeps the marker and deletes nothing for an
+  engagement without one. S3 answers a read of a missing key with 403, not 404, unless the caller
+  may list the bucket, so `320`'s session policy adds `s3:ListBucket` on the bucket bound by an
+  `s3:prefix` condition to `<engagement_id>/` and `<engagement_id>/*` — never the whole bucket.
+  The session policy only narrows: **the client's publishing role must itself allow
+  `s3:ListBucket` on the bucket** (a prefix condition there is fine). Needs a CLI image built from
+  core d7d8b6e (exit 3) and 1a8024f (bundles) or later.
 - **Artifact storage (AWS #65, REVIEW.md R-012):** the 1.0 release ships object storage, so this
   is not a findings-and-dashboards-only release. Core #70 is closed: with
   `CNA_APPLIANCE_CLOUD=aws` the web tier reads and writes S3 through `CNA_STORAGE_BUCKET`, and
@@ -2108,7 +2140,7 @@ Configuration comes from three places, in this order of authority:
 | Kind | Name | Purpose |
 |---|---|---|
 | Secret | `AWS_DEPLOY_ROLE_ARN` | OIDC deploy role assumed by every workflow |
-| Secret | `CNA_AWS_ROLE_ARN`, `CNA_PUBLISH_BUCKET` | Client portal publishing role and bucket identifier (`320`, `dev` environment; separate from the deploy role). The role's own policy is the client's; `320` does not rely on it alone — it assumes the role with an inline session policy that cuts the session down to `s3:PutObject`, `s3:GetObject`, `s3:AbortMultipartUpload` and `s3:ListMultipartUploadParts` under `<bucket>/<engagement_id>/`, plus `s3:PutBucketCORS` on the bucket, and nothing else. The session handed to the publish container can reach no other prefix, bucket or service, whatever the role allows |
+| Secret | `CNA_AWS_ROLE_ARN`, `CNA_PUBLISH_BUCKET` | Client portal publishing role and bucket identifier (`320`, `dev` environment; separate from the deploy role). The role's own policy is the client's; `320` does not rely on it alone — it assumes the role with an inline session policy that cuts the session down to `s3:PutObject`, `s3:GetObject`, `s3:AbortMultipartUpload` and `s3:ListMultipartUploadParts` under `<bucket>/<engagement_id>/`, plus `s3:PutBucketCORS` on the bucket and `s3:ListBucket` on the bucket only under an `s3:prefix` condition naming `<engagement_id>/` (the first-delivery marker check, AWS #225), and nothing else. The session handed to the publish container can reach no other prefix, bucket or service, whatever the role allows |
 | Secret | `GH_APP_ID`, `GH_APP_PRIVATE_KEY` | GitHub App used to read the core's build manifest (`230` and `320`) and to manage repository variables; installed on the core **and** on this repository (its tokens are scoped to one repository). `320` fails with a message naming both if either is missing |
 | Secret | `DOCKERHUB_TOKEN` | Pull access for the private `cna` images |
 | Secret | `CNA_ENTRA_CLIENT_SECRET` | Entra client secret, issued outside AWS; Terraform writes it to Secrets Manager (`100` requires it) |

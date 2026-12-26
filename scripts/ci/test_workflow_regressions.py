@@ -1,5 +1,6 @@
 """Offline tests of workflow files and the shell bodies of their safety assertions."""
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -3909,10 +3910,32 @@ class PublishSessionPolicyTests(unittest.TestCase):
             granted,
             {
                 f"{bucket_arn}/{FIXTURE_ENGAGEMENT}/*": set(PUBLISH_OBJECT_ACTIONS),
-                bucket_arn: set(PUBLISH_BUCKET_ACTIONS),
+                bucket_arn: set(PUBLISH_BUCKET_ACTIONS) | {"s3:ListBucket"},
             },
             "the publish session policy no longer matches the calls cna publish run makes",
         )
+
+    @unittest.skipUnless(BASH, "no bash that can execute a script")
+    def test_list_bucket_is_bound_to_the_engagement_prefix(self):
+        """The marker check needs ListBucket for a 404; never the whole bucket (AWS #225)."""
+        _, output = self.build_policy()
+        policy = json.loads(github_output(output)["session_policy"])
+        listing = [
+            statement
+            for statement in policy["Statement"]
+            if "s3:ListBucket" in ([statement["Action"]] if isinstance(statement["Action"], str) else statement["Action"])
+        ]
+        self.assertEqual(len(listing), 1, "expected exactly one ListBucket statement")
+        (statement,) = listing
+        self.assertEqual(statement["Action"], "s3:ListBucket", "ListBucket must stand alone under its condition")
+        self.assertEqual(
+            statement.get("Condition"),
+            {"StringLike": {"s3:prefix": [f"{FIXTURE_ENGAGEMENT}/", f"{FIXTURE_ENGAGEMENT}/*"]}},
+            "ListBucket is no longer bound to this engagement's prefix",
+        )
+        for other in policy["Statement"]:
+            if other is not statement:
+                self.assertNotIn("Condition", other)
 
     @unittest.skipUnless(BASH, "no bash that can execute a script")
     def test_session_policy_reaches_no_other_bucket_prefix_or_service(self):
@@ -3981,7 +4004,7 @@ class PublishSessionPolicyTests(unittest.TestCase):
 
 #: The dispatch inputs 320 shares with the Azure sibling's 320. The link
 #: lifetime is a repository variable precisely so this contract does not move.
-PUBLISH_DISPATCH_INPUTS = {"environment", "engagement_id", "image_tag", "engagement_artifact"}
+PUBLISH_DISPATCH_INPUTS = {"environment", "engagement_id", "image_tag", "bundle_run_id"}
 #: STS never grants a role session longer than this
 #: (AssumeRoleWithWebIdentity, DurationSeconds).
 STS_MAX_SESSION_HOURS = 12
@@ -4266,6 +4289,7 @@ class PublishPortalLinkDeliveryTests(unittest.TestCase):
             ('{"expires_at":"not-a-timestamp"}', "0", url, ""),
             ('{"expires_at":"2030-02-31T03:04:05+00:00"}', "0", url, ""),
             (record, "2", url, ""),
+            (record, "3", url, ""),
             (record, "0", url.replace(FIXTURE_BUCKET, "other-bucket"), ""),
             (record, "0", url.replace(f"/{FIXTURE_ENGAGEMENT}/", "/other-engagement/"), ""),
             (record, "0", url.replace("https://", "http://"), ""),
@@ -4291,6 +4315,7 @@ class PublishPortalLinkDeliveryTests(unittest.TestCase):
                             **os.environ,
                             "GITHUB_WORKSPACE": ".",
                             "RUNNER_TEMP": "temp",
+                            "ENGAGEMENTS_DIR": "./engagements",
                             "GITHUB_STEP_SUMMARY": summary.name,
                             "GITHUB_RUN_ATTEMPT": "1",
                             "ENGAGEMENT_ID": FIXTURE_ENGAGEMENT,
@@ -4325,8 +4350,16 @@ class PublishPortalLinkDeliveryTests(unittest.TestCase):
                         self.assertNotIn("::notice::", result.stdout)
                         self.assertNotIn("::add-mask::", result.stdout)
                         self.assertFalse(link_file.exists())
-                        if status != "0":
+                        if status == "3":
+                            # Core DD-019 retention refusal (AWS #225): passed
+                            # through as exit 3 and named, not a CLI fault.
+                            self.assertEqual(result.returncode, 3)
+                            self.assertIn("Retention window closed", result.stdout)
+                            self.assertNotIn("The portal CLI failed", result.stdout)
+                        elif status != "0":
+                            self.assertEqual(result.returncode, int(status))
                             self.assertIn("The portal CLI failed", result.stdout)
+                            self.assertNotIn("Retention window closed", result.stdout)
                         elif fixture != record:
                             self.assertIn("no valid expiry", result.stdout)
                         else:
@@ -4350,6 +4383,227 @@ class PublishPortalLinkDeliveryTests(unittest.TestCase):
                     )
                     self.assertEqual(cleanup.returncode, 0, cleanup.stderr)
                     self.assertEqual(list((root / "temp").iterdir()), [])
+
+
+PRODUCER_WORKFLOW = ".github/workflows/310-build-engagement-bundle.yml"
+
+
+@unittest.skipUnless(BASH and shutil.which("jq"), "bash and jq are required to exercise the bundle trust steps")
+class PortalBundleTrustTests(unittest.TestCase):
+    """AWS #225, the mirror of AZURE #167 / core #351 (contract item 6).
+
+    320 publishes only an engagement bundle produced and attested by 310 on
+    the default branch: it checks the producer run, downloads from that run
+    only, verifies the build-provenance attestation, and extracts with the
+    signed CLI -- all before any AWS login. 310 builds the bundle with no
+    network and no cloud session, from main only, and attests what it uploads.
+    """
+
+    def setUp(self):
+        self.publish = publish_workflow()
+        self.steps = publish_steps()
+        self.producer = yaml.safe_load((ROOT / PRODUCER_WORKFLOW).read_text(encoding="utf-8"))
+        self.producer_steps = self.producer["jobs"]["build"]["steps"]
+
+    def step(self, name, steps=None):
+        return next(step for step in (steps or self.steps) if step.get("name") == name)
+
+    def index(self, predicate):
+        return next(i for i, step in enumerate(self.steps) if predicate(step))
+
+    def test_320_takes_a_producer_run_not_a_free_artifact_name(self):
+        inputs = self.publish[True]["workflow_dispatch"]["inputs"]
+        self.assertNotIn("engagement_artifact", inputs)
+        self.assertEqual(
+            inputs["bundle_run_id"],
+            {
+                "description": "Run ID of the 310 · Build Engagement Bundle run for this engagement and environment",
+                "required": True,
+                "type": "string",
+            },
+            "bundle_run_id is a dispatch input shared with the Azure sibling's 320",
+        )
+        self.assertEqual(self.publish["permissions"]["actions"], "read")
+        self.assertEqual(self.publish["permissions"]["attestations"], "read")
+        download = self.step("Download the engagement bundle")
+        self.assertEqual(download["with"]["run-id"], "${{ inputs.bundle_run_id }}")
+        self.assertEqual(download["with"]["name"], "${{ steps.bundle_run.outputs.artifact_name }}")
+        self.assertTrue((ROOT / PRODUCER_WORKFLOW).is_file())
+        for name in ("Validate the bundle producer run", "Verify the bundle attestation"):
+            self.assertEqual(self.step(name)["env"]["PRODUCER_WORKFLOW_PATH"], PRODUCER_WORKFLOW)
+
+    def test_everything_is_verified_before_the_aws_login(self):
+        order = [
+            self.index(lambda s: s.get("id") == "bundle_run"),
+            self.index(lambda s: s.get("name") == "Download the engagement bundle"),
+            self.index(lambda s: s.get("name") == "Verify the bundle attestation"),
+            self.index(lambda s: "verify_image_signature.sh cli" in str(s.get("run", ""))),
+            self.index(lambda s: s.get("name") == "Extract the verified bundle"),
+            self.index(lambda s: s.get("id") == "aws"),
+            self.index(lambda s: s.get("name") == "Run cna publish"),
+        ]
+        self.assertEqual(order, sorted(order))
+        verify = self.step("Verify the bundle attestation")["run"]
+        for flag in ("--signer-workflow", "--source-ref refs/heads/main", "--deny-self-hosted-runners"):
+            self.assertIn(flag, verify)
+        extract = self.step("Extract the verified bundle")["run"]
+        self.assertIn("--network=none", extract)
+        self.assertIn('--expected-sha256 "$BUNDLE_SHA256"', extract)
+        self.assertNotIn("AWS_", extract)
+        publish = self.step("Run cna publish")["run"]
+        self.assertIn('-v "$ENGAGEMENTS_DIR:/app/engagements:ro"', publish)
+        self.assertNotIn("GITHUB_WORKSPACE/engagements", publish)
+
+    def test_the_session_reaches_the_container_only_as_three_variables(self):
+        """The AWS reading of the sibling's credential-handoff criteria (AWS #225).
+
+        No host credential cache or file is mounted into any container, no
+        container but the publish one sees an AWS variable, and the session
+        is minted only after the bundle and the image are verified.
+        """
+        for step in self.steps:
+            body = str(step.get("run", ""))
+            if "docker run" not in body:
+                continue
+            with self.subTest(step=step.get("name")):
+                self.assertNotRegex(body, r"\.aws|/root/|\$HOME|~/")
+                self.assertNotIn("AWS_SHARED_CREDENTIALS_FILE", body)
+                self.assertNotIn("AWS_CONFIG_FILE", body)
+                passed = re.findall(r"-e (AWS_[A-Z_]+)", body)
+                if step.get("name") == "Run cna publish":
+                    self.assertEqual(
+                        passed, ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"]
+                    )
+                else:
+                    self.assertEqual(passed, [], "only the publish container may hold the session")
+
+    def run_script(self, script, env, directory):
+        return subprocess.run(
+            [BASH, "-c", script], cwd=directory, env=dict(os.environ, **env),
+            capture_output=True, text=True, timeout=15,
+        )
+
+    def test_only_a_successful_310_run_on_the_default_branch_is_accepted(self):
+        step = self.step("Validate the bundle producer run")
+        good = {
+            "repository": {"full_name": "o/r"}, "head_repository": {"full_name": "o/r"},
+            "path": PRODUCER_WORKFLOW, "event": "workflow_dispatch", "head_branch": "main",
+            "status": "completed", "conclusion": "success",
+        }
+        cases = [("good", good, "42", "acme-1", True)]
+        for key, value in (
+            ("path", ".github/workflows/320-publish-portal.yml"), ("head_branch", "feature"),
+            ("conclusion", "failure"), ("status", "in_progress"), ("event", "push"),
+            ("head_repository", {"full_name": "fork/r"}), ("repository", {"full_name": "x/y"}),
+        ):
+            cases.append((key, dict(good, **{key: value}), "42", "acme-1", False))
+        cases += [("run-id", good, "42;x", "acme-1", False), ("eid", good, "42", "../acme", False)]
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "out"
+            fixture = Path(directory) / "run.json"
+            for label, run, run_id, eid, accepted in cases:
+                with self.subTest(label=label):
+                    output.write_text("", encoding="utf-8")
+                    fixture.write_text(json.dumps(run), encoding="utf-8")
+                    stub = 'gh() { [[ "$1 $2" == "api repos/o/r/actions/runs/42" ]] || return 1; cat run.json; }\n'
+                    result = self.run_script(stub + step["run"], {
+                        "GITHUB_OUTPUT": output.name, "GITHUB_REPOSITORY": "o/r",
+                        "BUNDLE_RUN_ID": run_id, "ENGAGEMENT_ID": eid, "ENVIRONMENT": "dev",
+                        "DEFAULT_BRANCH": "main", "PRODUCER_WORKFLOW_PATH": PRODUCER_WORKFLOW,
+                    }, directory)
+                    self.assertEqual(result.returncode == 0, accepted, result.stdout + result.stderr)
+                    self.assertEqual(
+                        output.read_text(encoding="utf-8"),
+                        "artifact_name=engagement-bundle-acme-1-dev\n" if accepted else "",
+                    )
+
+    def test_an_unattested_or_padded_download_is_refused(self):
+        step = self.step("Verify the bundle attestation")
+        name = "engagement-bundle-acme-1-dev"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            download = root / "temp" / "cna-bundle-download"
+            env_file = root / "env"
+            for label, extra, attested, accepted in (
+                ("good", None, True, True), ("unattested", None, False, False),
+                ("extra file", "other.txt", True, False),
+            ):
+                with self.subTest(label=label):
+                    shutil.rmtree(root / "temp", ignore_errors=True)
+                    download.mkdir(parents=True)
+                    (download / f"{name}.tar.gz").write_bytes(b"bundle")
+                    if extra:
+                        (download / extra).write_text("x", encoding="utf-8")
+                    env_file.write_text("", encoding="utf-8")
+                    stub = (
+                        'gh() { [[ "$1 $2" == "attestation verify" && "$*" == *"--signer-workflow o/r/'
+                        + PRODUCER_WORKFLOW + '"* ]] && [[ "$FIXTURE_ATTESTED" == 1 ]]; }\n'
+                    )
+                    result = self.run_script(stub + step["run"], {
+                        "RUNNER_TEMP": "temp", "GITHUB_ENV": env_file.name, "GITHUB_REPOSITORY": "o/r",
+                        "ARTIFACT_NAME": name, "PRODUCER_WORKFLOW_PATH": PRODUCER_WORKFLOW,
+                        "FIXTURE_ATTESTED": "1" if attested else "0",
+                    }, directory)
+                    self.assertEqual(result.returncode == 0, accepted, result.stdout + result.stderr)
+                    written = env_file.read_text(encoding="utf-8")
+                    if accepted:
+                        self.assertIn(f"BUNDLE_SHA256={hashlib.sha256(b'bundle').hexdigest()}\n", written)
+                    else:
+                        self.assertEqual(written, "")
+
+    def test_310_builds_from_main_offline_and_attests_what_it_uploads(self):
+        self.assertEqual(self.producer["name"], "310 · Build Engagement Bundle")
+        self.assertEqual(self.producer["permissions"]["attestations"], "write")
+        self.assertEqual(self.producer["permissions"]["id-token"], "write")
+        uses = [str(step.get("uses", "")) for step in self.producer_steps]
+        self.assertFalse(
+            any(u.startswith("aws-actions/configure-aws-credentials") for u in uses),
+            "310 must never hold a cloud session",
+        )
+        attest = next(s for s in self.producer_steps if str(s.get("uses", "")).startswith("actions/attest-build-provenance@"))
+        upload = next(s for s in self.producer_steps if str(s.get("uses", "")).startswith("actions/upload-artifact@"))
+        self.assertEqual(attest["with"]["subject-path"], "${{ steps.bundle.outputs.archive }}")
+        self.assertEqual(upload["with"]["path"], "${{ steps.bundle.outputs.archive }}")
+        self.assertEqual(upload["with"]["name"], "${{ steps.inputs.outputs.artifact_name }}")
+        self.assertLess(self.producer_steps.index(attest), self.producer_steps.index(upload))
+        create = self.step("Create the bundle", self.producer_steps)["run"]
+        self.assertIn("--network=none", create)
+        self.assertIn("SOURCE_DATE_EPOCH", create)
+        self.assertNotIn("AWS_", create)
+        # The records name their files engagements/<id>/... relative to the
+        # CLI's /app; any other mount leaves them unresolvable (AWS #225).
+        self.assertIn('-v "$source_dir:/app/engagements:ro"', create)
+        self.assertIn("--data-dir /app/engagements", create)
+        validate = self.step("Validate producer inputs", self.producer_steps)
+        image = "docker.io/ns/cna:sha-0123456@sha256:" + "0" * 64
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "out"
+            for ref, accepted in (("refs/heads/main", True), ("refs/heads/feature", False)):
+                with self.subTest(ref=ref):
+                    output.write_text("", encoding="utf-8")
+                    result = self.run_script(validate["run"], {
+                        "GITHUB_OUTPUT": output.name, "GITHUB_REF": ref, "DEFAULT_BRANCH": "main",
+                        "ENGAGEMENT_ID": "acme-1", "ENVIRONMENT": "prod", "CLI_IMAGE": image,
+                        "DOCKERHUB_NAMESPACE": "ns", "IMAGE_REPOSITORY": "cna",
+                        "SOURCE_RUN_ID": "7", "SOURCE_ARTIFACT": "engagement-source",
+                    }, directory)
+                    self.assertEqual(result.returncode == 0, accepted, result.stdout + result.stderr)
+                    self.assertEqual(
+                        output.read_text(encoding="utf-8"),
+                        "artifact_name=engagement-bundle-acme-1-prod\n" if accepted else "",
+                    )
+
+    def test_310_refuses_a_public_repository_first(self):
+        """The bundle is client deliverables in an Actions artifact (AWS #225)."""
+        first = self.producer_steps[0]
+        self.assertEqual(first["name"], "Require a private repository")
+        self.assertEqual(first["env"]["REPOSITORY_IS_PRIVATE"], "${{ github.event.repository.private }}")
+        with tempfile.TemporaryDirectory() as directory:
+            for value in ("true", "false", ""):
+                with self.subTest(value=value):
+                    result = self.run_script(first["run"], {"REPOSITORY_IS_PRIVATE": value}, directory)
+                    self.assertEqual(result.returncode == 0, value == "true")
+
 
 # ---------------------------------------------------------------------------
 # 320's target environment is chosen, not written at a call site (board AWS
