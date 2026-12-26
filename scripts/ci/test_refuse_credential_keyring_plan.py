@@ -53,8 +53,10 @@ def plan(*changes, prior=()):
     return document
 
 
-def update(current_before, current_after, previous_before, previous_after, cur_id="c1", prev_id="p1"):
+def update(current_before, current_after, previous_before, previous_after, ids=("c1", "p1")):
     """An existing environment: both versions exist; actions follow the values."""
+
+    cur_id, prev_id = ids
 
     def actions(before, after):
         return ["no-op"] if before == after else ["delete", "create"]
@@ -94,7 +96,7 @@ class KeyringGuardTests(unittest.TestCase):
         self.assertRefused(update(A, B, "none", A), "was not staged")
 
     def test_dropping_a_previous_key_needs_the_current_keyring_version(self):
-        document = update(B, B, A, "none", cur_id="cur-9", prev_id="prev-4")
+        document = update(B, B, A, "none", ids=("cur-9", "prev-4"))
         self.assertRefused(document, "`cur-9+prev-4`")
         self.assertRefused(document, "different version", confirmed="cur-9+prev-3")
         info = guard.check(document, "cur-9+prev-4")
@@ -189,7 +191,7 @@ class CommandLineTests(unittest.TestCase):
 
     def test_pass_exits_zero_and_confirmation_is_read_from_the_environment(self):
         result = self.run_guard(
-            update(B, B, A, "none", cur_id="c2", prev_id="p7"),
+            update(B, B, A, "none", ids=("c2", "p7")),
             CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION="c2+p7",
         )
         self.assertEqual(result.returncode, 0, result.stderr)
