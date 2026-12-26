@@ -159,7 +159,7 @@ SHARED_WITH_SIBLING = {
         "CHANGELOG: the update-available template is byte-identical in the sibling.",
     ),
     ".github/workflows/230-image-update.yml": (
-        "11a5-8948-c541-53f6-f490-ff53-dba7-8a6b-1d63-361b-f43b-def2-826d-0a01-c56e-ee8d",
+        "cb93-cae7-a04f-6652-71e8-5b6b-ccf1-b09c-dab5-18cc-fe0c-cbc1-a107-b75f-919e-1040",
         "CHANGELOG (T-117): 230-image-update.yml is byte-identical in both appliances.",
     ),
     ".github/workflows/380-project-board.yml": (

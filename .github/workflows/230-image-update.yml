@@ -335,13 +335,6 @@ jobs:
           curl -sS -o /dev/null -w '' "${H[@]}" -X POST "${API}/labels" \
             -d '{"name":"update-available","color":"1d76db","description":"A newer image set is published; prod is behind"}' || true
 
-          EXISTING=$(curl -sSf "${H[@]}" "${API}/issues?state=open&labels=update-available&per_page=100" \
-            | jq -r --arg t "$TITLE" '.[] | select(.title == $t) | .number' | head -1)
-          if [ -n "$EXISTING" ]; then
-            echo "Issue #${EXISTING} already requests ${SHA_TAG} for prod."
-            exit 0
-          fi
-
           RUN_URL="https://github.com/${REPO}/actions/workflows/210-deploy.yml"
           BODY=$(cat <<EOF
           A newer image set is published and **prod is behind**. dev updates automatically; prod waits for a human.
@@ -359,5 +352,23 @@ jobs:
           _Opened automatically by 230 · Image Update._
           EOF
           )
+
+          # One open request per sha tag. The same tag can be republished
+          # with other digests, so an open request that does not carry the
+          # current exact references is rewritten rather than left stale.
+          EXISTING=$(curl -sSf "${H[@]}" "${API}/issues?state=open&labels=update-available&per_page=100" \
+            | jq -c --arg t "$TITLE" '[.[] | select(.title == $t)] | first // empty')
+          if [ -n "$EXISTING" ]; then
+            NUMBER=$(jq -r '.number' <<<"$EXISTING")
+            if jq -e --arg b "$BODY" '.body == $b' <<<"$EXISTING" >/dev/null; then
+              echo "Issue #${NUMBER} already requests this image set for prod."
+            else
+              jq -n --arg b "$BODY" '{body: $b}' \
+                | curl -sSf "${H[@]}" -X PATCH "${API}/issues/${NUMBER}" -d @- \
+                | jq -r '"Updated issue #\(.number) with the current image set: \(.html_url)"'
+            fi
+            exit 0
+          fi
+
           jq -n --arg t "$TITLE" --arg b "$BODY" '{title: $t, body: $b, labels: ["update-available"]}' \
             | curl -sSf "${H[@]}" -X POST "${API}/issues" -d @- | jq -r '"Opened issue #\(.number): \(.html_url)"'

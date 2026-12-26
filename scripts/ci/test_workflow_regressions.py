@@ -1455,8 +1455,8 @@ class RetiredWorkerTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("jq"), "jq is not installed (GitHub-hosted runners have it)")
     def test_image_update_compares_all_three_pinned_references(self):
         # AWS #207 / AZURE #164: 230 compared only the API sha tag, so an
-        # environment whose web or migrator had been swapped (220) or rolled
-        # back on its own was never reported behind.
+        # environment whose catalog recorded a web or migrator from another
+        # build was never reported behind.
         def ref(role, tag, digit):
             return f"docker.io/example/cna:{role}-{tag}@sha256:{digit * 64}"
 
@@ -1518,6 +1518,77 @@ class RetiredWorkerTests(unittest.TestCase):
             outputs = self.run_compare(directory, no_migrator, {"dev": variant(migrator_image=None)})
             self.assertEqual(outputs["dev_behind"], "false")
             self.assertEqual(outputs["migrator_image"], "")
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is not installed (GitHub-hosted runners have it)")
+    def test_image_update_refreshes_an_open_prod_request_for_the_same_tag(self):
+        # AWS #207: a digest-only change makes prod behind under the same sha
+        # tag, so the open request with that title must carry the new refs.
+        if BASH is None:
+            self.skipTest("no bash on this host that can start a process")
+        workflow = yaml.safe_load((WORKFLOWS / "230-image-update.yml").read_text(encoding="utf-8"))
+        script = workflow["jobs"]["request-prod"]["steps"][0]["run"]
+        fake_curl = (
+            "#!/usr/bin/env bash\n"
+            'method=GET; prev=""; url=""\n'
+            'for a in "$@"; do [ "$prev" = -X ] && method=$a; case $a in https://*) url=$a;; esac; prev=$a; done\n'
+            'case "$url" in */labels) exit 0;; esac\n'
+            'echo "$method $url" >> "$FAKE_DIR/calls"\n'
+            'if [ "$method" = GET ]; then cat "$FAKE_DIR/issues.json"; else cat > "$FAKE_DIR/sent.json"; '
+            'echo \'{"number":7,"html_url":"https://example.invalid/7"}\'; fi\n'
+        )
+
+        def run(directory, issues):
+            fake = Path(directory)
+            (fake / "curl").write_text(fake_curl, encoding="utf-8", newline="\n")
+            (fake / "issues.json").write_text(json.dumps(issues), encoding="utf-8")
+            env = {
+                **os.environ,
+                "FAKE_DIR": fake.as_posix(),
+                "GH_TOKEN": "",
+                "REPO": "acme/appliance",
+                "SHA_TAG": "sha-abcdef1",
+                "API_IMAGE": "docker.io/example/cna:api-sha-abcdef1@sha256:" + "1" * 64,
+                "WEB_IMAGE": "docker.io/example/cna:web-sha-abcdef1@sha256:" + "2" * 64,
+                "MIGRATOR_IMAGE": "docker.io/example/cna:migrator-sha-abcdef1@sha256:" + "3" * 64,
+                "AI_MODE": "saas",
+                "SOURCE_REPO": "acme/core",
+                "SOURCE_RUN_ID": "1",
+                "RUNNER_TEMP": fake.as_posix(),
+            }
+            prelude = (
+                f"D='{fake.as_posix()}'; if command -v cygpath >/dev/null; then D=$(cygpath -u \"$D\"); fi\n"
+                'chmod +x "$D/curl"; export PATH="$D:$PATH"\n'
+            )
+            result = subprocess.run(
+                [BASH, "-e", "-o", "pipefail", "-c", prelude + script],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                cwd=directory,
+                env=env,
+                stdin=subprocess.DEVNULL,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            calls = (fake / "calls").read_text(encoding="utf-8").split()
+            sent = fake / "sent.json"
+            return calls, json.loads(sent.read_text(encoding="utf-8")) if sent.exists() else None
+
+        title = "Update available for prod: sha-abcdef1"
+        with self.subTest(case="no open request"), tempfile.TemporaryDirectory() as directory:
+            calls, sent = run(directory, [])
+            self.assertIn("POST", calls)
+            body = sent["body"]
+            self.assertIn("web-sha-abcdef1@sha256:" + "2" * 64, body)
+        with self.subTest(case="open request with older digest"), tempfile.TemporaryDirectory() as directory:
+            stale = body.replace("2" * 64, "9" * 64)
+            calls, sent = run(directory, [{"number": 7, "title": title, "body": stale}])
+            self.assertIn("PATCH", calls)
+            self.assertNotIn("POST", calls)
+            self.assertEqual(sent["body"], body)
+        with self.subTest(case="open request already current"), tempfile.TemporaryDirectory() as directory:
+            calls, sent = run(directory, [{"number": 7, "title": title, "body": body}])
+            self.assertEqual(calls, ["GET", "https://api.github.com/repos/acme/appliance/issues?state=open&labels=update-available&per_page=100"])
+            self.assertIsNone(sent)
 
     def test_no_workflow_script_or_template_references_a_worker(self):
         paths = [
