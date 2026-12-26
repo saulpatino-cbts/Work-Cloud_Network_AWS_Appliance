@@ -7423,6 +7423,66 @@ class TeardownRecoverabilityTests(_ShellStepTestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("must both be configured", result.stdout)
         self.assertEqual(argv.read_text(encoding="utf-8"), "")
+KEYRING_GUARD_SCRIPT = "scripts/ci/refuse_credential_keyring_plan.py"
+DESTRUCTIVE_GUARD_SCRIPT = "scripts/ci/refuse_destructive_plan.py"
+
+
+class CredentialKeyringWiringTests(unittest.TestCase):
+    """AWS #181: the previous-keys list reaches every workload plan, and every
+    workload plan 210 can apply passes the keyring guard first."""
+
+    def test_every_job_that_plans_the_workload_also_gets_the_previous_keys(self):
+        for name in ("210-deploy.yml", "350-drift-dev.yml", "360-drift-prod.yml"):
+            text = (WORKFLOWS / name).read_text(encoding="utf-8")
+            current = text.count("TF_VAR_credential_encryption_key:")
+            previous = text.count(
+                "TF_VAR_credential_encryption_keys_previous: "
+                "${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS }}"
+            )
+            self.assertGreater(current, 0, name)
+            self.assertEqual(
+                current,
+                previous,
+                "%s: a workload plan without the previous-keys list plans the "
+                "list empty, which drops every staged key" % name,
+            )
+
+    def test_the_keyring_guard_follows_each_workload_destructive_guard(self):
+        workflow = _deploy_workflow()
+        for job_name in (PUBLISHING_JOB, APPLYING_JOB):
+            steps = _steps(workflow["jobs"][job_name])
+            destructive = [
+                index
+                for index, step in enumerate(steps)
+                if DESTRUCTIVE_GUARD_SCRIPT in (step.get("run") or "")
+                and "/workload" in str(step.get("working-directory"))
+            ]
+            self.assertEqual(len(destructive), 1, job_name)
+            guard = steps[destructive[0] + 1]
+            self.assertIn(KEYRING_GUARD_SCRIPT, guard.get("run") or "", job_name)
+            self.assertIn("terraform show -json tfplan |", guard["run"])
+            self.assertEqual(
+                guard.get("working-directory"),
+                steps[destructive[0]].get("working-directory"),
+            )
+            self.assertEqual(
+                guard["env"].get("CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION"),
+                "${{ vars.CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION }}",
+                "the retire confirmation is a per-environment variable, never "
+                "a dispatch input or a secret",
+            )
+            later = [
+                index
+                for index, step in enumerate(steps)
+                if "terraform apply" in (step.get("run") or "")
+                and "/workload" in str(step.get("working-directory"))
+            ]
+            for index in later:
+                self.assertGreater(index, destructive[0] + 1, job_name)
+
+    def test_the_guard_regression_tests_run_in_300_validate(self):
+        text = (WORKFLOWS / "300-validate.yml").read_text(encoding="utf-8")
+        self.assertIn("python3 scripts/ci/test_refuse_credential_keyring_plan.py", text)
 
 
 if __name__ == "__main__":

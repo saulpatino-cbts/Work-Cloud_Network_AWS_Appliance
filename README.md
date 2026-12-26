@@ -949,6 +949,7 @@ only secrets issued by an outside system are entered, once, as GitHub environmen
 | Database master password | `random_password.db_admin` (32 alphanumeric characters) in each workload root's `secrets.tf` | Secrets Manager, customer-managed KMS key; also set on the RDS instance |
 | `NEXTAUTH_SECRET` | `random_bytes.nextauth_secret` (32 bytes, base64) | Secrets Manager |
 | `CNA_CREDENTIAL_ENCRYPTION_KEY` | `random_bytes.credential_encryption_key` (32 bytes, base64, the core's key format) | Secrets Manager |
+| `CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` | Optional GitHub environment secret, only during a [key rotation](#credential-encryption-key-rotation); unset, the list is empty | Secrets Manager (`<prefix>/credential-encryption-keys-previous`, holding `none` while empty) |
 | Origin-verify header values | `random_password` in the runtime module | Secrets Manager |
 | Entra client secret | Issued by Entra; GitHub `CNA_ENTRA_CLIENT_SECRET` → `TF_VAR_entra_client_secret` | Secrets Manager |
 | Docker Hub token | Issued by Docker Hub; GitHub `DOCKERHUB_TOKEN` → `TF_VAR_*` | Secrets Manager |
@@ -975,9 +976,13 @@ read every value from Secrets Manager; nothing here changes that path.
   value Terraform holds differ from the live one. Removing an override leaves the old value live
   while Terraform switches to its generated value; adding one later is silently ignored. Either
   way, anything that later recreates the resource (an RDS replacement or restore, a recreated
-  secret version) uses Terraform's value, not the live one. For the credential-encryption key
-  that makes every stored credential undecryptable. Rotation is not done by toggling overrides;
-  follow the rotation notes below.
+  secret version) uses Terraform's value, not the live one.
+  **The credential-encryption key is the exception (AWS #181):** its Secrets Manager version
+  follows Terraform's value, so setting, changing or unsetting `CNA_CREDENTIAL_ENCRYPTION_KEY`
+  is a key rotation. `210` refuses such a plan unless the outgoing key stays in
+  `CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS`; rotate only by the
+  [procedure below](#credential-encryption-key-rotation). A key changed directly in Secrets
+  Manager is unsupported: the next `210` plan shows the drift and the guard refuses it.
 - **Generated values are in Terraform state.** The state bucket is versioned, SSE-KMS encrypted
   and reachable only by the deploy role and administrators; treat read access to it as read
   access to these secrets, exactly as for the existing origin-verify secret.
@@ -1005,8 +1010,8 @@ runtime secret as well as the GitHub secret, then verify a fresh ECS task can pu
 and exercise the web registry feature from the new task before revoking the old credential.
 Neither ECS role has a grant for the CloudFront-to-ALB origin verification secrets.
 `CNA_CREDENTIAL_ENCRYPTION_KEY` is not an ordinary independent rotation: changing it can make
-previously encrypted database credentials and BYO-AI keys unreadable. Obtain and follow the Core
-owner's supported re-encryption/rotation procedure before changing it; do not rotate it as a
+previously encrypted database credentials and BYO-AI keys unreadable. Follow
+[Credential encryption key rotation](#credential-encryption-key-rotation); do not rotate it as a
 routine response to another secret's rotation.
 
 `byo-api` waits on the owner's confirmation of the egress decision in board issue AWS R-006 ([#59](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/59)); the
@@ -1049,6 +1054,104 @@ script in this repository names a `diagrams.net` host (`*.diagrams.net` included
 (`embed.draw.io`), the bare `draw.io` or `diagrams.net` in a CSP source list
 (`frame-src 'self' draw.io;`) or `"draw.io"` as a quoted allow-list entry. The product name
 "draw.io" in prose is not flagged.
+
+#### Credential encryption key rotation
+
+The app encrypts stored credentials with `CREDENTIAL_ENCRYPTION_KEY` and decrypts with that key or
+any key in `CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS`, a comma-separated list of standard Base64 32-byte
+keys (Core saulpatino-cbts/Work-Cloud_Network_Core#165, AWS #181). Both come from Secrets Manager
+and are injected as ECS container secrets wherever the key is used: the web container always,
+the api container in `byo-api` mode. The previous list is injected only when it is non-empty.
+It reaches Terraform only from the optional GitHub secret
+`CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` (`TF_VAR_credential_encryption_keys_previous`); never a
+dispatch input, a variable or a command line. `210`, the workload variable validation and
+`modules/runtime` reject a list with a non-canonical entry (spaces, a trailing comma, non-zero
+padding bits), a repeated key, or the current key.
+
+`210` runs `scripts/ci/refuse_credential_keyring_plan.py` on the final workload plan in
+`apply_platform` and again in `apply`. It refuses a plan that:
+
+- changes the current key without the outgoing key in the planned previous list;
+- makes a key current that was not already in the previous list before this deploy (not staged);
+- drops any other previous key, unless the environment variable
+  `CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION` equals the keyring version before the deploy:
+  `<current key version id>+<previous list version id>`, the Secrets Manager version IDs, also the
+  workload output `credential_keyring_version` and printed by the refusal. Any change to either
+  secret makes an old confirmation stale.
+- would create a key version over a secret that already exists outside the plan, delete one, or
+  cannot show the values (unknown until apply).
+
+It prints counts and version IDs only, never a key.
+
+**Use environment secrets.** For the duration of a rotation, set `CNA_CREDENTIAL_ENCRYPTION_KEY`
+and `CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` (and the confirmation variable) on the GitHub
+environment, `dev` or `hub` for prod, never at repository level, where they would reach the other
+environment. Rotate one environment at a time.
+
+**Image floor.** The running web and api images must contain the Core #165 keyring support
+before step 2. **Never revert an environment that has used a previous key to an image digest
+from before the keyring:** that image ignores `CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` and cannot
+read anything the old key encrypted. An image rollback during a rotation is unsupported. If the
+new key is suspect but the old one is not compromised, the only safe revert is forward: withdraw
+published portal links, swap the two keys (old current, new previous), deploy web and api
+together, and run the re-encryption with `--apply` until clean.
+
+Steps, per environment (`ENV` is `dev` or `hub`):
+
+1. Generate the new key outside any log: `openssl rand -base64 32`.
+2. **Stage it decrypt-only.** Set `CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` to the new key,
+   keeping any key already listed, and run `210`. Wait until every web and api replica runs the
+   new task definition (`210` rolls both services; confirm with
+   `aws ecs wait services-stable --cluster <ecs_cluster_name> --services <web_service_name> <api service>`).
+3. **Make it current.** If `CNA_CREDENTIAL_ENCRYPTION_KEY` was never set, the outgoing key is the
+   generated one: pipe it straight into the list without printing it, e.g.
+   `OLD=$(aws secretsmanager get-secret-value --secret-id <credential_encryption_key_secret_name> --query SecretString --output text)`.
+   Set `CNA_CREDENTIAL_ENCRYPTION_KEY` to the new key and `CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS`
+   to the outgoing key plus any other retired key still listed (`printf '%s' "$OLD,..." | gh
+   secret set CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS --env ENV`), then run `210`. This step
+   invalidates published portal links: republish them with `320-publish-portal` (the portal's
+   "live" label can stay misleading until Core #308).
+4. **Drain.** Wait for the services to be stable on the new task definition and stop any one-off
+   task still running an older revision (`aws ecs list-tasks --cluster <ecs_cluster_name>`).
+5. **Dry run** the re-encryption as a one-off task on the web task definition, which carries the
+   same environment and secrets as the web service:
+
+   ```bash
+   CLUSTER=<ecs_cluster_name>; SERVICE=<web_service_name>
+   TASKDEF=$(aws ecs describe-services --cluster "$CLUSTER" --services "$SERVICE" \
+     --query 'services[0].taskDefinition' --output text)
+   NETWORK=$(aws ecs describe-services --cluster "$CLUSTER" --services "$SERVICE" \
+     --query 'services[0].networkConfiguration' --output json)
+   TASK=$(aws ecs run-task --cluster "$CLUSTER" --task-definition "$TASKDEF" \
+     --launch-type FARGATE --network-configuration "$NETWORK" --started-by cna-reencrypt \
+     --overrides '{"containerOverrides":[{"name":"cna-web","command":["node","credential-tools/scripts/reencrypt-credentials.mjs"]}]}' \
+     --query 'tasks[0].taskArn' --output text)
+   aws ecs wait tasks-stopped --cluster "$CLUSTER" --tasks "$TASK"
+   aws ecs describe-tasks --cluster "$CLUSTER" --tasks "$TASK" \
+     --query "tasks[0].containers[?name=='cna-web'].exitCode" --output text
+   ```
+
+   The task runs in the app subnets with no public IP, like the service. Its counts are in the
+   web log group. Exit `0` is clean, `1` means failures or conflicts (re-run), `2` means refused
+   or aborted (fix the cause first).
+6. **Re-encrypt:** the same command with
+   `"command":["node","credential-tools/scripts/reencrypt-credentials.mjs","--apply"]`, repeated
+   until it exits `0`.
+7. **Prove it:** a later dry run must exit `0` and report `stale=0 failed=0`.
+8. **Only then retire the old key.** Read the keyring version, from the `credential_keyring_version`
+   output or as
+   `aws secretsmanager list-secret-version-ids --secret-id <name> --query "Versions[?contains(VersionStages,'AWSCURRENT')].VersionId" --output text`
+   for `<credential_encryption_key_secret_name>` and then
+   `<credential_encryption_keys_previous_secret_name>`, joined by `+`. Set
+   `gh variable set CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION --env ENV --body '<current>+<previous>'`,
+   remove the old key from `CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` (delete the secret once the
+   list is empty) and run `210`. Keep the old key in the customer's recovery vault, not here, and
+   delete the confirmation variable afterwards.
+
+Re-run steps 5 to 7 if anything wrote with the old key in between (a replica that had not
+drained, a restored backup). Not covered yet, and tracked on #181: binding the staging and the
+clean dry run to a recorded execution, a guard for switching `byo-api` to `saas` mid-rotation, and
+a verified image floor.
 
 #### Egress DNS allowlist (AWS R-006)
 
@@ -2010,6 +2113,8 @@ Configuration comes from three places, in this order of authority:
 | Secret | `DOCKERHUB_TOKEN` | Pull access for the private `cna` images |
 | Secret | `CNA_ENTRA_CLIENT_SECRET` | Entra client secret, issued outside AWS; Terraform writes it to Secrets Manager (`100` requires it) |
 | Secret | `CNA_POSTGRES_ADMIN_PASSWORD`, `CNA_NEXTAUTH_SECRET`, `CNA_CREDENTIAL_ENCRYPTION_KEY` | Optional overrides only; unset, Terraform generates each value and writes it to Secrets Manager. See [Where runtime secrets live](#where-runtime-secrets-live) |
+| Secret | `CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` | Optional, environment-scoped, only during a [credential key rotation](#credential-encryption-key-rotation): comma-separated decrypt-only keys |
+| Variable | `CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION` | Optional, environment-scoped: the keyring version a clean re-encryption dry run ran against; required by `210` to drop a previous key |
 | Variable | `CORE_OWNER`, `CORE_REPO` | Actual owner and repository of the upstream image publisher; not inferred from the client deployment repository |
 | Variable | `IMAGE_SIGNING_IDENTITY` | The upstream core signing identity, `https://github.com/<core-owner>/<core-repo>/.github/workflows/200-build-images.yml@refs/heads/main` — `210` and `220` verify against this trust anchor |
 | Variable | `REQUIRE_SIGNED_IMAGE_ROLE` | Optional, default `false` (unset). `true` makes `scripts/ci/verify_image_signature.sh` (in `210`, `220` and `320`) also require the core's signed `role=<role>` annotation (`cosign verify -a role=<role>`, core #207, [AWS #125](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/125)); unset, empty or `false` leaves it off and the tag-prefix role check alone applies. **Any other value (`True`, `yes`, `1`) fails every verification** before cosign runs. It is not treated as off. **Do not set it to `true` until the oldest digest this appliance can still roll back to carries the annotation** — every digest signed before core #207 has none, so it would no longer verify, deploy or roll back. Record how that was determined on AWS #125 before flipping. Needs `COSIGN_VERSION` ≥ v3.0.3 |

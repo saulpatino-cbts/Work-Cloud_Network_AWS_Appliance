@@ -106,3 +106,28 @@ output "web_target_group_arn" {
   description = "Web target group ARN (its name depends on web_tls_mode)."
   value       = module.compute.web_target_group_arn
 }
+
+# AWS #181. Secrets Manager version IDs (not values) of the current credential
+# key and the retired-keys list. CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION
+# must equal this before a deploy may drop a previous key.
+output "credential_keyring_version" {
+  description = "Current credential keyring version: <current key version id>+<previous keys version id>."
+  value       = module.runtime.credential_keyring_version
+}
+
+output "credential_encryption_key_secret_name" {
+  description = "Secrets Manager name of the current credential encryption key."
+  value       = module.runtime.credential_encryption_key_secret_name
+}
+
+output "credential_encryption_keys_previous_secret_name" {
+  description = "Secrets Manager name of the retired (decrypt-only) credential keys list."
+  value       = module.runtime.credential_encryption_keys_previous_secret_name
+}
+
+# The one-off re-encryption task (README 'Credential encryption key rotation')
+# runs on this service's task definition and network configuration.
+output "web_service_name" {
+  description = "Web ECS service name."
+  value       = module.compute.web_service_name
+}

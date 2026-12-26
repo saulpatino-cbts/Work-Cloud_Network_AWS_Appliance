@@ -12,10 +12,15 @@
 #
 # Replacement semantics: none of these resources has a keeper, so a value is
 # generated once and stays stable for the life of the state. Downstream, the RDS
-# master password and every Secrets Manager secret_string already carry
+# master password and the other Secrets Manager secret_strings carry
 # ignore_changes, so switching an environment between a supplied and a
-# generated value never rewrites a live secret on its own. Rotation remains the
-# owner procedure in README "Credential rotation and BYO-AI".
+# generated value never rewrites those live secrets on its own. The credential
+# encryption key is the exception (AWS #181): its secret follows this value, so
+# a rotation is a deploy, and 210's refuse_credential_keyring_plan.py refuses
+# any plan that changes it without the outgoing key in
+# CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS. Unsetting a supplied
+# CNA_CREDENTIAL_ENCRYPTION_KEY is such a change. Rotation remains the owner
+# procedure in README "Credential rotation and BYO-AI".
 #
 # The values live in Terraform state, exactly as the supplied TF_VAR_* values
 # always have. The state bucket is SSE-KMS encrypted and versioned and the saved

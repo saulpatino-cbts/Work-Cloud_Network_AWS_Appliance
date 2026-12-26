@@ -38,6 +38,25 @@ output "credential_encryption_key_secret_name" {
   value       = aws_secretsmanager_secret.credential_encryption_key.name
 }
 
+output "credential_encryption_keys_previous_secret_arn" {
+  description = "ARN of the retired (decrypt-only) credential keys secret (AWS #181)."
+  value       = aws_secretsmanager_secret.credential_encryption_keys_previous.arn
+}
+
+output "credential_encryption_keys_previous_secret_name" {
+  description = "Name of the retired (decrypt-only) credential keys secret (AWS #181)."
+  value       = aws_secretsmanager_secret.credential_encryption_keys_previous.name
+}
+
+# Version IDs, never values. The keyring version is what an operator confirms
+# in CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION before a deploy may drop a
+# previous key; scripts/ci/refuse_credential_keyring_plan.py builds the same
+# string from the plan.
+output "credential_keyring_version" {
+  description = "Secrets Manager version IDs of the current key and the previous keys, as <current>+<previous> (identifiers, not values)."
+  value       = "${aws_secretsmanager_secret_version.credential_encryption_key.version_id}+${aws_secretsmanager_secret_version.credential_encryption_keys_previous.version_id}"
+}
+
 output "api_token_secret_arn" {
   description = "ARN of the api bearer-token secret (CNA_API_TOKEN for the api and web containers)."
   value       = aws_secretsmanager_secret.api_token.arn

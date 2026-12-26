@@ -114,6 +114,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The task role's cross-Region grant is narrowed to match: none for a regional
   source, and the Region-less model ARN only for a global one. No resource is
   replaced; no AWS environment exists yet (#54).
+- **Credential encryption key rotation ([#181](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/181)).**
+  An optional `CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` environment secret becomes
+  a Secrets Manager secret injected as `CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS`
+  wherever the current key goes (Core #165). The current key's secret version now
+  follows its configured value, and `210` refuses a workload plan that changes the
+  key without keeping the outgoing one, promotes an unstaged key, or drops a
+  previous key without `CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION`. The
+  README carries the staged rotation and one-off re-encryption runbook.
 - **Keyless AWS discovery ([#182](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/182)).**
   Use the API ECS task role to assume only the customer's root-path
   `CNA-Assessment-Scanner` roles. The appliance account is always denied;

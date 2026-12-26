@@ -141,7 +141,7 @@ EXTERNAL_CMK_CONSUMERS = {
     # ("observability", "aws_cloudwatch_log_group", "contributor_insights") was
     # here until board AWS ARCH-08 follow-up (#118) removed the orphan group.
     ("observability", "aws_sns_topic", "alarms"),
-    # The seven Secrets Manager secret BLOCKS (board AWS ARCH-05). They take
+    # The eight Secrets Manager secret BLOCKS (board AWS ARCH-05). They take
     # the key through var.kms_key_arn, so the same limit applies: this guard
     # checks that each one asks for a CMK, not which key arrives.
     # `origin_verify` is one block but two secrets — it is for_each over the
@@ -150,6 +150,8 @@ EXTERNAL_CMK_CONSUMERS = {
     ("runtime", "aws_secretsmanager_secret", "nextauth_secret"),
     ("runtime", "aws_secretsmanager_secret", "entra_client_secret"),
     ("runtime", "aws_secretsmanager_secret", "credential_encryption_key"),
+    # Retired, decrypt-only credential keys (AWS #181).
+    ("runtime", "aws_secretsmanager_secret", "credential_encryption_keys_previous"),
     ("runtime", "aws_secretsmanager_secret", "api_token"),
     ("runtime", "aws_secretsmanager_secret", "dockerhub"),
     ("runtime", "aws_secretsmanager_secret", "origin_verify"),
@@ -804,7 +806,8 @@ class RuntimeSecretScopeTests(unittest.TestCase):
         # Operator-only origin proof and agent-only registry credentials must
         # not enter the application's list of names.
         app_secret_ids = (
-            "api_token", "credential_encryption_key", "database_url",
+            "api_token", "credential_encryption_key",
+            "credential_encryption_keys_previous", "database_url",
             "entra_client_secret", "nextauth_secret",
         )
         for name in (*app_secret_ids, "dockerhub"):
@@ -1184,7 +1187,7 @@ class KmsKeyPolicyGuardTests(unittest.TestCase):
             with self.subTest(file=path.relative_to(ROOT).as_posix()):
                 self.assertEqual(cmk_required_problems(source), [])
         # A rename or a move would otherwise let this pass on an empty tree.
-        self.assertEqual(seen, 7, "expected seven Secrets Manager secret blocks")
+        self.assertEqual(seen, 8, "expected eight Secrets Manager secret blocks")
 
     def test_the_key_policy_lets_iam_grant_on_the_key(self):
         declaring = [

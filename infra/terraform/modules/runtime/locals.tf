@@ -5,6 +5,11 @@ locals {
   recovery_window   = var.environment == "dev" ? 0 : 30
   dockerhub_enabled = var.dockerhub_username != ""
 
+  # Stored in the previous-keys secret while it holds no keys (AWS #181).
+  # Secrets Manager needs a value; this one can never parse as a key, and
+  # scripts/ci/refuse_credential_keyring_plan.py reads it as an empty list.
+  credential_keys_previous_none = "none"
+
   # ── Origin-verify slots (AWS ARCH-13) ──────────────────────────────────────
   # Two independently generated secrets exist at all times. The ALB accepts
   # both; CloudFront sends exactly one of them (the root picks the active
