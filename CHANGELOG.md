@@ -28,10 +28,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and its objects so the role cannot re-grant them to itself or to an outside
   principal. The boundary drops its statement `Sid`s to stay under IAM's 6144
   characters with the longest inputs, which the size regression now counts. A backend
-  name inside the `<prefix>-artifacts-`/`-logs-` bucket patterns is refused by
-  the bootstrap and the identity module. `330` clears
+  name that starts with, or is a prefix of, `<prefix>-artifacts-`, `-logs-` or
+  `-static-` is refused by the bootstrap and the identity module, and the guard
+  treats any non-application bucket and any table as the backend. `330` clears
   only the current state objects (versions kept) and first refuses a state
-  bucket that is not versioned or expires versions; refuses any
+  bucket that is not versioned, has any enabled expiring lifecycle rule
+  (counted, so ID-less rules are caught), or is named inside a family its
+  sweep empties; refuses any
   deletion-protected `cna-<env>-*` RDS instance instead of lifting the
   protection; force-deletes scheduled secrets in dev only and, for prod, also
   reports the pending KMS key with `cancel-key-deletion` guidance, even after a

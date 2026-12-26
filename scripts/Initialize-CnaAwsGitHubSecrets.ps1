@@ -625,11 +625,13 @@ if ([string]::IsNullOrWhiteSpace($TfstateLockTable)) {
 if ($TfstateBucket -notmatch '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$') {
     throw "TfstateBucket must be a valid 3-63 character S3 bucket name; use an explicit customer-unique name if the generated default is unavailable."
 }
-# AWS #200: the application-bucket patterns carry s3:* in DeploymentBuckets
-# and a full version sweep in 330; a backend named inside one would inherit both.
-foreach ($applicationBucketPrefix in @("$ProjectName-$Environment-$RegionShort-artifacts-", "$ProjectName-$Environment-$RegionShort-logs-")) {
-    if ($TfstateBucket.StartsWith($applicationBucketPrefix, [System.StringComparison]::Ordinal)) {
-        throw "TfstateBucket must not start with '$applicationBucketPrefix': that application-bucket pattern grants the deploy role s3:* and is swept by 330-teardown."
+# AWS #200: the application-bucket families carry s3:* in DeploymentBuckets
+# (artifacts, logs) and a full version sweep in 330 (all three); a backend
+# named inside one would inherit both. A backend whose name is a prefix of a
+# family is refused too, so no name can sit on either side of the boundary.
+foreach ($applicationBucketPrefix in @("$ProjectName-$Environment-$RegionShort-artifacts-", "$ProjectName-$Environment-$RegionShort-logs-", "$ProjectName-$Environment-$RegionShort-static-")) {
+    if ($TfstateBucket.StartsWith($applicationBucketPrefix, [System.StringComparison]::Ordinal) -or $applicationBucketPrefix.StartsWith($TfstateBucket, [System.StringComparison]::Ordinal)) {
+        throw "TfstateBucket must not start with, or be a prefix of, '$applicationBucketPrefix': that application-bucket family is swept by 330-teardown (and artifacts/logs grant the deploy role s3:*)."
     }
 }
 if ($TfstateLockTable -notmatch '^[A-Za-z0-9_.-]{3,255}$') {

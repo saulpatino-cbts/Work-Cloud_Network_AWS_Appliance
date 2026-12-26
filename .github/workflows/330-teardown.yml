@@ -215,9 +215,22 @@ jobs:
       # bucket as found, so check here, before anything is destroyed: refuse
       # a bucket whose versioning is not Enabled (a delete would then remove
       # the null version for good) or that carries an enabled rule expiring
-      # current or noncurrent versions.
+      # current or noncurrent versions. Rules are counted, not listed by ID:
+      # a rule without an ID would vanish from an ID projection. An existing
+      # install may also predate the bootstrap's refusal of a backend named
+      # inside an application-bucket family; the sweep below would then purge
+      # every state version, so refuse that name before anything is emptied.
       - name: Refuse an unrecoverable state bucket
         run: |
+          for FAMILY in static artifacts logs; do
+            SWEPT="${NAME_PREFIX}-${FAMILY}-"
+            case "$TFSTATE_BUCKET" in
+              "$SWEPT"*)
+                echo "::error::State bucket $TFSTATE_BUCKET sits inside the application-bucket family ${SWEPT}*, which this teardown empties of every version (AWS #200). The owner must migrate the backend to a name outside ${NAME_PREFIX}-static-, -artifacts- and -logs- (re-run the bootstrap with -TfstateBucket, then terraform init -migrate-state) before teardown."
+                exit 1
+                ;;
+            esac
+          done
           if ! VERSIONING=$(aws s3api get-bucket-versioning --bucket "$TFSTATE_BUCKET" --query Status --output text 2>&1); then
             echo "::error::Could not read versioning on state bucket $TFSTATE_BUCKET: $VERSIONING"
             exit 1
@@ -227,15 +240,19 @@ jobs:
             exit 1
           fi
           if ! EXPIRING=$(aws s3api get-bucket-lifecycle-configuration --bucket "$TFSTATE_BUCKET" \
-            --query "Rules[?Status=='Enabled' && (Expiration || NoncurrentVersionExpiration)].ID" --output text 2>&1); then
+            --query "length(Rules[?Status=='Enabled' && (Expiration || NoncurrentVersionExpiration)])" --output text 2>&1); then
             if ! printf '%s' "$EXPIRING" | grep -q 'NoSuchLifecycleConfiguration'; then
               echo "::error::Could not read the lifecycle configuration of state bucket $TFSTATE_BUCKET: $EXPIRING"
               exit 1
             fi
-            EXPIRING=""
+            EXPIRING=0
           fi
-          if [ -n "$EXPIRING" ] && [ "$EXPIRING" != "None" ]; then
-            echo "::error::State bucket $TFSTATE_BUCKET has lifecycle rule(s) that expire state versions ($EXPIRING), so cleared state would not stay recoverable (AWS #200). The owner must remove those rules before teardown."
+          if ! [[ "$EXPIRING" =~ ^[0-9]+$ ]]; then
+            echo "::error::Could not count the expiring lifecycle rules of state bucket $TFSTATE_BUCKET: $EXPIRING"
+            exit 1
+          fi
+          if [ "$EXPIRING" -ne 0 ]; then
+            echo "::error::State bucket $TFSTATE_BUCKET has $EXPIRING enabled lifecycle rule(s) that expire state versions, so cleared state would not stay recoverable (AWS #200). The owner must remove those rules before teardown."
             exit 1
           fi
           echo "State bucket $TFSTATE_BUCKET is versioned with no expiring lifecycle rule."
@@ -257,6 +274,10 @@ jobs:
 
           empty_bucket() {
             local BUCKET="$1"
+            if [ "$BUCKET" = "$TFSTATE_BUCKET" ]; then
+              echo "::error::Refusing to empty $BUCKET: it is the Terraform state bucket (AWS #200)."
+              exit 1
+            fi
             echo "Emptying s3://$BUCKET (all versions and delete markers)..."
             while :; do
               BATCH=$(aws s3api list-object-versions --bucket "$BUCKET" --max-items 1000 --output json \

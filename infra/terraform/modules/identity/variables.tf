@@ -51,11 +51,14 @@ variable "tfstate_bucket_name" {
   type        = string
 
   # AWS #200: DeploymentBuckets grants s3:* on <name_prefix>-artifacts-* and
-  # -logs-*, and 330 sweeps every version from those buckets. A backend named
-  # inside either pattern would inherit both.
+  # -logs-*, and 330 sweeps every version from those and -static-*. A backend
+  # named inside any of them, or whose name is a prefix of one, is refused.
   validation {
-    condition     = !startswith(var.tfstate_bucket_name, "${var.name_prefix}-artifacts-") && !startswith(var.tfstate_bucket_name, "${var.name_prefix}-logs-")
-    error_message = "tfstate_bucket_name must not start with <name_prefix>-artifacts- or <name_prefix>-logs-: those application-bucket patterns carry s3:* and a full version sweep in 330."
+    condition = alltrue([
+      for family in ["artifacts", "logs", "static"] :
+      !startswith(var.tfstate_bucket_name, "${var.name_prefix}-${family}-") && !startswith("${var.name_prefix}-${family}-", var.tfstate_bucket_name)
+    ])
+    error_message = "tfstate_bucket_name must not start with, or be a prefix of, <name_prefix>-artifacts-, -logs- or -static-: those application-bucket families are swept by 330 (and artifacts/logs carry s3:*)."
   }
 }
 

@@ -735,10 +735,14 @@ boundary; an explicit Deny also beats any bucket-policy grant. To stay inside
 IAM's 6144-character limit with the longest inputs (63-character bucket name,
 vendor-hosted discovery, the certificate grant), the boundary carries no
 statement `Sid`s; the size regression counts the worst case. The guard reads every configurable ARN
-part as a wildcard, and both the bootstrap and the identity module refuse a
-backend name inside the `<prefix>-artifacts-` / `-logs-` patterns, which carry
-`s3:*` and are swept by `330`
-(`test_the_backend_cannot_be_named_into_an_application_bucket_pattern`). The role keeps `s3:DeleteObject` (a delete
+part as a wildcard and treats any S3 resource outside the `<prefix>-artifacts-` /
+`-logs-` / `-static-` application families, and any DynamoDB table, as the backend.
+Both the bootstrap and the identity module refuse a backend name that starts
+with one of those families, or is a prefix of one, because they carry `s3:*` or
+are swept by `330`
+(`test_the_backend_cannot_be_named_into_an_application_bucket_pattern`); `330`
+also refuses to run against an older backend already named inside one, until the
+owner migrates it. The role keeps `s3:DeleteObject` (a delete
 marker on the versioned bucket — the prior versions survive) and
 `s3:PutBucketVersioning`, which `000` uses to turn versioning **on** on every
 run. That leaves one residual right: the role *could* suspend versioning, after
@@ -829,7 +833,10 @@ configure the required controls, and verify the effective settings (see board is
      That holds only while the bucket is versioned and nothing expires versions: `000` enables
      versioning and adds no lifecycle rule, but reuses an existing bucket as found, so `330`
      checks first and refuses a state bucket whose versioning is not `Enabled` or that has an
-     enabled rule with `Expiration` or `NoncurrentVersionExpiration`.
+     enabled rule with `Expiration` or `NoncurrentVersionExpiration` (rules are counted, so a
+     rule without an ID still counts). It also refuses a state bucket named inside the
+     `<prefix>-static-`/`-artifacts-`/`-logs-` families its bucket sweep empties, and the sweep
+     itself skips nothing silently: it fails if handed the state bucket.
    - **Deletion protection is refused, never lifted.** If any RDS instance named
      `cna-<env>-*` has deletion protection on (prod does), `330` stops before any destroy and
      names the command an owner would run deliberately. It scans by environment prefix, so a

@@ -6723,7 +6723,7 @@ class TeardownRecoverabilityTests(_ShellStepTestCase):
         self.assertTrue(all(c.startswith("rds describe-db-instances") for c in calls), calls)
         return result, calls
 
-    def bucket_guard(self, versioning, lifecycle="", lifecycle_status=0):
+    def bucket_guard(self, versioning, lifecycle="0", lifecycle_status=0, bucket="cna-tfstate-synthetic"):
         argv = self._aws_stub(
             {
                 "s3api get-bucket-versioning": ("MOCK_VERSIONING", "MOCK_ZERO"),
@@ -6735,7 +6735,8 @@ class TeardownRecoverabilityTests(_ShellStepTestCase):
         result = self.run_script(
             step["run"],
             {
-                "TFSTATE_BUCKET": "cna-tfstate-synthetic",
+                "TFSTATE_BUCKET": bucket,
+                "NAME_PREFIX": "cna-dev-use1",
                 "MOCK_VERSIONING": versioning,
                 "MOCK_ZERO": "0",
                 "MOCK_LIFECYCLE": lifecycle,
@@ -6780,9 +6781,32 @@ class TeardownRecoverabilityTests(_ShellStepTestCase):
 
     def test_a_versioned_bucket_without_expiry_continues(self):
         missing = "An error occurred (NoSuchLifecycleConfiguration) when calling GetBucketLifecycleConfiguration"
-        for lifecycle, status in (("", 0), ("None", 0), (missing, 254)):
+        for lifecycle, status in (("0", 0), (missing, 254)):
             result = self.bucket_guard("Enabled", lifecycle, status)
             self.assertEqual(result.returncode, 0, result.stdout)
+
+    def test_expiring_rules_are_counted_not_listed_by_id(self):
+        # An ID projection drops a rule without an ID, and a rule named
+        # `None` read like an empty result; a count has neither hole.
+        step = workflow_step(self.FILE, "terraform-destroy", self.BUCKET_GUARD)["run"]
+        self.assertIn("--query \"length(Rules[?Status=='Enabled' && (Expiration || NoncurrentVersionExpiration)])\"", step)
+        self.assertNotIn("].ID", step)
+        for unreadable in ("", "None", "expire-old-state"):
+            with self.subTest(output=unreadable):
+                result = self.bucket_guard("Enabled", unreadable)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("::error::Could not count the expiring lifecycle rules", result.stdout)
+
+    def test_a_backend_inside_a_swept_bucket_family_stops_the_teardown(self):
+        # An install older than the bootstrap's name check could keep state in
+        # a bucket the sweep below empties of every version.
+        for family in ("static", "artifacts", "logs"):
+            with self.subTest(family=family):
+                result = self.bucket_guard("Enabled", bucket=f"cna-dev-use1-{family}-state")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(f"sits inside the application-bucket family cna-dev-use1-{family}-*", result.stdout)
+        run = workflow_step(self.FILE, "terraform-destroy", "Lift deletion guards (bucket contents)")["run"]
+        self.assertIn('if [ "$BUCKET" = "$TFSTATE_BUCKET" ]; then', run)
 
     def test_an_unversioned_or_suspended_bucket_stops_the_teardown(self):
         for versioning in ("Suspended", "None"):
@@ -6791,9 +6815,9 @@ class TeardownRecoverabilityTests(_ShellStepTestCase):
             self.assertIn("not Enabled, so clearing state would not be recoverable", result.stdout)
 
     def test_an_expiring_lifecycle_rule_stops_the_teardown(self):
-        result = self.bucket_guard("Enabled", "expire-old-state")
+        result = self.bucket_guard("Enabled", "2")
         self.assertEqual(result.returncode, 1)
-        self.assertIn("lifecycle rule(s) that expire state versions (expire-old-state)", result.stdout)
+        self.assertIn("has 2 enabled lifecycle rule(s) that expire state versions", result.stdout)
 
     def test_an_unreadable_lifecycle_fails_closed(self):
         result = self.bucket_guard("Enabled", "An error occurred (AccessDenied)", 254)

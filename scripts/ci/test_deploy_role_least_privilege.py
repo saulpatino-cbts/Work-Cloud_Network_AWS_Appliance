@@ -231,6 +231,18 @@ STATE_BACKEND_CONCRETE_ARNS = (
 )
 _PLACEHOLDER = re.compile(r"<[^<>]+>")
 
+#: The application-bucket families the bootstrap and the identity module
+#: refuse as a backend name (`<prefix>-artifacts-`, `-logs-`, `-static-`).
+#: Only a bucket pattern that begins with one of these, literally after the
+#: name prefix, is proven not to be the backend; any other bucket pattern --
+#: a custom backend can carry any name -- is treated as reaching it.
+APPLICATION_BUCKET_FAMILIES = ("artifacts", "logs", "static")
+_APPLICATION_BUCKET = re.compile(
+    r"^arn:<partition>:s3:::<prefix>-(?:%s)-" % "|".join(APPLICATION_BUCKET_FAMILIES)
+)
+_S3_RESOURCE = re.compile(r"^arn:[^:]*:s3:::")
+_DYNAMODB_TABLE = re.compile(r"^arn:[^:]*:dynamodb:[^:]*:[^:]*:table/")
+
 
 def _granted_purge_actions(actions):
     """The state-purge actions that any (possibly wildcard) action grants."""
@@ -243,11 +255,23 @@ def _granted_purge_actions(actions):
 
 
 def _targets_state_backend(resource):
-    """True when a canonical resource names, or wildcards onto, the backend."""
+    """True when a canonical resource names, or could name, the backend.
+
+    The backend bucket and lock table names are configurable, so matching a
+    few sample names is not enough: `arn:aws:s3:::customer-*` and a prod
+    table pattern would slip past. Any S3 resource is therefore read as
+    reaching the backend unless it sits inside an application-bucket family
+    that validation refuses as a backend name, and any table resource is read
+    as reaching the lock table.
+    """
     if "<statebucket>" in resource or "<locktable>" in resource:
         return True
     pattern = _PLACEHOLDER.sub("*", resource)
-    return any(fnmatch.fnmatchcase(arn, pattern) for arn in STATE_BACKEND_CONCRETE_ARNS)
+    if any(fnmatch.fnmatchcase(arn, pattern) for arn in STATE_BACKEND_CONCRETE_ARNS):
+        return True
+    if _S3_RESOURCE.match(pattern):
+        return not _APPLICATION_BUCKET.match(resource)
+    return bool(_DYNAMODB_TABLE.match(pattern))
 
 
 #: The services allowed to appear in `iam:AWSServiceName`. Each creates its
@@ -1783,21 +1807,37 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
             ("s3:DeleteBucket", f"arn:{partition}:s3:::*-tfstate-*"),
             ("s3:DeleteObjectVersion", f"arn:{partition}:s3:::*/${{var.environment}}/workload.tfstate"),
             ("dynamodb:DeleteTable", "arn:aws:dynamodb:*:*:table/*"),
+            # Names no sample carries: a prod table and a custom backend bucket.
+            ("dynamodb:DeleteTable", "arn:aws:dynamodb:*:*:table/cna-prod-tfstate-*"),
+            ("s3:DeleteBucket", "arn:aws:s3:::customer-*"),
+            ("s3:PutBucketPolicy", "arn:aws:s3:::customer-state"),
+            # A leading wildcard is not confined to an application family.
+            ("s3:DeleteObjectVersion", f"arn:{partition}:s3:::*-artifacts-*/*"),
         ):
             with self.subTest(action=action, resource=resource):
                 self.assertTrue(self._state_purge_grants([statement(action, resource)]))
         self.assertEqual(self._state_purge_grants([statement("s3:DeleteObject", objects)]), [])
+        for family in APPLICATION_BUCKET_FAMILIES:
+            confined = f"arn:{partition}:s3:::${{var.name_prefix}}-{family}-*/*"
+            with self.subTest(confined=confined):
+                self.assertEqual(self._state_purge_grants([statement("s3:*", confined)]), [])
 
     def test_the_backend_cannot_be_named_into_an_application_bucket_pattern(self):
         """AWS #200: DeploymentBuckets grants s3:* on <prefix>-artifacts-* and
-        -logs-*, which this guard does not attribute to the backend. Both
-        inputs must therefore refuse a backend name inside those patterns."""
+        -logs-*, and 330 sweeps every version from those and -static-*; this
+        guard does not attribute those families to the backend. Both inputs
+        must therefore refuse a backend name inside them, or one that is a
+        prefix of them."""
         ps1 = read(SCRIPT, "bootstrap script")
         tf = read(IDENTITY_TF.parent / "variables.tf", "identity variables")
-        for suffix in ("artifacts", "logs"):
+        families = ", ".join(f'"{f}"' for f in APPLICATION_BUCKET_FAMILIES)
+        self.assertIn(f"for family in [{families}] :", tf)
+        self.assertIn('!startswith(var.tfstate_bucket_name, "${var.name_prefix}-${family}-")', tf)
+        self.assertIn('!startswith("${var.name_prefix}-${family}-", var.tfstate_bucket_name)', tf)
+        for suffix in APPLICATION_BUCKET_FAMILIES:
             with self.subTest(suffix=suffix):
                 self.assertIn(f'"$ProjectName-$Environment-$RegionShort-{suffix}-"', ps1)
-                self.assertIn(f'startswith(var.tfstate_bucket_name, "${{var.name_prefix}}-{suffix}-")', tf)
+        self.assertIn("$applicationBucketPrefix.StartsWith($TfstateBucket", ps1)
 
     def test_the_boundary_denies_purging_state_versions(self):
         """AWS #200: the Allow guard above is not enough on its own.
