@@ -372,9 +372,10 @@ module "security" {
   acm_certificate_arn = var.acm_certificate_arn
   route53_zone_id     = var.route53_zone_id
 
-  enable_edge_logging    = var.enable_edge_logging
-  log_bucket_domain_name = module.storage.logs_bucket_domain_name
-  log_retention_days     = var.log_retention_days
+  enable_edge_logging = var.enable_edge_logging
+  log_bucket_arn      = module.storage.logs_bucket_arn
+  log_bucket_id       = module.storage.logs_bucket_id
+  log_retention_days  = var.log_retention_days
 
   # AWS ARCH-13: the distribution sends the ACTIVE slot; the ALB accepts both,
   # so this is the only thing a rotation moves.

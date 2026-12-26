@@ -668,8 +668,9 @@ resource "aws_wafv2_web_acl_logging_configuration" "platform" {
   # every record (UriPath redaction would blank the path of ALL requests and
   # with it the forensic value of the whole log). Every other record is kept
   # as before. The CloudWatch metric of the label rule still counts portal
-  # requests, and CloudFront standard logs (short retention, see the storage
-  # module) still record them. label_name must be fully qualified.
+  # requests, and CloudFront standard logs v2 still record them, without the
+  # path, query or Referer (aws_cloudwatch_log_delivery.edge_access below).
+  # label_name must be fully qualified.
   # Sources, read 2026-12-21:
   #   https://docs.aws.amazon.com/waf/latest/APIReference/API_LoggingFilter.html
   #   https://docs.aws.amazon.com/waf/latest/APIReference/API_LabelNameCondition.html
@@ -849,29 +850,13 @@ resource "aws_cloudfront_distribution" "platform" {
     origin_request_policy_id = data.aws_cloudfront_origin_request_policy.all_viewer_except_host[0].id
   }
 
-  # Standard access logs to the storage module's edge log bucket (the bucket
-  # keeps ACLs enabled for exactly this). Cookies are never logged: the Auth.js
-  # session cookie would otherwise land in the log objects.
-  #
-  # AWS #167: legacy standard logging has no field selection, so cs-uri-stem —
-  # and with it the portal token in /api/portal/<token> — is in every portal
-  # request's line. Standard logging v2 (CloudWatch vended log delivery) can
-  # drop the field, but only for ALL requests and through a different delivery
-  # path this repository cannot verify offline; it is the recorded follow-up.
-  # Until then the bucket's objects expire after the storage module's own
-  # short edge_access_log_retention_days, not log_retention_days. Sources, read
-  # 2026-12-21:
-  #   https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/standard-logging-legacy-s3.html
-  #   https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/standard-logging.html
-  dynamic "logging_config" {
-    for_each = var.enable_edge_logging && var.log_bucket_domain_name != null ? [1] : []
-
-    content {
-      bucket          = var.log_bucket_domain_name
-      prefix          = var.cloudfront_log_prefix
-      include_cookies = false
-    }
-  }
+  # No logging_config here, on purpose (AWS #167). Legacy standard logging has
+  # no field selection, so cs-uri-stem — and with it the portal token in
+  # /api/portal/<token> — was in every portal request's line. Access logs now
+  # go through standard logging v2 (aws_cloudwatch_log_delivery.edge_access
+  # below), which leaves the path, query, Referer and cookie fields out.
+  # Enabling v2 does not disable legacy logging, so legacy logging must stay
+  # off; test_portal_token_log_protection.py fails if logging_config returns.
 
   restrictions {
     geo_restriction {
@@ -916,4 +901,144 @@ resource "aws_cloudfront_distribution" "platform" {
   }
 
   tags = merge(var.tags, { Name = "${var.name_prefix}-cdn" })
+}
+
+# ─── CloudFront standard logging v2 (AWS #167) ───────────────────────────────
+# Access logs reach the storage module's edge log bucket through CloudWatch
+# Logs vended log delivery instead of legacy logging_config, because only v2
+# can choose the fields. record_fields is an allow-list that leaves out
+#   cs-uri-stem   the request path, which holds the portal token in
+#                 /api/portal/<token> (core #260);
+#   cs-uri-query  the query string;
+#   cs(Referer)   the page that sent the request: a browser can send the portal
+#                 page's own URL, token included;
+#   cs(Cookie)    the Auth.js session cookie (legacy include_cookies = false);
+#   fle-encrypted-fields  field-level encryption is not used here.
+# The list applies to every request, not only portal ones: no edge log holds a
+# path. The WAF log still records non-portal paths for forensics.
+# test_portal_token_log_protection.py fails if any of the first four returns,
+# if record_fields stops being a literal list, or if logging_config returns.
+#
+# CloudFront requires every v2 API call in us-east-1, whatever the bucket's
+# Region, so source, destination and delivery use the edge alias. Output is
+# w3c, the legacy format; it cannot be changed after the destination exists.
+# The bucket stays SSE-S3, so no KMS key policy is needed. A separate prefix
+# keeps v2 objects apart from any legacy ones, as AWS recommends; the bucket's
+# lifecycle (edge_access_log_retention_days) still expires them.
+# Settings can take up to 12 hours to take effect. Sources, read 2026-12-26:
+#   https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/standard-logging.html
+#   https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/AWS-logs-infrastructure-V2-S3.html
+#   hashicorp/aws v5.100.0 (the version in every .terraform.lock.hcl):
+#   website/docs/r/cloudwatch_log_delivery{,_source,_destination}.html.markdown
+resource "aws_cloudwatch_log_delivery_source" "edge_access" {
+  count    = local.edge_access_logging ? 1 : 0
+  provider = aws.us_east_1
+
+  name         = "${var.name_prefix}-cf-access"
+  log_type     = "ACCESS_LOGS"
+  resource_arn = aws_cloudfront_distribution.platform[0].arn
+
+  tags = var.tags
+}
+
+resource "aws_cloudwatch_log_delivery_destination" "edge_access" {
+  count    = local.edge_access_logging ? 1 : 0
+  provider = aws.us_east_1
+
+  name          = "${var.name_prefix}-cf-access-s3"
+  output_format = "w3c"
+
+  delivery_destination_configuration {
+    destination_resource_arn = "${var.log_bucket_arn}/${var.cloudfront_log_prefix}"
+  }
+
+  tags = var.tags
+
+  lifecycle {
+    precondition {
+      condition     = var.log_bucket_arn != null && var.log_bucket_id != null
+      error_message = "log_bucket_arn and log_bucket_id are required when enable_cloudfront and enable_edge_logging are both true."
+    }
+  }
+}
+
+# The bucket policy statement AWS documents for vended log delivery to S3,
+# scoped to this account and to this delivery source. The bucket is in the
+# workload Region, so the policy uses the default provider; the condition
+# names the us-east-1 account through the edge identity. The statement keeps
+# AWS's own Sid so that, if the deploy role's s3:PutBucketPolicy lets
+# CloudWatch Logs check the policy, it finds the grant already in place.
+resource "aws_s3_bucket_policy" "edge_access_logs" {
+  count  = local.edge_access_logging ? 1 : 0
+  bucket = var.log_bucket_id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid       = "AWSLogDeliveryWrite"
+        Effect    = "Allow"
+        Principal = { Service = "delivery.logs.amazonaws.com" }
+        Action    = "s3:PutObject"
+        Resource  = "${var.log_bucket_arn}/*"
+        Condition = {
+          StringEquals = {
+            "s3:x-amz-acl"      = "bucket-owner-full-control"
+            "aws:SourceAccount" = data.aws_caller_identity.edge.account_id
+          }
+          ArnLike = {
+            "aws:SourceArn" = aws_cloudwatch_log_delivery_source.edge_access[0].arn
+          }
+        }
+      },
+    ]
+  })
+}
+
+resource "aws_cloudwatch_log_delivery" "edge_access" {
+  count    = local.edge_access_logging ? 1 : 0
+  provider = aws.us_east_1
+
+  delivery_source_name     = aws_cloudwatch_log_delivery_source.edge_access[0].name
+  delivery_destination_arn = aws_cloudwatch_log_delivery_destination.edge_access[0].arn
+
+  # Allow-list, in the order AWS lists the fields. Literal on purpose: the
+  # guard must be able to read it. Never add cs-uri-stem, cs-uri-query,
+  # cs(Referer) or cs(Cookie).
+  record_fields = [
+    "date",
+    "time",
+    "x-edge-location",
+    "sc-bytes",
+    "c-ip",
+    "cs-method",
+    "cs(Host)",
+    "sc-status",
+    "cs(User-Agent)",
+    "x-edge-result-type",
+    "x-edge-request-id",
+    "x-host-header",
+    "cs-protocol",
+    "cs-bytes",
+    "time-taken",
+    "x-forwarded-for",
+    "ssl-protocol",
+    "ssl-cipher",
+    "x-edge-response-result-type",
+    "cs-protocol-version",
+    "fle-status",
+    "c-port",
+    "time-to-first-byte",
+    "x-edge-detailed-result-type",
+    "sc-content-type",
+    "sc-content-len",
+    "sc-range-start",
+    "sc-range-end",
+    "c-country",
+    "cache-behavior-path-pattern",
+  ]
+
+  tags = var.tags
+
+  depends_on = [aws_s3_bucket_policy.edge_access_logs]
 }

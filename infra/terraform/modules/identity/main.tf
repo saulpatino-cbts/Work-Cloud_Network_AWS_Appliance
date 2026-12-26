@@ -420,6 +420,13 @@ resource "aws_iam_policy" "deploy_write" {
           "secretsmanager:*",
           "cloudfront:*",
           "wafv2:*",
+          # AWS #167: CloudFront standard logging v2 (security module) relies
+          # on cloudfront:* for cloudfront:AllowVendedLogDeliveryForResource
+          # and on logs:* for logs:PutDeliverySource, PutDeliveryDestination,
+          # CreateDelivery and their Get/Delete/Describe/Update actions, all on
+          # Resource "*". The edge log bucket's policy and ownership controls
+          # come from DeploymentBuckets' s3:* on <prefix>-logs-*.
+          # test_deploy_role_least_privilege.py pins each of them.
           "logs:*",
           # `iam:*` was here. It is now the twelve scoped IAM statements below
           # (board AWS ARCH-10): on Resource "*" with no condition it let this

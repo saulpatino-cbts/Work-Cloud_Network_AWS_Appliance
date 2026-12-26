@@ -90,21 +90,33 @@ variable "route53_zone_id" {
 }
 
 variable "enable_edge_logging" {
-  description = "Write CloudFront standard access logs to the edge log bucket and WAF web-ACL logs to a CloudWatch log group, so edge traffic and blocked requests are auditable."
+  description = "Write CloudFront access logs (standard logging v2, without the path, query, Referer or cookie fields) to the edge log bucket and WAF web-ACL logs to a CloudWatch log group, so edge traffic and blocked requests are auditable."
   type        = bool
   default     = true
 }
 
-variable "log_bucket_domain_name" {
-  description = "Bucket domain name of the edge access-log bucket (from the storage module). Required when enable_edge_logging is true and CloudFront is enabled; null skips CloudFront logging."
+variable "log_bucket_arn" {
+  description = "ARN of the edge access-log bucket (from the storage module). Required when enable_edge_logging and enable_cloudfront are both true."
+  type        = string
+  default     = null
+}
+
+variable "log_bucket_id" {
+  description = "Name (ID) of the edge access-log bucket (from the storage module), for its bucket policy. Required when enable_edge_logging and enable_cloudfront are both true."
   type        = string
   default     = null
 }
 
 variable "cloudfront_log_prefix" {
-  description = "Key prefix for CloudFront standard logs inside the edge access-log bucket."
+  description = "Key prefix for CloudFront standard logging v2 objects inside the edge access-log bucket, without a trailing slash. Separate from the legacy cloudfront/ prefix, as AWS recommends."
   type        = string
-  default     = "cloudfront/"
+  default     = "cloudfront-v2"
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^[0-9A-Za-z_-]+(/[0-9A-Za-z_-]+)*$", var.cloudfront_log_prefix))
+    error_message = "cloudfront_log_prefix must be one or more segments of letters, digits, _ or -, separated by / and with no leading or trailing slash."
+  }
 }
 
 variable "log_retention_days" {

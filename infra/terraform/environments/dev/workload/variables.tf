@@ -204,7 +204,7 @@ variable "db_iam_authentication_enabled" {
 }
 
 variable "enable_edge_logging" {
-  description = "CloudFront standard access logs to the edge log bucket and WAF web-ACL logs to CloudWatch (us-east-1). The WAF log group keeps log_retention_days; the edge log bucket keeps edge_access_log_retention_days. WAF records of client portal requests (/api/portal/<token>) are dropped (AWS #167)."
+  description = "CloudFront access logs (standard logging v2, without the path, query, Referer or cookie fields) to the edge log bucket and WAF web-ACL logs to CloudWatch (us-east-1). The WAF log group keeps log_retention_days; the edge log bucket keeps edge_access_log_retention_days. WAF records of client portal requests (/api/portal/<token>) are dropped (AWS #167)."
   type        = bool
   default     = true
 }

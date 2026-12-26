@@ -379,6 +379,58 @@ def _mutation_expired_edge_logs_linger_as_noncurrent_versions(base):
     )
 
 
+def _mutation_legacy_cloudfront_logging_returns(base):
+    """AWS #167. Legacy `logging_config` comes back beside standard logging
+    v2. Enabling v2 does not disable legacy logging, and legacy logs have no
+    field selection, so every portal token would reach the bucket again.
+    Only the portal-token log guard may go red."""
+    _sub(
+        base / "infra/terraform/modules/security/main.tf",
+        "  restrictions {\n    geo_restriction {",
+        "  logging_config {\n"
+        '    bucket          = "edge-logs.s3.amazonaws.com"\n'
+        "    include_cookies = false\n"
+        "  }\n\n"
+        "  restrictions {\n    geo_restriction {",
+    )
+
+
+def _mutation_the_v2_delivery_is_disabled(base):
+    """AWS #167. The v2 delivery's count is inverted against its source's:
+    with edge logging enabled CloudFront would deliver no access logs, and
+    the field selection the guard checks would never apply.
+    Only the portal-token log guard may go red."""
+    _sub(
+        base / "infra/terraform/modules/security/main.tf",
+        'resource "aws_cloudwatch_log_delivery" "edge_access" {\n'
+        "  count    = local.edge_access_logging ? 1 : 0\n",
+        'resource "aws_cloudwatch_log_delivery" "edge_access" {\n'
+        "  count    = local.edge_access_logging ? 0 : 1\n",
+    )
+
+
+def _mutation_the_v2_delivery_selects_the_query_and_referer(base):
+    """AWS #167. The v2 allow-list gains cs-uri-query and cs(Referer); a
+    browser sends the portal page's own URL, token included, as the Referer.
+    Only the portal-token log guard may go red."""
+    _sub(
+        base / "infra/terraform/modules/security/main.tf",
+        '    "cs(Host)",\n',
+        '    "cs(Host)",\n    "cs-uri-query",\n    "cs(Referer)",\n',
+    )
+
+
+def _mutation_the_v2_field_selection_is_hidden_in_a_local(base):
+    """AWS #167. record_fields moves to a local the guard cannot resolve,
+    from which cs-uri-stem could return unseen. Only the portal-token log
+    guard may go red."""
+    _sub(
+        base / "infra/terraform/modules/security/main.tf",
+        "  record_fields = [\n",
+        "  record_fields = local.edge_record_fields\n  _unused = [\n",
+    )
+
+
 def _mutation_the_portal_label_names_another_account(base):
     """Review of #186. The DROP label is qualified with the default
     provider's caller identity instead of the web ACL's us-east-1 one, so
@@ -616,6 +668,26 @@ MUTATIONS = (
     (
         "the portal DROP label names another account",
         _mutation_the_portal_label_names_another_account,
+        {"test_portal_token_log_protection.py"},
+    ),
+    (
+        "legacy CloudFront logging_config returns beside v2",
+        _mutation_legacy_cloudfront_logging_returns,
+        {"test_portal_token_log_protection.py"},
+    ),
+    (
+        "the v2 delivery selects cs-uri-query and cs(Referer)",
+        _mutation_the_v2_delivery_selects_the_query_and_referer,
+        {"test_portal_token_log_protection.py"},
+    ),
+    (
+        "the v2 delivery is disabled while its source is enabled",
+        _mutation_the_v2_delivery_is_disabled,
+        {"test_portal_token_log_protection.py"},
+    ),
+    (
+        "the v2 field selection is hidden in a local",
+        _mutation_the_v2_field_selection_is_hidden_in_a_local,
         {"test_portal_token_log_protection.py"},
     ),
     (

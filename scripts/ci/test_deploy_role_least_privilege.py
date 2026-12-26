@@ -1917,6 +1917,113 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
         )
         self.assertEqual(len(ps), len(tf))
 
+    # --- CloudFront standard logging v2 (AWS #167) -------------------------
+
+    #: What the security module's v2 delivery needs from the deploy role,
+    #: from the CloudFront and CloudWatch Logs pages (read 2026-12-26):
+    #: https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/standard-logging.html
+    #: https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/AWS-logs-infrastructure-V2-S3.html
+    #: https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazoncloudfront.html
+    EDGE_LOG_DELIVERY_ACTIONS = (
+        "logs:PutDeliverySource",
+        "logs:GetDeliverySource",
+        "logs:DeleteDeliverySource",
+        "logs:DescribeDeliverySources",
+        "logs:PutDeliveryDestination",
+        "logs:GetDeliveryDestination",
+        "logs:DeleteDeliveryDestination",
+        "logs:DescribeDeliveryDestinations",
+        "logs:PutDeliveryDestinationPolicy",
+        "logs:GetDeliveryDestinationPolicy",
+        "logs:DeleteDeliveryDestinationPolicy",
+        "logs:CreateDelivery",
+        "logs:GetDelivery",
+        "logs:DeleteDelivery",
+        "logs:UpdateDeliveryConfiguration",
+        "logs:DescribeDeliveries",
+        "logs:TagResource",
+        "logs:UntagResource",
+        "logs:ListTagsForResource",
+        "cloudfront:AllowVendedLogDeliveryForResource",
+    )
+    #: Bucket actions on the edge log bucket: its policy (the v2 grant to
+    #: delivery.logs.amazonaws.com) and its ownership controls (ACLs off).
+    EDGE_LOG_BUCKET_ACTIONS = (
+        "s3:PutBucketPolicy",
+        "s3:GetBucketPolicy",
+        "s3:DeleteBucketPolicy",
+        "s3:PutBucketOwnershipControls",
+        "s3:GetBucketOwnershipControls",
+    )
+    EDGE_LOG_BUCKET = "arn:<partition>:s3:::<prefix>-logs-*"
+
+    @staticmethod
+    def _covers(patterns, action):
+        return any(fnmatch.fnmatchcase(action.lower(), p.lower()) for p in patterns)
+
+    def _edge_log_documents(self):
+        return {
+            "powershell bootstrap": [s for s in self.all_statements if s.source == "powershell"],
+            "terraform policies": [s for s in self.all_statements if s.source == "terraform"],
+            "powershell boundary": statements("powershell", self._boundary_region()),
+        }
+
+    def test_the_deploy_role_can_manage_cloudfront_standard_logging_v2(self):
+        """AWS #167 moved CloudFront access logs to vended log delivery. A
+        grant that loses any of these fails the first apply, not the plan."""
+        for label, sts in self._edge_log_documents().items():
+            # Only an unconditioned Allow counts: a condition (for example
+            # aws:RequestedRegion outside us-east-1) can deny the real call,
+            # and this test does not evaluate condition values.
+            allows = [s for s in sts if s.effect == "Allow" and not s.condition_raw]
+            denies = [s for s in sts if s.effect == "Deny"]
+            for action in self.EDGE_LOG_DELIVERY_ACTIONS:
+                with self.subTest(document=label, action=action):
+                    self.assertTrue(
+                        any(
+                            self._covers(s.actions, action) and "*" in self._resources(s)
+                            for s in allows
+                        ),
+                        f"{label}: no unconditioned Allow on Resource \"*\" covers {action}.",
+                    )
+                    self.assertFalse(
+                        any(self._covers(s.actions, action) for s in denies),
+                        f"{label}: a Deny covers {action}.",
+                    )
+            for action in self.EDGE_LOG_BUCKET_ACTIONS:
+                with self.subTest(document=label, action=action):
+                    self.assertTrue(
+                        any(
+                            self._covers(s.actions, action)
+                            and any(
+                                fnmatch.fnmatchcase(self.EDGE_LOG_BUCKET, r)
+                                for r in self._resources(s)
+                            )
+                            for s in allows
+                        ),
+                        f"{label}: no unconditioned Allow covers {action} on the edge log bucket.",
+                    )
+                    # The AWS #200 boundary Deny on bucket-policy writes is
+                    # scoped to the state bucket; only a Deny that reaches the
+                    # edge log bucket blocks this grant.
+                    self.assertFalse(
+                        any(
+                            self._covers(s.actions, action)
+                            and any(
+                                fnmatch.fnmatchcase(self.EDGE_LOG_BUCKET, r)
+                                for r in self._resources(s)
+                            )
+                            for s in denies
+                        ),
+                        f"{label}: a Deny covers {action} on the edge log bucket.",
+                    )
+
+    def test_the_identity_module_names_the_v2_actions_it_relies_on(self):
+        """The grant is a wildcard (logs:*, cloudfront:*); the comment says
+        which v2 actions depend on it, so narrowing it is a visible decision."""
+        self.assertIn("cloudfront:AllowVendedLogDeliveryForResource", self.identity_raw)
+        self.assertIn("logs:PutDeliverySource", self.identity_raw)
+
 
 if __name__ == "__main__":
     unittest.main()

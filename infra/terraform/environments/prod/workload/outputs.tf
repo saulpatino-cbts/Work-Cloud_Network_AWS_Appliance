@@ -64,7 +64,7 @@ output "bedrock_processing_scope" {
 }
 
 output "logs_bucket" {
-  description = "Edge access-log S3 bucket name (CloudFront standard logs). Emptied by 330 before destroy."
+  description = "Edge access-log S3 bucket name (CloudFront standard logging v2). Emptied by 330 before destroy."
   value       = module.storage.logs_bucket_id
 }
 

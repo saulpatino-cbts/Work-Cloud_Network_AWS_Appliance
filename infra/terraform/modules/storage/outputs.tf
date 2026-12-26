@@ -14,16 +14,12 @@ output "logs_bucket_id" {
 }
 
 output "logs_bucket_arn" {
-  description = "ARN of the edge access-log bucket."
+  description = "ARN of the edge access-log bucket. Passed to the security module as the CloudFront standard logging v2 destination; ready only once the bucket's encryption, ownership and public-access settings are in place."
   value       = aws_s3_bucket.logs.arn
-}
-
-output "logs_bucket_domain_name" {
-  description = "Bucket domain name of the edge access-log bucket (<bucket>.s3.amazonaws.com, the form CloudFront logging_config takes). Passed to the security module; ready only once ACLs are enabled on the bucket, which CloudFront checks when the distribution is created."
-  value       = aws_s3_bucket.logs.bucket_domain_name
 
   depends_on = [
     aws_s3_bucket_ownership_controls.logs,
     aws_s3_bucket_public_access_block.logs,
+    aws_s3_bucket_server_side_encryption_configuration.logs,
   ]
 }

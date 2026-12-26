@@ -94,17 +94,25 @@ resource "aws_s3_bucket_lifecycle_configuration" "artifacts" {
 # S3, the bucket, an S3 origin, a cache behaviour and the OAC land together, and
 # scripts/ci/test_cloudfront_origin_wiring.py enforces that.
 
-# ─── Edge access-log bucket (CloudFront standard logs) ────────────────────────
-# Written to by CloudFront standard logging (security module → logging_config).
-# CloudFront delivers legacy standard logs through the awslogsdelivery account's
-# bucket ACL, so this bucket must keep ACLs enabled (BucketOwnerPreferred, not the
-# S3 default BucketOwnerEnforced) — CloudFront adds the grant itself when the
-# distribution's logging is configured. Logs are SSE-S3 (AES256): CloudFront
-# cannot deliver standard logs to an SSE-KMS bucket. Versioning is on to match
-# the other buckets (and the 210 Checkov gate); noncurrent versions expire after
-# a day because a log object is never rewritten. The bucket always exists (an
-# empty bucket costs nothing); whether CloudFront writes to it is the security
-# module's enable_edge_logging.
+# ─── Edge access-log bucket (CloudFront standard logging v2) ─────────────────
+# Written to by CloudFront standard logging v2: the security module's
+# aws_cloudwatch_log_delivery, through the delivery.logs.amazonaws.com service
+# principal and the bucket policy the security module attaches (AWS #167).
+# Unlike legacy standard logging, v2 needs no bucket ACL, so ACLs are disabled
+# (BucketOwnerEnforced, the S3 default); S3 still accepts the
+# bucket-owner-full-control ACL the delivery sends. Logs are SSE-S3 (AES256),
+# which v2 needs no key policy for. Versioning is on to match the other buckets
+# (and the 210 Checkov gate); noncurrent versions expire after a day because a
+# log object is never rewritten. The bucket always exists (an empty bucket
+# costs nothing); whether CloudFront writes to it is the security module's
+# enable_edge_logging.
+#
+# An environment that ever ran legacy logging has an awslogsdelivery grant in
+# this bucket's ACL, and S3 refuses BucketOwnerEnforced while the bucket ACL
+# grants access outside the account: reset the bucket ACL to private before
+# applying this (README, AWS #167). Sources, read 2026-12-26:
+#   https://docs.aws.amazon.com/AmazonS3/latest/userguide/about-object-ownership.html
+#   https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/AWS-logs-infrastructure-V2-S3.html
 resource "aws_s3_bucket" "logs" {
   bucket = local.logs_bucket_name
 
@@ -115,7 +123,7 @@ resource "aws_s3_bucket_ownership_controls" "logs" {
   bucket = aws_s3_bucket.logs.id
 
   rule {
-    object_ownership = "BucketOwnerPreferred"
+    object_ownership = "BucketOwnerEnforced"
   }
 }
 
@@ -155,9 +163,10 @@ resource "aws_s3_bucket_lifecycle_configuration" "logs" {
 
     filter {}
 
-    # AWS #167: not log_retention_days. CloudFront legacy logs carry the
-    # request path, and the portal link /api/portal/<token> carries a bearer
-    # token in it, so these objects get their own short retention. On this
+    # AWS #167: not log_retention_days. Standard logging v2 leaves the request
+    # path, query and Referer out of these objects (security module), but they
+    # still hold client IPs, and any legacy log written before v2 holds the
+    # portal token in its path, so they keep their own short retention. On this
     # versioned bucket expiration adds a delete marker; the noncurrent version
     # is then removed after noncurrent_days (1) below. Both dates round up to
     # the next midnight UTC and lifecycle runs asynchronously, so an object can

@@ -1,6 +1,10 @@
 locals {
   alb_origin_id = "alb"
 
+  # AWS #167: CloudFront access logs (standard logging v2) exist only with a
+  # distribution and edge logging both on. Booleans only, so count is known.
+  edge_access_logging = var.enable_cloudfront && var.enable_edge_logging
+
   # Preflight accepts mixed case; only the CloudFront alias requires lowercase.
   aliases = var.custom_domain_name != "" ? [lower(var.custom_domain_name)] : []
 
