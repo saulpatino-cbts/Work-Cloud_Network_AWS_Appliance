@@ -630,12 +630,42 @@ production approval.
 
 AWS #58 (REVIEW.md R-005). The task role can call `bedrock:InvokeModel` and
 `bedrock:InvokeModelWithResponseStream` (what Converse and ConverseStream need). It can call
-them on the configured source, on the application inference profile by its real ARN, and on
-the underlying foundation model in any destination Region. That last grant includes the
-Region-less ARN that global profiles use, and it applies only with a
-`bedrock:InferenceProfileArn` condition naming this deployment's profiles. So a cross-Region or
-global profile works, and the model can't be called directly in another Region
+them on the configured source and on the application inference profile by its real ARN. For a
+cross-Region source it can also call the underlying foundation model in the destination
+Regions, but only with a `bedrock:InferenceProfileArn` condition naming this deployment's
+profiles, so the model can't be called directly in another Region
 ([inference-profile prerequisites](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-prereq.html)).
+
+**Processing scope (AWS #177, parity with Azure #138).** Where a SaaS request can be processed
+follows from `CNA_BEDROCK_MODEL_ID` (the workload variable `bedrock_model_id`). The workload
+roots report it as the `bedrock_processing_scope` output (`null` in `byo-api`):
+
+| Source | Scope | Processed in | Extra grant through the profile |
+|---|---|---|---|
+| Foundation-model ID or ARN | `regional` | the deployment Region only | none |
+| System-defined profile with a geographic prefix: `us.`, `us-gov.`, `eu.`, `apac.`, `jp.`, `au.`, `ca.`, `in.` | `geography` | Regions inside that geography | the model in any Region (`bedrock:*::foundation-model/<id>`) |
+| `global.` profile, or any profile prefix not listed above | `global` | any commercial Region | that, plus the Region-less `bedrock:::foundation-model/<id>` |
+
+A `global` source is refused at plan unless the workload variable
+`bedrock_allow_global_inference` is `true` (default `false`, identical in both workload
+roots); an unknown prefix is treated as global, so it fails closed. The application inference
+profile copies its source, so it inherits the source's scope: one made from a foundation model
+stays in the deployment Region, one made from a geographic or global profile keeps that
+profile's destinations. AWS says the prefix alone is not proof of data residency: the
+authority is the destination list `GetInferenceProfile` returns for the profile in the source
+Region, which this offline classification cannot read. Geographic destinations stay within the
+geography; global destinations include every commercial Region, and a global request reaches
+the model through a Region-less ARN that an SCP restricting `aws:RequestedRegion` must allow as
+`unspecified`
+([cross-Region inference](https://docs.aws.amazon.com/bedrock/latest/userguide/cross-region-inference.html),
+[geographic](https://docs.aws.amazon.com/bedrock/latest/userguide/geographic-cross-region-inference.html),
+[global](https://docs.aws.amazon.com/bedrock/latest/userguide/global-cross-region-inference.html),
+[supported Regions and models](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-support.html),
+all read 2026-12-26). `210` does not yet pass `bedrock_allow_global_inference`, so a deploy
+through it always refuses a global source and cannot opt in; wiring it as a repository variable
+is a follow-up recorded on #177. `modules/ai/tests/processing_scope.tftest.hcl` (mock provider,
+`terraform test` in that module) covers the four cases; `scripts/ci/test_bedrock_invoke_policy.py`
+pins the wiring.
 Provisioned throughput is refused at plan time for a profile source, because AWS does not
 support it through an inference profile.
 
@@ -646,8 +676,9 @@ models older than Claude Opus 4.7 also need the one-time First Time Use form. Th
 deliberately not given `aws-marketplace:*`. A customer administrator makes the first call once
 in the Bedrock console playground for the chosen model in the deployment Region, and `210`'s
 probe then confirms the deployed path. A geographic profile (`us.`, `eu.`, `apac.`, …) keeps
-processing inside that geography. A `global.` profile can route to any commercial Region and
-needs any SCP that restricts `aws:RequestedRegion` to allow it
+processing inside that geography. A `global.` profile can route to any commercial Region, needs
+`bedrock_allow_global_inference = true` (see the scope table above), and needs any SCP that
+restricts `aws:RequestedRegion` to allow it
 ([cross-Region inference](https://docs.aws.amazon.com/bedrock/latest/userguide/cross-region-inference.html)).
 
 #### The deploy role's permissions boundary (AWS ARCH-10)
@@ -994,6 +1025,22 @@ carries the old value, and so every later update or delete of them. The
 script's `-ProjectName` default, every root's `project_name` default and the `Project=cna` filter
 in `330` agree, and `test_dns_firewall_egress.py` checks it.
 
+#### Egress posture compared with the Azure appliance (AWS #177)
+
+Azure #138 made the Azure appliance choose between Azure Firewall Standard and Premium. AWS has
+no equivalent tier decision here, so nothing in this repository mirrors that choice. The AWS
+egress boundary is the security groups (the database group has no egress at all, the ALB
+reaches only the app group, and only the ECS task group has outbound access, through the NAT
+gateway), narrowed by name by the DNS Firewall allowlist above (`alert` until the owner switches
+to `block`). The nearest AWS service to Azure Firewall, AWS Network Firewall, is not sold in
+Standard and Premium tiers: it has one firewall endpoint price, with TLS inspection (Advanced
+Inspection) and active threat defense billed as add-ons
+([Network Firewall pricing](https://aws.amazon.com/network-firewall/pricing/), read 2026-12-26),
+and it is not deployed here for the reasons given above. #177 changed none of these controls:
+the processing-scope work adds a variable, an output and a narrower IAM document, and no
+security group, route or DNS Firewall resource. No AWS environment has been deployed yet (no
+account exists, #54), so there is no installation to replace or migrate.
+
 ### First deploy of an environment
 
 This is the whole path from a fresh clone to a verified first `dev` deploy, in order. Every step
@@ -1116,7 +1163,10 @@ Region and backend variables are written by the initializer in step 3.
    `210` fails closed if the OIDC provider is missing or cannot be read. Choose **`ai_mode`**:
    - **`saas`** — also set the environment variable `CNA_BEDROCK_MODEL_ID` to a customer-selected
      Bedrock model ID that supports on-demand inference in the target Region, or to a
-     system-defined inference profile (ARN or bare profile ID) if the model is profile-only. Terraform creates an
+     system-defined inference profile (ARN or bare profile ID) if the model is profile-only. A
+     foundation model keeps processing in the deployment Region and a geographic profile inside
+     its geography; a `global.` profile is refused unless `bedrock_allow_global_inference` is
+     true (see [Bedrock model access and the task role's grant](#bedrock-model-access-and-the-task-roles-grant)). Terraform creates an
      application inference profile from that source by default and passes its ARN to the app as
      `CNA_BEDROCK_MODEL_ID`. The source ARN is used only when profile creation is disabled. No
      model is assumed by this repository. Review current [model and inference-profile Region support](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-support.html)

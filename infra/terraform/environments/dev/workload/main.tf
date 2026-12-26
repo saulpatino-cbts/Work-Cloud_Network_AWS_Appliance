@@ -18,6 +18,7 @@ module "ai" {
   environment              = var.environment
   model_ids                = var.ai_mode == "saas" ? [var.bedrock_model_id] : []
   enable_inference_profile = var.enable_bedrock_inference_profile
+  allow_global_inference   = var.bedrock_allow_global_inference
 }
 
 # No AWS state exists yet, so this is a no-op today; it is correct the moment
