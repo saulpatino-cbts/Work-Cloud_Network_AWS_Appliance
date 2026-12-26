@@ -63,13 +63,11 @@ recursively, and then rewrite the account, partition, region, name-prefix,
 state-bucket, lock-table and environment placeholders to one spelling. A
 reference the guard cannot resolve is reported, never waved through.
 
-Condition VALUES are deliberately not compared, and this is the one gap left in
-check 10. `DeleteEnvironmentStateBackend` selects its tag values with an HCL
-ternary on one side (`var.environment == "prod" ? [...] : [...]`) and a
-PowerShell variable computed from an `if` on the other; no static comparison can
-equate them. Condition keys and operators ARE compared, so a dropped or renamed
-condition is caught — a changed value list is not. If you change one of those
-lists, change both by hand.
+Condition keys, operators and VALUES are all compared. The one pair that used
+to be excluded (`DeleteEnvironmentStateBackend`'s `aws:PrincipalTag/Environment`,
+an HCL ternary against a PowerShell `if`) went with the statement itself in
+AWS #200: the deploy role no longer holds any right to purge the state backend,
+which `test_no_allow_statement_can_purge_the_state_backend` keeps true.
 
 Everything is parsed statically from the two files. Where the guard cannot
 resolve something (an ARN that comes from a variable), it says so and checks the
@@ -85,6 +83,7 @@ Sources for the condition-key facts, read 2026-12-12:
   https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies_boundaries.html
 """
 
+import fnmatch
 import os
 import re
 import unittest
@@ -195,16 +194,88 @@ MUST_BE_BOUNDED = frozenset(
 # The services this repository's Terraform hands a role to. Each entry names the
 # resource that justifies it; a service not on this list is a deliberate
 # widening and has to be added here first.
-#: The one (statement, condition key) pair whose VALUES cannot be compared
-#: between the two copies. Terraform selects them with
-#: `var.environment == "prod" ? ["Prod", "prod"] : ["Dev", "dev"]`; the script
-#: with `$environmentTagValues`, computed from an `if` far from the statement.
-#: No static comparison equates those, so this pair is excluded by name and
-#: both lists must be changed by hand, together. Everything else IS compared:
-#: the exclusion is one pair, not the whole category.
-CONDITION_VALUES_NOT_COMPARED = frozenset(
-    {("DeleteEnvironmentStateBackend", "aws:PrincipalTag/Environment")}
+#: Actions that would let the steady-state deploy role destroy the recoverable
+#: history of the Terraform state backend (AWS #200, the AWS twin of Azure
+#: #162): purge an object version, delete the bucket or lock table, or rewrite
+#: the controls that keep versions (lifecycle expiry, bucket policy). Backend
+#: deletion is an owner action with the owner's own credentials (see 330's
+#: destroy-backend); the boundary denies the version-destroying ones outright.
+STATE_BACKEND_PURGE_ACTIONS = (
+    "s3:DeleteObjectVersion",
+    "s3:DeleteBucket",
+    "s3:PutLifecycleConfiguration",
+    "s3:PutBucketPolicy",
+    "s3:DeleteBucketPolicy",
+    "dynamodb:DeleteTable",
 )
+
+#: Canonical ARNs of the state backend; the boundary-Deny test reads the
+#: first two.
+STATE_BACKEND_SAMPLE_ARNS = (
+    "arn:<partition>:s3:::<statebucket>",
+    "arn:<partition>:s3:::<statebucket>/<env>/platform.tfstate",
+    "arn:<partition>:dynamodb:<region>:<account>:table/<locktable>",
+)
+
+#: Concrete ARNs a real backend can have: the bootstrap's generated bucket and
+#: table name, both state keys, and a literal partition. A resource is matched
+#: against these after every `<placeholder>` in it becomes `*`, so a value
+#: that is configurable (partition, region, account, prefix, bucket) is read
+#: as "could be anything" rather than as the literal placeholder text.
+_STATE_BACKEND_NAME = "cna-dev-tfstate-123456789012-use1-0a1b2c3d"
+STATE_BACKEND_CONCRETE_ARNS = (
+    f"arn:aws:s3:::{_STATE_BACKEND_NAME}",
+    f"arn:aws:s3:::{_STATE_BACKEND_NAME}/dev/platform.tfstate",
+    f"arn:aws:s3:::{_STATE_BACKEND_NAME}/dev/workload.tfstate",
+    f"arn:aws:dynamodb:us-east-1:123456789012:table/{_STATE_BACKEND_NAME}",
+)
+_PLACEHOLDER = re.compile(r"<[^<>]+>")
+
+#: The application-bucket families the bootstrap and the identity module
+#: refuse as a backend name (`<prefix>-artifacts-`, `-logs-`, `-static-`).
+#: Only a bucket pattern that begins with one of these, literally after the
+#: name prefix, is proven not to be the backend; any other bucket pattern --
+#: a custom backend can carry any name -- is treated as reaching it.
+APPLICATION_BUCKET_FAMILIES = ("artifacts", "logs", "static")
+_APPLICATION_BUCKET = re.compile(
+    r"^arn:<partition>:s3:::<prefix>-(?:%s)-" % "|".join(APPLICATION_BUCKET_FAMILIES)
+)
+
+
+def _granted_purge_actions(actions):
+    """The state-purge actions that any (possibly wildcard) action grants."""
+    granted = [a.lower() for a in actions]
+    return [
+        action
+        for action in STATE_BACKEND_PURGE_ACTIONS
+        if any(fnmatch.fnmatchcase(action.lower(), a) for a in granted)
+    ]
+
+
+def _targets_state_backend(resource):
+    """True when a canonical resource names, or could name, the backend.
+
+    The backend bucket and lock table names are configurable, so matching a
+    few sample names is not enough: `arn:aws:s3:::customer-*` and a prod
+    table pattern would slip past. Any S3 resource is therefore read as
+    reaching the backend unless it sits inside an application-bucket family
+    that validation refuses as a backend name, and any resource DynamoDB
+    could own -- wildcard partition, service or resource included, as in
+    `arn:aws-us-gov:dynamodb:*:*:*` -- is read as reaching the lock table.
+    """
+    if "<statebucket>" in resource or "<locktable>" in resource:
+        return True
+    pattern = _PLACEHOLDER.sub("*", resource)
+    if any(fnmatch.fnmatchcase(arn, pattern) for arn in STATE_BACKEND_CONCRETE_ARNS):
+        return True
+    fields = pattern.split(":", 5)
+    service = fields[2] if len(fields) > 2 else "*"
+    if fnmatch.fnmatchcase("dynamodb", service):
+        return True
+    if fnmatch.fnmatchcase("s3", service):
+        return not _APPLICATION_BUCKET.match(resource)
+    return False
+
 
 #: The services allowed to appear in `iam:AWSServiceName`. Each creates its
 #: service-linked role on first use, attributed to the calling principal; a
@@ -575,7 +646,8 @@ PLACEHOLDER_WIDTHS = {
     "<prefix>": len("project-prod-apse4"),
     "<project>": len("project"),
     "<env>": len("prod"),
-    "<statebucket>": len("project-prod-tfstate-123456789012-apse4-a1b2c3d4"),
+    # The S3 maximum: the boundary names this bucket twice (AWS #200).
+    "<statebucket>": 63,
     "<locktable>": len("project-prod-tfstate-123456789012-apse4-a1b2c3d4"),
     "<zone>": 32,
     "<domain>": len("customer-portal.engagement.example.com"),
@@ -1354,7 +1426,7 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
                     "statement that went missing.",
                 )
 
-    def _rendered_size(self, sts):
+    def _rendered_size(self, sts, count_sids=True):
         """Estimated length of the compact JSON these statements render to.
 
         Built from the parsed content, not from source characters: the
@@ -1370,7 +1442,11 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
         total = len('{"Version":"2012-10-17","Statement":[]}')
         for st in sts:
             total += len('{"Sid":"","Effect":"","Action":[],"Resource":[]},')
-            total += len(st.sid or "") + len(st.effect or "")
+            if count_sids:
+                total += len(st.sid or "")
+            else:
+                total -= len('"Sid":"",')
+            total += len(st.effect or "")
             total += sum(len(a) + 3 for a in st.actions)
             total += sum(_widened(r) + 3 for r in self._resources(st))
             if st.condition_raw:
@@ -1430,19 +1506,25 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
                 statements("powershell", self.ps_bootstrap_region) + scoped,
                 INLINE_POLICY_CHAR_LIMIT,
             ),
+        )
+        boundary_own = statements("powershell", self._boundary_region())
+        cases = [(label, self._rendered_size(sts), limit) for label, sts, limit in cases]
+        # The boundary splices the scoped statements in without their Sids
+        # (Remove-StatementSid); its own statements are counted as written.
+        cases.append(
             (
                 "the permissions boundary ($boundaryPolicyDocument)",
-                statements("powershell", self._boundary_region()) + scoped,
+                self._rendered_size(boundary_own)
+                + self._rendered_size(scoped, count_sids=False)
+                - len('{"Version":"2012-10-17","Statement":[]}'),
                 MANAGED_POLICY_CHAR_LIMIT,
-            ),
+            )
         )
-        for label, sts, limit in cases:
-            estimate = self._rendered_size(sts)
+        for label, estimate, limit in cases:
             self.assertLess(
                 estimate,
                 limit,
-                f"{label} renders to roughly {estimate} characters across "
-                f"{len(sts)} statements, at or over AWS's {limit}-character "
+                f"{label} renders to roughly {estimate} characters, at or over AWS's {limit}-character "
                 "limit. Neither `terraform validate` nor the managed-policy "
                 "check above catches this; the bootstrap run fails with "
                 "LimitExceeded on iam put-role-policy or iam create-policy.",
@@ -1602,8 +1684,6 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
                 "ConditionOperators": tuple(sorted(st.condition_operators())),
             }
             for key in sorted(st.condition_keys()):
-                if (st.sid, key) in CONDITION_VALUES_NOT_COMPARED:
-                    continue
                 entry[f"Condition[{key}]"] = self._condition_values(st, key)
             out[st.sid] = entry
         return out
@@ -1676,6 +1756,133 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
                     "compared after canonicalisation, so a difference here is a "
                     "real difference, not a spelling."
                 )
+
+    def _state_purge_grants(self, sts):
+        """(source, Sid, action, resource) for every Allow that could purge state."""
+        return [
+            (st.source, st.sid, action, resource)
+            for st in sts
+            if st.effect == "Allow"
+            for action in _granted_purge_actions(st.actions)
+            for resource in self._resources(st)
+            if _targets_state_backend(resource)
+        ]
+
+    def test_no_allow_statement_can_purge_the_state_backend(self):
+        """AWS #200 (Azure #162): no steady-state purge right on state.
+
+        The deploy role used to hold s3:DeleteObjectVersion on every state
+        object and a `DeleteEnvironmentStateBackend` statement (DeleteBucket,
+        DeleteObjectVersion, DeleteTable) conditioned on a tag the role always
+        carries. A compromised or mistaken deploy could therefore erase every
+        recoverable state version. Deleting the current object stays allowed;
+        it only writes a delete marker on the versioned bucket.
+        """
+        self.assertEqual(
+            self._state_purge_grants(self.all_statements),
+            [],
+            "an Allow statement lets the deploy role purge the Terraform state "
+            "backend. Backend deletion is a deliberate owner action with the "
+            "owner's own credentials (see 330 destroy-backend); remove the action.",
+        )
+
+    def test_the_state_purge_guard_catches_a_reintroduced_grant(self):
+        """The guard above fires on the shapes it exists to refuse."""
+        partition = "${data.aws_partition.current.partition}"
+        objects = f"arn:{partition}:s3:::${{var.tfstate_bucket_name}}/${{var.environment}}/*"
+        table = (
+            f"arn:{partition}:dynamodb:${{data.aws_region.current.name}}:"
+            "${data.aws_caller_identity.current.account_id}:table/${var.tfstate_lock_table_name}"
+        )
+
+        def statement(action, resource):
+            body = (
+                'Sid = "X"\nEffect = "Allow"\n'
+                f'Action = ["{action}"]\nResource = ["{resource}"]\n'
+            )
+            return Statement("terraform", body)
+
+        for action, resource in (
+            ("s3:DeleteObjectVersion", objects),
+            ("s3:*", "*"),
+            ("dynamodb:Delete*", table),
+            ("s3:DeleteBucket", "arn:aws:s3:::*"),
+            ("s3:DeleteBucket", f"arn:{partition}:s3:::*-tfstate-*"),
+            ("s3:DeleteObjectVersion", f"arn:{partition}:s3:::*/${{var.environment}}/workload.tfstate"),
+            ("dynamodb:DeleteTable", "arn:aws:dynamodb:*:*:table/*"),
+            # Names no sample carries: a prod table and a custom backend bucket.
+            ("dynamodb:DeleteTable", "arn:aws:dynamodb:*:*:table/cna-prod-tfstate-*"),
+            ("dynamodb:DeleteTable", "arn:aws-us-gov:dynamodb:*:*:*"),
+            ("dynamodb:DeleteTable", "arn:aws:*:*:*:*"),
+            ("dynamodb:DeleteTable", "*"),
+            ("s3:DeleteBucket", "arn:aws:s3:::customer-*"),
+            ("s3:PutBucketPolicy", "arn:aws:s3:::customer-state"),
+            # A leading wildcard is not confined to an application family.
+            ("s3:DeleteObjectVersion", f"arn:{partition}:s3:::*-artifacts-*/*"),
+        ):
+            with self.subTest(action=action, resource=resource):
+                self.assertTrue(self._state_purge_grants([statement(action, resource)]))
+        self.assertEqual(self._state_purge_grants([statement("s3:DeleteObject", objects)]), [])
+        for family in APPLICATION_BUCKET_FAMILIES:
+            confined = f"arn:{partition}:s3:::${{var.name_prefix}}-{family}-*/*"
+            with self.subTest(confined=confined):
+                self.assertEqual(self._state_purge_grants([statement("s3:*", confined)]), [])
+
+    def test_the_backend_cannot_be_named_into_an_application_bucket_pattern(self):
+        """AWS #200: DeploymentBuckets grants s3:* on <prefix>-artifacts-* and
+        -logs-*, and 330 sweeps every version from those and -static-*; this
+        guard does not attribute those families to the backend. Both inputs
+        must therefore refuse a backend name inside them, or one that is a
+        prefix of them."""
+        ps1 = read(SCRIPT, "bootstrap script")
+        tf = read(IDENTITY_TF.parent / "variables.tf", "identity variables")
+        families = ", ".join(f'"{f}"' for f in APPLICATION_BUCKET_FAMILIES)
+        self.assertIn(f"for family in [{families}] :", tf)
+        self.assertIn('!startswith(var.tfstate_bucket_name, "${var.name_prefix}-${family}-")', tf)
+        self.assertIn('!startswith("${var.name_prefix}-${family}-", var.tfstate_bucket_name)', tf)
+        for suffix in APPLICATION_BUCKET_FAMILIES:
+            with self.subTest(suffix=suffix):
+                self.assertIn(f'"$ProjectName-$Environment-$RegionShort-{suffix}-"', ps1)
+        self.assertIn("$applicationBucketPrefix.StartsWith($TfstateBucket", ps1)
+
+    def test_the_boundary_denies_purging_state_versions(self):
+        """AWS #200: the Allow guard above is not enough on its own.
+
+        IamManagedPolicyLifecycle lets the deploy role publish a new version
+        of its own managed policies, and the boundary's ceiling allows `s3:*`,
+        so a removed grant could be put back. The owner-controlled boundary
+        therefore carries an explicit Deny of the version-destroying actions
+        on the state bucket and every object in it, and of the bucket-policy
+        writes that could hand those actions to a principal outside the
+        boundary. The Deny names the exact bucket: a trailing wildcard would
+        also catch any bucket whose name starts with the state bucket's.
+        """
+        required = {
+            a.lower() for a in STATE_BACKEND_PURGE_ACTIONS if a.startswith("s3:")
+        }
+        bucket, state_object = STATE_BACKEND_SAMPLE_ARNS[0], STATE_BACKEND_SAMPLE_ARNS[1]
+        bucket = bucket.replace("<statebucket>", "cna-dev-tfstate")
+        state_object = state_object.replace("<statebucket>", "cna-dev-tfstate")
+        covered = set()
+        for st in statements("powershell", self._boundary_region()):
+            if st.effect != "Deny" or st.condition_raw:
+                continue
+            patterns = [r.replace("<statebucket>", "cna-dev-tfstate") for r in self._resources(st)]
+            for neighbour in ("cna-dev-tfstate-artifacts-x", "cna-dev-tfstatex"):
+                self.assertFalse(
+                    any(fnmatch.fnmatchcase(f"arn:<partition>:s3:::{neighbour}", p) for p in patterns),
+                    f"a boundary Deny on the state bucket also matches the bucket "
+                    f"{neighbour!r}; name the bucket and `<bucket>/*` exactly.",
+                )
+            if all(any(fnmatch.fnmatchcase(arn, p) for p in patterns) for arn in (bucket, state_object)):
+                covered |= {a.lower() for a in st.actions}
+        self.assertEqual(
+            required - covered,
+            set(),
+            "the permissions boundary no longer denies these state-purge "
+            "actions on the state bucket and its objects; the deploy role "
+            "could re-grant them to itself through its own managed policies.",
+        )
 
     def test_state_lock_operations_require_one_of_the_four_exact_keys(self):
         expected = {

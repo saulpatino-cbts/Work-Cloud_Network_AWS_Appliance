@@ -615,6 +615,29 @@ $certificateValidationStatements = @(
     }
 )
 
+# Resolved before the boundary, which names the state backend (AWS #200).
+if ([string]::IsNullOrWhiteSpace($TfstateBucket)) {
+    $TfstateBucket = "$ProjectName-$Environment-tfstate-$accountId-$RegionShort-$repoHash"
+}
+if ([string]::IsNullOrWhiteSpace($TfstateLockTable)) {
+    $TfstateLockTable = "$ProjectName-$Environment-tfstate-$accountId-$RegionShort-$repoHash"
+}
+if ($TfstateBucket -notmatch '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$') {
+    throw "TfstateBucket must be a valid 3-63 character S3 bucket name; use an explicit customer-unique name if the generated default is unavailable."
+}
+# AWS #200: the application-bucket families carry s3:* in DeploymentBuckets
+# (artifacts, logs) and a full version sweep in 330 (all three); a backend
+# named inside one would inherit both. A backend whose name is a prefix of a
+# family is refused too, so no name can sit on either side of the boundary.
+foreach ($applicationBucketPrefix in @("$ProjectName-$Environment-$RegionShort-artifacts-", "$ProjectName-$Environment-$RegionShort-logs-", "$ProjectName-$Environment-$RegionShort-static-")) {
+    if ($TfstateBucket.StartsWith($applicationBucketPrefix, [System.StringComparison]::Ordinal) -or $applicationBucketPrefix.StartsWith($TfstateBucket, [System.StringComparison]::Ordinal)) {
+        throw "TfstateBucket must not start with, or be a prefix of, '$applicationBucketPrefix': that application-bucket family is swept by 330-teardown (and artifacts/logs grant the deploy role s3:*)."
+    }
+}
+if ($TfstateLockTable -notmatch '^[A-Za-z0-9_.-]{3,255}$') {
+    throw "TfstateLockTable must be a 3-255 character DynamoDB table name using letters, digits, '.', '_' or '-'."
+}
+
 # The ceiling every role in this stack is capped by. A role the deploy role
 # creates gets permissions = its own policy INTERSECTED with this document, so
 # attaching AdministratorAccess to a new role yields no more than this - and
@@ -623,11 +646,25 @@ $certificateValidationStatements = @(
 # role (AmazonECSTaskExecutionRolePolicy reaches ECR), the RDS monitoring role
 # and the VPC flow-logs role need; a prefix missing here becomes AccessDenied
 # at deploy time, so it is deliberately generous. The control is the IAM half.
+#
+# The document sits close to IAM's 6144-character limit, so it carries no
+# optional metadata: the ceiling statement has no Sid, and the spliced-in
+# scoped statements lose theirs (Remove-StatementSid). A Sid changes nothing
+# about what a statement allows or denies.
+function Remove-StatementSid {
+    param([object[]]$Statements)
+    foreach ($statement in $Statements) {
+        $copy = [ordered]@{}
+        foreach ($key in $statement.Keys) {
+            if ($key -ne "Sid") { $copy[$key] = $statement[$key] }
+        }
+        $copy
+    }
+}
 $boundaryPolicyDocument = [ordered]@{
     Version   = "2012-10-17"
     Statement = @(
         [ordered]@{
-            Sid      = "ServiceCeiling"
             Effect   = "Allow"
             Action   = @(
                 "ec2:*", "ecs:*", "ecr:*", "elasticloadbalancing:*", "rds:*",
@@ -704,6 +741,22 @@ $boundaryPolicyDocument = [ordered]@{
             Effect   = "Deny"
             Action   = @("sts:AssumeRole")
             Resource = @("arn:${partition}:iam::${accountId}:role/*")
+        },
+        [ordered]@{
+            # AWS #200, mirroring Azure #162: no role under this ceiling can
+            # purge the Terraform state - not by an action in its own policy,
+            # and not by a policy the deploy role rewrites through
+            # IamManagedPolicyLifecycle. Only the owner, who is not bounded,
+            # can delete a state version or the bucket, add a lifecycle rule
+            # that expires versions, or write a bucket policy (which could
+            # hand version deletion to an unbounded principal). An explicit
+            # Deny also beats any bucket-policy grant. The resources are the
+            # exact bucket and its objects, so a bucket whose name merely
+            # starts with the state bucket's is not caught. The lock table is
+            # not listed: it holds no state, and 000 recreates it.
+            Effect   = "Deny"
+            Action   = @("s3:DeleteObjectVersion", "s3:DeleteBucket", "s3:PutLifecycleConfiguration", "s3:PutBucketPolicy", "s3:DeleteBucketPolicy")
+            Resource = @("arn:${partition}:s3:::$TfstateBucket", "arn:${partition}:s3:::$TfstateBucket/*")
         }
         if ($VendorHostedDiscovery) {
             [ordered]@{
@@ -713,19 +766,7 @@ $boundaryPolicyDocument = [ordered]@{
                 Condition = @{ StringEquals = @{ "aws:ResourceOrgID" = '${aws:PrincipalOrgID}' } }
             }
         }
-    ) + $iamScopedStatements + $certificateValidationStatements
-}
-if ([string]::IsNullOrWhiteSpace($TfstateBucket)) {
-    $TfstateBucket = "$ProjectName-$Environment-tfstate-$accountId-$RegionShort-$repoHash"
-}
-if ([string]::IsNullOrWhiteSpace($TfstateLockTable)) {
-    $TfstateLockTable = "$ProjectName-$Environment-tfstate-$accountId-$RegionShort-$repoHash"
-}
-if ($TfstateBucket -notmatch '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$') {
-    throw "TfstateBucket must be a valid 3-63 character S3 bucket name; use an explicit customer-unique name if the generated default is unavailable."
-}
-if ($TfstateLockTable -notmatch '^[A-Za-z0-9_.-]{3,255}$') {
-    throw "TfstateLockTable must be a 3-255 character DynamoDB table name using letters, digits, '.', '_' or '-'."
+    ) + @(Remove-StatementSid -Statements ($iamScopedStatements + $certificateValidationStatements))
 }
 $otherLockTableVariable = "CNA_TFSTATE_LOCK_TABLE_$($otherEnvironment.ToUpperInvariant())"
 if (-not $SkipGitHub) {
@@ -879,7 +920,6 @@ try {
 } finally {
     Remove-Item -Path $trustFile -Force -ErrorAction SilentlyContinue
 }
-$environmentTagValues = if ($Environment -eq "prod") { @("Prod", "prod") } else { @("Dev", "dev") }
 $stateLockKeys = @(
     "${TfstateBucket}/${Environment}/platform.tfstate",
     "${TfstateBucket}/${Environment}/platform.tfstate-md5",
@@ -1016,7 +1056,7 @@ $bootstrapPolicy = [ordered]@{
         [ordered]@{
             Sid      = "StateBucketAdministration"
             Effect   = "Allow"
-            Action   = @("s3:CreateBucket", "s3:GetBucketLocation", "s3:PutBucketVersioning", "s3:PutEncryptionConfiguration", "s3:PutPublicAccessBlock")
+            Action   = @("s3:CreateBucket", "s3:GetBucketLocation", "s3:GetBucketVersioning", "s3:GetLifecycleConfiguration", "s3:PutBucketVersioning", "s3:PutEncryptionConfiguration", "s3:PutPublicAccessBlock")
             Resource = @("arn:${partition}:s3:::${TfstateBucket}")
         },
         [ordered]@{
@@ -1028,9 +1068,11 @@ $bootstrapPolicy = [ordered]@{
             Resource = @("arn:${partition}:s3:::${TfstateBucket}")
         },
         [ordered]@{
+            # No s3:DeleteObjectVersion (AWS #200): the same narrowing as the
+            # module's deploy_write. Earlier state versions stay recoverable.
             Sid      = "ReadWriteEnvironmentState"
             Effect   = "Allow"
-            Action   = @("s3:GetObject", "s3:GetObjectVersion", "s3:PutObject", "s3:DeleteObject", "s3:DeleteObjectVersion")
+            Action   = @("s3:GetObject", "s3:GetObjectVersion", "s3:PutObject", "s3:DeleteObject")
             Resource = @("arn:${partition}:s3:::${TfstateBucket}/${Environment}/*")
         },
         [ordered]@{
@@ -1049,17 +1091,6 @@ $bootstrapPolicy = [ordered]@{
                 # ForAllValues alone also matches when the context key is absent.
                 Null = @{ "dynamodb:LeadingKeys" = "false" }
             }
-        },
-        [ordered]@{
-            Sid      = "DeleteEnvironmentStateBackend"
-            Effect   = "Allow"
-            Action   = @("s3:DeleteBucket", "s3:DeleteObject", "s3:DeleteObjectVersion", "dynamodb:DeleteTable")
-            Resource = @(
-                "arn:${partition}:s3:::${TfstateBucket}",
-                "arn:${partition}:s3:::${TfstateBucket}/${Environment}/*",
-                "arn:${partition}:dynamodb:${Region}:${accountId}:table/${TfstateLockTable}"
-            )
-            Condition = @{ StringEquals = @{ "aws:PrincipalTag/Environment" = $environmentTagValues } }
         },
         [ordered]@{
             # The same two Deny statements as the module's deploy_iam (review

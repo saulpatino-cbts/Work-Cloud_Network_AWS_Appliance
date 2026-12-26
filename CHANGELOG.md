@@ -36,6 +36,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   effective provider-set changes and on explicit rollbacks, so reverting a change
   cannot restore stale consent. BYO deploys refuse application images that do not
   enforce the epoch; SaaS recovery remains subject to the existing rollback gates.
+- **Recoverable teardown and emergency-redeploy follow-up ([#200](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/200)).**
+  AWS parity with Azure #139 (decision #37) and Azure #162. The deploy role
+  (Terraform `deploy_write` and the bootstrap inline copy) loses
+  `s3:DeleteObjectVersion` and the `DeleteEnvironmentStateBackend` statement,
+  so it can no longer purge state; a guard test refuses any purge right on the
+  state backend, and the permissions boundary explicitly denies
+  `s3:DeleteObjectVersion`, `s3:DeleteBucket`, `s3:PutLifecycleConfiguration`,
+  `s3:PutBucketPolicy` and `s3:DeleteBucketPolicy` on exactly the state bucket
+  and its objects so the role cannot re-grant them to itself or to an outside
+  principal. The boundary drops its statement `Sid`s to stay under IAM's 6144
+  characters with the longest inputs, which the size regression now counts. A backend
+  name that starts with, or is a prefix of, `<prefix>-artifacts-`, `-logs-` or
+  `-static-` is refused by the bootstrap and the identity module, and the guard
+  treats any non-application bucket and any resource DynamoDB could own
+  (wildcard partition, service or resource included) as the backend. `330` clears
+  only the current state objects (versions kept) and first refuses a state
+  bucket that is not versioned, has any enabled expiring lifecycle rule
+  (counted, so ID-less rules are caught), or is named inside a family its
+  sweep empties; refuses any
+  deletion-protected `cna-<env>-*` RDS instance instead of lifting the
+  protection; force-deletes scheduled secrets in dev only and, for prod, also
+  reports the pending KMS key with `cancel-key-deletion` guidance, even after a
+  failed destroy, using the prefix and key ARN read from workload state before
+  the destroy rather than a `region_short` override, and how to restore secrets without losing their values
+  (import the versions and pin the generated values before `210`). Backend
+  deletion is now owner-only: `destroy_tfstate_backend=true` deletes nothing and
+  prints the owner's commands (this environment's prefix only, a whole-bucket
+  emptiness check, then bucket and lock table chained). `220` ends every
+  non-cancelled run with a warning naming the dispatcher as owner of the
+  follow-up `210` with the intended digests: it lists the requested images and
+  shell-quoted commands that read the full pinned `image` of each RUNNING
+  task (telling failed calls and starting tasks from an empty service), and takes the migrator from the
+  intended web image's build (plus the release catalog's `ai_mode`).
+  No dispatch input changed. Existing installs: re-run the bootstrap script and
+  `210` to drop the old grant from both policy copies.
 
 ### Added
 - **Bedrock processing scope ([#177](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/177)).**

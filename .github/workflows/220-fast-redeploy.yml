@@ -481,3 +481,62 @@ jobs:
           fi
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "Terraform and the release catalog were bypassed — follow with a real \`210 · Deploy\`." >> "$GITHUB_STEP_SUMMARY"
+
+      # AWS #200, mirroring Azure #139 (Azure owner decision #37/#40): 220 is
+      # emergency-only and bypasses Terraform and `.deployment-catalog/`, so
+      # the dispatcher owns a follow-up 210 with the intended digests. It runs
+      # on failure too (`!cancelled()`), because a failed health check can
+      # follow a completed image swap; `Summary` above does not run then. A
+      # failure may also come before any service was updated, so the notice
+      # lists the *requested* images and has the owner read the live task
+      # definitions before choosing to keep or roll back.
+      - name: Follow-up 210 release required
+        if: ${{ !cancelled() }}
+        env:
+          INPUT_API_IMAGE: ${{ inputs.api_image }}
+          INPUT_WEB_IMAGE: ${{ inputs.web_image }}
+          CLUSTER: ${{ steps.names.outputs.cluster || '<cluster>' }}
+          API_SERVICE: ${{ steps.names.outputs.api_service || '<prefix>-api' }}
+          WEB_SERVICE: ${{ steps.names.outputs.web_service || '<prefix>-web' }}
+        run: |
+          # The cluster comes from a free-text dispatch input; the owner pastes
+          # this snippet into their own shell, so every interpolated value is
+          # shell-quoted with %q rather than wrapped in quotes it could close.
+          Q_CLUSTER=$(printf '%q' "$CLUSTER")
+          Q_API=$(printf '%q' "$API_SERVICE")
+          Q_WEB=$(printf '%q' "$WEB_SERVICE")
+          echo "::warning::Emergency image swap requested: Terraform and the release catalog may now be out of date for ${ENVIRONMENT}. The run may have stopped before, during or after updating a service, so check the images in the RUNNING tasks first. ${GITHUB_ACTOR} owns the follow-up 210-deploy with the intended digests: to keep what is live, its digests; to roll back, the previous ones from the release catalog. 210 takes all three (api, web, and the migrator from the same build as the intended web image) and the ai_mode recorded in the release catalog."
+          {
+            echo ""
+            echo "### Follow-up required"
+            echo ""
+            echo "This run bypassed Terraform and \`.deployment-catalog/\`. Owner: @${GITHUB_ACTOR}."
+            echo "Run \`210-deploy\` for \`${ENVIRONMENT}\` with the **intended** digests as soon as the incident allows:"
+            echo ""
+            echo "1. **See what is live.** This run may have failed before any service was updated, so the table below lists what was *requested*, not what was swapped. A service's desired revision is not proof either: a stalled rollout never starts it. Read the image of the \`cna-api\`/\`cna-web\` container in each service's **RUNNING** tasks:"
+            echo ""
+            echo '```bash'
+            echo "for SVC in ${Q_API} ${Q_WEB}; do"
+            echo "  if ! TASKS=\$(aws ecs list-tasks --cluster ${Q_CLUSTER} --service-name \"\$SVC\" --desired-status RUNNING --query 'taskArns[]' --output text); then echo \"\$SVC: list-tasks FAILED - nothing is known about this service; fix the error and re-run\"; continue; fi"
+            echo "  if [ -z \"\$TASKS\" ] || [ \"\$TASKS\" = None ]; then echo \"\$SVC: no RUNNING tasks\"; continue; fi"
+            echo "  if ! ROWS=\$(aws ecs describe-tasks --cluster ${Q_CLUSTER} --tasks \$TASKS --query \"tasks[?lastStatus=='RUNNING'].containers[] | [?name=='cna-api' || name=='cna-web'].[name, image]\" --output text); then echo \"\$SVC: describe-tasks FAILED - nothing is known about this service; fix the error and re-run\"; continue; fi"
+            echo "  if [ -z \"\$ROWS\" ] || [ \"\$ROWS\" = None ]; then echo \"\$SVC: tasks are starting but none is RUNNING yet - wait and re-run\"; continue; fi"
+            echo "  printf '%s\\n' \"\$ROWS\" | sort | uniq -c"
+            echo "done"
+            echo '```'
+            echo ""
+            echo "One line per service means every RUNNING task runs the same image. **More than one line** means a mixed or stalled rollout, and **no RUNNING tasks** means nothing is serving: in either case do not keep a digest from this run until it is the only one running. A **FAILED** line means the check itself did not work, and a **none is RUNNING yet** line means tasks are still starting: neither says anything about the image, so re-run until each service prints its image."
+            echo ""
+            echo "2. **Keep what is live:** the single \`image\` step 1 shows for each service — the full pinned reference (\`docker.io/<ns>/cna:<role>-sha-<7>@sha256:<64 hex>\`) that \`210\` takes, never a bare \`sha256:\` digest. If it is not in that form, use the matching reference from the release catalog. **Roll it back:** the previous digests recorded in the release catalog (\`.deployment-catalog/\`)."
+            echo ""
+            echo "| Image | Requested by this run |"
+            echo "|-------|-----------------------|"
+            echo "| api | \`${INPUT_API_IMAGE:-unchanged}\` |"
+            echo "| web | \`${INPUT_WEB_IMAGE:-unchanged}\` |"
+            echo "| migrator | unchanged (220 never swaps it) |"
+            echo ""
+            echo "210 needs **all three** digests. The api digest is chosen on its own. The migrator must come from the **same build as the intended web image** — \`210\` refuses a migrator from another build — so take it, and any image you are not changing, from the core's \`.deployment-catalog/latest-build.json\` or this repository's release catalog for that build."
+            echo "Set \`ai_mode\` to the value recorded in the release catalog for \`${ENVIRONMENT}\`, not the dialog's default: flipping it creates or destroys the cloud AI resources."
+            echo ""
+            echo "Until then the drift checks (\`350\`/\`360\`) will report the difference."
+          } >> "$GITHUB_STEP_SUMMARY"

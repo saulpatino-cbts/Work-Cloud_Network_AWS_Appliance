@@ -49,6 +49,17 @@ variable "github_repository" {
 variable "tfstate_bucket_name" {
   description = "Exact S3 bucket name used by this environment's Terraform backend."
   type        = string
+
+  # AWS #200: DeploymentBuckets grants s3:* on <name_prefix>-artifacts-* and
+  # -logs-*, and 330 sweeps every version from those and -static-*. A backend
+  # named inside any of them, or whose name is a prefix of one, is refused.
+  validation {
+    condition = alltrue([
+      for family in ["artifacts", "logs", "static"] :
+      !startswith(var.tfstate_bucket_name, "${var.name_prefix}-${family}-") && !startswith("${var.name_prefix}-${family}-", var.tfstate_bucket_name)
+    ])
+    error_message = "tfstate_bucket_name must not start with, or be a prefix of, <name_prefix>-artifacts-, -logs- or -static-: those application-bucket families are swept by 330 (and artifacts/logs carry s3:*)."
+  }
 }
 
 variable "tfstate_lock_table_name" {
