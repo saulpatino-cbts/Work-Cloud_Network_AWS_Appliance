@@ -2903,7 +2903,14 @@ class WorkloadMigrationWiringTests(unittest.TestCase):
                 self.assertRegex(service, r"depends_on\s*=\s*\[[^]]*\bterraform_data\.migration\b")
         (_, task), = hcl_blocks(migration, re.compile(r'resource "aws_ecs_task_definition" "migrator"\s*\{'))
         (_, gate), = hcl_blocks(migration, re.compile(r'resource "terraform_data" "migration"\s*\{'))
-        self.assertRegex(task, r"\bimage\s*=\s*var\.migrator_image\b")
+        # The pull reference is the verified migrator digest, rewritten to the
+        # vendor ECR repository only when catalog v2 selected one (AWS #174).
+        self.assertRegex(task, r"\bimage\s*=\s*local\.pull_migrator_image\b")
+        locals_tf = (directory / "locals.tf").read_text(encoding="utf-8")
+        self.assertRegex(
+            locals_tf,
+            r'pull_migrator_image\s*=\s*var\.image_repository == "" \|\| var\.migrator_image == null \? var\.migrator_image :',
+        )
         self.assertNotRegex(task, r"\btask_role_arn\s*=")
         self.assertIn('provisioner "local-exec"', gate)
         self.assertNotIn("on_failure", gate)
