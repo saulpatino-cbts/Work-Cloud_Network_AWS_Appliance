@@ -189,8 +189,15 @@ class CloudFrontCertificateValidationTests(unittest.TestCase):
         self.assertRegex(body, r'"route53:ChangeResourceRecordSetsRecordTypes"\s*=\s*@\("CNAME"\)')
         self.assertIn('"route53:ChangeResourceRecordSetsNormalizedRecordNames" = @("_*.$CustomDomainName")', body)
         # Spliced into the inline bootstrap policy AND the boundary: a grant
-        # the boundary does not also allow is denied.
-        self.assertEqual(script.count(") + $iamScopedStatements + $certificateValidationStatements\n"), 2)
+        # the boundary does not also allow is denied. The boundary copy drops
+        # statement Sids to stay under IAM's size limit (AWS #200).
+        self.assertEqual(script.count(") + $iamScopedStatements + $certificateValidationStatements\n"), 1)
+        self.assertEqual(
+            script.count(
+                ") + @(Remove-StatementSid -Statements ($iamScopedStatements + $certificateValidationStatements))\n"
+            ),
+            1,
+        )
         self.assertRegex(script, r"\$CustomDomainName = \$CustomDomainName\.Trim\(\)\.ToLowerInvariant\(\)")
         self.assertRegex(script, r"(?m)^\s*\[string\]\$Route53ZoneId = \"\",?$")
 
