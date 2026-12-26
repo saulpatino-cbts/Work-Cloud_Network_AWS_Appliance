@@ -33,7 +33,9 @@ data "aws_caller_identity" "current" {}
 # bedrock:InvokeModelWithResponseStream, so those two actions are all a caller
 # needs. A request through an inference profile needs that action on the
 # profile AND on the foundation model in every destination Region. The
-# Region-less foundation-model ARN covers global profiles.
+# Region-less foundation-model ARN covers global profiles, and since AWS #177 it
+# is granted only for a global source; a regional source is granted no other
+# Region (see local.routed_model_ids).
 #
 # The application profile is granted by its REAL ARN. It used to be granted as
 # `inference-profile/<name_prefix>-*`, but an application profile's ARN is

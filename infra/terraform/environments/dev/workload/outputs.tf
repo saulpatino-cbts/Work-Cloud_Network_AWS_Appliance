@@ -58,6 +58,11 @@ output "ai_mode" {
   value       = var.ai_mode
 }
 
+output "bedrock_processing_scope" {
+  description = "Where SaaS Bedrock requests can be processed: regional, geography or global (AWS #177). null in byo-api, which provisions no cloud AI."
+  value       = one(module.ai[*].processing_scope)
+}
+
 output "logs_bucket" {
   description = "Edge access-log S3 bucket name (CloudFront standard logs). Emptied by 330 before destroy."
   value       = module.storage.logs_bucket_id

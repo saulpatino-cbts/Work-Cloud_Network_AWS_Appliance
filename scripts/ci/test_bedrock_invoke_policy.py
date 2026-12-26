@@ -17,6 +17,14 @@ REVIEW.md R-005. Three defects this guard keeps out:
 3. A bare system-defined profile ID (`us.anthropic...`) was turned into a
    foundation-model ARN that does not exist.
 
+AWS #177 (parity with Azure #138) adds the processing scope: a foundation
+model is regional, a geographic profile is geography, a `global.` profile (or
+an unknown prefix) is global and is refused unless the workload root's
+`bedrock_allow_global_inference` is true. The Region-less ARN is granted only
+for a global source, and a regional source is not granted the model elsewhere.
+The behaviour is exercised by `modules/ai/tests/processing_scope.tftest.hcl`;
+this guard pins the wiring.
+
 It also pins the fail-closed input: saas cannot plan without a customer-chosen
 model or profile, and no model ID is written into the code as a default.
 
@@ -49,6 +57,7 @@ DATA_HEADER = re.compile(r'(?m)^data[ \t]+"(?P<first>[^"]+)"[ \t]+"(?P<second>[^
 RESOURCE_HEADER = re.compile(r'(?m)^resource[ \t]+"(?P<first>[^"]+)"[ \t]+"(?P<second>[^"]+)"[ \t]*\{')
 VARIABLE_HEADER = re.compile(r'(?m)^variable[ \t]+"(?P<first>[^"]+)"[ \t]*\{')
 MODULE_HEADER = re.compile(r'(?m)^module[ \t]+"(?P<first>[^"]+)"[ \t]*\{')
+OUTPUT_HEADER = re.compile(r'(?m)^output[ \t]+"(?P<first>[^"]+)"[ \t]*\{')
 
 #: The actions a Converse/ConverseStream caller needs, plus the read the app
 #: may make on its own profile. Anything else on the task role is a widening.
@@ -66,6 +75,7 @@ PROFILE_IDS = (
     "global.anthropic.claude-sonnet-4-5-20250929-v1:0",
     "us-gov.anthropic.claude-3-5-sonnet-20240620-v1:0",
     "jp.anthropic.claude-sonnet-4-5-20250929-v1:0",
+    "in.anthropic.claude-sonnet-4-5-20250929-v1:0",
 )
 FOUNDATION_MODEL_IDS = (
     "anthropic.claude-sonnet-4-5-20250929-v1:0",
@@ -222,10 +232,73 @@ class BedrockWiringTests(unittest.TestCase):
                 self.assertRegex(body, r"length\(trimspace\(var\.bedrock_model_id\)\)\s*>\s*0")
 
     def test_no_model_id_is_hardcoded_in_terraform(self):
-        model = re.compile(r'"(?:(?:us|eu|apac|jp|au|ca|global|us-gov)\.)?(?:anthropic|amazon|meta|mistral|cohere|ai21)\.[a-z0-9-]+')
+        model = re.compile(r'"(?:(?:us|eu|apac|jp|au|ca|in|global|us-gov)\.)?(?:anthropic|amazon|meta|mistral|cohere|ai21)\.[a-z0-9-]+')
         for relative, text in SOURCES.items():
             with self.subTest(file=relative):
                 self.assertIsNone(model.search(text), "a Bedrock model ID is written into %s" % relative)
+
+
+class ProcessingScopeTests(unittest.TestCase):
+    """AWS #177: global processing is an explicit opt-in."""
+
+    def setUp(self):
+        self.ai = code(AI)
+
+    def test_the_module_opt_in_defaults_to_false(self):
+        body = one_block(self.ai, VARIABLE_HEADER, "allow_global_inference")
+        self.assertRegex(body, r"type\s*=\s*bool\b")
+        self.assertRegex(body, r"default\s*=\s*false\b")
+        self.assertRegex(body, r"nullable\s*=\s*false\b")
+
+    def test_a_global_scope_is_refused_without_the_opt_in(self):
+        body = one_block(self.ai, OUTPUT_HEADER, "processing_scope")
+        self.assertRegex(body, r"value\s*=\s*local\.processing_scope\b")
+        self.assertRegex(
+            body,
+            r'condition\s*=\s*local\.processing_scope\s*!=\s*"global"\s*\|\|\s*var\.allow_global_inference\b',
+        )
+
+    def test_an_unknown_profile_prefix_is_read_as_global(self):
+        scope = re.search(r"(?s)scope\s*=\s*\((.*?)\n\s*\)", self.ai)
+        self.assertIsNotNone(scope, "the per-source scope expression is missing")
+        branches = [line.strip() for line in scope.group(1).strip().splitlines()]
+        self.assertEqual(branches[0], 's.kind == "foundation-model" ? "regional" :')
+        self.assertEqual(branches[-1], '"global"', "an unrecognised profile prefix must fail closed as global")
+
+    def test_only_a_global_source_gets_the_regionless_arn(self):
+        self.assertRegex(self.ai, r'for\s+s\s+in\s+local\.scoped_sources\s*:\s*s\.model_id\s+if\s+s\.scope\s*!=\s*"regional"')
+        self.assertRegex(self.ai, r'for\s+s\s+in\s+local\.scoped_sources\s*:\s*s\.model_id\s+if\s+s\.scope\s*==\s*"global"')
+        self.assertIn(
+            '[for id in local.global_model_ids : "arn:${local.partition}:bedrock:::foundation-model/${id}"]',
+            self.ai,
+        )
+        self.assertNotIn(
+            '[for id in local.routed_model_ids : "arn:${local.partition}:bedrock:::foundation-model/${id}"]',
+            self.ai,
+        )
+
+    def test_both_roots_declare_pass_and_report_the_scope(self):
+        for root in WORKLOAD_ROOTS:
+            with self.subTest(root=root):
+                text = code(root)
+                variable = one_block(text, VARIABLE_HEADER, "bedrock_allow_global_inference")
+                self.assertRegex(variable, r"type\s*=\s*bool\b")
+                self.assertRegex(variable, r"default\s*=\s*false\b")
+                module = one_block(text, MODULE_HEADER, "ai")
+                self.assertRegex(module, r"allow_global_inference\s*=\s*var\.bedrock_allow_global_inference\b")
+                output = one_block(text, OUTPUT_HEADER, "bedrock_processing_scope")
+                self.assertRegex(output, r"value\s*=\s*one\(module\.ai\[\*\]\.processing_scope\)")
+
+    def test_the_mock_provider_test_covers_every_scope(self):
+        tests = (TERRAFORM_DIR / AI / "tests" / "processing_scope.tftest.hcl").read_text(encoding="utf-8")
+        for name in (
+            "foundation_model_id_is_regional",
+            "geographic_profile_id_is_geography",
+            "global_profile_is_refused_by_default",
+            "global_profile_is_allowed_with_opt_in",
+        ):
+            with self.subTest(run=name):
+                self.assertIn('run "%s"' % name, tests)
 
 
 if __name__ == "__main__":

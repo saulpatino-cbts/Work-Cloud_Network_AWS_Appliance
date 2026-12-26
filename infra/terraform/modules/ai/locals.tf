@@ -21,11 +21,34 @@ locals {
   #   https://docs.aws.amazon.com/bedrock/latest/userguide/cross-region-inference.html
   # No foundation-model ID begins with one of them (they begin with a provider
   # name such as anthropic., amazon., meta.), so the match is unambiguous.
-  profile_id_pattern = "^(us|us-gov|eu|apac|jp|au|ca|global)\\.([A-Za-z0-9][A-Za-z0-9._:-]*)$"
+  # `in.` (India) was added for AWS #177: the geographic cross-Region page,
+  # read on 2026-12-26, names it beside us., eu. and apac.
+  #   https://docs.aws.amazon.com/bedrock/latest/userguide/geographic-cross-region-inference.html
+  profile_id_pattern = "^(us|us-gov|eu|apac|jp|au|ca|in|global)\\.([A-Za-z0-9][A-Za-z0-9._:-]*)$"
+
+  # ─── Processing scope (AWS #177, parity with Azure #138) ─────────────────────
+  # Where a request through this source can be processed:
+  #   regional  - a foundation model (ID or ARN): the one Region it names;
+  #   geography - a system-defined profile with a geographic prefix: Regions
+  #               inside that geography only;
+  #   global    - a `global.` profile: any commercial Region. Also any profile
+  #               whose prefix is not one of the documented geographies, so an
+  #               unknown prefix fails closed rather than being read as local.
+  # AWS states the destination list per profile and source Region is the
+  # authority, not the prefix; the prefix is what can be checked offline.
+  #   https://docs.aws.amazon.com/bedrock/latest/userguide/cross-region-inference.html
+  #   https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-support.html
+  global_profile_pattern = "^global\\."
 
   model_sources = [
     for raw in var.model_ids : {
       value = trimspace(raw)
+      # The profile ID itself (`<prefix>.<model-id>`), for a profile source.
+      profile_id = (
+        can(regex(":inference-profile/", trimspace(raw))) ? regex(":inference-profile/(.+)$", trimspace(raw))[0] :
+        can(regex(local.profile_id_pattern, trimspace(raw))) ? trimspace(raw) :
+        ""
+      )
       kind = (
         can(regex(":foundation-model/", trimspace(raw))) ? "foundation-model" :
         can(regex(":inference-profile/", trimspace(raw))) ? "inference-profile" :
@@ -61,26 +84,56 @@ locals {
   # inference profile. Provisioned Throughput cannot be bought against one.
   chat_source_is_profile = local.model_sources[0].kind == "inference-profile"
 
+  # Each source with its processing scope (see local.global_profile_pattern).
+  scoped_sources = [
+    for s in local.model_sources : merge(s, {
+      scope = (
+        s.kind == "foundation-model" ? "regional" :
+        can(regex(local.global_profile_pattern, s.profile_id)) ? "global" :
+        can(regex(local.profile_id_pattern, s.profile_id)) ? "geography" :
+        "global"
+      )
+    })
+  ]
+
+  # The broadest scope among the sources. The application inference profile
+  # copies the primary source, so it routes exactly as that source does: a
+  # profile made from a foundation model stays in this Region, one made from a
+  # system-defined profile keeps that profile's destination Regions.
+  #   https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-create.html
+  processing_scope = (
+    contains([for s in local.scoped_sources : s.scope], "global") ? "global" :
+    contains([for s in local.scoped_sources : s.scope], "geography") ? "geography" :
+    "regional"
+  )
+
   # System-defined profiles among the sources. Requests sent through one are
   # routed to the foundation model in any destination Region of that profile,
   # so the caller also needs InvokeModel on the foundation model there.
   system_profile_arns = [for s in local.model_sources : s.arn if s.kind == "inference-profile"]
 
-  # Foundation models reachable only through a profile, written for every
-  # Region (`*`) and, for global profiles, for the Region-less ARN AWS
-  # documents. Granted only with a bedrock:InferenceProfileArn condition, so
-  # they cannot be invoked directly in another Region.
-  #   https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-prereq.html
+  # Foundation models reachable only through a profile, granted only with a
+  # bedrock:InferenceProfileArn condition, so they cannot be invoked directly
+  # in another Region. Narrowed per scope (AWS #177):
+  #   regional  - none. The configured foundation model in this Region is
+  #               already granted directly, and an application profile copied
+  #               from it routes nowhere else.
+  #   geography - the model in every Region (`*`): destination Regions are
+  #               per profile and source Region, unknown offline.
+  #   global    - that, plus the Region-less ARN AWS requires for global
+  #               routing. Only global sources get it.
+  #   https://docs.aws.amazon.com/bedrock/latest/userguide/geographic-cross-region-inference.html
+  #   https://docs.aws.amazon.com/bedrock/latest/userguide/global-cross-region-inference.html
   routed_model_ids = distinct([
-    for s in local.model_sources : s.model_id
-    if s.kind == "inference-profile" || var.enable_inference_profile
+    for s in local.scoped_sources : s.model_id if s.scope != "regional"
   ])
-  routed_foundation_model_arns = flatten([
-    for id in local.routed_model_ids : [
-      "arn:${local.partition}:bedrock:*::foundation-model/${id}",
-      "arn:${local.partition}:bedrock:::foundation-model/${id}",
-    ]
+  global_model_ids = distinct([
+    for s in local.scoped_sources : s.model_id if s.scope == "global"
   ])
+  routed_foundation_model_arns = concat(
+    [for id in local.routed_model_ids : "arn:${local.partition}:bedrock:*::foundation-model/${id}"],
+    [for id in local.global_model_ids : "arn:${local.partition}:bedrock:::foundation-model/${id}"],
+  )
 
   # Inference profile name follows the Azure deployment naming convention:
   # a stable, human-readable name the app references.

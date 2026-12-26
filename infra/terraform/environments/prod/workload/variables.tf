@@ -293,7 +293,7 @@ variable "ai_mode" {
 }
 
 variable "bedrock_model_id" {
-  description = "Customer-selected Bedrock foundation model ID or source ARN for saas. Use an ID supported for on-demand inference in the target Region, or an exact system-defined inference-profile ARN when that model is profile-only. No model is assumed."
+  description = "Customer-selected Bedrock foundation model ID or source ARN for saas. Use an ID supported for on-demand inference in the target Region (regional processing), or a system-defined inference profile ID or ARN when that model is profile-only: a geographic prefix keeps processing inside that geography, and a global. profile also needs bedrock_allow_global_inference = true. No model is assumed."
   type        = string
   default     = ""
   nullable    = false
@@ -505,6 +505,16 @@ variable "enable_xray" {
 }
 
 # ─── Bedrock AI ───────────────────────────────────────────────────────────────
+# AWS #177 (parity with Azure #138). SaaS inference defaults to this Region or
+# one geography; a global. profile can be processed in any commercial Region
+# and is refused at plan unless the owner sets this to true.
+variable "bedrock_allow_global_inference" {
+  description = "Allow bedrock_model_id to be a global cross-Region inference profile (global. prefix, or any profile whose prefix is not a documented geography), which may process requests in any commercial AWS Region. Default false: a foundation-model ID keeps processing in this Region and a geographic profile keeps it inside that geography."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
 variable "enable_bedrock_inference_profile" {
   description = "Create a Bedrock inference profile (stable model endpoint). Mirrors Azure cognitive_deployment."
   type        = bool

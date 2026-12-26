@@ -17,7 +17,7 @@ variable "environment" {
 }
 
 variable "model_ids" {
-  description = "Customer-selected Bedrock source: a foundation-model ID, a system-defined inference-profile ID (geography prefix us., eu., apac., jp., au., ca., us-gov. or global.), or a foundation-model or system-defined inference-profile ARN. The first entry is used as the application-inference-profile source. No model is assumed; confirm Region support and first-use access before deployment."
+  description = "Customer-selected Bedrock source: a foundation-model ID, a system-defined inference-profile ID (geography prefix us., eu., apac., jp., au., ca., in., us-gov., or global.), or a foundation-model or system-defined inference-profile ARN. The first entry is used as the application-inference-profile source. No model is assumed; confirm Region support and first-use access before deployment."
   type        = list(string)
   nullable    = false
 
@@ -29,6 +29,13 @@ variable "model_ids" {
     ])
     error_message = "Provide at least one Bedrock model ID or a Bedrock foundation-model/inference-profile ARN."
   }
+}
+
+variable "allow_global_inference" {
+  description = "Allow a source whose processing scope is global: a global. system-defined inference profile, or a profile whose prefix is not a documented geography. Off by default, so SaaS inference stays in this Region or inside one geography unless the owner opts in (AWS #177)."
+  type        = bool
+  default     = false
+  nullable    = false
 }
 
 variable "chat_profile_name" {

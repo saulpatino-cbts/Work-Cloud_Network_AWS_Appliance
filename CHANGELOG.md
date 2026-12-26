@@ -38,6 +38,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   enforce the epoch; SaaS recovery remains subject to the existing rollback gates.
 
 ### Added
+- **Bedrock processing scope ([#177](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/177)).**
+  Parity with Azure #138. The workload roots classify `bedrock_model_id` as
+  `regional` (a foundation model), `geography` (a geographic inference profile,
+  now including `in.`) or `global` (a `global.` or unknown-prefix profile), report
+  it as the `bedrock_processing_scope` output, and refuse a global source unless
+  the new `bedrock_allow_global_inference` variable is `true` (default `false`).
+  The task role's cross-Region grant is narrowed to match: none for a regional
+  source, and the Region-less model ARN only for a global one. No resource is
+  replaced; no AWS environment exists yet (#54).
 - **Keyless AWS discovery ([#182](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/182)).**
   Use the API ECS task role to assume only the customer's root-path
   `CNA-Assessment-Scanner` roles. The appliance account is always denied;

@@ -37,3 +37,13 @@ output "chat_model_arn" {
   description = "Bedrock ARN for the customer-selected foundation model or system-defined inference-profile source."
   value       = local.chat_model_arn
 }
+
+output "processing_scope" {
+  description = "Where requests through the configured source can be processed: regional (the foundation model's Region), geography (a geographic cross-Region profile) or global (any commercial Region). The application inference profile inherits the scope of the source it copies."
+  value       = local.processing_scope
+
+  precondition {
+    condition     = local.processing_scope != "global" || var.allow_global_inference
+    error_message = "The Bedrock source has global processing scope (a global. inference profile, or a profile prefix that is not a documented geography), so requests may be processed in any commercial AWS Region. Choose a foundation-model ID or a geographic profile (us., eu., apac., jp., au., ca., in., us-gov.), or set bedrock_allow_global_inference = true to opt in explicitly (AWS #177)."
+  }
+}
