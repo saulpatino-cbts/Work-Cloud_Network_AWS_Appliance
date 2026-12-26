@@ -459,6 +459,78 @@ def _mutation_the_api_container_gets_the_web_tls_mode(base):
 _REFUSE = REFUSE_UNREADABLE_TREE
 _DEPLOY_ROLE = {"test_deploy_role_least_privilege.py"}
 
+#: AWS #83. The execution role's encrypted-logs grant, located by its sid so
+#: the anchor cannot land on the DecryptWithCmk statement above it.
+_LOGS_GRANT_SID = '    sid    = "UseCmkForEncryptedLogGroups"\n'
+_VIA_SERVICE_CONDITION = (
+    "    condition {\n"
+    '      test     = "StringEquals"\n'
+    '      variable = "kms:ViaService"\n'
+    '      values   = ["logs.${data.aws_region.current.name}.amazonaws.com"]\n'
+    "    }\n"
+)
+
+
+def _logs_grant_mutation(base, old, new):
+    path = base / "infra/terraform/modules/identity/main.tf"
+    text = _read(path)
+    start = text.index(_LOGS_GRANT_SID)
+    end = text.index("\n  }\n", start)
+    section = text[start:end]
+    assert old in section, "mutation anchor missing in the #83 statement: %r" % old
+    _write(path, text[:start] + section.replace(old, new, 1) + text[end:])
+
+
+def _mutation_the_logs_grant_loses_its_via_service_condition(base):
+    """AWS #83. Without kms:ViaService the execution role could Encrypt and
+    GenerateDataKey through any service, not just CloudWatch Logs."""
+    _logs_grant_mutation(base, "\n" + _VIA_SERVICE_CONDITION.rstrip("\n"), "")
+
+
+def _mutation_the_logs_grant_is_widened_to_every_key(base):
+    """AWS #83. `*` would reach every key in the account through Logs."""
+    _logs_grant_mutation(
+        base, "    resources = [aws_kms_key.this.arn]\n", '    resources = ["*"]\n'
+    )
+
+
+_DECRYPT_WITH_CMK = (
+    "  statement {\n"
+    '    sid       = "DecryptWithCmk"\n'
+    '    effect    = "Allow"\n'
+    '    actions   = ["kms:Decrypt"]\n'
+    "    resources = [aws_kms_key.this.arn]\n"
+    "  }\n"
+)
+
+
+def _mutation_decrypt_with_cmk_is_removed(base):
+    """AWS #83 (PR #192 review). The logs-scoped statement also lists
+    kms:Decrypt, but only through CloudWatch Logs: it must not stand in for
+    the unconditioned grant that reads the CMK-encrypted secrets."""
+    _sub(base / "infra/terraform/modules/identity/main.tf", _DECRYPT_WITH_CMK + "\n", "")
+
+
+def _unconditioned_kms_action_added(base, action):
+    _sub(
+        base / "infra/terraform/modules/identity/main.tf",
+        _DECRYPT_WITH_CMK,
+        _DECRYPT_WITH_CMK.replace('["kms:Decrypt"]', '["kms:Decrypt", "%s"]' % action),
+    )
+
+
+def _mutation_an_unconditioned_partial_kms_wildcard_appears(base):
+    """AWS #83 (PR #192 review). `kms:Gen*` covers GenerateDataKey* without
+    naming it; outside the kms:ViaService statement it must go red."""
+    _unconditioned_kms_action_added(base, "kms:Gen*")
+
+
+def _mutation_an_unconditioned_kms_action_changes_case(base):
+    """AWS #83 (PR #192 review). IAM action names are case-insensitive, so
+    `KMS:generatedatakey` is GenerateDataKey without the condition."""
+    _unconditioned_kms_action_added(base, "KMS:generatedatakey")
+
+
 MUTATIONS = (
     (
         "a /* */ hides a permissions boundary",
@@ -554,6 +626,31 @@ MUTATIONS = (
         "the api container is given CNA_WEB_TLS_MODE",
         _mutation_the_api_container_gets_the_web_tls_mode,
         {"test_web_tls_mode.py"},
+    ),
+    (
+        "the execution role's encrypted-logs grant loses kms:ViaService",
+        _mutation_the_logs_grant_loses_its_via_service_condition,
+        {"test_kms_key_policy.py"},
+    ),
+    (
+        "the execution role's encrypted-logs grant is widened to Resource *",
+        _mutation_the_logs_grant_is_widened_to_every_key,
+        {"test_kms_key_policy.py"},
+    ),
+    (
+        "the execution role's unconditioned DecryptWithCmk is removed",
+        _mutation_decrypt_with_cmk_is_removed,
+        {"test_kms_key_policy.py"},
+    ),
+    (
+        "the execution role gains an unconditioned kms:Gen*",
+        _mutation_an_unconditioned_partial_kms_wildcard_appears,
+        {"test_kms_key_policy.py"},
+    ),
+    (
+        "the execution role gains an unconditioned KMS:generatedatakey",
+        _mutation_an_unconditioned_kms_action_changes_case,
+        {"test_kms_key_policy.py"},
     ),
     (
         'a variable\'s default is the string "/*"',
