@@ -778,27 +778,32 @@ def alb_and_delivery_findings(files):
                     "which record the portal token in the request path; decide on #167 first."
                 )
         for match, body in blocks(text, LOG_DELIVERY):
-            fields, reason = list_literal(body, "record_fields")
             where = f"{path}: aws_cloudwatch_log_delivery.{match.group('second')}"
-            if fields is None:
-                findings.append(
-                    f"{where}: record_fields {reason}. It must be a literal list of field "
-                    "names without cs-uri-stem, cs-uri-query, cs(Referer) or cs(Cookie), so "
-                    "this guard can see the token is left out."
-                )
-                continue
-            if not fields:
-                findings.append(
-                    f"{where}: record_fields is empty; AWS then delivers every default "
-                    "field, cs-uri-stem included."
-                )
-            for field in fields:
-                if field.lower() in FORBIDDEN_RECORD_FIELDS:
-                    findings.append(
-                        f"{where}: record_fields includes {field}, which can hold the "
-                        "portal token or the session cookie."
-                    )
+            findings.extend(record_field_findings(where, body))
     return findings
+
+
+def record_field_findings(where, body):
+    """Item 5: a delivery's record_fields is a non-empty literal list without
+    any field that can carry the portal token or the session cookie."""
+    fields, reason = list_literal(body, "record_fields")
+    if fields is None:
+        return [
+            f"{where}: record_fields {reason}. It must be a literal list of field "
+            "names without cs-uri-stem, cs-uri-query, cs(Referer) or cs(Cookie), so "
+            "this guard can see the token is left out."
+        ]
+    if not fields:
+        return [
+            f"{where}: record_fields is empty; AWS then delivers every default "
+            "field, cs-uri-stem included."
+        ]
+    return [
+        f"{where}: record_fields includes {field}, which can hold the "
+        "portal token or the session cookie."
+        for field in fields
+        if field.lower() in FORBIDDEN_RECORD_FIELDS
+    ]
 
 
 def edge_access_log_findings(files):
@@ -808,29 +813,12 @@ def edge_access_log_findings(files):
     sources_by_name = {}
     deliveries = []
     for path, text in files.items():
-        for match, body in blocks(text, DISTRIBUTION):
-            if re.search(r'(?m)^[ \t]*(?:dynamic[ \t]+")?logging_config"?[ \t]*\{', body):
-                findings.append(
-                    f"{path}: aws_cloudfront_distribution.{match.group('second')} declares "
-                    "logging_config. Legacy standard logs have no field selection, so they "
-                    "record the portal token in cs-uri-stem; use standard logging v2."
-                )
-        for match, _ in blocks(text, REALTIME_LOG_CONFIG):
-            findings.append(
-                f"{path}: aws_cloudfront_realtime_log_config.{match.group('second')} is "
-                "declared; real-time log fields include the path. Decide on #167 first."
-            )
-        for match, body in blocks(text, LOG_DELIVERY_SOURCE):
-            if string_value(body, "log_type") != "ACCESS_LOGS":
-                continue
-            resource_arn = attribute(body, "resource_arn") or ""
-            if not re.match(r"^aws_cloudfront_distribution\.", resource_arn):
-                continue
-            sources_by_name[match.group("second")] = (path, _provider_of(body))
-        for match, body in blocks(text, LOG_DELIVERY):
-            deliveries.append(
-                (attribute(body, "delivery_source_name") or "", _provider_of(body))
-            )
+        findings.extend(legacy_edge_log_findings(path, text))
+        sources_by_name.update(edge_access_sources(path, text))
+        deliveries.extend(
+            (attribute(body, "delivery_source_name") or "", _provider_of(body))
+            for _, body in blocks(text, LOG_DELIVERY)
+        )
     if not sources_by_name:
         findings.append(
             "no aws_cloudwatch_log_delivery_source with log_type = \"ACCESS_LOGS\" on an "
@@ -838,25 +826,57 @@ def edge_access_log_findings(files):
             "logs must go through standard logging v2 and its field selection."
         )
     for name, (path, provider) in sorted(sources_by_name.items()):
-        where = f"{path}: aws_cloudwatch_log_delivery_source.{name}"
-        if provider != EDGE_PROVIDER:
-            findings.append(
-                f"{where} must use provider = {EDGE_PROVIDER}; CloudFront's standard "
-                f"logging v2 API is {EDGE_REGION} only."
-            )
-        consumed = any(
-            (reference := DELIVERY_SOURCE_REFERENCE.match(source_name))
-            and reference.group("name") == name
-            and delivery_provider == EDGE_PROVIDER
-            for source_name, delivery_provider in deliveries
-        )
-        if not consumed:
-            findings.append(
-                f"{where} has no aws_cloudwatch_log_delivery on provider = {EDGE_PROVIDER} "
-                f"whose delivery_source_name references it, so its field selection is unseen."
-            )
+        findings.extend(edge_source_findings(path, name, provider, deliveries))
     return findings
 
+
+def legacy_edge_log_findings(path, text):
+    """Item 7: no legacy logging_config and no real-time log config."""
+    findings = [
+        f"{path}: aws_cloudfront_distribution.{match.group('second')} declares "
+        "logging_config. Legacy standard logs have no field selection, so they "
+        "record the portal token in cs-uri-stem; use standard logging v2."
+        for match, body in blocks(text, DISTRIBUTION)
+        if re.search(r'(?m)^[ \t]*(?:dynamic[ \t]+")?logging_config"?[ \t]*\{', body)
+    ]
+    findings.extend(
+        f"{path}: aws_cloudfront_realtime_log_config.{match.group('second')} is "
+        "declared; real-time log fields include the path. Decide on #167 first."
+        for match, _ in blocks(text, REALTIME_LOG_CONFIG)
+    )
+    return findings
+
+
+def edge_access_sources(path, text):
+    """The ACCESS_LOGS delivery sources on a distribution, by name."""
+    return {
+        match.group("second"): (path, _provider_of(body))
+        for match, body in blocks(text, LOG_DELIVERY_SOURCE)
+        if string_value(body, "log_type") == "ACCESS_LOGS"
+        and re.match(r"^aws_cloudfront_distribution\.", attribute(body, "resource_arn") or "")
+    }
+
+
+def _consumes(source_name, delivery_provider, name):
+    reference = DELIVERY_SOURCE_REFERENCE.match(source_name)
+    return bool(reference) and reference.group("name") == name and delivery_provider == EDGE_PROVIDER
+
+
+def edge_source_findings(path, name, provider, deliveries):
+    """Item 6: the source is in us-east-1 and a delivery there consumes it."""
+    where = f"{path}: aws_cloudwatch_log_delivery_source.{name}"
+    findings = []
+    if provider != EDGE_PROVIDER:
+        findings.append(
+            f"{where} must use provider = {EDGE_PROVIDER}; CloudFront's standard "
+            f"logging v2 API is {EDGE_REGION} only."
+        )
+    if not any(_consumes(source, delivery_provider, name) for source, delivery_provider in deliveries):
+        findings.append(
+            f"{where} has no aws_cloudwatch_log_delivery on provider = {EDGE_PROVIDER} "
+            f"whose delivery_source_name references it, so its field selection is unseen."
+        )
+    return findings
 
 def edge_provider_findings(files):
     """Every workload root configures the edge alias in us-east-1."""
