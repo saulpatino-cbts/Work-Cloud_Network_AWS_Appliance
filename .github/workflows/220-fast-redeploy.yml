@@ -499,7 +499,7 @@ jobs:
           API_SERVICE: ${{ steps.names.outputs.api_service || '<prefix>-api' }}
           WEB_SERVICE: ${{ steps.names.outputs.web_service || '<prefix>-web' }}
         run: |
-          echo "::warning::Emergency image swap requested: Terraform and the release catalog may now be out of date for ${ENVIRONMENT}. The run may have stopped before, during or after updating a service, so check the live task definitions first. ${GITHUB_ACTOR} owns the follow-up 210-deploy with the intended digests: to keep what is live, its digests; to roll back, the previous ones from the release catalog. 210 takes all three (api, web, and the migrator from the same build as the intended web image) and the ai_mode recorded in the release catalog."
+          echo "::warning::Emergency image swap requested: Terraform and the release catalog may now be out of date for ${ENVIRONMENT}. The run may have stopped before, during or after updating a service, so check the images in the RUNNING tasks first. ${GITHUB_ACTOR} owns the follow-up 210-deploy with the intended digests: to keep what is live, its digests; to roll back, the previous ones from the release catalog. 210 takes all three (api, web, and the migrator from the same build as the intended web image) and the ai_mode recorded in the release catalog."
           {
             echo ""
             echo "### Follow-up required"
@@ -507,16 +507,19 @@ jobs:
             echo "This run bypassed Terraform and \`.deployment-catalog/\`. Owner: @${GITHUB_ACTOR}."
             echo "Run \`210-deploy\` for \`${ENVIRONMENT}\` with the **intended** digests as soon as the incident allows:"
             echo ""
-            echo "1. **See what is live.** This run may have failed before any service was updated, so the table below lists what was *requested*, not what was swapped. Read each service's running image:"
+            echo "1. **See what is live.** This run may have failed before any service was updated, so the table below lists what was *requested*, not what was swapped. A service's desired revision is not proof either: a stalled rollout never starts it. Read the image of the \`cna-api\`/\`cna-web\` container in each service's **RUNNING** tasks:"
             echo ""
             echo '```bash'
             echo "for SVC in '${API_SERVICE}' '${WEB_SERVICE}'; do"
-            echo "  TD=\$(aws ecs describe-services --cluster '${CLUSTER}' --services \"\$SVC\" --query 'services[0].taskDefinition' --output text)"
-            echo "  aws ecs describe-task-definition --task-definition \"\$TD\" --query 'taskDefinition.containerDefinitions[].image' --output text"
+            echo "  TASKS=\$(aws ecs list-tasks --cluster '${CLUSTER}' --service-name \"\$SVC\" --desired-status RUNNING --query 'taskArns[]' --output text)"
+            echo "  if [ -z \"\$TASKS\" ] || [ \"\$TASKS\" = None ]; then echo \"\$SVC: no RUNNING tasks\"; continue; fi"
+            echo "  aws ecs describe-tasks --cluster '${CLUSTER}' --tasks \$TASKS --query \"tasks[?lastStatus=='RUNNING'].containers[] | [?name=='cna-api' || name=='cna-web'].[name, image, imageDigest]\" --output text | sort | uniq -c"
             echo "done"
             echo '```'
             echo ""
-            echo "2. **Keep what is live:** the digests step 1 shows. **Roll it back:** the previous digests recorded in the release catalog (\`.deployment-catalog/\`)."
+            echo "One line per service means every RUNNING task runs the same image. **More than one line** means a mixed or stalled rollout, and **no RUNNING tasks** means nothing is serving: in either case do not keep a digest from this run until it is the only one running."
+            echo ""
+            echo "2. **Keep what is live:** the single running digest step 1 shows for each service. **Roll it back:** the previous digests recorded in the release catalog (\`.deployment-catalog/\`)."
             echo ""
             echo "| Image | Requested by this run |"
             echo "|-------|-----------------------|"

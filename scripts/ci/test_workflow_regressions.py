@@ -6635,14 +6635,64 @@ class FastRedeployFollowUpNoticeTests(_ShellStepTestCase):
         # task definitions before they keep or roll back anything.
         result, summary = self.notice(api=self.API, web=self.WEB)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("check the live task definitions first", result.stdout)
+        self.assertIn("check the images in the RUNNING tasks first", result.stdout)
         self.assertIn("| Image | Requested by this run |", summary)
         self.assertNotIn("Swapped by this run", summary)
-        self.assertIn(
-            "aws ecs describe-services --cluster 'cna-dev-use1-cluster' --services \"$SVC\"", summary
-        )
         self.assertIn("for SVC in 'cna-dev-use1-api' 'cna-dev-use1-web'; do", summary)
-        self.assertIn("aws ecs describe-task-definition --task-definition \"$TD\"", summary)
+        # The desired revision is not what runs: a stalled rollout never starts it.
+        self.assertNotIn("describe-services", summary)
+        self.assertNotIn("describe-task-definition", summary)
+
+    def run_live_check(self, tasks, containers):
+        """Run the summary's live-image script against a stub `aws`."""
+        _, summary = self.notice(api=self.API, web=self.WEB)
+        script = summary.split("```bash\n", 1)[1].split("```", 1)[0]
+        self.assertIn("--desired-status RUNNING", script)
+        self.assertIn(
+            "tasks[?lastStatus=='RUNNING'].containers[] | [?name=='cna-api' || name=='cna-web'].[name, image, imageDigest]",
+            script,
+        )
+        self.stub(
+            "aws",
+            'svc=api; [[ "$*" == *"use1-web "* || "$*" == *task/web-* ]] && svc=web\n'
+            'case "$1 $2" in\n'
+            '  "ecs list-tasks") v="MOCK_TASKS_$svc"; printf "%s\\n" "${!v}" ;;\n'
+            '  "ecs describe-tasks") v="MOCK_CONTAINERS_$svc"; printf "%b\\n" "${!v}" ;;\n'
+            "  *) exit 64 ;;\n"
+            "esac\n",
+        )
+        env = {"MOCK_TASKS_api": tasks[0], "MOCK_TASKS_web": tasks[1]}
+        env.update({"MOCK_CONTAINERS_api": containers[0], "MOCK_CONTAINERS_web": containers[1]})
+        result = self.run_script(script, env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return [line.split() for line in result.stdout.splitlines() if line.strip()]
+
+    def test_the_live_check_reads_running_tasks_and_shows_mixed_or_empty_services(self):
+        old = "cna-api\\tdocker.io/ns/cna:api-sha-1111111\\tsha256:aaa"
+        new = "cna-api\\tdocker.io/ns/cna:api-sha-2222222\\tsha256:bbb"
+        rows = self.run_live_check(
+            ("task/api-1 task/api-2 task/api-3", "None"),
+            (f"{old}\\n{old}\\n{new}", ""),
+        )
+        # Mixed: two distinct api images, counted; web has nothing running.
+        self.assertIn(["2", "cna-api", "docker.io/ns/cna:api-sha-1111111", "sha256:aaa"], rows)
+        self.assertIn(["1", "cna-api", "docker.io/ns/cna:api-sha-2222222", "sha256:bbb"], rows)
+        self.assertIn(["cna-dev-use1-web:", "no", "RUNNING", "tasks"], rows)
+        _, summary = self.notice(api=self.API, web=self.WEB)
+        self.assertIn("**More than one line** means a mixed or stalled rollout", summary)
+        self.assertIn("**no RUNNING tasks** means nothing is serving", summary)
+
+    def test_the_live_check_reports_a_settled_service_once(self):
+        web = "cna-web\\tdocker.io/ns/cna:web-sha-3333333\\tsha256:ccc"
+        api = "cna-api\\tdocker.io/ns/cna:api-sha-3333333\\tsha256:ddd"
+        rows = self.run_live_check(("task/api-1", "task/web-1 task/web-2"), (api, f"{web}\\n{web}"))
+        self.assertEqual(
+            rows,
+            [
+                ["1", "cna-api", "docker.io/ns/cna:api-sha-3333333", "sha256:ddd"],
+                ["2", "cna-web", "docker.io/ns/cna:web-sha-3333333", "sha256:ccc"],
+            ],
+        )
 
     def test_the_summary_names_both_digests_and_the_release(self):
         result, summary = self.notice(api=self.API, web=self.WEB)
@@ -6869,22 +6919,36 @@ class TeardownRecoverabilityTests(_ShellStepTestCase):
     def test_the_prod_report_runs_after_a_failed_destroy_but_the_dev_purge_does_not(self):
         job = self.jobs()["purge-scheduled-secrets"]
         condition = job["if"].removeprefix("${{").removesuffix("}}").strip()
-        for env, result, runs in (
-            ("prod", "success", True),
-            ("prod", "failure", True),
-            ("prod", "skipped", False),
-            ("dev", "success", True),
-            ("dev", "failure", False),
+        # A prod refusal before any destroy step destroyed nothing; the hub-gated
+        # report must not ask for another approval then.
+        for env, result, started, runs in (
+            ("prod", "success", "", True),
+            ("prod", "failure", "true", True),
+            ("prod", "failure", "", False),
+            ("prod", "skipped", "", False),
+            ("dev", "success", "true", True),
+            ("dev", "failure", "true", False),
         ):
             expression = (
                 condition.replace("!cancelled()", "True")
+                .replace("needs.terraform-destroy.outputs.destroy_started", repr(started))
                 .replace("needs.terraform-destroy.result", repr(result))
                 .replace("github.event.inputs.environment", repr(env))
                 .replace("&&", " and ")
                 .replace("||", " or ")
             )
-            with self.subTest(env=env, result=result):
+            with self.subTest(env=env, result=result, started=started):
                 self.assertEqual(eval(expression), runs)  # noqa: S307 - fixed, local expression
+        steps = job_step_names(self.FILE, "terraform-destroy")
+        self.assertEqual(
+            steps[steps.index("Mark the destroy as started") + 1], "Terraform apply the workload destroy plan"
+        )
+        flag = workflow_step(self.FILE, "terraform-destroy", "Mark the destroy as started")
+        self.assertNotIn("if", flag)
+        self.assertEqual(
+            self.jobs()["terraform-destroy"]["outputs"]["destroy_started"],
+            "${{ steps.destroy_started.outputs.started }}",
+        )
 
     def test_the_deploy_role_never_purges_the_state_backend(self):
         # The boundary denies the version-destroying actions to the deploy

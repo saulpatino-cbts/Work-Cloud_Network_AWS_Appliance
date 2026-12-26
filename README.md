@@ -890,8 +890,9 @@ configure the required controls, and verify the effective settings (see board is
    after the swap, or that failed before any service was updated — ends with a `::warning::` and
    a *Follow-up required* summary naming the dispatcher as owner of a follow-up `210-deploy`
    with the *intended* digests (mirroring Azure #139). The summary lists the *requested* images
-   and the commands that read each service's live task definition; check those first, then pass
-   the live digests to keep the swap, or the previous ones from the release catalog to roll it
+   and the commands that read the `cna-api`/`cna-web` image in each service's **RUNNING** tasks
+   (not its desired revision, which a stalled rollout never starts), flagging a mixed rollout or a
+   service with no running task; check those first, then pass the single running digests to keep the swap, or the previous ones from the release catalog to roll it
    back. `210` needs all three: the api is chosen on its own, and the migrator must come from
    the same build as the intended **web** image (`210` refuses any other), taken from the core's
    `.deployment-catalog/latest-build.json` or the release catalog; plus the `ai_mode` recorded in

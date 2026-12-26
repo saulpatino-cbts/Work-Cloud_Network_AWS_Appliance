@@ -103,6 +103,7 @@ jobs:
       RESTRICT_ALB_INGRESS_TO_CLOUDFRONT: ${{ vars.ALLOW_DIRECT_ALB_INGRESS == 'true' && 'false' || 'true' }}
     outputs:
       name_prefix: ${{ steps.names.outputs.name_prefix }}
+      destroy_started: ${{ steps.destroy_started.outputs.started }}
 
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -533,6 +534,13 @@ jobs:
           terraform show -json tfdestroy > "$RUNNER_TEMP/tfdestroy.json"
           python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_destructive_plan.py" "$RUNNER_TEMP/tfdestroy.json"
 
+      # Set immediately before the first destructive step. A refusal or an
+      # account check that stops the job earlier destroyed nothing, so the prod
+      # recovery report (a hub-gated job) must not ask for another approval.
+      - name: Mark the destroy as started
+        id: destroy_started
+        run: echo "started=true" >> "$GITHUB_OUTPUT"
+
       # Applying the saved plan, not `terraform destroy -auto-approve`: what the
       # guard above checked is exactly what runs here.
       - name: Terraform apply the workload destroy plan
@@ -723,8 +731,10 @@ jobs:
     needs: terraform-destroy
     # The dev purge needs a successful destroy. The prod report is read-only
     # and matters most after a destroy that failed part-way (the key and some
-    # secrets may already be scheduled for deletion), so it also runs then.
-    if: ${{ !cancelled() && (needs.terraform-destroy.result == 'success' || (needs.terraform-destroy.result == 'failure' && github.event.inputs.environment != 'dev')) }}
+    # secrets may already be scheduled for deletion), so it also runs then -
+    # but only once a destroy step started; a refusal before that destroyed
+    # nothing and must not hold another cna-prod approval.
+    if: ${{ !cancelled() && (needs.terraform-destroy.result == 'success' || (needs.terraform-destroy.result == 'failure' && github.event.inputs.environment != 'dev' && needs.terraform-destroy.outputs.destroy_started == 'true')) }}
     environment: ${{ github.event.inputs.environment == 'prod' && 'hub' || github.event.inputs.environment }}
     env:
       AWS_REGION: ${{ vars.AWS_REGION }}
