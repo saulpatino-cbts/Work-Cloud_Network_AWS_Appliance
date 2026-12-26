@@ -26,7 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   appliances must refresh the bootstrap-owned boundary before deploying the
   workload; planning rejects outdated boundaries or a hosting-mode mismatch.
   Customer setup retains the explicit access-key fallback and requires
-  acknowledgment before replacing existing trust.
+  acknowledgment before replacing existing trust. The setup guide now tells the
+  customer what CloudTrail shows: two expected, denied trust probes before each
+  assumption and refresh, and an immediate job failure if a probe succeeds.
 
 ### Changed
 - **Web rollout requires the matching database migration

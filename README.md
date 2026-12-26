@@ -1442,6 +1442,20 @@ remains an explicit fallback. Never put customer credentials in this repository.
 5. Enter the scanner role ARN in the form and use **Test and save**. A
    connection test does not verify account enumeration or member-role deployment.
 
+**What the customer will see.** Tell the customer before the first test:
+
+- The appliance's hosting account is never assessed in this mode. Assess it
+  with a separate connection, if at all.
+- Before every assumption and every credential refresh (roughly hourly during
+  discovery) the API probes the scanner role without the ExternalId and with a
+  wrong one. Their CloudTrail therefore shows two **expected** `AssumeRole`
+  calls denied with `AccessDenied`, followed by the successful one. The probes
+  use the same `RoleSessionName` as the real call (`CNA-TestConnection` or
+  `CNA-Discovery`).
+- If either probe succeeds, the trust policy is too loose. The appliance refuses
+  the role, and a running job fails at once without further STS calls. Fix the
+  trust to one exact `StringEquals` ExternalId and run **Test and save** again.
+
 ### Access-key fallback
 
 Select **Access key** only when needed. Use an existing scanner IAM user as
