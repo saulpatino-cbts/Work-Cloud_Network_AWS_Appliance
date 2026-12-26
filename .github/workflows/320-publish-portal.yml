@@ -15,10 +15,20 @@
 #   CORE_OWNER, CORE_REPO, IMAGE_SIGNING_IDENTITY
 #
 # Optional repository variable:
-#   CNA_PORTAL_LINK_TTL_HOURS — lifetime of the printed direct link, 1-12
-#   hours, default 1. The role session is requested for the same length, so
-#   the client's publishing role needs a MaxSessionDuration at least that
-#   long (AWS #165).
+#   CNA_PORTAL_LINK_TTL_HOURS — lifetime of the direct link, 1-12 hours,
+#   default 1. The role session is requested for the same length, so the
+#   client's publishing role needs a MaxSessionDuration at least that long
+#   (AWS #165).
+#
+# The direct link (AWS #211, the mirror of Azure #169):
+#   - The CLI (core #333) is capped at the role session's real STS expiry with
+#     --expires-at, and the expiry reported is the one it writes to its
+#     URL-free --record-file, never an estimate.
+#   - The bearer link is never echoed: the CLI's output is captured, the one
+#     link in it is masked and delivered only as this run's private
+#     cna-portal-link-<attempt> artifact, kept one day. The workflow refuses
+#     to run from a public repository.
+#   - It does not issue the appliance UI's 30-day /api/portal/<token> link.
 # Design:
 #   - Uses OIDC (no long-lived AWS keys stored as secrets)
 #   - Engagement data is never checked into the repo
@@ -147,6 +157,18 @@ jobs:
 
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      # The bearer link is delivered as an Actions artifact, which anyone can
+      # read in a public repository. Refuse before any AWS session exists
+      # (AWS #211).
+      - name: Require private link delivery
+        env:
+          REPOSITORY_IS_PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          if [ "$REPOSITORY_IS_PRIVATE" != "true" ]; then
+            echo "::error::320 delivers the bearer portal link as a run artifact, so it runs only in a private repository."
+            exit 1
+          fi
 
       - name: Validate Docker Hub namespace
         run: |
@@ -345,7 +367,7 @@ jobs:
             "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Sid\":\"PortalObjects\",\"Effect\":\"Allow\",\"Action\":[\"s3:PutObject\",\"s3:GetObject\",\"s3:AbortMultipartUpload\",\"s3:ListMultipartUploadParts\"],\"Resource\":\"${B}/${ENGAGEMENT_ID}/*\"},{\"Sid\":\"PortalCors\",\"Effect\":\"Allow\",\"Action\":\"s3:PutBucketCORS\",\"Resource\":\"${B}\"}]}" \
             >> "$GITHUB_OUTPUT"
 
-      # How long the printed portal link lives (AWS #165). The CLI signs the
+      # How long the direct portal link lives (AWS #165). The CLI signs the
       # link with this job's OIDC role session, and "the presigned URL
       # expires when the role session expires, even if you specify a longer
       # expiration time" (Amazon S3 User Guide, "Using presigned URLs",
@@ -356,8 +378,9 @@ jobs:
       # The lifetime is the repository variable CNA_PORTAL_LINK_TTL_HOURS,
       # not a dispatch input: the inputs are shared with the Azure sibling.
       # Unset means 1 hour, the session length STS grants by default.
-      # The session is requested for the same number of hours, so the link
-      # and the session end together. AssumeRoleWithWebIdentity accepts
+      # The session is requested for the same number of hours, and the CLI is
+      # capped at the session's real STS expiry (--expires-at, AWS #211), so
+      # the link never outlives the session. AssumeRoleWithWebIdentity accepts
       # DurationSeconds up to the role's MaxSessionDuration and never more
       # than 12 hours
       # (https://docs.aws.amazon.com/STS/latest/APIReference/API_AssumeRoleWithWebIdentity.html).
@@ -396,15 +419,10 @@ jobs:
           inline-session-policy: ${{ steps.scope.outputs.session_policy }}
           # As long as the link it signs (AWS #165); the action's default is one hour.
           role-duration-seconds: ${{ steps.link_ttl.outputs.session_seconds }}
-
-      # Directly after the session is issued (AWS #165): the session began at or
-      # before this instant, so this instant plus its duration is an upper bound
-      # on when it, and every link it signs, expires.
-      - name: Record when the role session was issued
-        id: session_clock
-        run: |
-          set -euo pipefail
-          printf 'issued_at=%s\n' "$(date -u +%s)" >> "$GITHUB_OUTPUT"
+          # Needed only for `aws-expiration`: the STS session's real end, which
+          # the CLI receives as --expires-at (AWS #211). The action masks the
+          # credential outputs it sets alongside it.
+          output-credentials: true
 
       - name: Explain a refused session length
         if: failure() && steps.aws.outcome == 'failure' && steps.link_ttl.outputs.ttl_hours != '1'
@@ -450,6 +468,26 @@ jobs:
         run: |
           docker pull "$CLI_IMAGE"
 
+      # The run below depends on two `cna publish run` options from core #333
+      # (CORE #317): --expires-at caps the link at the session's real end and
+      # --record-file writes the URL-free access record the expiry is read
+      # from. An older CLI would reject them after nothing was published, or
+      # worse, so ask the verified image first, offline and with no AWS
+      # credentials in its environment (AWS #211).
+      - name: Require a CLI with expiry and access-record support
+        run: |
+          set -euo pipefail
+          if ! help_text="$(docker run --rm --log-driver=none --network none "$CLI_IMAGE" publish run --help 2>&1)"; then
+            echo "::error::The CLI image could not print 'cna publish run --help'; refusing to publish."
+            exit 1
+          fi
+          for option in --expires-at --record-file; do
+            if ! grep -Fq -- "$option" <<<"$help_text"; then
+              echo "::error::This CLI image's 'cna publish run' has no ${option} option. Publish with a core build that includes core #333 (CORE #317); this workflow will not report a link expiry it cannot read from the CLI's access record."
+              exit 1
+            fi
+          done
+
       - name: Validate publish inputs
         env:
           CLOUD: aws
@@ -461,15 +499,13 @@ jobs:
             exit 1
           fi
 
-
       - name: Run cna publish
         env:
           ENGAGEMENT_ID: ${{ inputs.engagement_id }}
           CLOUD: aws
           PUBLISH_BUCKET: ${{ secrets.CNA_PUBLISH_BUCKET }}
           TTL_HOURS: ${{ steps.link_ttl.outputs.ttl_hours }}
-          SESSION_SECONDS: ${{ steps.link_ttl.outputs.session_seconds }}
-          SESSION_ISSUED_AT: ${{ steps.session_clock.outputs.issued_at }}
+          SESSION_EXPIRATION: ${{ steps.aws.outputs.aws-expiration }}
         run: |
           set -euo pipefail
 
@@ -482,38 +518,92 @@ jobs:
             exit 1
           fi
 
-          ARGS=(publish run --engagement-id "$ENGAGEMENT_ID" --cloud "$CLOUD" --ttl-hours "$TTL_HOURS")
-          ARGS+=(--bucket "$PUBLISH_BUCKET")
-
-          # The session ends no later than the instant recorded just after it
-          # was issued plus its duration, not "now" plus it: the login, cosign
-          # and pull steps in between would push the printed time past the
-          # real expiry. The link dies with the session (AWS #165).
-          if ! [[ "$SESSION_ISSUED_AT" =~ ^[0-9]+$ && "$SESSION_SECONDS" =~ ^[0-9]+$ ]]; then
-            echo "::error::The role session issue time or duration is missing; refusing to print a link expiry that cannot be bounded."
+          # The STS session's own Expiration, as the credentials action reports
+          # it (a JSON-quoted ISO time with milliseconds). A presigned URL dies
+          # with the session that signed it, so this is the CLI's --expires-at
+          # cap (AWS #211). The fraction is dropped, which only moves the cap
+          # earlier.
+          session_expiration="${SESSION_EXPIRATION//\"/}"
+          if ! [[ "$session_expiration" =~ ^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(\.[0-9]+)?Z$ ]]; then
+            echo "::error::The role session's expiry is missing or malformed; refusing to publish a link whose end cannot be bounded."
             exit 1
           fi
-          LINK_EXPIRES_BY=$(date -u -d "@$(( SESSION_ISSUED_AT + SESSION_SECONDS ))" '+%Y-%m-%dT%H:%M:%SZ')
+          session_expires_at="${BASH_REMATCH[1]}Z"
+          if [[ "$(date -u -d "$session_expires_at" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null)" != "$session_expires_at" ]]; then
+            echo "::error::The role session's expiry is not a real time; refusing to publish a link whose end cannot be bounded."
+            exit 1
+          fi
 
-          docker run --rm \
+          # The CLI writes its access record into --data-dir, so it gets a
+          # private writable copy of the engagements; the checkout stays
+          # read-only and untouched.
+          publish_dir="$(mktemp -d "$RUNNER_TEMP/cna-portal.XXXXXX")"
+          trap 'rm -rf -- "$publish_dir"' EXIT
+          cp -R --no-preserve=mode -- "$GITHUB_WORKSPACE/engagements" "$publish_dir/engagements"
+
+          ARGS=(publish run --engagement-id "$ENGAGEMENT_ID" --cloud "$CLOUD" --ttl-hours "$TTL_HOURS")
+          ARGS+=(--bucket "$PUBLISH_BUCKET" --expires-at "$session_expires_at")
+          ARGS+=(--data-dir /portal-state/engagements --record-file /portal-state/record.json)
+
+          # The CLI prints the bearer link, so its output never reaches the
+          # log: it is captured, read for the one URL, and discarded with the
+          # staging directory, on failure as on success.
+          if ! docker run --rm --log-driver=none \
+            --user="$(id -u):$(id -g)" \
             -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY -e AWS_SESSION_TOKEN \
-            -v "${{ github.workspace }}/engagements:/app/engagements:ro" \
+            -v "$GITHUB_WORKSPACE/engagements:/app/engagements:ro" \
+            -v "$publish_dir:/portal-state:rw" \
             "$CLI_IMAGE" \
-            "${ARGS[@]}"
+            "${ARGS[@]}" > "$publish_dir/cli-output" 2>&1; then
+            echo "::error::The portal CLI failed; no direct link was delivered. Its output is withheld because it can carry the link."
+            exit 1
+          fi
 
-          # `cna publish run` prints, and writes into the portal page, an
-          # "Expires" time of publish time plus --ttl-hours; the CLI has no
-          # option to take the session's real end instead. The time below is
-          # the bound: the link dies with the session, before that "Expires".
-          # This run publishes a direct-S3 portal and issues no /api/portal/
-          # token, so it produces no 30-day link.
-          echo "::notice::The portal link printed above stops working no later than ${LINK_EXPIRES_BY} (${TTL_HOURS} hour(s), the life of the role session that signed it). The 'Expires' time the CLI prints and shows on the portal page is publish time plus ${TTL_HOURS} hour(s), so it is later than the real end; trust ${LINK_EXPIRES_BY}. This run issues no /api/portal/ token; the 30-day client link comes from the appliance UI's own publishing flow."
+          # The expiry reported is the one the CLI recorded, not an estimate.
+          if ! expires_at="$(jq -ers '
+                if length == 1 and (.[0] | type) == "object" and (.[0].expires_at | type) == "string"
+                then .[0].expires_at | sub("[+]00:00$"; "Z")
+                else error("no expires_at") end
+              ' "$publish_dir/record.json" 2>/dev/null)" \
+            || ! [[ "$expires_at" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] \
+            || [[ "$(jq -nr --arg t "$expires_at" '$t | fromdateiso8601 | todateiso8601' 2>/dev/null)" != "$expires_at" ]]; then
+            echo "::error::The portal CLI wrote no valid expiry to its access record; no direct link was delivered."
+            exit 1
+          fi
+
+          mapfile -t portal_urls < <(sed -n 's/^   Portal URL: //p' "$publish_dir/cli-output")
+          portal_url="${portal_urls[0]:-}"
+          host_re="^https://(${PUBLISH_BUCKET//./\\.}\\.s3([.-][a-z0-9-]+)*\\.amazonaws\\.com/${ENGAGEMENT_ID//./\\.}/|s3([.-][a-z0-9-]+)*\\.amazonaws\\.com/${PUBLISH_BUCKET//./\\.}/${ENGAGEMENT_ID//./\\.}/)index\\.html\\?[^[:space:]]+$"
+          signatures="$(grep -oE '[?&](X-Amz-Signature|Signature)=' <<<"$portal_url" | wc -l || true)"
+          if (( ${#portal_urls[@]} != 1 )) || ! [[ "$portal_url" =~ $host_re ]] || (( signatures != 1 )); then
+            echo "::error::The portal CLI did not return exactly one valid direct S3 link; no direct link was delivered."
+            exit 1
+          fi
+
+          printf '::add-mask::%s\n' "${portal_url//%/%25}"
+          ( umask 077; printf '%s\n' "$portal_url" > "$RUNNER_TEMP/cna-portal-link.txt" )
+
+          echo "::notice::The direct portal link expires no later than ${expires_at}, the expiry the CLI recorded. It is delivered only in this run's private cna-portal-link-${GITHUB_RUN_ATTEMPT} artifact (kept one day), never in the log."
           {
-            echo "### Portal link lifetime"
+            echo "### Portal link"
             echo ""
-            echo "The direct link printed by \`cna publish run\` expires no later than **${LINK_EXPIRES_BY}** (${TTL_HOURS} hour(s)). It is signed with this run's role session and dies with it."
+            echo "The direct link expires no later than **${expires_at}**: the expiry \`cna publish run\` wrote to its access record, capped at this run's role session (requested for ${TTL_HOURS} hour(s)), which signs it."
             echo ""
-            echo "The \`Expires\` time the CLI prints, and shows on the portal page, is publish time plus ${TTL_HOURS} hour(s). It is later than the real end by the time between the session's issue and the publish; trust the time above."
+            echo "The link itself is in this run's private \`cna-portal-link-${GITHUB_RUN_ATTEMPT}\` artifact, kept for one day; it is not in the log or this summary. Use it to check the publish."
             echo ""
-            echo "This run publishes a direct-S3 portal and issues no \`/api/portal/\` token, so it produces no 30-day link. The 30-day \`/api/portal/<token>\` client link comes from the appliance UI's own publishing flow."
+            echo "This workflow does not issue the 30-day \`/api/portal/<token>\` link from the appliance UI; give clients that link."
           } >> "$GITHUB_STEP_SUMMARY"
+
+      # The only place the bearer link leaves the runner: an artifact of this
+      # private repository, readable by its collaborators, deleted after a day.
+      - name: Upload the private portal link
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: cna-portal-link-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cna-portal-link.txt
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Remove local portal link file
+        if: always()
+        run: rm -f -- "$RUNNER_TEMP/cna-portal-link.txt"
