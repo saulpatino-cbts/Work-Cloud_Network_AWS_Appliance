@@ -481,3 +481,28 @@ jobs:
           fi
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "Terraform and the release catalog were bypassed — follow with a real \`210 · Deploy\`." >> "$GITHUB_STEP_SUMMARY"
+
+      # AWS #200, mirroring Azure #139 (Azure owner decision #37/#40): 220 is
+      # emergency-only and bypasses Terraform and `.deployment-catalog/`, so
+      # the dispatcher owns a follow-up 210 with the intended digests. It runs
+      # on failure too (`!cancelled()`), because a failed health check can
+      # follow a completed image swap; `Summary` above does not run then.
+      - name: Follow-up 210 release required
+        if: ${{ !cancelled() }}
+        env:
+          INPUT_API_IMAGE: ${{ inputs.api_image }}
+          INPUT_WEB_IMAGE: ${{ inputs.web_image }}
+        run: |
+          echo "::warning::Emergency image swap: Terraform and the release catalog may now be out of date for ${ENVIRONMENT}. ${GITHUB_ACTOR} owns the follow-up 210-deploy release with the same digests."
+          {
+            echo ""
+            echo "### Follow-up required"
+            echo ""
+            echo "This run bypassed Terraform and \`.deployment-catalog/\`. Owner: @${GITHUB_ACTOR}."
+            echo "Run \`210-deploy\` for \`${ENVIRONMENT}\` with the intended digests as soon as the incident allows:"
+            echo ""
+            echo "- api: \`${INPUT_API_IMAGE:-unchanged by this run}\`"
+            echo "- web: \`${INPUT_WEB_IMAGE:-unchanged by this run}\`"
+            echo ""
+            echo "Until then the drift checks (\`350\`/\`360\`) will report the difference."
+          } >> "$GITHUB_STEP_SUMMARY"

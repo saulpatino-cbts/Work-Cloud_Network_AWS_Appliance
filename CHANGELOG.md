@@ -17,6 +17,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   effective provider-set changes and on explicit rollbacks, so reverting a change
   cannot restore stale consent. BYO deploys refuse application images that do not
   enforce the epoch; SaaS recovery remains subject to the existing rollback gates.
+- **Recoverable teardown and emergency-redeploy follow-up ([#200](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/200)).**
+  AWS parity with Azure #139 (decision #37) and Azure #162. The deploy role
+  (Terraform `deploy_write` and the bootstrap inline copy) loses
+  `s3:DeleteObjectVersion` and the `DeleteEnvironmentStateBackend` statement,
+  so it can no longer purge state; a guard test refuses any purge right on the
+  state backend. `330` clears only the current state objects (versions kept),
+  refuses a deletion-protected RDS instance instead of lifting the protection,
+  force-deletes scheduled secrets in dev only, and fails clearly when backend
+  deletion lacks the owner's temporary grant. `220` ends every non-cancelled
+  run with a warning naming the dispatcher as owner of the follow-up `210`.
+  No dispatch input changed. Existing installs: re-run the bootstrap script and
+  `210` to drop the old grant from both policy copies.
 
 ### Added
 - **Keyless AWS discovery ([#182](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/182)).**

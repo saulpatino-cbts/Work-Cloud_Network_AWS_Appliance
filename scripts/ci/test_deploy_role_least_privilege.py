@@ -63,13 +63,11 @@ recursively, and then rewrite the account, partition, region, name-prefix,
 state-bucket, lock-table and environment placeholders to one spelling. A
 reference the guard cannot resolve is reported, never waved through.
 
-Condition VALUES are deliberately not compared, and this is the one gap left in
-check 10. `DeleteEnvironmentStateBackend` selects its tag values with an HCL
-ternary on one side (`var.environment == "prod" ? [...] : [...]`) and a
-PowerShell variable computed from an `if` on the other; no static comparison can
-equate them. Condition keys and operators ARE compared, so a dropped or renamed
-condition is caught — a changed value list is not. If you change one of those
-lists, change both by hand.
+Condition keys, operators and VALUES are all compared. The one pair that used
+to be excluded (`DeleteEnvironmentStateBackend`'s `aws:PrincipalTag/Environment`,
+an HCL ternary against a PowerShell `if`) went with the statement itself in
+AWS #200: the deploy role no longer holds any right to purge the state backend,
+which `test_no_allow_statement_can_purge_the_state_backend` keeps true.
 
 Everything is parsed statically from the two files. Where the guard cannot
 resolve something (an ARN that comes from a variable), it says so and checks the
@@ -85,6 +83,7 @@ Sources for the condition-key facts, read 2026-12-12:
   https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies_boundaries.html
 """
 
+import fnmatch
 import os
 import re
 import unittest
@@ -195,15 +194,26 @@ MUST_BE_BOUNDED = frozenset(
 # The services this repository's Terraform hands a role to. Each entry names the
 # resource that justifies it; a service not on this list is a deliberate
 # widening and has to be added here first.
-#: The one (statement, condition key) pair whose VALUES cannot be compared
-#: between the two copies. Terraform selects them with
-#: `var.environment == "prod" ? ["Prod", "prod"] : ["Dev", "dev"]`; the script
-#: with `$environmentTagValues`, computed from an `if` far from the statement.
-#: No static comparison equates those, so this pair is excluded by name and
-#: both lists must be changed by hand, together. Everything else IS compared:
-#: the exclusion is one pair, not the whole category.
-CONDITION_VALUES_NOT_COMPARED = frozenset(
-    {("DeleteEnvironmentStateBackend", "aws:PrincipalTag/Environment")}
+#: Actions that would let the steady-state deploy role destroy the recoverable
+#: history of the Terraform state backend (AWS #200, the AWS twin of Azure
+#: #162): purge an object version, delete the bucket or lock table, or rewrite
+#: the controls that keep versions (lifecycle expiry, bucket policy). 330's
+#: destroy-backend needs a temporary owner-attached grant for these instead.
+STATE_BACKEND_PURGE_ACTIONS = (
+    "s3:DeleteObjectVersion",
+    "s3:DeleteBucket",
+    "s3:PutLifecycleConfiguration",
+    "s3:PutBucketPolicy",
+    "s3:DeleteBucketPolicy",
+    "dynamodb:DeleteTable",
+)
+
+#: Concrete, canonical ARNs of the state backend, matched against every Allow
+#: statement's resource patterns so a wildcard resource is caught too.
+STATE_BACKEND_SAMPLE_ARNS = (
+    "arn:<partition>:s3:::<statebucket>",
+    "arn:<partition>:s3:::<statebucket>/<env>/platform.tfstate",
+    "arn:<partition>:dynamodb:<region>:<account>:table/<locktable>",
 )
 
 #: The services allowed to appear in `iam:AWSServiceName`. Each creates its
@@ -1602,8 +1612,6 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
                 "ConditionOperators": tuple(sorted(st.condition_operators())),
             }
             for key in sorted(st.condition_keys()):
-                if (st.sid, key) in CONDITION_VALUES_NOT_COMPARED:
-                    continue
                 entry[f"Condition[{key}]"] = self._condition_values(st, key)
             out[st.sid] = entry
         return out
@@ -1676,6 +1684,66 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
                     "compared after canonicalisation, so a difference here is a "
                     "real difference, not a spelling."
                 )
+
+    def _state_purge_grants(self, sts):
+        """(source, Sid, action, resource) for every Allow that could purge state."""
+        found = []
+        for st in sts:
+            if st.effect != "Allow":
+                continue
+            resources = self._resources(st)
+            for action in STATE_BACKEND_PURGE_ACTIONS:
+                if not any(fnmatch.fnmatchcase(action.lower(), a.lower()) for a in st.actions):
+                    continue
+                for resource in resources:
+                    if "<statebucket>" in resource or "<locktable>" in resource or any(
+                        fnmatch.fnmatchcase(arn, resource) for arn in STATE_BACKEND_SAMPLE_ARNS
+                    ):
+                        found.append((st.source, st.sid, action, resource))
+        return found
+
+    def test_no_allow_statement_can_purge_the_state_backend(self):
+        """AWS #200 (Azure #162): no steady-state purge right on state.
+
+        The deploy role used to hold s3:DeleteObjectVersion on every state
+        object and a `DeleteEnvironmentStateBackend` statement (DeleteBucket,
+        DeleteObjectVersion, DeleteTable) conditioned on a tag the role always
+        carries. A compromised or mistaken deploy could therefore erase every
+        recoverable state version. Deleting the current object stays allowed;
+        it only writes a delete marker on the versioned bucket.
+        """
+        self.assertEqual(
+            self._state_purge_grants(self.all_statements),
+            [],
+            "an Allow statement lets the deploy role purge the Terraform state "
+            "backend. Backend deletion is a deliberate owner action with a "
+            "temporary grant (see 330 destroy-backend); remove the action.",
+        )
+
+    def test_the_state_purge_guard_catches_a_reintroduced_grant(self):
+        """The guard above fires on the shapes it exists to refuse."""
+        partition = "${data.aws_partition.current.partition}"
+        objects = f"arn:{partition}:s3:::${{var.tfstate_bucket_name}}/${{var.environment}}/*"
+        table = (
+            f"arn:{partition}:dynamodb:${{data.aws_region.current.name}}:"
+            "${data.aws_caller_identity.current.account_id}:table/${var.tfstate_lock_table_name}"
+        )
+
+        def statement(action, resource):
+            body = (
+                'Sid = "X"\nEffect = "Allow"\n'
+                f'Action = ["{action}"]\nResource = ["{resource}"]\n'
+            )
+            return Statement("terraform", body)
+
+        for action, resource in (
+            ("s3:DeleteObjectVersion", objects),
+            ("s3:*", "*"),
+            ("dynamodb:Delete*", table),
+        ):
+            with self.subTest(action=action, resource=resource):
+                self.assertTrue(self._state_purge_grants([statement(action, resource)]))
+        self.assertEqual(self._state_purge_grants([statement("s3:DeleteObject", objects)]), [])
 
     def test_state_lock_operations_require_one_of_the_four_exact_keys(self):
         expected = {

@@ -879,7 +879,6 @@ try {
 } finally {
     Remove-Item -Path $trustFile -Force -ErrorAction SilentlyContinue
 }
-$environmentTagValues = if ($Environment -eq "prod") { @("Prod", "prod") } else { @("Dev", "dev") }
 $stateLockKeys = @(
     "${TfstateBucket}/${Environment}/platform.tfstate",
     "${TfstateBucket}/${Environment}/platform.tfstate-md5",
@@ -1028,9 +1027,11 @@ $bootstrapPolicy = [ordered]@{
             Resource = @("arn:${partition}:s3:::${TfstateBucket}")
         },
         [ordered]@{
+            # No s3:DeleteObjectVersion (AWS #200): the same narrowing as the
+            # module's deploy_write. Earlier state versions stay recoverable.
             Sid      = "ReadWriteEnvironmentState"
             Effect   = "Allow"
-            Action   = @("s3:GetObject", "s3:GetObjectVersion", "s3:PutObject", "s3:DeleteObject", "s3:DeleteObjectVersion")
+            Action   = @("s3:GetObject", "s3:GetObjectVersion", "s3:PutObject", "s3:DeleteObject")
             Resource = @("arn:${partition}:s3:::${TfstateBucket}/${Environment}/*")
         },
         [ordered]@{
@@ -1049,17 +1050,6 @@ $bootstrapPolicy = [ordered]@{
                 # ForAllValues alone also matches when the context key is absent.
                 Null = @{ "dynamodb:LeadingKeys" = "false" }
             }
-        },
-        [ordered]@{
-            Sid      = "DeleteEnvironmentStateBackend"
-            Effect   = "Allow"
-            Action   = @("s3:DeleteBucket", "s3:DeleteObject", "s3:DeleteObjectVersion", "dynamodb:DeleteTable")
-            Resource = @(
-                "arn:${partition}:s3:::${TfstateBucket}",
-                "arn:${partition}:s3:::${TfstateBucket}/${Environment}/*",
-                "arn:${partition}:dynamodb:${Region}:${accountId}:table/${TfstateLockTable}"
-            )
-            Condition = @{ StringEquals = @{ "aws:PrincipalTag/Environment" = $environmentTagValues } }
         },
         [ordered]@{
             # The same two Deny statements as the module's deploy_iam (review

@@ -714,12 +714,21 @@ rather than guess when one is broken:
   attached policy, or an inline one, is unreviewed permission; the guard
   enumerates the attachments and the bootstrap's `put-role-policy` calls.
 
-One comparison gap is left and is deliberate: the **values** of
-`DeleteEnvironmentStateBackend`'s `aws:PrincipalTag/Environment` condition, which
-Terraform selects with an HCL ternary and the script with a PowerShell `if`. No
-static comparison equates those two, so that one pair is excluded by name and
-both lists must be changed by hand, together. Every other condition value is
-compared.
+No comparison gap is left: every condition value in both copies is compared.
+The one exception there used to be — the `aws:PrincipalTag/Environment` values
+of `DeleteEnvironmentStateBackend` — went with that statement in
+[#200](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/200).
+The steady-state deploy role now holds **no right to purge the Terraform state
+backend**: no `s3:DeleteObjectVersion`, `s3:DeleteBucket`,
+`s3:PutLifecycleConfiguration`, `s3:PutBucketPolicy`/`DeleteBucketPolicy` or
+`dynamodb:DeleteTable` on the state bucket, its objects or the lock table
+(`test_no_allow_statement_can_purge_the_state_backend`, the AWS twin of Azure
+#162). It keeps `s3:DeleteObject` (a delete marker on the versioned bucket — the
+prior versions survive) and `s3:PutBucketVersioning`, which `000` uses to turn
+versioning **on** on every run; suspending versioning removes no existing
+version. For an existing install, re-run `scripts/Initialize-CnaAwsGitHubSecrets.ps1`
+(it rewrites the inline bootstrap policy) **and** run `210` so the managed
+policy drops the grant too — either copy left wide keeps the right effective.
 
 `servicediscovery:UpdateService` was added to **both** copies at the same time,
 and is the one action here not derived from a resource this repository declares.
@@ -792,10 +801,35 @@ configure the required controls, and verify the effective settings (see board is
    intends to irreversibly remove that environment's versioned backend after preserving any
    required state history. Before backend deletion, the workflow rejects a lock table shared with
    the other environment or one that does not match the repository registration; it also stops if
-   bucket deletion fails. **Ordinary teardown also attempts to purge all versions of the two state
-   keys**, even when `destroy_tfstate_backend=false` keeps the bucket and table. Before either
-   path, stop writers and have the backend owner preserve required versions outside that cleanup
-   scope, encrypted and access-restricted. Identify the correct account, bucket, stack key and
+   bucket deletion fails. Teardown is recoverable by default (issue
+   [#200](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/200), the AWS
+   half of Azure #139 / decision #37), with no new dispatch input — safe defaults instead of an
+   opt-out, and dev automation stays ungated:
+   - **State is cleared, not purged.** Ordinary teardown deletes only the *current* object of the
+     two state keys, which on the versioned bucket writes a delete marker; every earlier version
+     stays recoverable (`aws s3api list-object-versions`, then copy the chosen `VersionId` back).
+     There is no lifecycle expiry on the state bucket.
+   - **Deletion protection is refused, never lifted.** If the RDS instance has deletion
+     protection on (prod does), `330` stops before any destroy and names the command an owner
+     would run deliberately. It no longer turns the protection off itself. Prod also keeps a
+     final snapshot (`skip_final_snapshot = false`) and the KMS keys' 30-day deletion window.
+   - **Prod secrets stay in their 30-day recovery window.** The force-delete-without-recovery
+     backstop runs for dev only (dev already uses a 0-day window); for prod the job lists the
+     pending names and how to restore or deliberately purge them.
+   - **Backend deletion needs a temporary owner grant.** The steady-state deploy role cannot purge
+     state (see the least-privilege section above), so `destroy_tfstate_backend=true` fails with a
+     clear error unless the owner attaches, for that run only, a policy granting
+     `s3:DeleteObjectVersion` and `s3:DeleteBucket` on the state bucket and `dynamodb:DeleteTable`
+     on the lock table, then removes it.
+   - **Azure's AI tombstone/purge does not apply.** Bedrock creates no soft-deleted,
+     name-reserving resource, so there is nothing to purge before a redeploy.
+   - **No break-glass local admin is seeded.** Azure made its local-admin seeding opt-in; this
+     appliance's bootstrap provisions no application admin credential at all. The only
+     administrator is the RDS master user (a Terraform `random_password` unless
+     `CNA_POSTGRES_ADMIN_PASSWORD` is set), so there is nothing to make opt-in.
+
+   Before backend deletion, stop writers and have the backend owner preserve required versions,
+   encrypted and access-restricted. Identify the correct account, bucket, stack key and
    version, and record the state lineage/serial without exposing contents. Recover both the
    platform and workload against the corresponding infrastructure; restoring an S3 object alone
    does not undo an AWS change or reconcile the DynamoDB digest. Backend recovery is a separate
@@ -803,6 +837,10 @@ configure the required controls, and verify the effective settings (see board is
    state keys and their `-md5` items; alternate CLI workspaces or keys are not supported by that
    role. For an existing install, update both the managed policy and any bootstrap inline policy
    still attached; the wider inline grant otherwise remains effective.
+6. `220 · Fast Redeploy` is emergency-only: it swaps ECS images and bypasses Terraform and the
+   release catalog. Every run that is not cancelled — including one whose health check failed
+   after the swap — ends with a `::warning::` and a *Follow-up required* summary naming the
+   dispatcher as owner of a follow-up `210-deploy` with the same digests (mirroring Azure #139).
 
 ### Where runtime secrets live
 

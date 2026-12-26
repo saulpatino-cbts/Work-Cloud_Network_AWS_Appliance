@@ -6557,5 +6557,183 @@ class PlanFingerprintVectorTests(unittest.TestCase):
                     )
 
 
+class FastRedeployFollowUpNoticeTests(_ShellStepTestCase):
+    """AWS #200, mirroring Azure #139 (Azure decisions #37/#40).
+
+    220 bypasses Terraform and `.deployment-catalog/`, so every run that got
+    past dispatch must tell the dispatcher they own a follow-up 210 with the
+    intended digests -- including a run whose health check failed AFTER the
+    image swap, which is exactly when the live tier and Terraform disagree.
+    """
+
+    FILE = "220-fast-redeploy.yml"
+    STEP = "Follow-up 210 release required"
+    API = pinned("api", "a")
+    WEB = pinned("web", "b")
+
+    def step(self):
+        return workflow_step(self.FILE, "refresh", self.STEP)
+
+    def notice(self, api="", web=""):
+        summary = self.bin / "summary.md"
+        summary.write_text("", encoding="utf-8", newline="\n")
+        result = self.run_script(
+            self.step()["run"],
+            {
+                "ENVIRONMENT": "dev",
+                "GITHUB_ACTOR": "synthetic-operator",
+                "GITHUB_STEP_SUMMARY": str(summary),
+                "INPUT_API_IMAGE": api,
+                "INPUT_WEB_IMAGE": web,
+            },
+        )
+        return result, summary.read_text(encoding="utf-8")
+
+    def test_the_notice_is_the_last_step_and_survives_failure(self):
+        self.assertEqual(job_step_names(self.FILE, "refresh")[-1], self.STEP)
+        step = self.step()
+        self.assertEqual(step.get("if"), "${{ !cancelled() }}")
+        self.assertNotIn("${{", step["run"])
+        self.assertEqual(
+            step["env"],
+            {"INPUT_API_IMAGE": "${{ inputs.api_image }}", "INPUT_WEB_IMAGE": "${{ inputs.web_image }}"},
+        )
+
+    def test_a_failed_health_check_after_the_swap_still_reaches_the_notice(self):
+        # GitHub skips a step whose `if` is absent or success-only once an
+        # earlier step failed. The health step runs after both swaps; model
+        # its failure and check which later steps would still run.
+        names = job_step_names(self.FILE, "refresh")
+        steps = yaml.safe_load((WORKFLOWS / self.FILE).read_text(encoding="utf-8"))["jobs"]["refresh"]["steps"]
+        failed_at = names.index("Verify cna-web health after update")
+        self.assertLess(names.index("Update cna-web image"), failed_at)
+        survivors = [
+            s.get("name")
+            for s in steps[failed_at + 1 :]
+            if any(word in str(s.get("if", "")) for word in ("always()", "!cancelled()", "failure()"))
+        ]
+        self.assertEqual(survivors, [self.STEP])
+        result, summary = self.notice(web=self.WEB)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("::warning::Emergency image swap", result.stdout)
+        self.assertIn("synthetic-operator owns the follow-up 210-deploy", result.stdout)
+        self.assertIn(self.WEB, summary)
+        self.assertIn("api: `unchanged by this run`", summary)
+
+    def test_the_summary_names_both_digests_and_the_release(self):
+        result, summary = self.notice(api=self.API, web=self.WEB)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for expected in ("### Follow-up required", "`210-deploy`", "@synthetic-operator", self.API, self.WEB):
+            self.assertIn(expected, summary)
+
+
+class TeardownRecoverabilityTests(_ShellStepTestCase):
+    """AWS #200, the AWS half of Azure #139 / #162.
+
+    Teardown refuses a deletion-protected database instead of lifting the
+    protection, clears only the current state object (prior versions stay
+    recoverable), purges scheduled secrets only in dev, and stops loudly when
+    backend deletion is refused rather than looping.
+    """
+
+    FILE = "330-teardown.yml"
+    REFUSE = "Refuse a deletion-protected database"
+
+    def jobs(self):
+        return yaml.safe_load((WORKFLOWS / self.FILE).read_text(encoding="utf-8"))["jobs"]
+
+    def all_run_text(self):
+        return "\n".join(
+            s.get("run", "") for job in self.jobs().values() for s in job.get("steps", [])
+        )
+
+    def refuse(self, describe_output, describe_status):
+        self.stub(
+            "aws",
+            'printf "%s\\n" "$*" >> "$MOCK_AWS_ARGV"\n'
+            'case "$1 $2" in\n'
+            '  "rds describe-db-instances") printf "%s\\n" "$MOCK_OUT"; exit "$MOCK_STATUS" ;;\n'
+            "  *) exit 64 ;;\n"
+            "esac\n",
+        )
+        argv = self.bin / "aws-argv"
+        argv.write_text("", encoding="utf-8", newline="\n")
+        step = workflow_step(self.FILE, "terraform-destroy", self.REFUSE)
+        self.assertNotIn("${{", step["run"])
+        result = self.run_script(
+            step["run"],
+            {
+                "NAME_PREFIX": "cna-dev-use1",
+                "MOCK_OUT": describe_output,
+                "MOCK_STATUS": str(describe_status),
+                "MOCK_AWS_ARGV": str(argv),
+            },
+        )
+        calls = [line for line in argv.read_text(encoding="utf-8").splitlines() if line]
+        self.assertTrue(all(c.startswith("rds describe-db-instances") for c in calls), calls)
+        return result
+
+    def test_protection_is_never_lifted_by_the_workflow(self):
+        for line in self.all_run_text().splitlines():
+            self.assertFalse(
+                line.strip().startswith("aws rds modify-db-instance"),
+                f"330 lifts a deletion guard instead of refusing: {line.strip()}",
+            )
+        names = job_step_names(self.FILE, "terraform-destroy")
+        self.assertLess(names.index(self.REFUSE), names.index("Lift deletion guards (bucket contents)"))
+        self.assertLess(names.index(self.REFUSE), names.index("Terraform plan -destroy (workload)"))
+
+    def test_a_protected_database_stops_the_teardown(self):
+        result = self.refuse("True", 0)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("::error::RDS cna-dev-use1-psql has deletion protection enabled", result.stdout)
+
+    def test_an_unprotected_or_absent_database_continues(self):
+        self.assertEqual(self.refuse("False", 0).returncode, 0)
+        absent = "An error occurred (DBInstanceNotFound) when calling the DescribeDBInstances operation"
+        self.assertEqual(self.refuse(absent, 254).returncode, 0)
+
+    def test_an_unreadable_protection_flag_fails_closed(self):
+        result = self.refuse("An error occurred (AccessDenied)", 254)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("::error::Could not read deletion protection", result.stdout)
+
+    def test_routine_teardown_keeps_every_prior_state_version(self):
+        run = workflow_step(
+            self.FILE, "terraform-destroy", "Clear Terraform state objects (platform + workload)"
+        )["run"]
+        commands = "\n".join(
+            line for line in run.splitlines() if not line.strip().startswith("#")
+        )
+        self.assertIn("aws s3api delete-object --bucket", commands)
+        for forbidden in ("list-object-versions", "delete-objects", "--version-id"):
+            self.assertNotIn(forbidden, commands)
+
+    def test_scheduled_secrets_are_force_deleted_only_in_dev(self):
+        purge = workflow_step(
+            self.FILE,
+            "purge-scheduled-secrets",
+            "Force-delete secrets under the environment prefix (dev only)",
+        )
+        self.assertEqual(purge.get("if"), "github.event.inputs.environment == 'dev'")
+        report = workflow_step(
+            self.FILE,
+            "purge-scheduled-secrets",
+            "Report secrets kept in their recovery window (prod)",
+        )
+        self.assertEqual(report.get("if"), "github.event.inputs.environment != 'dev'")
+        # The prod path only names the purge command in its guidance text.
+        for line in report["run"].splitlines():
+            self.assertFalse(line.strip().startswith("aws secretsmanager delete-secret"), line)
+
+    def test_a_refused_backend_purge_fails_instead_of_looping(self):
+        run = workflow_step(self.FILE, "destroy-backend", "Delete Terraform state backend resources")["run"]
+        self.assertIn("RESULT=$(aws s3api delete-objects", run)
+        self.assertIn(".Errors // []", run)
+        self.assertRegex(run, r'if \[ "\$FAILED" != "0" \]; then\n[^\n]*\n[^\n]*GRANT_HINT[^\n]*\n\s*exit 1')
+        for grant in ("s3:DeleteObjectVersion", "s3:DeleteBucket", "dynamodb:DeleteTable"):
+            self.assertIn(grant, run)
+
+
 if __name__ == "__main__":
     unittest.main()
