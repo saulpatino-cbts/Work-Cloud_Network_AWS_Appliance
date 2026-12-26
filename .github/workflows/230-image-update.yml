@@ -242,8 +242,11 @@ jobs:
           # and any of the three exact pinned references its catalog records
           # (api_image, web_image, migrator_image: tag AND digest) differs from
           # the reference composed from the manifest above. Comparing only the
-          # API build missed an environment whose web or migrator had been
-          # swapped or rolled back on its own (AWS #207, AZURE #164). A catalog that
+          # API build missed an environment whose catalog records a web or
+          # migrator reference from another build (AWS #207, AZURE #164). This
+          # reads only the catalog: a 220 fast redeploy bypasses it, so a live
+          # swap stays invisible here until the follow-up 210 release records
+          # it. A catalog that
           # predates a field, or records a tag without its digest, cannot show
           # that it runs the manifest's image, so a missing reference counts as
           # different. A manifest without a migrator has nothing to compare that
