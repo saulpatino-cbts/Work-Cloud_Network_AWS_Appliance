@@ -12,6 +12,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **`230-image-update` reads registry catalog v2 (core #355,
+  [#174](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/174)).**
+  The compare step accepts the core's `latest-build.json` in either form: v1
+  (no `schema_version`, read as before) and v2 (`schema_version` the number 2),
+  which it validates strictly against the core schema — exactly the nine
+  top-level keys, `images{}` and `digests{}` holding exactly `cli`, `api`, `web`
+  and `migrator`, a 40-hex `commit`, a UTC `built_at`, a numeric `run_id`, the
+  contract's `evidence` object, and `registries` holding only `dockerhub` (this
+  namespace), `ecr` and `acr` in their contract forms. Any other
+  `schema_version` (3, the string `"2"`, an explicit 1) and a v1 body carrying
+  `registries` or `evidence` are refused rather than guessed. Both forms emit
+  the same canonical `docker.io/<ns>/cna:<role>-sha-<7>@sha256:<64>`
+  references: the digest is the registry-independent identity, and each
+  appliance's `210` maps it to its own registry and re-verifies there. Outputs,
+  `FORCE`, `ai_mode` pass-through, the dispatch inputs and the three-reference
+  behind comparison are unchanged. The file stays byte-identical with the Azure
+  appliance; its digest in `scripts/ci/sibling_shared_files.py` is now
+  `ea8928fd…b557`, and the Azure appliance must mirror it.
 - **Digest-only registry catalog v2 (core #355,
   [#174](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/174), first part).**
   With the new optional variable `VENDOR_ECR_REPOSITORY` set, `210` and `220`
