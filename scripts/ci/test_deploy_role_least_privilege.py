@@ -216,6 +216,24 @@ STATE_BACKEND_SAMPLE_ARNS = (
     "arn:<partition>:dynamodb:<region>:<account>:table/<locktable>",
 )
 
+
+def _granted_purge_actions(actions):
+    """The state-purge actions that any (possibly wildcard) action grants."""
+    granted = [a.lower() for a in actions]
+    return [
+        action
+        for action in STATE_BACKEND_PURGE_ACTIONS
+        if any(fnmatch.fnmatchcase(action.lower(), a) for a in granted)
+    ]
+
+
+def _targets_state_backend(resource):
+    """True when a canonical resource names, or wildcards onto, the backend."""
+    if "<statebucket>" in resource or "<locktable>" in resource:
+        return True
+    return any(fnmatch.fnmatchcase(arn, resource) for arn in STATE_BACKEND_SAMPLE_ARNS)
+
+
 #: The services allowed to appear in `iam:AWSServiceName`. Each creates its
 #: service-linked role on first use, attributed to the calling principal; a
 #: service not on this list is a deliberate widening and goes here first. Same
@@ -1687,20 +1705,14 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
 
     def _state_purge_grants(self, sts):
         """(source, Sid, action, resource) for every Allow that could purge state."""
-        found = []
-        for st in sts:
-            if st.effect != "Allow":
-                continue
-            resources = self._resources(st)
-            for action in STATE_BACKEND_PURGE_ACTIONS:
-                if not any(fnmatch.fnmatchcase(action.lower(), a.lower()) for a in st.actions):
-                    continue
-                for resource in resources:
-                    if "<statebucket>" in resource or "<locktable>" in resource or any(
-                        fnmatch.fnmatchcase(arn, resource) for arn in STATE_BACKEND_SAMPLE_ARNS
-                    ):
-                        found.append((st.source, st.sid, action, resource))
-        return found
+        return [
+            (st.source, st.sid, action, resource)
+            for st in sts
+            if st.effect == "Allow"
+            for action in _granted_purge_actions(st.actions)
+            for resource in self._resources(st)
+            if _targets_state_backend(resource)
+        ]
 
     def test_no_allow_statement_can_purge_the_state_backend(self):
         """AWS #200 (Azure #162): no steady-state purge right on state.
