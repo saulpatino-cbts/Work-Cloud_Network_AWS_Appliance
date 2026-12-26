@@ -52,6 +52,14 @@ import json
 import os
 import sys
 
+#: The only `terraform show -json` plan schema this guard understands. It is
+#: what the CLI pinned in `.github/actions/setup-terraform/action.yml` emits
+#: (v1.17.3 -> "1.2"); `scripts/ci/test_refuse_destructive_plan.py` fails if
+#: the pin moves without this constant being re-checked (AWS #52, mirroring
+#: Azure #153). An unknown version fails closed: every apply refuses until a
+#: human confirms the new schema still carries what this guard reads.
+PLAN_FORMAT_VERSION = "1.2"
+
 
 def main() -> int:
     types = {t.strip() for t in os.environ.get("PROTECTED_RESOURCE_TYPES", "").split(",") if t.strip()}
@@ -98,15 +106,25 @@ def main() -> int:
     #     entirely when the plan changes no resource, so requiring it would
     #     refuse every no-op release. `planned_values` is present even then.
     #
-    # All three behaviours checked on Terraform v1.17.2.
-    missing = [
-        key for key in ("format_version", "planned_values")
-        if not isinstance(plan, dict) or key not in plan
-    ]
+    # All three behaviours checked on Terraform v1.17.2. On top of presence,
+    # `format_version` must be exactly PLAN_FORMAT_VERSION and
+    # `planned_values.root_module` must be an object (AWS #52, as Azure #153).
+    if not isinstance(plan, dict):
+        missing = ["format_version", "planned_values"]
+    else:
+        missing = []
+        if plan.get("format_version") != PLAN_FORMAT_VERSION:
+            missing.append("format_version")
+        planned_values = plan.get("planned_values")
+        if not isinstance(planned_values, dict):
+            missing.append("planned_values")
+        elif not isinstance(planned_values.get("root_module"), dict):
+            missing.append("planned_values.root_module")
     if missing:
         print(
             f"::error::{label}: input is not a Terraform plan document "
-            f"(missing {', '.join('`' + key + '`' for key in missing)}). "
+            f"(missing or invalid {', '.join('`' + key + '`' for key in missing)}; "
+            f"`format_version` must be {PLAN_FORMAT_VERSION!r}). "
             "Refusing rather than reporting a pass on a plan that was never "
             "read — check that `terraform show -json` was given the plan file "
             "(without it, it prints the state instead).",

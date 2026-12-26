@@ -73,6 +73,13 @@ S3 bucket for Terraform state. Globally unique; defaults to
 DynamoDB table for state locking. Defaults to the same project/environment/
 account/region/repository-specific name as the state bucket.
 
+.PARAMETER ReplaceTfstateBackend
+AWS #52. Only with this switch may a re-run point an environment whose
+TFSTATE_BUCKET or TFSTATE_LOCK_TABLE is already recorded at a different
+bucket or table. Without it the script refuses before creating anything,
+because the new backend starts EMPTY: the next 210 would plan every resource
+as new while the existing state is left behind. Move the state first.
+
 .PARAMETER Route53ZoneId
 Optional (AWS #51). The Route 53 hosted zone the workload's route53_zone_id
 names. Only when it is supplied do the inline bootstrap policy and the
@@ -147,6 +154,7 @@ param(
     [string]$TfstateBucket = "",
 
     [string]$TfstateLockTable = "",
+    [switch]$ReplaceTfstateBackend,
 
     # Both optional (AWS #51): only with them does the role get the one scoped
     # Route 53 write; no defaults, because the customer owns the zone.
@@ -260,6 +268,19 @@ function Get-RegisteredRepositoryVariable {
         "api", "--paginate", "repos/$RepoName/actions/variables", "--jq", $query
     ) | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
     if ($values.Count -gt 1) { throw "Multiple repository variables named $VariableName were returned." }
+    if ($values.Count -eq 0) { return "" }
+    return [string]$values[0]
+}
+
+function Get-RegisteredEnvironmentVariable {
+    param([string]$RepoName, [string]$EnvironmentName, [string]$VariableName)
+    & gh api "repos/$RepoName/environments/$EnvironmentName" --jq .name 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) { return "" }
+    $query = ".variables[] | select(.name == `"$VariableName`") | .value"
+    $values = @(Invoke-Gh -Arguments @(
+        "api", "--paginate", "repos/$RepoName/environments/$EnvironmentName/variables", "--jq", $query
+    ) | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+    if ($values.Count -gt 1) { throw "Multiple $EnvironmentName environment variables named $VariableName were returned." }
     if ($values.Count -eq 0) { return "" }
     return [string]$values[0]
 }
@@ -779,6 +800,21 @@ if ($OtherEnvironmentLockTable -notmatch '^[A-Za-z0-9_.-]{3,255}$') {
 }
 if ($TfstateLockTable -eq $OtherEnvironmentLockTable) {
     throw "Dev and prod must use distinct Terraform lock tables. Refusing to configure $Environment with shared table $TfstateLockTable."
+}
+# AWS #52: never silently point an environment at an empty backend. A re-run
+# with another -TfstateBucket, or with inputs that change the generated
+# default, would otherwise overwrite the recorded TFSTATE_* and orphan state.
+if (-not $SkipGitHub) {
+    $backendEnvironment = if ($Environment -eq "prod") { "hub" } else { "dev" }
+    foreach ($backendPair in @(@("TFSTATE_BUCKET", $TfstateBucket), @("TFSTATE_LOCK_TABLE", $TfstateLockTable))) {
+        $recorded = Get-RegisteredEnvironmentVariable -RepoName $Repo -EnvironmentName $backendEnvironment -VariableName $backendPair[0]
+        if ($recorded -and $recorded -ne $backendPair[1]) {
+            if (-not $ReplaceTfstateBackend) {
+                throw "GitHub environment $backendEnvironment already records $($backendPair[0])=$recorded, but this run would set $($backendPair[1]). The new backend starts empty and the next 210 would plan every resource as new. Re-run with -$(if ($backendPair[0] -eq 'TFSTATE_BUCKET') { 'TfstateBucket' } else { 'TfstateLockTable' }) $recorded to keep it, or move the state first and pass -ReplaceTfstateBackend."
+            }
+            Write-Warn "Replacing $($backendPair[0]) $recorded with $($backendPair[1]) for $backendEnvironment (-ReplaceTfstateBackend); state under the old backend is not migrated."
+        }
+    }
 }
 
 # ─── -RemoveBootstrapPolicy: the post-first-apply cleanup, then exit ──────────

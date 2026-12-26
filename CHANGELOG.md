@@ -53,6 +53,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Before applying to an environment that ran legacy logging,** reset the edge log
     bucket's ACL to private (README). Not applied or verified in an account; the live checks
     are listed in the README. Cloud-specific; no sibling file changed.
+- **Client inputs and BYO allowlist parity ([#52](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/52)).**
+  A malformed `CNA_BYO_AI_PROVIDERS` now fails `saas` runs closed instead of
+  being ignored, and more than one JSON document is refused in every mode, as
+  the Azure appliance does. `210-deploy` grants only `contents: read` and
+  `id-token: write` at workflow level; the `verify` job alone widens to
+  `contents: write` for the release-catalog push. `refuse_destructive_plan.py`
+  accepts only plan `format_version` 1.2 with a `planned_values.root_module`
+  object, tied by test to the Terraform pin. The installer refuses to re-point
+  an environment's recorded `TFSTATE_BUCKET`/`TFSTATE_LOCK_TABLE` at another
+  (empty) backend unless `-ReplaceTfstateBackend` is given.
 - **BYO AI consent ([#205](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/205)).**
   Deploy a shared configuration epoch to web and API, rotating it on AI mode or
   effective provider-set changes and on explicit rollbacks, so reverting a change

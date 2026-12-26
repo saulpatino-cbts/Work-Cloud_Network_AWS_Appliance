@@ -151,12 +151,12 @@ on:
         default: ""
         type: string
 
+# AWS #52: least privilege by default, as the Azure appliance's 210 does. Every
+# job reads the tree and assumes the OIDC role; only `verify` writes (it pushes
+# the release catalog). A 230 caller's grant is a ceiling, not a floor.
 permissions:
-  actions: write
-  contents: write
+  contents: read
   id-token: write
-  security-events: write
-  attestations: write
 
 concurrency:
   group: cna-${{ inputs.environment }}
@@ -2155,6 +2155,9 @@ jobs:
     timeout-minutes: 20
     needs: apply
     environment: ${{ inputs.environment == 'prod' && 'hub' || inputs.environment }}
+    permissions:
+      contents: write
+      id-token: write
     env:
       ENVIRONMENT: ${{ inputs.environment }}
       AWS_REGION: ${{ vars.AWS_REGION }}
