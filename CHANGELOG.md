@@ -11,6 +11,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Digest-only registry catalog v2 (core #355,
+  [#174](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/174), first part).**
+  With the new optional variable `VENDOR_ECR_REPOSITORY` set, `210` and `220`
+  pull each role from the vendor ECR repository by the same tag and digest, after
+  `scripts/ci/image_registry.sh` compares the digest ECR returns with the pinned
+  one, requires the BuildKit SPDX SBOM and runs `verify_image_signature.sh`
+  (signer, provenance, role annotation) on the ECR reference, since signatures
+  are registry-scoped referrers. Terraform drops `repositoryCredentials` in that
+  mode and replaces the execution role's AWS managed policy with an inline one:
+  log writes, plus ECR pull on that one repository ARN only. A release records
+  `image_repository`; a rollback restores from the registry its record names, so
+  pre-#174 releases still come from Docker Hub; `350`/`360` pass it to the drift
+  plan. Docker Hub stays the default and the only fallback is the explicit
+  `IMAGE_REGISTRY_FALLBACK=dockerhub`. `320` validates v2 catalogs and requires
+  that fallback while it cannot pull from ECR. Owner actions (vendor repository
+  policy, deploy-role ECR read, KMS grant) are in README → Image registry.
+  `230`, the deploy-role ECR read and the `320` ECR path are follow-ups. Validated
+  statically and by unit tests only; nothing was run against ECR.
+
 ### Fixed
 - **CloudFront origin hostname ([#57](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/57), AWS R-004).**
   CloudFront reached the ALB by its `*.elb.amazonaws.com` name, which no customer

@@ -244,6 +244,8 @@ jobs:
         id: resolve
         env:
           REQUESTED_TAG: ${{ inputs.image_tag }}
+          VENDOR_ECR_REPOSITORY: ${{ vars.VENDOR_ECR_REPOSITORY }}
+          IMAGE_REGISTRY_FALLBACK: ${{ vars.IMAGE_REGISTRY_FALLBACK }}
         run: |
           set -euo pipefail
           M="$MANIFEST_PATH"
@@ -281,6 +283,43 @@ jobs:
               echo "::error::image_tag '${REQUESTED_TAG}' is not the image set the core manifest publishes ('${SHA_TAG}'); only that build's digest can be resolved here."
               exit 1
             fi
+          fi
+          # Registry catalog v2 (core CORE #355, AWS #174). A v1 manifest has
+          # no schema_version and keeps its old meaning. A v2 one must state the
+          # evidence every digest carries and name its repositories in the
+          # shapes the core's schema allows; any other version is refused.
+          SCHEMA_VERSION=$(jq -r '.schema_version // 1' "$M")
+          case "$SCHEMA_VERSION" in
+            1) ;;
+            2)
+              jq -e '.evidence == {"role_annotation": true, "provenance": "slsaprovenance02", "sbom": "buildkit-spdx", "signature_storage": "oci-referrers"}' "$M" >/dev/null \
+                || { echo "::error::Catalog v2 evidence{} is not the contract's (role_annotation, slsaprovenance02, buildkit-spdx, oci-referrers)."; exit 1; }
+              jq -e '(.registries | type) == "object" and ((.registries | keys) - ["dockerhub", "ecr", "acr"]) == []' "$M" >/dev/null \
+                || { echo "::error::Catalog v2 registries{} carries an unknown key."; exit 1; }
+              HUB=$(jq -r '.registries.dockerhub // ""' "$M")
+              if [ "$HUB" != "docker.io/${DOCKERHUB_NAMESPACE}/${IMAGE_REPOSITORY}" ]; then
+                echo "::error::Catalog v2 registries.dockerhub is not docker.io/${DOCKERHUB_NAMESPACE}/${IMAGE_REPOSITORY}."
+                exit 1
+              fi
+              ECR=$(jq -r '.registries.ecr // ""' "$M")
+              ECR_RE='^[0-9]{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com/[a-z0-9._/-]+$'
+              if [ -n "$ECR" ] && ! [[ "$ECR" =~ $ECR_RE ]]; then
+                echo "::error::Catalog v2 registries.ecr is not an ECR repository reference."
+                exit 1
+              fi
+              ;;
+            *)
+              echo "::error::Catalog schema_version '${SCHEMA_VERSION}' is not one this appliance reads (1 or 2)."
+              exit 1
+              ;;
+          esac
+          # 320's AWS session is scoped to the portal bucket and has no ECR
+          # read, so the CLI is pulled from Docker Hub. With a vendor ECR
+          # repository configured that is the contract's fallback, which must
+          # be chosen explicitly rather than taken silently (AWS #174).
+          if [ -n "${VENDOR_ECR_REPOSITORY:-}" ] && [ "${IMAGE_REGISTRY_FALLBACK:-}" != "dockerhub" ]; then
+            echo "::error::VENDOR_ECR_REPOSITORY is set, but 320 does not pull from ECR yet. Set IMAGE_REGISTRY_FALLBACK=dockerhub to publish with the Docker Hub copy."
+            exit 1
           fi
           IMG=$(jq -r '.images.cli' "$M")
           DIG=$(jq -r '.digests.cli' "$M")

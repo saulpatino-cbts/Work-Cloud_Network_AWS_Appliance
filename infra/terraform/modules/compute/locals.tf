@@ -128,7 +128,18 @@ locals {
   api_secrets = [for k, arn in var.api_secrets : { name = k, valueFrom = arn }]
   web_secrets = [for k, arn in var.web_secrets : { name = k, valueFrom = arn }]
 
-  repository_credentials = var.dockerhub_secret_arn != null ? { credentialsParameter = var.dockerhub_secret_arn } : null
+  repository_credentials = var.image_repository == "" && var.dockerhub_secret_arn != null ? { credentialsParameter = var.dockerhub_secret_arn } : null
+
+  # AWS #174, catalog v2: the variables keep the canonical docker.io reference
+  # the core publishes; when the vendor ECR repository is configured the
+  # tasks pull the same tag and digest from it (the digest is the image's
+  # identity in both registries, and 210 compared it before this plan). A
+  # reference that is not canonical fails the plan here rather than being
+  # pulled from somewhere else.
+  _canonical_image_tail = "^docker\\.io/[a-z0-9][a-z0-9_-]*/cna(:[A-Za-z0-9_.-]+@sha256:[0-9a-f]{64})$"
+  pull_api_image        = var.image_repository == "" ? var.api_image : "${var.image_repository}${regex(local._canonical_image_tail, var.api_image)[0]}"
+  pull_web_image        = var.image_repository == "" ? var.web_image : "${var.image_repository}${regex(local._canonical_image_tail, var.web_image)[0]}"
+  pull_migrator_image   = var.image_repository == "" || var.migrator_image == null ? var.migrator_image : "${var.image_repository}${regex(local._canonical_image_tail, var.migrator_image)[0]}"
 
   # X-Ray daemon sidecar container definition (injected into each task when enabled).
   xray_sidecar = var.enable_xray ? {

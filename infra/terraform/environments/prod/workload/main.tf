@@ -52,6 +52,8 @@ module "identity" {
   # _*.<custom_domain_name> CNAMEs; absent while route53_zone_id is null (AWS #51).
   route53_zone_id    = var.route53_zone_id
   custom_domain_name = var.custom_domain_name
+  # Scopes the execution role's ECR pull to the vendor repository (AWS #174).
+  image_repository = var.image_repository
 }
 
 # ─── Storage (S3 artifacts + edge access logs) ────────────────────────────────
@@ -281,6 +283,9 @@ module "compute" {
 
   api_image = var.api_image
   web_image = var.web_image
+  # Canonical docker.io references above; the module pulls the same tag and
+  # digest from this ECR repository when it is set (AWS #174).
+  image_repository = var.image_repository
 
   migrator_image            = var.migrator_image
   migration_run_id          = var.migration_run_id

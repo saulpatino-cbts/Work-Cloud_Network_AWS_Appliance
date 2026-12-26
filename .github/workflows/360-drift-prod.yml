@@ -265,6 +265,9 @@ jobs:
               exit 1
             fi
           done
+          # AWS #174: the registry the release was pulled from is part of what
+          # was deployed. A record without it predates catalog v2 (Docker Hub).
+          export TF_VAR_image_repository="$(catalog_value '.image_repository' "")"
           # Compare with the last released attempt, not this drift job's run ID.
           MIGRATION_RUN_ID=$(catalog_value '.workflow_run_id' "")
           if [[ ! "$MIGRATION_RUN_ID" =~ ^[1-9][0-9]*$ ]]; then

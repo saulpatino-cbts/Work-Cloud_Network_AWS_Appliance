@@ -50,7 +50,7 @@ resource "aws_ecs_task_definition" "api" {
     merge(
       {
         name      = local.api_container_name
-        image     = var.api_image
+        image     = local.pull_api_image
         essential = true
         # The port mapping is named so Service Connect can publish it as `api`.
         portMappings = [{ name = local.api_discovery_name, containerPort = var.api_target_port, protocol = "tcp", appProtocol = "http" }]
@@ -104,7 +104,7 @@ resource "aws_ecs_task_definition" "web" {
     merge(
       {
         name         = local.web_container_name
-        image        = var.web_image
+        image        = local.pull_web_image
         essential    = true
         portMappings = [{ containerPort = var.web_target_port, protocol = "tcp" }]
         environment  = concat(local.web_environment, local.xray_env_var)

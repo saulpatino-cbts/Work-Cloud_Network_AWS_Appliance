@@ -130,6 +130,23 @@ jobs:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
+      # Registry catalog v2 (core CORE #355, AWS #174): the same choice 210
+      # makes -- the vendor ECR repository when VENDOR_ECR_REPOSITORY is set,
+      # Docker Hub when it is unset or IMAGE_REGISTRY_FALLBACK is `dockerhub`.
+      # The inputs stay the canonical docker.io references; in ECR mode the
+      # copy is verified after the AWS login below, and the step before the
+      # swap refuses to change the registry a live task definition pulls from
+      # (its pull credentials and the execution role's grant are 210's job).
+      - name: Resolve the image registry (catalog v2)
+        id: image_registry
+        env:
+          VENDOR_ECR_REPOSITORY: ${{ vars.VENDOR_ECR_REPOSITORY }}
+          IMAGE_REGISTRY_FALLBACK: ${{ vars.IMAGE_REGISTRY_FALLBACK }}
+        run: |
+          set -euo pipefail
+          REPOSITORY="$(scripts/ci/image_registry.sh resolve-repository)"
+          echo "repository=${REPOSITORY}" >> "$GITHUB_OUTPUT"
+
       # Shared across both appliances (T-703) — keep byte-identical. 220 bypasses
       # Terraform and the catalog but not the signature gate: every image it is
       # about to roll must carry the core's keyless signature and provenance
@@ -141,6 +158,7 @@ jobs:
           cosign-release: ${{ env.COSIGN_VERSION }}
 
       - name: Verify image signatures and provenance
+        if: steps.image_registry.outputs.repository == ''
         env:
           INPUT_API_IMAGE: ${{ inputs.api_image }}
           INPUT_WEB_IMAGE: ${{ inputs.web_image }}
@@ -364,6 +382,45 @@ jobs:
             echo "api_task_definition=$api_task_definition" >> "$GITHUB_OUTPUT"
           fi
 
+      # ECR mode (AWS #174): compare each copy's digest with the pinned one,
+      # require its SPDX SBOM, and verify signer, provenance and role
+      # annotation on the ECR reference (signatures are registry-scoped).
+      # Then refuse a swap that would move a live service to another
+      # registry, and hand the update steps the reference to pull.
+      - name: Verify the ECR copies and resolve the pull references
+        id: pull_refs
+        env:
+          IMAGE_REPOSITORY: ${{ steps.image_registry.outputs.repository }}
+          INPUT_API_IMAGE: ${{ inputs.api_image }}
+          INPUT_WEB_IMAGE: ${{ inputs.web_image }}
+          API_TASK_DEFINITION: ${{ steps.ai_epoch.outputs.api_task_definition }}
+          WEB_TASK_DEFINITION: ${{ steps.web_tls_floor.outputs.task_definition }}
+        run: |
+          set -euo pipefail
+          REGISTRY="$GITHUB_WORKSPACE/scripts/ci/image_registry.sh"
+          if [ -n "$IMAGE_REPOSITORY" ]; then
+            "$REGISTRY" login "$IMAGE_REPOSITORY"
+            EXPECTED_PREFIX="${IMAGE_REPOSITORY}:"
+          else
+            EXPECTED_PREFIX="docker.io/"
+          fi
+          resolve() {
+            local role="$1" canonical="$2" task_definition="$3" live pull
+            [ -n "$canonical" ] || return 0
+            live=$(aws ecs describe-task-definition --task-definition "$task_definition" \
+              --query 'taskDefinition.containerDefinitions' --output json \
+              | jq -er --arg name "cna-$role" 'map(select(.name == $name)) | if length == 1 then .[0].image else error("expected one container") end')
+            if [[ "$live" != "$EXPECTED_PREFIX"* ]]; then
+              echo "::error::The live cna-$role task pulls '${live}', not from ${IMAGE_REPOSITORY:-docker.io}. Switching registries changes pull credentials and IAM; use 210 · Deploy."
+              return 1
+            fi
+            [ -z "$IMAGE_REPOSITORY" ] || "$REGISTRY" verify "$role" "$canonical" "$IMAGE_REPOSITORY"
+            pull=$("$REGISTRY" effective-ref "$canonical" "$IMAGE_REPOSITORY")
+            echo "${role}_image=${pull}" >> "$GITHUB_OUTPUT"
+          }
+          resolve api "$INPUT_API_IMAGE" "$API_TASK_DEFINITION"
+          resolve web "$INPUT_WEB_IMAGE" "$WEB_TASK_DEFINITION"
+
       # `az containerapp update --image` becomes: read the service's current
       # task definition, swap the application container's image, register it as
       # a new revision (tagged so the deploy role's tag-scoped ecs:* covers the
@@ -371,7 +428,7 @@ jobs:
       - name: Update cna-api image
         if: inputs.api_image != ''
         env:
-          IMAGE: ${{ inputs.api_image }}
+          IMAGE: ${{ steps.pull_refs.outputs.api_image }}
           CLUSTER: ${{ steps.names.outputs.cluster }}
           SERVICE: ${{ steps.names.outputs.api_service }}
           CONTAINER: cna-api
@@ -383,7 +440,7 @@ jobs:
       - name: Update cna-web image
         if: inputs.web_image != ''
         env:
-          IMAGE: ${{ inputs.web_image }}
+          IMAGE: ${{ steps.pull_refs.outputs.web_image }}
           CLUSTER: ${{ steps.names.outputs.cluster }}
           SERVICE: ${{ steps.names.outputs.web_service }}
           CONTAINER: cna-web

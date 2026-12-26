@@ -34,6 +34,11 @@ locals {
   # log groups instead of every log group in the account and Region.
   cmk_log_group_arn_wildcard = "arn:${data.aws_partition.current.partition}:logs:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:log-group:/ecs/${var.name_prefix}/*"
 
+  # The core's catalog v2 vendor ECR repository (AWS #174), parsed from its URL
+  # <account>.dkr.ecr.<region>.amazonaws.com/<name>; null = Docker Hub.
+  _image_repository_parts = var.image_repository == "" ? null : regex("^([0-9]{12})\\.dkr\\.ecr\\.([a-z0-9-]+)\\.amazonaws\\.com/(.+)$", var.image_repository)
+  image_repository_arn    = local._image_repository_parts == null ? null : "arn:${data.aws_partition.current.partition}:ecr:${local._image_repository_parts[1]}:${local._image_repository_parts[0]}:repository/${local._image_repository_parts[2]}"
+
   # OIDC trust subjects for the GitHub deploy role (review AWS-F-03 / R-011).
   # Each environment role trusts only the protected GitHub environment that
   # selects it. Production operations use the separately protected hub gate.

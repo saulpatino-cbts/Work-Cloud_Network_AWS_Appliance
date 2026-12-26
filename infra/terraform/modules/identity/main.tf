@@ -164,9 +164,54 @@ resource "aws_iam_role" "ecs_task_execution" {
   tags = merge(var.tags, { Name = local.execution_role_name })
 }
 
-resource "aws_iam_role_policy_attachment" "ecs_task_execution_managed" {
-  role       = aws_iam_role.ecs_task_execution.name
-  policy_arn = "arn:${data.aws_partition.current.partition}:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
+# AWS #174 replaced the AmazonECSTaskExecutionRolePolicy attachment, which
+# grants ecr:BatchGetImage and ecr:GetDownloadUrlForLayer on every repository
+# in every account that allows it, with exactly what the agent needs: log
+# writes to this appliance's /ecs/<name_prefix>/* groups and, only when the
+# core's catalog v2 vendor ECR repository is configured (image_repository),
+# a pull from that one repository. Docker Hub pulls use
+# repositoryCredentials, read by ecs_task_execution_secrets below, and the
+# X-Ray sidecar comes from public.ecr.aws, which needs no IAM grant.
+# A cross-account repository also needs the VENDOR's repository policy to
+# allow this role (and the vendor key policy, if the repository uses a CMK):
+# an owner action outside this repository.
+data "aws_iam_policy_document" "ecs_task_execution_pull" {
+  statement {
+    sid       = "WriteContainerLogs"
+    effect    = "Allow"
+    actions   = ["logs:CreateLogStream", "logs:PutLogEvents"]
+    resources = [local.cmk_log_group_arn_wildcard]
+  }
+
+  dynamic "statement" {
+    for_each = local.image_repository_arn == null ? [] : [local.image_repository_arn]
+    content {
+      sid       = "VendorEcrAuthorization"
+      effect    = "Allow"
+      actions   = ["ecr:GetAuthorizationToken"]
+      resources = ["*"]
+    }
+  }
+
+  dynamic "statement" {
+    for_each = local.image_repository_arn == null ? [] : [local.image_repository_arn]
+    content {
+      sid    = "PullVendorRepositoryOnly"
+      effect = "Allow"
+      actions = [
+        "ecr:BatchCheckLayerAvailability",
+        "ecr:BatchGetImage",
+        "ecr:GetDownloadUrlForLayer",
+      ]
+      resources = [statement.value]
+    }
+  }
+}
+
+resource "aws_iam_role_policy" "ecs_task_execution_pull" {
+  name   = "${var.name_prefix}-ecs-execution-pull"
+  role   = aws_iam_role.ecs_task_execution.id
+  policy = data.aws_iam_policy_document.ecs_task_execution_pull.json
 }
 
 data "aws_iam_policy_document" "ecs_task_execution_secrets" {
@@ -186,7 +231,7 @@ data "aws_iam_policy_document" "ecs_task_execution_secrets" {
 
   # Board AWS ARCH-14 (#83). The awslogs driver writes the containers' stdout
   # to the CMK-encrypted /ecs/<name_prefix>/* log groups as THIS role.
-  # AmazonECSTaskExecutionRolePolicy grants logs:PutLogEvents but no KMS
+  # The pull policy above grants logs:PutLogEvents but no KMS
   # action, and the key policy's AllowCloudWatchLogs statement names the logs
   # service principal, not the caller. CloudWatch Logs documents the caller
   # half separately ("Step 3: Set permissions on the calling IAM principal",
