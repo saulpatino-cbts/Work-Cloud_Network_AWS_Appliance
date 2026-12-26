@@ -1972,7 +1972,10 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
         """AWS #167 moved CloudFront access logs to vended log delivery. A
         grant that loses any of these fails the first apply, not the plan."""
         for label, sts in self._edge_log_documents().items():
-            allows = [s for s in sts if s.effect == "Allow"]
+            # Only an unconditioned Allow counts: a condition (for example
+            # aws:RequestedRegion outside us-east-1) can deny the real call,
+            # and this test does not evaluate condition values.
+            allows = [s for s in sts if s.effect == "Allow" and not s.condition_raw]
             denies = [s for s in sts if s.effect == "Deny"]
             for action in self.EDGE_LOG_DELIVERY_ACTIONS:
                 with self.subTest(document=label, action=action):
@@ -1981,7 +1984,7 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
                             self._covers(s.actions, action) and "*" in self._resources(s)
                             for s in allows
                         ),
-                        f"{label}: no Allow on Resource \"*\" covers {action}.",
+                        f"{label}: no unconditioned Allow on Resource \"*\" covers {action}.",
                     )
                     self.assertFalse(
                         any(self._covers(s.actions, action) for s in denies),
@@ -1998,7 +2001,7 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
                             )
                             for s in allows
                         ),
-                        f"{label}: no Allow covers {action} on the edge log bucket.",
+                        f"{label}: no unconditioned Allow covers {action} on the edge log bucket.",
                     )
                     self.assertFalse(
                         any(self._covers(s.actions, action) for s in denies),

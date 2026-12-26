@@ -395,6 +395,20 @@ def _mutation_legacy_cloudfront_logging_returns(base):
     )
 
 
+def _mutation_the_v2_delivery_is_disabled(base):
+    """AWS #167. The v2 delivery's count is inverted against its source's:
+    with edge logging enabled CloudFront would deliver no access logs, and
+    the field selection the guard checks would never apply.
+    Only the portal-token log guard may go red."""
+    _sub(
+        base / "infra/terraform/modules/security/main.tf",
+        'resource "aws_cloudwatch_log_delivery" "edge_access" {\n'
+        "  count    = local.edge_access_logging ? 1 : 0\n",
+        'resource "aws_cloudwatch_log_delivery" "edge_access" {\n'
+        "  count    = local.edge_access_logging ? 0 : 1\n",
+    )
+
+
 def _mutation_the_v2_delivery_selects_the_query_and_referer(base):
     """AWS #167. The v2 allow-list gains cs-uri-query and cs(Referer); a
     browser sends the portal page's own URL, token included, as the Referer.
@@ -664,6 +678,11 @@ MUTATIONS = (
     (
         "the v2 delivery selects cs-uri-query and cs(Referer)",
         _mutation_the_v2_delivery_selects_the_query_and_referer,
+        {"test_portal_token_log_protection.py"},
+    ),
+    (
+        "the v2 delivery is disabled while its source is enabled",
+        _mutation_the_v2_delivery_is_disabled,
         {"test_portal_token_log_protection.py"},
     ),
     (

@@ -77,7 +77,8 @@ WHAT THIS GUARD ASSERTS, against every `.tf` file under `infra/terraform`:
    `aws_cloudwatch_log_delivery_source` with `log_type = "ACCESS_LOGS"` and a
    `resource_arn` on an `aws_cloudfront_distribution`; every such source uses
    `provider = aws.us_east_1` (CloudFront's v2 API is us-east-1 only), and an
-   `aws_cloudwatch_log_delivery` on the same provider names it through
+   `aws_cloudwatch_log_delivery` in the same module, on the same provider and
+   with the same `count` expression, names it through
    `delivery_source_name = aws_cloudwatch_log_delivery_source.<name>[0].name`
    (or without the index), so the field selection of item 5 is the one the
    distribution's logs go through.
@@ -808,26 +809,35 @@ def record_field_findings(where, body):
 
 def edge_access_log_findings(files):
     """Items 6 and 7: the distribution's access logs go through a v2 delivery
-    (and its field selection), and never through legacy or real-time logs."""
+    (and its field selection), and never through legacy or real-time logs.
+
+    Resource names are module-local, so sources and deliveries are keyed by
+    module directory as well as name."""
     findings = []
-    sources_by_name = {}
+    sources = {}
     deliveries = []
     for path, text in files.items():
         findings.extend(legacy_edge_log_findings(path, text))
-        sources_by_name.update(edge_access_sources(path, text))
-        deliveries.extend(
-            (attribute(body, "delivery_source_name") or "", _provider_of(body))
-            for _, body in blocks(text, LOG_DELIVERY)
-        )
-    if not sources_by_name:
+        sources.update(edge_access_sources(path, text))
+        deliveries.extend(edge_deliveries(path, text))
+    if not sources:
         findings.append(
             "no aws_cloudwatch_log_delivery_source with log_type = \"ACCESS_LOGS\" on an "
             "aws_cloudfront_distribution found under infra/terraform: CloudFront access "
             "logs must go through standard logging v2 and its field selection."
         )
-    for name, (path, provider) in sorted(sources_by_name.items()):
-        findings.extend(edge_source_findings(path, name, provider, deliveries))
+    for key, source in sorted(sources.items()):
+        findings.extend(edge_source_findings(key, source, deliveries))
     return findings
+
+
+def _module_of(path):
+    return path.rsplit("/", 1)[0] if "/" in path else ""
+
+
+def _count_of(body):
+    count = attribute(body, "count")
+    return " ".join(count.split()) if count else None
 
 
 def legacy_edge_log_findings(path, text):
@@ -848,22 +858,31 @@ def legacy_edge_log_findings(path, text):
 
 
 def edge_access_sources(path, text):
-    """The ACCESS_LOGS delivery sources on a distribution, by name."""
+    """The ACCESS_LOGS delivery sources on a distribution, keyed by
+    (module directory, name)."""
     return {
-        match.group("second"): (path, _provider_of(body))
+        (_module_of(path), match.group("second")): (path, _provider_of(body), _count_of(body))
         for match, body in blocks(text, LOG_DELIVERY_SOURCE)
         if string_value(body, "log_type") == "ACCESS_LOGS"
         and re.match(r"^aws_cloudfront_distribution\.", attribute(body, "resource_arn") or "")
     }
 
 
-def _consumes(source_name, delivery_provider, name):
-    reference = DELIVERY_SOURCE_REFERENCE.match(source_name)
-    return bool(reference) and reference.group("name") == name and delivery_provider == EDGE_PROVIDER
+def edge_deliveries(path, text):
+    """(module, referenced source name, provider, count) per delivery."""
+    found = []
+    for _, body in blocks(text, LOG_DELIVERY):
+        reference = DELIVERY_SOURCE_REFERENCE.match(attribute(body, "delivery_source_name") or "")
+        if reference:
+            found.append((_module_of(path), reference.group("name"), _provider_of(body), _count_of(body)))
+    return found
 
 
-def edge_source_findings(path, name, provider, deliveries):
-    """Item 6: the source is in us-east-1 and a delivery there consumes it."""
+def edge_source_findings(key, source, deliveries):
+    """Item 6: the source is in us-east-1, and a delivery in the same module
+    and region, enabled by the same count, consumes it."""
+    module, name = key
+    path, provider, count = source
     where = f"{path}: aws_cloudwatch_log_delivery_source.{name}"
     findings = []
     if provider != EDGE_PROVIDER:
@@ -871,12 +890,14 @@ def edge_source_findings(path, name, provider, deliveries):
             f"{where} must use provider = {EDGE_PROVIDER}; CloudFront's standard "
             f"logging v2 API is {EDGE_REGION} only."
         )
-    if not any(_consumes(source, delivery_provider, name) for source, delivery_provider in deliveries):
+    if (module, name, EDGE_PROVIDER, count) not in deliveries:
         findings.append(
-            f"{where} has no aws_cloudwatch_log_delivery on provider = {EDGE_PROVIDER} "
-            f"whose delivery_source_name references it, so its field selection is unseen."
+            f"{where} has no aws_cloudwatch_log_delivery in the same module on provider = "
+            f"{EDGE_PROVIDER}, with the same count ({count}), whose delivery_source_name "
+            "references it, so its field selection is unseen or disabled."
         )
     return findings
+
 
 def edge_provider_findings(files):
     """Every workload root configures the edge alias in us-east-1."""
@@ -1368,7 +1389,33 @@ class SelfTests(unittest.TestCase):
             "  delivery_source_name     = aws_cloudwatch_log_delivery_source.edge_access[0].name\n",
             '  delivery_source_name     = "${var.name_prefix}-cf-access"\n',
         )
-        self.assertTrue(any("whose delivery_source_name references it" in f for f in findings), findings)
+        self.assertTrue(any("whose delivery_source_name" in f for f in findings), findings)
+
+    def test_a_disabled_delivery_is_caught(self):
+        findings = self.mutated(
+            "modules/security/main.tf",
+            'resource "aws_cloudwatch_log_delivery" "edge_access" {\n'
+            "  count    = local.edge_access_logging ? 1 : 0\n",
+            'resource "aws_cloudwatch_log_delivery" "edge_access" {\n'
+            "  count    = 0\n",
+        )
+        self.assertTrue(any("with the same count" in f for f in findings), findings)
+
+    def test_a_delivery_in_another_module_does_not_count(self):
+        files = dict(self.files)
+        files["modules/other/main.tf"] = (
+            'resource "aws_cloudwatch_log_delivery_source" "edge_access" {\n'
+            "  count        = local.edge_access_logging ? 1 : 0\n"
+            "  provider     = aws.us_east_1\n"
+            '  log_type     = "ACCESS_LOGS"\n'
+            "  resource_arn = aws_cloudfront_distribution.platform[0].arn\n"
+            "}\n"
+        )
+        findings = all_findings(files)
+        self.assertTrue(
+            any(f.startswith("modules/other/main.tf") and "whose delivery_source_name" in f for f in findings),
+            findings,
+        )
 
     def test_a_missing_access_log_source_is_caught(self):
         findings = self.mutated(
