@@ -1221,7 +1221,9 @@ $bootstrapPolicy = [ordered]@{
                 StringNotEquals = @{ "aws:ResourceTag/Project" = $ProjectName }
             }
         }
-    ) + $iamScopedStatements + $certificateValidationStatements + $vendorImageReadStatements
+        # A separate statement inside @(): an empty array adds nothing.
+        $vendorImageReadStatements
+    ) + $iamScopedStatements + $certificateValidationStatements
 }
 $policyFile = Write-TempJson -Document $bootstrapPolicy
 try {
