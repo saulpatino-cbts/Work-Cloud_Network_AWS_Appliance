@@ -12,6 +12,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Break-glass revocation on deploy is a no-op here (AWS #213, core #322 / core PR #345).**
+  Core #345 makes a migrator run with `LOCAL_ADMIN_PASSWORD` unset or blank clear every local
+  admin's password and sessions. This appliance never injects that variable and seeds no
+  local admin, so nothing changes: every `210` migrator run is the "off" case and has nothing
+  to revoke; `220` runs no migrator. Owner's decision (recommended option): keep AWS without
+  a break-glass admin. README records it, and the new `BreakGlassLocalAdminTests` fails if
+  any Terraform, workflow or script file starts injecting the variable, so a later opt-in
+  has to be deliberate and reach the migrator task, not only web.
 - **`230-image-update` reads registry catalog v2 (core #355,
   [#174](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/174)).**
   The compare step accepts the core's `latest-build.json` in either form: v1

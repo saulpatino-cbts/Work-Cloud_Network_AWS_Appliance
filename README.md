@@ -912,6 +912,12 @@ configure the required controls, and verify the effective settings (see board is
      appliance's bootstrap provisions no application admin credential at all. The only
      administrator is the RDS master user (a Terraform `random_password` unless
      `CNA_POSTGRES_ADMIN_PASSWORD` is set), so there is nothing to make opt-in.
+     `LOCAL_ADMIN_PASSWORD` is never injected, so since core #345 (CORE #322) every `210`
+     migrator run is the core's "off" case: it clears any local admin's password and sessions,
+     and there are none (AWS #213). `220-fast-redeploy` runs no migrator and revokes nothing.
+     Adding break-glass later is an owner decision and a code change: an optional Secrets
+     Manager secret injected into the **migrator** task (where the seed and the revocation
+     run) as well as web; `BreakGlassLocalAdminTests` fails until that change is deliberate.
 
    Before backend deletion, stop writers and have the backend owner preserve required versions,
    encrypted and access-restricted. Identify the correct account, bucket, stack key and

@@ -1329,6 +1329,39 @@ class FoundryRecommendationAgentVariableTests(unittest.TestCase):
         self.assertIsNone(self.WRONG_SPELLING.search("FOUNDRY_RECOMMENDATION_AGENT_NAME"))
 
 
+class BreakGlassLocalAdminTests(unittest.TestCase):
+    """No break-glass local admin on AWS (AWS #213, after core #322 / core PR #345).
+
+    The core's migrator seeds a local admin from `LOCAL_ADMIN_PASSWORD` and,
+    since core #345, a migrator run with it unset or blank clears every local
+    admin's password and sessions. This appliance never injects it (README,
+    "No break-glass local admin is seeded"), so every `210` migrator run is
+    the "off" case and there is nothing to revoke. Injecting it later is a
+    deliberate decision: it must reach the migrator task (the only place the
+    seed and the revocation run), not only web, or the first deploy of a
+    post-#345 image revokes it. This guard makes that decision visible.
+    """
+
+    SCANNED_SUFFIXES = FoundryRecommendationAgentVariableTests.SCANNED_SUFFIXES
+    SCANNED_ROOTS = FoundryRecommendationAgentVariableTests.SCANNED_ROOTS
+    SELF = FoundryRecommendationAgentVariableTests.SELF
+    scanned_files = FoundryRecommendationAgentVariableTests.scanned_files
+
+    def test_no_executable_file_injects_the_break_glass_password(self):
+        offenders = [
+            str(path.relative_to(ROOT).as_posix())
+            for path in self.scanned_files()
+            if "LOCAL_ADMIN_PASSWORD" in path.read_text(encoding="utf-8", errors="replace")
+        ]
+        self.assertEqual(
+            offenders,
+            [],
+            "AWS seeds no break-glass admin. Adding LOCAL_ADMIN_PASSWORD needs an owner decision, "
+            "an optional Secrets Manager secret injected into the migrator task as well as web, "
+            "and README updates (AWS #213)",
+        )
+
+
 class RetiredWorkerTests(unittest.TestCase):
     """The cna-worker image is retired (core REVIEW.md R-016); nothing may deploy one again."""
 
