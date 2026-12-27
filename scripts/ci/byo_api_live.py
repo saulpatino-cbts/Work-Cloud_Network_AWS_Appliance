@@ -122,14 +122,30 @@ def _task_definitions(aws, cluster: str, name: str, arns: list) -> list:
     return found
 
 
-def live_task_definitions(aws, cluster: str, services: tuple) -> list:
-    """(where, task definition ARN) for every live web and api deployment and task."""
+def _require_services(described, cluster: str, services: tuple) -> None:
+    """After a release applied the workload, a missing cluster or service means the wrong names, not a drain."""
+    found = {service.get("serviceName") for service in (described or {}).get("services") or []}
+    missing = [name for name in services if name not in found]
+    if described is None or missing:
+        raise Refusal(
+            f"the ECS cluster {cluster} or the services {', '.join(missing or services)} were not found after the "
+            "release applied them, so NAME_PREFIX does not name the deployed workload (did AWS_REGION_SHORT change "
+            "during the run?); a live byo-api task cannot be ruled out."
+        )
+
+
+def live_task_definitions(aws, cluster: str, services: tuple, deployed: bool = False) -> list:
+    """(where, task definition ARN) for every live web and api deployment and task.
+
+    `deployed` (after this run applied the workload) makes a missing cluster or service a refusal."""
     described = _call(
         aws,
         ["ecs", "describe-services", "--cluster", cluster, "--services", *services],
         "ecs describe-services",
         NOT_FOUND,
     )
+    if deployed:
+        _require_services(described, cluster, services)
     if described is None:
         return []
     _failures(described, "ecs describe-services")
@@ -142,11 +158,10 @@ def live_task_definitions(aws, cluster: str, services: tuple) -> list:
     return found
 
 
-def live_not_saas(aws, cluster: str, services: tuple, cache: dict) -> list:
+def live_not_saas(aws, cluster: str, services: tuple, cache: dict, deployed: bool = False) -> list:
     """Where live ECS still runs a task definition that is byo-api or names no mode."""
-    return sorted(
-        {where for where, arn in live_task_definitions(aws, cluster, services) if task_definition_mode(aws, arn, cache) != SAAS}
-    )
+    live = live_task_definitions(aws, cluster, services, deployed)
+    return sorted({where for where, arn in live if task_definition_mode(aws, arn, cache) != SAAS})
 
 
 def parse_confirmation(value: str) -> bool:

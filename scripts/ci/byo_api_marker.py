@@ -69,7 +69,7 @@ def drain(aws, env: dict, sleep=time.sleep, clock=time.monotonic) -> tuple:
     cache: dict = {}
     lines: list = []
     while True:
-        live = live_not_saas(aws, target["cluster"], target["services"], cache)
+        live = live_not_saas(aws, target["cluster"], target["services"], cache, deployed=True)
         if not live:
             return 0, [*lines, "no live web or api deployment or task runs a byo-api task definition."]
         if not lines:
@@ -91,7 +91,7 @@ def clear(aws, env: dict) -> tuple:
         return 0, ["this release is not saas; the BYO marker stays."]
     target = names(env.get("NAME_PREFIX", ""))
     confirmed = parse_confirmation(env.get(CONFIRM_VARIABLE, ""))
-    live = live_not_saas(aws, target["cluster"], target["services"], {})
+    live = live_not_saas(aws, target["cluster"], target["services"], {}, deployed=True)
     if live:
         return 1, [
             *_seed(aws, target["marker"]),

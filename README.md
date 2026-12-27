@@ -1375,8 +1375,11 @@ Any ECS or SSM read error other than a missing cluster, service or parameter fai
 confirmed or not. The deploy role reads and writes only that one parameter (`ByoApiMarker` in
 both deploy-policy copies, and the `ByoApiMarkerCeiling` statement of the bootstrap boundary,
 scoped to the same parameter), so
-an environment bootstrapped before AWS #245 must **re-run the bootstrap** before its next `210`;
-until then the guard fails with `AccessDenied` and says so. Empty or `false`
+an environment bootstrapped before AWS #245 must **re-run the bootstrap** before its next `210`,
+passing every option its first run used (`-VendorHostedDiscovery`, `-Route53ZoneId`, …), because
+the script rewrites the inline policy and the boundary; run it again with
+`-RemoveBootstrapPolicy` only after that `210` has applied the identity root, as in the bootstrap
+section below. Until then the guard fails with `AccessDenied` and says so. Empty or `false`
 refuses; any other value (`True`, `yes`, `1`) fails every `210` run. `230` replays the recorded
 mode, so it never asks for the exit. The `apply` job runs the same check again after its own
 approval, with no condition, ahead of every step that changes the live environment: on AWS the
@@ -1420,7 +1423,9 @@ and the exit stays refused).
    once no web or api task runs byo-api*, reads live ECS once more and deletes the marker. If a
    `byo-api` task is still live at the deadline, the drain step fails the run before the catalog
    records it, and the marker stays: stop or wait out that task, then rerun `210` in `saas` with
-   the confirmation still `true`. The clear step is the post-drain check; to
+   the confirmation still `true`. Both steps derive the cluster and service names from
+   `AWS_REGION_SHORT`; after the apply, a missing cluster or web or api service means those names
+   are wrong, so they fail closed rather than reading an empty cluster as drained. The clear step is the post-drain check; to
    confirm it by hand before lifting the freeze, compare
    `aws ecs describe-services --cluster "$CLUSTER" --services <web_service_name> --query 'services[0].[taskDefinition,length(deployments)]'`
    (expect one deployment) with the `taskDefinitionArn` and `lastStatus` of every ARN from

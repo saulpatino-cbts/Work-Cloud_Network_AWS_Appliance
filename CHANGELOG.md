@@ -26,12 +26,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   recorded, until no web or api task runs a `byo-api` task definition, and fails the run (keeping
   the marker) if one is still live after eight minutes; the job's last step, after the catalog
   commit and the provenance upload, rereads live ECS and clears the marker only when the exit is
-  confirmed. The `verify` timeout rises from 20 to 45 minutes. `330` seeds the marker before the
-  destroy when any source still says `byo-api`, then reports it and keeps it, because a final RDS
-  snapshot can still hold BYO credentials. The deploy role gains `ByoApiMarker`
+  confirmed; both fail closed when the cluster or a web or api service is missing after the
+  apply, since that means the derived names are wrong. The `verify` timeout rises from 20 to 45
+  minutes. `330` seeds the marker before the destroy when any readable source (state, catalog or
+  live ECS, each read on its own) still says `byo-api`, then reports it and keeps it, because a
+  final RDS snapshot can still hold BYO credentials. The deploy role gains `ByoApiMarker`
   (`ssm:GetParameter`, `PutParameter`, `DeleteParameter` on that one parameter) in both
   deploy-policy copies, and the bootstrap boundary allows those three actions only on that
-  parameter (`ByoApiMarkerCeiling`): re-run the bootstrap before the next `210`.
+  parameter (`ByoApiMarkerCeiling`): re-run the bootstrap with every option its first run used
+  before the next `210`, and `-RemoveBootstrapPolicy` only after that `210` applied the identity
+  root.
 - **`210` refuses leaving `byo-api` until the BYO credentials are confirmed removed
   ([AWS #243](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/243)).**
   A `saas` environment cannot run the BYO cutover or `--verify` (AWS #231), so stored BYO

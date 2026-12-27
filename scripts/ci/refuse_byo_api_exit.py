@@ -75,7 +75,7 @@ import sys
 from pathlib import Path
 
 # scripts/ci is on sys.path: Python puts the running script's directory first.
-from byo_api_live import BYO, CONFIRM_VARIABLE, SAAS, Refusal, names, parse_confirmation, run_aws
+from byo_api_live import BYO, CONFIRM_VARIABLE, SAAS, Refusal, live_not_saas, names, parse_confirmation, run_aws
 from byo_api_marker import clear, drain, lasting_sources, report, write_marker
 
 RECOVERY = (
@@ -207,16 +207,40 @@ def _guard(aws, env, stdin) -> tuple:
     )
 
 
+def _live_mode(aws, env) -> str:
+    target = names(env.get("NAME_PREFIX", ""))
+    return BYO if live_not_saas(aws, target["cluster"], target["services"], {}) else SAAS
+
+
+def _seed_sources(aws, env, stdin) -> tuple:
+    """Read each source on its own, so one unreadable source never hides another that says byo-api."""
+    readers = (
+        ("workload state", lambda: state_mode(_read_state(stdin))),
+        ("release catalog", lambda: catalog_mode(env.get("CATALOG_FILE", ""))),
+        ("live ECS", lambda: _live_mode(aws, env)),
+    )
+    seen, unread = [], []
+    for source, read in readers:
+        try:
+            if read() == BYO:
+                seen.append(source)
+        except Refusal as refusal:
+            unread.append(f"{source}: {refusal}")
+    return seen, unread
+
+
 def _seed_command(aws, env, stdin, label: str) -> int:
-    """330, before a destroy: write the marker if the state, the catalog or live ECS is byo-api; never fails."""
+    """330, before a destroy: write the marker if any readable source is byo-api; never fails."""
+    seen, unread = _seed_sources(aws, env, stdin)
+    for line in unread:
+        print(f"::warning::{label}: could not read {line}")
+    if not seen:
+        print(f"{label}: no readable source says byo-api; the BYO marker is not seeded.")
+        return 0
     try:
-        raw = _read_state(stdin)
-        info, _ = check(SAAS, "true", raw, env.get("CATALOG_FILE", ""),
-                        (lambda: lasting_sources(aws, env.get("NAME_PREFIX", "")), _marker_writer(aws, env)))
+        print(f"{label}: {', '.join(seen)} say byo-api; {_marker_writer(aws, env)()}")
     except Refusal as refusal:
         print(f"::warning::{label}: the BYO marker could not be seeded before the destroy: {refusal}")
-        return 0
-    print(f"{label}: {info[0]}")
     return 0
 
 

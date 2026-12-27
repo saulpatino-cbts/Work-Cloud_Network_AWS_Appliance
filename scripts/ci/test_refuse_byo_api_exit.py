@@ -347,7 +347,7 @@ class LastingSourceTests(unittest.TestCase):
 
     def test_drain_waits_for_old_tasks_then_fails_keeping_the_marker(self):
         aws = FakeAws(
-            services={WEB: service(WEB, ("PRIMARY", "td:saas", 1))},
+            services={WEB: service(WEB, ("PRIMARY", "td:saas", 1)), API: service(API, ("PRIMARY", "td:saas", 1))},
             tasks={"old": {"service": WEB, "desired": "STOPPED", "last": "DEACTIVATING", "td": "td:byo"}},
         )
         ticks = iter(range(0, 10_000, 15))
@@ -373,7 +373,7 @@ class LastingSourceTests(unittest.TestCase):
 
     def test_clear_rereads_live_ecs_even_without_a_marker(self):
         """#245 review: a byo-api task with no marker (an older release) must not pass silently."""
-        aws = FakeAws(services={API: service(API, ("PRIMARY", "td:byo", 1))})
+        aws = FakeAws(services={WEB: service(WEB, ("PRIMARY", "td:saas", 1)), API: service(API, ("PRIMARY", "td:byo", 1))})
         code, out, err = self.run_main(aws, ("clear",), AI_MODE="saas", CNA_BYO_EXIT_CONFIRMED="true")
         self.assertEqual(code, 1)
         self.assertTrue(aws.marker)
@@ -387,10 +387,39 @@ class LastingSourceTests(unittest.TestCase):
             with self.subTest(env=env):
                 self.assertEqual(self.run_main(aws, ("clear",), **env)[0], 0)
                 self.assertTrue(aws.marker)
-        aws = FakeAws()
+        aws = self.saas_everywhere()
         code, out, _ = self.run_main(aws, ("clear",), AI_MODE="saas", CNA_BYO_EXIT_CONFIRMED="true")
         self.assertEqual(code, 0)
         self.assertIn("nothing to clear", out)
+
+    def test_drain_and_clear_refuse_when_the_prefix_names_no_deployed_service(self):
+        """#245 review: after the apply, a missing cluster or service means NAME_PREFIX is wrong, not drained."""
+        env = {"AI_MODE": "saas", "CNA_BYO_EXIT_CONFIRMED": "true"}
+        cases = {
+            "no service": FakeAws(marker=True),
+            "web only": FakeAws(services={WEB: service(WEB, ("PRIMARY", "td:saas", 1))}, marker=True),
+            "no cluster": FakeAws(errors={"ecs describe-services": "An error occurred (ClusterNotFoundException)"}, marker=True),
+        }
+        for case, aws in cases.items():
+            for command in ("drain", "clear"):
+                with self.subTest(case=case, command=command):
+                    code, _, err = self.run_main(aws, (command,), **env)
+                    self.assertEqual(code, 1)
+                    self.assertIn("NAME_PREFIX does not name the deployed workload", err)
+                    self.assertTrue(aws.marker)
+
+    def test_seed_reads_each_source_on_its_own(self):
+        """#245 review: an unreadable state or ECS must not hide a catalog that says byo-api."""
+        with tempfile.TemporaryDirectory() as folder:
+            catalog = Path(folder, "latest.json")
+            catalog.write_text(json.dumps({"ai_mode": "byo-api"}), encoding="utf-8")
+            aws = FakeAws(errors={"ecs describe-services": "An error occurred (AccessDeniedException)"})
+            code, out, _ = self.run_main(aws, ("seed",), raw="not json", CATALOG_FILE=str(catalog))
+        self.assertEqual(code, 0)
+        self.assertTrue(aws.marker)
+        self.assertIn("release catalog say byo-api", out)
+        self.assertIn("::warning::dev/workload: could not read workload state", out)
+        self.assertIn("could not read live ECS", out)
 
     def test_clear_fails_closed_on_read_errors(self):
         aws = self.saas_everywhere()
