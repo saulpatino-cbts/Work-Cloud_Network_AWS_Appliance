@@ -2226,9 +2226,11 @@ jobs:
 
       # AWS #243: the same BYO exit guard again, after this job's own approval
       # and before the workload apply, so a confirmation the owner revoked
-      # during prod's approval wait (missed credentials found) still stops the
-      # mode switch. The workload state is not applied yet, so it still
-      # records byo-api; vars are read when this job starts, after the gate.
+      # (set to false) during prod's approval wait stops the workload switch.
+      # The platform is already applied with saas inputs by then (BYO provider
+      # egress removed); recovery is finishing the exit or rerunning 210 in
+      # byo-api. The workload state still records byo-api here; vars are read
+      # when this job starts, after the gate.
       - name: Refuse leaving byo-api unless the BYO exit is still confirmed
         working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
         env:
