@@ -286,7 +286,7 @@ variable "web_secrets" {
 
 # ─── Keyring preflight (AWS #231, core #346) ──────────────────────────────────
 variable "keyring_check_secrets" {
-  description = "Secret-backed env vars for the one-off web-image `--check-keyrings` task: both keyrings (CREDENTIAL_ENCRYPTION_KEY[S_PREVIOUS], CNA_BYO_KEY_ENCRYPTION_KEY[S_PREVIOUS]). Empty (saas mode) creates no task and runs no check. Map key is the env var name, value is the Secrets Manager secret ARN."
+  description = "Secret-backed env vars for the one-off web-image `--check-keyrings` task: both keyrings (CREDENTIAL_ENCRYPTION_KEY[S_PREVIOUS], CNA_BYO_KEY_ENCRYPTION_KEY[S_PREVIOUS]). Empty (saas mode) creates no task and runs no check; non-empty also runs the `--byo` readiness check with DATABASE_URL and the BYO keyring only. Map key is the env var name, value is the version-pinned Secrets Manager reference (`<arn>:::<version-id>`)."
   type        = map(string)
   default     = {}
   nullable    = false

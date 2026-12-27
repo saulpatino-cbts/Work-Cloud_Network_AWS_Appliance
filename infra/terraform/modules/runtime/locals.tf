@@ -10,6 +10,16 @@ locals {
   # scripts/ci/refuse_credential_keyring_plan.py reads it as an empty list.
   credential_keys_previous_none = "none"
 
+  # The cloud current key may be a legacy noncanonical Base64 spelling (only
+  # its two low bits differ) that decodes to the same 32 bytes as the
+  # canonical one; every BYO key is canonical. Comparing the canonical
+  # spelling makes the keyring-overlap refusal byte-exact (AWS #231).
+  base64_alphabet = split("", "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+  credential_encryption_key_canonical = try(format("%s%s=",
+    substr(var.credential_encryption_key, 0, 42),
+    local.base64_alphabet[floor(index(local.base64_alphabet, substr(var.credential_encryption_key, 42, 1)) / 4) * 4],
+  ), var.credential_encryption_key)
+
   # ── Origin-verify slots (AWS ARCH-13) ──────────────────────────────────────
   # Two independently generated secrets exist at all times. The ALB accepts
   # both; CloudFront sends exactly one of them (the root picks the active

@@ -63,6 +63,7 @@ jobs:
           V_CNA_AWS_ROLE_ARN:              ${{ secrets.CNA_AWS_ROLE_ARN }}
           V_CNA_PUBLISH_BUCKET:            ${{ secrets.CNA_PUBLISH_BUCKET }}
           V_CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS }}
+          V_CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS }}
         run: |
           echo "## Secret Check" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
@@ -120,6 +121,7 @@ jobs:
           # AWS #181: decrypt-only keyring, set only during a key rotation
           # (README "Credential encryption key rotation"); unset is normal.
           check_secret "CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS" "$V_CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS" "key rotation only (decrypt-only previous keys)"
+          check_secret "CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS" "$V_CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS" "BYO key rotation only (byo-api mode; decrypt-only previous keys)"
 
           if [[ "$FAILED" -eq 1 ]]; then
             echo ""

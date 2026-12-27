@@ -12,12 +12,17 @@ locals {
   runtime_arn_prefix = "arn:${data.aws_partition.current.partition}:secretsmanager:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:secret:${var.name_prefix}/"
   app_secret_names = [
     "api-token",
-    "byo-key-encryption-key",
-    "byo-key-encryption-keys-previous",
     "database-url",
     "entra-client-secret",
     "nextauth-secret",
   ]
+  # The BYO keyring (AWS #231, core #346): its secrets exist in every AI mode,
+  # but only byo-api injects them, so only byo-api lets either tier read them.
+  # A saas deployment's roles hold no grant on a key nothing there uses.
+  byo_keyring_secret_names = var.byo_keyring_enabled ? [
+    "byo-key-encryption-key",
+    "byo-key-encryption-keys-previous",
+  ] : []
   # The cloud credential keyring is the web tier's alone (AWS #231, core
   # #346): the api reaches stored cloud credentials only through the web
   # service, so neither of its roles may read these two secrets.
@@ -25,7 +30,7 @@ locals {
     "credential-encryption-key",
     "credential-encryption-keys-previous",
   ]
-  app_secret_arns           = [for name in local.app_secret_names : "${local.runtime_arn_prefix}${name}-??????"]
+  app_secret_arns           = [for name in concat(local.app_secret_names, local.byo_keyring_secret_names) : "${local.runtime_arn_prefix}${name}-??????"]
   cloud_keyring_secret_arns = [for name in local.cloud_keyring_secret_names : "${local.runtime_arn_prefix}${name}-??????"]
   dockerhub_pull_secret_arn = "${local.runtime_arn_prefix}dockerhub-credentials-??????"
   # The secrets each tier's roles may read: web (and the migrator, which

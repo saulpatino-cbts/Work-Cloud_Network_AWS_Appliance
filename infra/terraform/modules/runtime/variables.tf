@@ -62,18 +62,10 @@ variable "credential_encryption_keys_previous" {
   nullable    = false
 }
 
-variable "byo_keyring_enabled" {
-  description = "Create the BYO key encryption keyring secrets (AWS #231). True in byo-api mode only."
-  type        = bool
-  default     = false
-  nullable    = false
-}
-
 variable "byo_key_encryption_key" {
-  description = "Base64-encoded AES-256 key for encrypting the BYO AI API keys, already validated by the workload root (AWS #231). Required when byo_keyring_enabled; ignored otherwise."
+  description = "Base64-encoded AES-256 key for encrypting the BYO AI API keys, already validated by the workload root (AWS #231). Required: the secret exists in every AI mode so a mode change never deletes the key that protects stored BYO rows."
   type        = string
   sensitive   = true
-  default     = ""
   nullable    = false
 }
 

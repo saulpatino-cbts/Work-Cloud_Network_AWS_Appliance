@@ -1,19 +1,39 @@
-# AWS #231 (core #346): the trusted web-job keyring preflight. In byo-api mode
-# the web image's `reencrypt-credentials.mjs --check-keyrings` loads both the
-# cloud credential keyring and the BYO keyring -- no database -- and exits 2
-# unless each is valid and the two are disjoint. It runs as a one-off ECS task
-# on this task definition during the 210 apply, after the task definitions and
-# secrets exist and before either service (or the schema migration) moves, so a
-# keyring the application would refuse fails the release instead of the tasks.
-# Values never leave Secrets Manager: ECS injects them into this task only.
-# saas mode carries no BYO keyring, so nothing here exists there.
+# AWS #231 (core #346): the trusted web-job gates, byo-api mode only. Each is
+# a one-off ECS task on the web image, run by scripts/ci/run_ecs_keyring_check.sh
+# from a create-time provisioner during the 210 apply, after the task
+# definitions and secrets are registered and before either service rolls. A
+# non-zero exit fails the apply; the services keep their previous revisions.
+#
+#   keyring_check  `--check-keyrings`: loads the cloud credential keyring and
+#                  the BYO keyring -- no database -- and exits 2 unless each is
+#                  valid and the two are disjoint. Before the schema migration.
+#   byo_readiness  `--byo` (dry run): reads every stored BYO value with the
+#                  BYO keyring alone and exits 1 if any fails to decrypt -- a
+#                  value still under the cloud keyring, which only the owner's
+#                  quiesced `--migrate-byo --apply --quiesced` cutover may
+#                  re-encrypt (README 'BYO key encryption keyring'). After the
+#                  migration, so the schema matches the image. Writes nothing.
+#                  Stale values under a previous BYO key pass: re-encrypting
+#                  them is the online `--byo --apply` rotation step.
+#
+# Secret values never leave Secrets Manager: ECS injects them into these tasks
+# only, by the version-pinned references the services use. saas mode carries no
+# BYO keyring, so nothing here exists there.
 locals {
   keyring_check_enabled = length(var.keyring_check_secrets) > 0
   keyring_check_family  = "${var.name_prefix}-keyring-check"
+  byo_readiness_family  = "${var.name_prefix}-byo-readiness"
   keyring_check_script  = "${path.module}/../../../../scripts/ci/run_ecs_keyring_check.sh"
-  # Fixed by the core image (WORKDIR /app); the same command the README's
-  # owner runbook passes as an override to the web task definition.
+  # Fixed by the core image (WORKDIR /app); the same commands the README's
+  # owner runbook passes as overrides.
   keyring_check_command = ["node", "credential-tools/scripts/reencrypt-credentials.mjs", "--check-keyrings"]
+  byo_readiness_command = ["node", "credential-tools/scripts/reencrypt-credentials.mjs", "--byo"]
+  # The BYO keyring and DATABASE_URL only: the readiness check, like the
+  # core's `--verify`, must prove the BYO ring alone reads every BYO value.
+  byo_readiness_secrets = merge(
+    { DATABASE_URL = var.web_secrets["DATABASE_URL"] },
+    { for k, ref in var.keyring_check_secrets : k => ref if startswith(k, "CNA_BYO_KEY_ENCRYPTION_KEY") },
+  )
 }
 
 resource "aws_ecs_task_definition" "keyring_check" {
@@ -34,7 +54,7 @@ resource "aws_ecs_task_definition" "keyring_check" {
         image     = local.pull_web_image
         essential = true
         command   = local.keyring_check_command
-        secrets   = [for k, arn in var.keyring_check_secrets : { name = k, valueFrom = arn }]
+        secrets   = [for k, ref in var.keyring_check_secrets : { name = k, valueFrom = ref }]
         logConfiguration = {
           logDriver = "awslogs"
           options = {
@@ -48,6 +68,18 @@ resource "aws_ecs_task_definition" "keyring_check" {
     )
   ])
   tags = merge(var.tags, { Name = local.keyring_check_family })
+
+  lifecycle {
+    # The gate runs the web image only. In byo-api the API reads BYO keys with
+    # the BYO ring alone and no longer receives the cloud ring, so an API
+    # image from another (possibly pre-core #357) build would pass this check
+    # and then fail on every BYO read. byo-api therefore requires the API image
+    # from the same Core build as the web image the gate runs.
+    precondition {
+      condition     = local.api_image_build != null && local.api_image_build == local.web_image_build
+      error_message = "byo-api requires digest-pinned api and web images from the same Core build (matching repository and sha-<7> tags)."
+    }
+  }
 }
 
 resource "terraform_data" "keyring_check" {
@@ -61,8 +93,10 @@ resource "terraform_data" "keyring_check" {
     task_definition = aws_ecs_task_definition.keyring_check[0].arn
     cluster         = aws_ecs_cluster.this.arn
     keyrings        = var.keyring_versions
-    network         = [sort(var.app_subnet_ids), var.app_security_group_id]
-    script_sha256   = filesha256(local.keyring_check_script)
+    # A Docker Hub token change alters the pull, not the task definition.
+    dockerhub     = var.migration_secret_versions.dockerhub
+    network       = [sort(var.app_subnet_ids), var.app_security_group_id]
+    script_sha256 = filesha256(local.keyring_check_script)
   }
 
   lifecycle {
@@ -87,6 +121,87 @@ resource "terraform_data" "keyring_check" {
       KEYRING_CHECK_PROJECT         = var.tags["Project"]
       KEYRING_CHECK_LOG_GROUP       = var.web_log_group_name
       KEYRING_CHECK_TOKEN           = self.id
+      KEYRING_CHECK_LABEL           = "keyring-check"
+    }
+  }
+}
+
+resource "aws_ecs_task_definition" "byo_readiness" {
+  count = local.keyring_check_enabled ? 1 : 0
+
+  family                   = local.byo_readiness_family
+  network_mode             = "awsvpc"
+  requires_compatibilities = ["FARGATE"]
+  cpu                      = var.web_cpu
+  memory                   = var.web_memory
+  # The web execution role reads DATABASE_URL and the BYO keyring in byo-api.
+  # No task role: the check makes no AWS call.
+  execution_role_arn = var.task_execution_role_arn
+  container_definitions = jsonencode([
+    merge(
+      {
+        name      = local.byo_readiness_container_name
+        image     = local.pull_web_image
+        essential = true
+        command   = local.byo_readiness_command
+        secrets   = [for k, ref in local.byo_readiness_secrets : { name = k, valueFrom = ref }]
+        logConfiguration = {
+          logDriver = "awslogs"
+          options = {
+            "awslogs-group"         = var.web_log_group_name
+            "awslogs-region"        = var.aws_region
+            "awslogs-stream-prefix" = "byo-readiness"
+          }
+        }
+      },
+      local.repository_credentials != null ? { repositoryCredentials = local.repository_credentials } : {}
+    )
+  ])
+  tags = merge(var.tags, { Name = local.byo_readiness_family })
+}
+
+resource "terraform_data" "byo_readiness" {
+  count = local.keyring_check_enabled ? 1 : 0
+
+  # After the schema migration (the image reads the migrated schema) and so
+  # after the keyring preflight; both services wait for it.
+  depends_on = [terraform_data.migration]
+
+  triggers_replace = {
+    run_id          = var.migration_run_id
+    web_image       = var.web_image
+    task_definition = aws_ecs_task_definition.byo_readiness[0].arn
+    cluster         = aws_ecs_cluster.this.arn
+    keyrings        = var.keyring_versions
+    database        = var.migration_database
+    secret_versions = var.migration_secret_versions
+    network         = [sort(var.app_subnet_ids), var.app_security_group_id]
+    script_sha256   = filesha256(local.keyring_check_script)
+  }
+
+  lifecycle {
+    precondition {
+      condition     = can(regex("^[1-9][0-9]*$", var.migration_run_id))
+      error_message = "Supply the GitHub run ID for this 210 attempt, or use the deployed catalog run ID for drift."
+    }
+  }
+
+  provisioner "local-exec" {
+    interpreter = ["bash", "-c"]
+    command     = "exec bash \"$KEYRING_CHECK_SCRIPT\""
+    environment = {
+      KEYRING_CHECK_SCRIPT          = abspath(local.keyring_check_script)
+      KEYRING_CHECK_REGION          = var.aws_region
+      KEYRING_CHECK_CLUSTER         = aws_ecs_cluster.this.arn
+      KEYRING_CHECK_TASK_DEFINITION = aws_ecs_task_definition.byo_readiness[0].arn
+      KEYRING_CHECK_CONTAINER       = local.byo_readiness_container_name
+      KEYRING_CHECK_RUN_ID          = var.migration_run_id
+      KEYRING_CHECK_SUBNETS         = join(",", sort(var.app_subnet_ids))
+      KEYRING_CHECK_SECURITY_GROUP  = var.app_security_group_id
+      KEYRING_CHECK_PROJECT         = var.tags["Project"]
+      KEYRING_CHECK_LOG_GROUP       = var.web_log_group_name
+      KEYRING_CHECK_TOKEN           = self.id
+      KEYRING_CHECK_LABEL           = "byo-readiness"
     }
   }
 }

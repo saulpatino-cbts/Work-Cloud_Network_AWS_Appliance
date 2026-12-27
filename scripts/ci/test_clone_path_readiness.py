@@ -202,7 +202,9 @@ def audit_override_validations(variables_tf):
         "db_admin_password": r"length\(var\.db_admin_password\)\s*>=\s*8\b",
         "nextauth_secret": r"length\(var\.nextauth_secret\)\s*>=\s*32\b",
         "credential_encryption_key": r"\{43\}=\$",
-        "byo_key_encryption_key": r"\{43\}=\$",
+        # The BYO key must be canonical (core #346): 42 free characters, then
+        # one whose two unused low bits are zero.
+        "byo_key_encryption_key": r"\{42\}\[AEIMQUYcgkosw048\]=\$",
     }
     code = _hcl_code(variables_tf)
     for variable, floor in floors.items():

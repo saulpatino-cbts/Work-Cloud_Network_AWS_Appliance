@@ -4,6 +4,7 @@ locals {
   migrator_family      = "${var.name_prefix}-migrator"
   migration_script     = "${path.module}/../../../../scripts/ci/run_ecs_migrator.sh"
   web_image_build      = try(regex("^docker\\.io/([a-z0-9_-]+)/cna:web-sha-([0-9a-f]{7})@sha256:[0-9a-f]{64}$", var.web_image), null)
+  api_image_build      = try(regex("^docker\\.io/([a-z0-9_-]+)/cna:api-sha-([0-9a-f]{7})@sha256:[0-9a-f]{64}$", var.api_image), null)
   migrator_image_build = try(regex("^docker\\.io/([a-z0-9_-]+)/cna:migrator-sha-([0-9a-f]{7})@sha256:[0-9a-f]{64}$", var.migrator_image), null)
 }
 
@@ -49,7 +50,10 @@ resource "aws_ecs_task_definition" "migrator" {
 
 resource "terraform_data" "migration" {
   # AWS #231: in byo-api mode the keyring preflight must pass before the
-  # schema moves, so a refused keyring stops the release with nothing changed.
+  # schema moves. A refused keyring stops the release before the migration and
+  # before either service rolls; by then the apply has already written the
+  # secrets and registered the task definition revisions, but the running
+  # tasks keep the version-pinned keys of their own revisions.
   depends_on = [terraform_data.keyring_check]
 
   # Terraform can persist this resource before local-exec completes. Never

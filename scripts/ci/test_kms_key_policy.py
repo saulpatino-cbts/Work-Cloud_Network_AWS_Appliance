@@ -808,15 +808,14 @@ class RuntimeSecretScopeTests(unittest.TestCase):
         }
         # Operator-only origin proof and agent-only registry credentials must
         # not enter the application's list of names.
-        app_secret_ids = (
-            "api_token", "byo_key_encryption_key",
-            "byo_key_encryption_keys_previous", "database_url",
-            "entra_client_secret", "nextauth_secret",
-        )
+        app_secret_ids = ("api_token", "database_url", "entra_client_secret", "nextauth_secret")
+        # The BYO keyring exists in every mode (so leaving byo-api never
+        # deletes it) but is granted to both tiers only in byo-api (AWS #231).
+        byo_keyring_ids = ("byo_key_encryption_key", "byo_key_encryption_keys_previous")
         # The cloud credential keyring is web-only (AWS #231, core #346): it is
         # a separate list so the api's roles can be built without it.
         cloud_keyring_ids = ("credential_encryption_key", "credential_encryption_keys_previous")
-        for name in (*app_secret_ids, *cloud_keyring_ids, "dockerhub"):
+        for name in (*app_secret_ids, *byo_keyring_ids, *cloud_keyring_ids, "dockerhub"):
             leaf = "dockerhub-credentials" if name == "dockerhub" else name.replace("_", "-")
             self.assertEqual(runtime_names[name], f'"${{var.name_prefix}}/{leaf}"')
 
@@ -827,6 +826,12 @@ class RuntimeSecretScopeTests(unittest.TestCase):
         self.assertCountEqual(
             re.findall(r'"([^"]+)"', names.group(1)),
             [name.replace("_", "-") for name in app_secret_ids],
+        )
+        byo = re.search(r"(?s)\bbyo_keyring_secret_names\s*=\s*var\.byo_keyring_enabled \? \[(.*?)\] : \[\]", locals_source)
+        self.assertIsNotNone(byo, "the BYO keyring grant must depend on byo_keyring_enabled")
+        self.assertCountEqual(
+            re.findall(r'"([^"]+)"', byo.group(1)),
+            [name.replace("_", "-") for name in byo_keyring_ids],
         )
         cloud = re.search(r"(?s)\bcloud_keyring_secret_names\s*=\s*\[(.*?)\]", locals_source)
         self.assertIsNotNone(cloud, "expected an explicit cloud keyring secret list")
@@ -854,7 +859,7 @@ class RuntimeSecretScopeTests(unittest.TestCase):
         )
         self.assertEqual(
             expression(locals_source, "app_secret_arns"),
-            '[for name in local.app_secret_names : "${local.runtime_arn_prefix}${name}-??????"]',
+            '[for name in concat(local.app_secret_names, local.byo_keyring_secret_names) : "${local.runtime_arn_prefix}${name}-??????"]',
         )
         self.assertEqual(
             expression(locals_source, "dockerhub_pull_secret_arn"),

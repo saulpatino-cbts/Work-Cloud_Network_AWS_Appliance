@@ -44,8 +44,10 @@ module "identity" {
   # null in byo-api (module.ai has count 0). The attachment is gated on the
   # plan-time mode, not on the JSON: the JSON is unknown until the application
   # inference profile exists (AWS #58).
-  task_bedrock_policy_json    = one(module.ai[*].task_bedrock_policy_json)
-  attach_task_bedrock_policy  = local.ai_saas
+  task_bedrock_policy_json   = one(module.ai[*].task_bedrock_policy_json)
+  attach_task_bedrock_policy = local.ai_saas
+  # AWS #231: the ECS roles read the BYO keyring only where it is injected.
+  byo_keyring_enabled         = !local.ai_saas
   enable_xray                 = var.enable_xray
   aws_discovery_vendor_hosted = var.aws_discovery_vendor_hosted
   # The deploy role's only Route 53 write, scoped to this zone and to
@@ -135,8 +137,9 @@ module "runtime" {
   dockerhub_username                  = var.dockerhub_username
   dockerhub_token                     = var.dockerhub_token
 
-  # AWS #231 (core #346): the independent BYO keyring, byo-api mode only.
-  byo_keyring_enabled              = !local.ai_saas
+  # AWS #231 (core #346): the independent BYO keyring. Its secrets exist in
+  # every AI mode so a mode change never deletes the key protecting stored BYO
+  # rows; only byo-api injects them (byo_keyring_secrets below).
   byo_key_encryption_key           = local.byo_key_encryption_key
   byo_key_encryption_keys_previous = var.byo_key_encryption_keys_previous
 
@@ -157,18 +160,23 @@ locals {
   # app reads an absent variable as no previous keys, and the empty-list
   # sentinel in Secrets Manager is not a key. Whether the list is empty is not
   # itself secret, so it may decide the shape of the task definition.
-  credential_keys_previous_secret = nonsensitive(var.credential_encryption_keys_previous != "") ? { CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS = module.runtime.credential_encryption_keys_previous_secret_arn } : {}
+  # Both keyrings are referenced by pinned Secrets Manager version
+  # (module.runtime.keyring_secret_value_from, AWS #231): every task resolves
+  # exactly the versions the 210 keyring gate checked, however much later it
+  # starts.
+  keyring_value_from              = module.runtime.keyring_secret_value_from
+  credential_keys_previous_secret = nonsensitive(var.credential_encryption_keys_previous != "") ? { CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS = local.keyring_value_from.CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS } : {}
   credential_keyring_secrets = merge(
-    { CREDENTIAL_ENCRYPTION_KEY = module.runtime.credential_encryption_key_secret_arn },
+    { CREDENTIAL_ENCRYPTION_KEY = local.keyring_value_from.CREDENTIAL_ENCRYPTION_KEY },
     local.credential_keys_previous_secret,
   )
 
   # AWS #231 (core #346): the BYO keyring encrypts the admin-entered AI keys.
   # byo-api mode only, to web and api; the previous list only while non-empty,
   # by the same rule as above.
-  byo_keys_previous_secret = nonsensitive(var.byo_key_encryption_keys_previous != "") ? { CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS = module.runtime.byo_key_encryption_keys_previous_secret_arn } : {}
+  byo_keys_previous_secret = nonsensitive(var.byo_key_encryption_keys_previous != "") ? { CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS = local.keyring_value_from.CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS } : {}
   byo_keyring_secrets = local.ai_saas ? {} : merge(
-    { CNA_BYO_KEY_ENCRYPTION_KEY = module.runtime.byo_key_encryption_key_secret_arn },
+    { CNA_BYO_KEY_ENCRYPTION_KEY = local.keyring_value_from.CNA_BYO_KEY_ENCRYPTION_KEY },
     local.byo_keys_previous_secret,
   )
 }

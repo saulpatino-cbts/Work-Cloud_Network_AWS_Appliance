@@ -455,6 +455,7 @@ resource "aws_ecs_service" "api" {
   depends_on = [
     terraform_data.keyring_check,
     terraform_data.migration,
+    terraform_data.byo_readiness,
     aws_vpc_security_group_ingress_rule.app_to_api,
     aws_acmpca_certificate_authority_certificate.service_connect,
     aws_iam_role_policy_attachment.service_connect_tls,
@@ -515,6 +516,7 @@ resource "aws_ecs_service" "web" {
   depends_on = [
     terraform_data.keyring_check,
     terraform_data.migration,
+    terraform_data.byo_readiness,
     aws_ecs_service.api,
     aws_lb_listener.https,
     aws_lb_listener_rule.origin_verify,
