@@ -142,17 +142,28 @@ MARKER = f"/{PREFIX}/byo-api-active"
 
 
 def task_definition(mode):
-    environment = [] if mode is None else [{"name": "CNA_AI_MODE", "value": mode}]
-    return {"taskDefinition": {"containerDefinitions": [{"name": "app", "environment": environment}, {"name": "xray"}]}}
+    if mode == "valuefrom":
+        app = {
+            "name": "app",
+            "environment": [{"name": "CNA_AI_MODE", "value": "saas"}],
+            "secrets": [{"name": "CNA_AI_MODE", "valueFrom": "arn:aws:ssm:us-east-1:111122223333:parameter/mode"}],
+        }
+    else:
+        app = {"name": "app", "environment": [] if mode is None else [{"name": "CNA_AI_MODE", "value": mode}]}
+    return {"taskDefinition": {"containerDefinitions": [app, {"name": "xray"}]}}
 
 
 class FakeAws:
     """A scripted ECS and SSM: services, tasks, task definitions, the marker, and injected errors."""
 
-    def __init__(self, services=None, tasks=None, definitions=None, marker=False, errors=None):
-        self.services = {} if services is None else services
+    def __init__(self, services=None, tasks=None, definitions=None, marker=False, errors=None, split=False):
+        self.services = {} if services is None else dict(services)
+        if not split and len(self.services) == 1:
+            # A deployed workload has both services; `split=True` keeps a one-sided read.
+            sibling = API if WEB in self.services else WEB
+            self.services[sibling] = service(sibling, ("PRIMARY", "td:saas", 0))
         self.tasks = {} if tasks is None else tasks
-        self.definitions = {"td:saas": "saas", "td:byo": "byo-api", "td:none": None, **(definitions or {})}
+        self.definitions = {"td:saas": "saas", "td:byo": "byo-api", "td:none": None, "td:valuefrom": "valuefrom", **(definitions or {})}
         self.marker = marker
         self.errors = errors or {}
         self.calls = []
@@ -273,7 +284,7 @@ class LastingSourceTests(unittest.TestCase):
         self.assertIn("live ECS", err)
 
     def test_the_marker_refuses_when_ecs_has_no_tasks(self):
-        aws = FakeAws(services={WEB: service(WEB), API: service(API, status="INACTIVE")}, marker=True)
+        aws = FakeAws(services={WEB: service(WEB), API: service(API)}, marker=True)
         code, _, err = self.run_main(aws, AI_MODE="saas")
         self.assertEqual(code, 1)
         self.assertIn(f"SSM marker {MARKER}", err)
@@ -397,7 +408,7 @@ class LastingSourceTests(unittest.TestCase):
         env = {"AI_MODE": "saas", "CNA_BYO_EXIT_CONFIRMED": "true"}
         cases = {
             "no service": FakeAws(marker=True),
-            "web only": FakeAws(services={WEB: service(WEB, ("PRIMARY", "td:saas", 1))}, marker=True),
+            "web only": FakeAws(services={WEB: service(WEB, ("PRIMARY", "td:saas", 1))}, marker=True, split=True),
             "no cluster": FakeAws(errors={"ecs describe-services": "An error occurred (ClusterNotFoundException)"}, marker=True),
             "api INACTIVE": FakeAws(
                 services={WEB: service(WEB, ("PRIMARY", "td:saas", 1)), API: service(API, status="INACTIVE")}, marker=True
@@ -410,6 +421,32 @@ class LastingSourceTests(unittest.TestCase):
                     self.assertEqual(code, 1)
                     self.assertIn("NAME_PREFIX does not name the deployed workload", err)
                     self.assertTrue(aws.marker)
+
+    def test_a_split_service_read_refuses_and_greenfield_needs_both_absent(self):
+        """Azure #204 mirror: one service found and the other not-found is not a greenfield."""
+        for present, absent in ((WEB, API), (API, WEB)):
+            for other in ({}, {absent: service(absent, status="INACTIVE")}):
+                aws = FakeAws(services={present: service(present, ("PRIMARY", "td:saas", 1)), **other}, split=True)
+                with self.subTest(present=present, absent_inactive=bool(other)):
+                    code, _, err = self.run_main(aws, AI_MODE="saas", CNA_BYO_EXIT_CONFIRMED="true")
+                    self.assertEqual(code, 1)
+                    self.assertIn(f"found {present} but not {absent}", err)
+        greenfields = {
+            "both missing": FakeAws(),
+            "both INACTIVE": FakeAws(services={WEB: service(WEB, status="INACTIVE"), API: service(API, status="INACTIVE")}),
+        }
+        for label, aws in greenfields.items():
+            with self.subTest(greenfield=label):
+                code, out, _ = self.run_main(aws, AI_MODE="saas")
+                self.assertEqual(code, 0, out)
+
+    def test_a_mode_supplied_through_secrets_refuses(self):
+        """Azure #204 mirror: a valueFrom CNA_AI_MODE cannot be read, even beside a literal saas."""
+        aws = FakeAws(services={WEB: service(WEB, ("PRIMARY", "td:valuefrom", 1)), API: service(API, ("PRIMARY", "td:saas", 1))})
+        code, _, err = self.run_main(aws, AI_MODE="saas", CNA_BYO_EXIT_CONFIRMED="true")
+        self.assertEqual(code, 1)
+        self.assertIn("supplies CNA_AI_MODE through `secrets`", err)
+        self.assertNotIn("111122223333", err)
 
     def test_live_byo_api_writes_the_marker_before_a_failing_ssm_read(self):
         """#245 review: a throttled marker read must not lose the live byo-api evidence."""
@@ -458,6 +495,7 @@ class LastingSourceTests(unittest.TestCase):
         aws = FakeAws(
             services={API: service(API, status="INACTIVE")},
             tasks={"old": {"service": API, "desired": "STOPPED", "last": "STOPPING", "td": "td:byo"}},
+            split=True,
         )
         code, _, err = self.run_main(aws, AI_MODE="saas")
         self.assertEqual(code, 1)

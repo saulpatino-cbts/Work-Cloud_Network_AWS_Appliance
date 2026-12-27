@@ -70,6 +70,11 @@ def task_definition_mode(aws, arn: str, cache: dict):
         document = _call(aws, ["ecs", "describe-task-definition", "--task-definition", arn], f"reading {arn}")
         modes = set()
         for container in (document or {}).get("taskDefinition", {}).get("containerDefinitions") or []:
+            if any(secret.get("name") == "CNA_AI_MODE" for secret in container.get("secrets") or []):
+                raise Refusal(
+                    f"{arn} supplies CNA_AI_MODE through `secrets` (a valueFrom reference), so the mode it runs "
+                    "cannot be verified; a live byo-api task cannot be ruled out."
+                )
             for variable in container.get("environment") or []:
                 if variable.get("name") == "CNA_AI_MODE":
                     modes.add(variable.get("value"))
@@ -139,6 +144,24 @@ def _require_services(described, cluster: str, services: tuple) -> None:
         )
 
 
+def _require_agreeing_reads(described: dict, services: tuple) -> None:
+    """Greenfield only when neither service exists: one live and one not-found is a split read, not a greenfield.
+
+    An INACTIVE (deleted) service counts as not-found here; its stopping tasks are still read."""
+    present = {
+        service.get("serviceName")
+        for service in described.get("services") or []
+        if service.get("status") != "INACTIVE"
+    }
+    found = [name for name in services if name in present]
+    if found and len(found) != len(services):
+        absent = [name for name in services if name not in present]
+        raise Refusal(
+            f"ecs describe-services found {', '.join(found)} but not {', '.join(absent)}; a greenfield needs both "
+            "to be absent, so a live byo-api environment cannot be ruled out."
+        )
+
+
 def live_task_definitions(aws, cluster: str, services: tuple, deployed: bool = False) -> list:
     """(where, task definition ARN) for every live web and api deployment and task.
 
@@ -154,6 +177,7 @@ def live_task_definitions(aws, cluster: str, services: tuple, deployed: bool = F
     if described is None:
         return []
     _failures(described, "ecs describe-services")
+    _require_agreeing_reads(described, services)
     found = []
     # An INACTIVE (deleted) service is read too: its tasks can still be STOPPING.
     for service in described.get("services") or []:

@@ -1365,7 +1365,11 @@ and `210` refuses it before the platform apply (AWS #243, #245) whenever any of 
 - **the live services, first**: the `CNA_AI_MODE` of the task definition behind every web and
   api ECS deployment that still has running or pending tasks, and behind every web and api task
   that is not yet `STOPPED` (draining ones included). A task definition that names no mode
-  counts as not `saas`;
+  counts as not `saas`, and one that supplies `CNA_AI_MODE` through `secrets` (a `valueFrom`
+  reference) fails the run, because the mode it runs cannot be read. A read that finds one of
+  the two services and not the other also fails the run: no live evidence means a greenfield only
+  when both are absent (an `INACTIVE`, deleted, service counts as absent, but its stopping tasks
+  are still read);
 - **the lasting BYO marker**, the SSM parameter `/<name prefix>/byo-api-active`, for when ECS has
   no tasks. Terraform does not manage it, so no apply or destroy removes it. The guard step writes
   it on every `byo-api` run **before** any apply, so a failed `byo-api` apply still leaves it, and

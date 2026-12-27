@@ -29,7 +29,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   confirmed; both fail closed when the cluster or a web or api service is missing or not
   `ACTIVE` after the apply, since that means the derived names are wrong or the workload is not
   fully deployed. A `saas` check that sees a live `byo-api` task writes the marker before it
-  reads SSM, so a failing read cannot lose that evidence; the read error still fails the run.
+  reads SSM, so a failing read cannot lose that evidence; the read error still fails the run. Mirroring
+  [Azure #204](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/pull/204),
+  a read that finds only one of the web and api services fails the run (a greenfield needs both
+  absent), and so does a task definition that supplies `CNA_AI_MODE` through `secrets`.
   Before restoring or importing an RDS snapshot that can hold BYO credentials, the README has the
   owner recreate the marker with `aws ssm put-parameter`. The `verify` timeout rises from 20 to 45
   minutes. `330` seeds the marker before the destroy when any readable source (state, catalog or
