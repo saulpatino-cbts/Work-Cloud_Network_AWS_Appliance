@@ -205,6 +205,10 @@ env:
   # is off; any other value fails the run. Leave it off until the oldest digest
   # a rollback can reach carries the annotation.
   REQUIRE_SIGNED_IMAGE_ROLE: ${{ vars.REQUIRE_SIGNED_IMAGE_ROLE }}
+  # Optional, read the same way: `true` also requires the signed
+  # `commit=<sha>` annotation (core #361, AWS #238) and makes the migration
+  # floor order that signed commit instead of the tag's.
+  REQUIRE_SIGNED_IMAGE_COMMIT: ${{ vars.REQUIRE_SIGNED_IMAGE_COMMIT }}
   # cosign >= v3.0.3 is the floor: earlier 3.x mishandles annotations in the
   # default (new) bundle format.
   COSIGN_VERSION: v3.1.6
@@ -449,80 +453,6 @@ jobs:
             echo "Per-run registry fallback (registry_fallback): ${REGISTRY_FALLBACK_INPUT:-none}"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # Irreversible-migration floor (AWS #168, after CORE #166). Either deploy
-      # mode can name an image built before a core migration that cannot be
-      # undone: a rollback (catalog-resolved or with pasted references), a
-      # manual release with pasted old references, a stale update-available
-      # issue, or a new 230 run that names old images. So it runs in BOTH
-      # modes, on the references actually being deployed. It cannot reach a
-      # RE-RUN of a run that started before this step existed: a re-run uses
-      # the workflow file of the original run's commit, and "Re-run failed
-      # jobs" keeps an earlier successful policy-gates result. Operators start
-      # a fresh 210/220 run from current main instead (README, Migration
-      # floor). Core cf4d389
-      # dropped three Account columns, so every image built before it fails
-      # every sign-in against the migrated schema while existing sessions
-      # keep working: a quiet outage, and the schema cannot go back. Core
-      # 9aab3d5 (CORE #304) is the v2 credential-ciphertext reader; an image
-      # before it cannot decrypt credentials the core writes after #304.
-      # scripts/ci/check_rollback_schema_floor.py (cloud-neutral, the same
-      # bytes as the sibling appliance's copy, AZURE #127) reads each
-      # EFFECTIVE_* image's core commit from its tag, asks the core repository
-      # whether that commit contains every floor, and exits 1 unless it does.
-      # "Cannot verify" (no token, API failure, unresolvable commit) is a
-      # refusal. There is no override: roll forward. It judges the references
-      # the step above resolved, before Terraform or any AWS credential, and
-      # the plan job (`needs: policy-gates`) re-derives the same ones, so
-      # nothing downstream -- plan, apply_platform, apply -- runs past it.
-      - name: Validate upstream source for the migration floor check
-        working-directory: ${{ github.workspace }}
-        env:
-          CORE_OWNER: ${{ vars.CORE_OWNER }}
-          CORE_REPO: ${{ vars.CORE_REPO }}
-        # One shared guard — scripts/ci/validate_core_source.sh — so that no two
-        # workflows can hold patterns that drift apart (board AWS ARCH-17).
-        run: bash scripts/ci/validate_core_source.sh
-
-      # Reads commits and comparisons in the core repository, nothing else.
-      - name: Generate GitHub App token (core repository, read)
-        id: core-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1  # v3.2.0
-        with:
-          client-id: ${{ secrets.GH_APP_ID }}
-          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
-          owner: ${{ vars.CORE_OWNER }}
-          repositories: ${{ vars.CORE_REPO }}
-          permission-contents: read
-
-      - name: Refuse images older than an irreversible migration floor
-        env:
-          GH_TOKEN: ${{ steps.core-token.outputs.token }}
-          CORE_OWNER: ${{ vars.CORE_OWNER }}
-          CORE_REPO: ${{ vars.CORE_REPO }}
-        run: python3 "$GITHUB_WORKSPACE/scripts/ci/check_rollback_schema_floor.py" "$EFFECTIVE_API_IMAGE" "$EFFECTIVE_WEB_IMAGE" "$EFFECTIVE_MIGRATOR_IMAGE"
-
-      - name: Resolve web TLS mode and verify image compatibility
-        id: web_tls_floor
-        env:
-          VAR_WEB_TLS_MODE: ${{ vars.CNA_WEB_TLS_MODE }}
-          GH_TOKEN: ${{ steps.core-token.outputs.token }}
-          CORE_OWNER: ${{ vars.CORE_OWNER }}
-          CORE_REPO: ${{ vars.CORE_REPO }}
-        run: |
-          set -euo pipefail
-          if [ "$VAR_WEB_TLS_MODE" = "self-signed" ]; then export TF_VAR_web_tls_mode=self-signed; else export TF_VAR_web_tls_mode=off; fi
-          if [ "$TF_VAR_web_tls_mode" = "self-signed" ]; then
-            python3 "$GITHUB_WORKSPACE/scripts/ci/check_web_tls_floor.py" "$EFFECTIVE_WEB_IMAGE"
-          fi
-          printf 'mode=%s\nweb_image=%s\n' "$TF_VAR_web_tls_mode" "$EFFECTIVE_WEB_IMAGE" >> "$GITHUB_OUTPUT"
-
-      - name: Verify web and migrator references were published together
-        env:
-          GH_TOKEN: ${{ steps.core-token.outputs.token }}
-          CORE_OWNER: ${{ vars.CORE_OWNER }}
-          CORE_REPO: ${{ vars.CORE_REPO }}
-        run: python3 "$GITHUB_WORKSPACE/scripts/ci/check_web_tls_floor.py" --release-pair "$EFFECTIVE_WEB_IMAGE" "$EFFECTIVE_MIGRATOR_IMAGE"
-
       # AWS #217 (AWS R-021, Azure #173): byo-api sends customer data to public
       # AI providers, so it deploys only when the Actions variable
       # CNA_ENABLE_BYO_API is exactly `true`. Unset means false; `True`, `yes`,
@@ -538,13 +468,6 @@ jobs:
         run: |
           source "$GITHUB_WORKSPACE/scripts/ci/resolve_byo_ai_config.sh"
           resolve_byo_ai_config "$AI_MODE" "$VAR_AI_ENGINE_DEFAULT" "$VAR_BYO_AI_PROVIDERS" "$VAR_ENABLE_BYO_API"
-      - name: Require epoch-aware images in BYO mode
-        if: inputs.ai_mode == 'byo-api'
-        env:
-          GH_TOKEN: ${{ steps.core-token.outputs.token }}
-          CORE_OWNER: ${{ vars.CORE_OWNER }}
-          CORE_REPO: ${{ vars.CORE_REPO }}
-        run: python3 "$GITHUB_WORKSPACE/scripts/ci/check_web_tls_floor.py" --ai-epoch "$EFFECTIVE_API_IMAGE" "$EFFECTIVE_WEB_IMAGE"
 
       - name: Set up Terraform
         uses: ./.github/actions/setup-terraform
@@ -773,6 +696,8 @@ jobs:
       # the pull-access step so cosign reuses its `docker login`.
       - name: Verify image signatures and provenance
         if: steps.image_registry.outputs.repository == ''
+        env:
+          VERIFIED_COMMIT_FILE: ${{ runner.temp }}/verified-commits
         run: |
           set -euo pipefail
           "$GITHUB_WORKSPACE"/scripts/ci/verify_image_signature.sh api      "$EFFECTIVE_API_IMAGE"
@@ -813,6 +738,7 @@ jobs:
         if: steps.image_registry.outputs.repository != ''
         env:
           IMAGE_REPOSITORY: ${{ steps.image_registry.outputs.repository }}
+          VERIFIED_COMMIT_FILE: ${{ runner.temp }}/verified-commits
         run: |
           set -euo pipefail
           REGISTRY="$GITHUB_WORKSPACE/scripts/ci/image_registry.sh"
@@ -820,6 +746,93 @@ jobs:
           "$REGISTRY" verify api      "$EFFECTIVE_API_IMAGE"      "$IMAGE_REPOSITORY"
           "$REGISTRY" verify web      "$EFFECTIVE_WEB_IMAGE"      "$IMAGE_REPOSITORY"
           "$REGISTRY" verify migrator "$EFFECTIVE_MIGRATOR_IMAGE" "$IMAGE_REPOSITORY"
+
+      # Irreversible-migration floor (AWS #168, after CORE #166). Either deploy
+      # mode can name an image built before a core migration that cannot be
+      # undone: a rollback (catalog-resolved or with pasted references), a
+      # manual release with pasted old references, a stale update-available
+      # issue, or a new 230 run that names old images. So it runs in BOTH
+      # modes, on the references actually being deployed. It cannot reach a
+      # RE-RUN of a run that started before this step existed: a re-run uses
+      # the workflow file of the original run's commit, and "Re-run failed
+      # jobs" keeps an earlier successful policy-gates result. Operators start
+      # a fresh 210/220 run from current main instead (README, Migration
+      # floor). Core cf4d389
+      # dropped three Account columns, so every image built before it fails
+      # every sign-in against the migrated schema while existing sessions
+      # keep working: a quiet outage, and the schema cannot go back. Core
+      # 9aab3d5 (CORE #304) is the v2 credential-ciphertext reader; an image
+      # before it cannot decrypt credentials the core writes after #304.
+      # scripts/ci/check_rollback_schema_floor.py (cloud-neutral, the same
+      # bytes as the sibling appliance's copy, AZURE #127) reads each
+      # EFFECTIVE_* image's core commit from its tag, asks the core repository
+      # whether that commit contains every floor, and exits 1 unless it does.
+      # "Cannot verify" (no token, API failure, unresolvable commit) is a
+      # refusal. There is no override: roll forward. It runs after BOTH
+      # signature-verification steps above (Docker Hub and ECR) and before
+      # Terraform touches state: with REQUIRE_SIGNED_IMAGE_COMMIT `true`
+      # (core #361, AWS #238) it orders the core commit each digest was
+      # verified as signed from -- recorded in $RUNNER_TEMP/verified-commits by
+      # verify_image_signature.sh -- not the tag. The plan job
+      # (`needs: policy-gates`) re-derives the same references, so nothing
+      # downstream -- plan, apply_platform, apply -- runs past it.
+      - name: Validate upstream source for the migration floor check
+        working-directory: ${{ github.workspace }}
+        env:
+          CORE_OWNER: ${{ vars.CORE_OWNER }}
+          CORE_REPO: ${{ vars.CORE_REPO }}
+        # One shared guard — scripts/ci/validate_core_source.sh — so that no two
+        # workflows can hold patterns that drift apart (board AWS ARCH-17).
+        run: bash scripts/ci/validate_core_source.sh
+
+      # Reads commits and comparisons in the core repository, nothing else.
+      - name: Generate GitHub App token (core repository, read)
+        id: core-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1  # v3.2.0
+        with:
+          client-id: ${{ secrets.GH_APP_ID }}
+          private-key: ${{ secrets.GH_APP_PRIVATE_KEY }}
+          owner: ${{ vars.CORE_OWNER }}
+          repositories: ${{ vars.CORE_REPO }}
+          permission-contents: read
+
+      - name: Refuse images older than an irreversible migration floor
+        env:
+          GH_TOKEN: ${{ steps.core-token.outputs.token }}
+          CORE_OWNER: ${{ vars.CORE_OWNER }}
+          CORE_REPO: ${{ vars.CORE_REPO }}
+          SIGNED_COMMITS_FILE: ${{ runner.temp }}/verified-commits
+        run: python3 "$GITHUB_WORKSPACE/scripts/ci/check_rollback_schema_floor.py" "$EFFECTIVE_API_IMAGE" "$EFFECTIVE_WEB_IMAGE" "$EFFECTIVE_MIGRATOR_IMAGE"
+
+      - name: Resolve web TLS mode and verify image compatibility
+        id: web_tls_floor
+        env:
+          VAR_WEB_TLS_MODE: ${{ vars.CNA_WEB_TLS_MODE }}
+          GH_TOKEN: ${{ steps.core-token.outputs.token }}
+          CORE_OWNER: ${{ vars.CORE_OWNER }}
+          CORE_REPO: ${{ vars.CORE_REPO }}
+        run: |
+          set -euo pipefail
+          if [ "$VAR_WEB_TLS_MODE" = "self-signed" ]; then export TF_VAR_web_tls_mode=self-signed; else export TF_VAR_web_tls_mode=off; fi
+          if [ "$TF_VAR_web_tls_mode" = "self-signed" ]; then
+            python3 "$GITHUB_WORKSPACE/scripts/ci/check_web_tls_floor.py" "$EFFECTIVE_WEB_IMAGE"
+          fi
+          printf 'mode=%s\nweb_image=%s\n' "$TF_VAR_web_tls_mode" "$EFFECTIVE_WEB_IMAGE" >> "$GITHUB_OUTPUT"
+
+      - name: Verify web and migrator references were published together
+        env:
+          GH_TOKEN: ${{ steps.core-token.outputs.token }}
+          CORE_OWNER: ${{ vars.CORE_OWNER }}
+          CORE_REPO: ${{ vars.CORE_REPO }}
+        run: python3 "$GITHUB_WORKSPACE/scripts/ci/check_web_tls_floor.py" --release-pair "$EFFECTIVE_WEB_IMAGE" "$EFFECTIVE_MIGRATOR_IMAGE"
+
+      - name: Require epoch-aware images in BYO mode
+        if: inputs.ai_mode == 'byo-api'
+        env:
+          GH_TOKEN: ${{ steps.core-token.outputs.token }}
+          CORE_OWNER: ${{ vars.CORE_OWNER }}
+          CORE_REPO: ${{ vars.CORE_REPO }}
+        run: python3 "$GITHUB_WORKSPACE/scripts/ci/check_web_tls_floor.py" --ai-epoch "$EFFECTIVE_API_IMAGE" "$EFFECTIVE_WEB_IMAGE"
 
       - name: Resolve Terraform backend targets
         env:

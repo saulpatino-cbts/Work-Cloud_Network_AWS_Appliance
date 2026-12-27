@@ -3308,7 +3308,7 @@ class AIConfigEpochWiringTests(unittest.TestCase):
         self.assertEqual(step["if"], "inputs.ai_mode == 'byo-api'")
         self.assertIn('--ai-epoch "$EFFECTIVE_API_IMAGE" "$EFFECTIVE_WEB_IMAGE"', step["run"])
         names = job_step_names("210-deploy.yml", "policy-gates")
-        self.assertLess(names.index(full), names.index("Set up Terraform"))
+        self.assertLess(names.index(full), names.index("Resolve Terraform backend targets"))
         fast = "Protect the deployed BYO AI configuration"
         names = job_step_names("220-fast-redeploy.yml", "refresh")
         self.assertLess(names.index("Verify the replacement web image against the deployed TLS mode"), names.index(fast))
@@ -3923,11 +3923,14 @@ class MigrationFloorWiringTests(unittest.TestCase):
         )
         return floor_step
 
-    def test_210_checks_every_effective_image_in_both_modes_before_terraform_and_credentials(self):
+    def test_210_checks_every_effective_image_in_both_modes_before_the_terraform_backend(self):
+        # AWS #238: the floor runs after BOTH signature verifications, so it can
+        # order the signed commit they record; it still precedes every
+        # Terraform backend, plan and apply.
         floor_step = self.assert_floor_gate(
             "210-deploy.yml",
             "policy-gates",
-            before=("Set up Terraform", "Configure AWS credentials (OIDC)"),
+            before=("Resolve Terraform backend targets",),
         )
         names = job_step_names("210-deploy.yml", "policy-gates")
         self.assertLess(names.index("Resolve Docker Hub image defaults"), names.index(FLOOR_STEP))
@@ -3941,12 +3944,11 @@ class MigrationFloorWiringTests(unittest.TestCase):
         needs = [needs] if isinstance(needs, str) else needs
         self.assertIn("policy-gates", needs)
 
-    def test_220_checks_its_images_before_credentials_and_rollout(self):
+    def test_220_checks_its_images_before_rollout(self):
         floor_step = self.assert_floor_gate(
             "220-fast-redeploy.yml",
             "refresh",
             before=(
-                "Configure AWS credentials (OIDC)",
                 "Update cna-api image",
                 "Update cna-web image",
             ),
@@ -3954,6 +3956,64 @@ class MigrationFloorWiringTests(unittest.TestCase):
         code = strip_yaml_comments(floor_step["run"])
         self.assertIn("INPUT_API_IMAGE", code)
         self.assertIn("INPUT_WEB_IMAGE", code)
+
+
+class SignedCommitFloorWiringTests(unittest.TestCase):
+    """AWS #238 (core #361): the floor orders the commit the signature names.
+
+    With REQUIRE_SIGNED_IMAGE_COMMIT `true` each verification step appends
+    `<role>=<sha>` to VERIFIED_COMMIT_FILE and the floor step reads the same
+    file as SIGNED_COMMITS_FILE. So in 210 and 220 the floor runs after BOTH
+    verification steps (Docker Hub and ECR), the two paths are one file, and
+    the requirement comes only from the repository variable. 320 runs no floor
+    and is unchanged.
+    """
+
+    EXPRESSION = "${{ vars.REQUIRE_SIGNED_IMAGE_COMMIT }}"
+    COMMIT_FILE = "${{ runner.temp }}/verified-commits"
+    VERIFY_STEPS = {
+        ("210-deploy.yml", "policy-gates"): (
+            "Verify image signatures and provenance",
+            "Verify the ECR copies, SBOMs, signatures and provenance",
+        ),
+        ("220-fast-redeploy.yml", "refresh"): (
+            "Verify image signatures and provenance",
+            "Verify the ECR copies and resolve the pull references",
+        ),
+    }
+
+    def test_the_requirement_comes_from_the_repository_variable_at_workflow_level(self):
+        for file_name, _ in self.VERIFY_STEPS:
+            document = yaml.safe_load((WORKFLOWS / file_name).read_text(encoding="utf-8"))
+            self.assertEqual((document.get("env") or {}).get("REQUIRE_SIGNED_IMAGE_COMMIT"), self.EXPRESSION, file_name)
+
+    def test_no_workflow_hardcodes_the_commit_requirement(self):
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            text = path.read_text(encoding="utf-8")
+            for match in re.finditer(r"REQUIRE_SIGNED_IMAGE_COMMIT\s*[:=]\s*(.+)", text):
+                with self.subTest(workflow=path.name, line=match.group(0)):
+                    self.assertEqual(match.group(1).strip(), self.EXPRESSION)
+
+    def test_320_is_unchanged(self):
+        text = (WORKFLOWS / "320-publish-portal.yml").read_text(encoding="utf-8")
+        for token in ("REQUIRE_SIGNED_IMAGE_COMMIT", "VERIFIED_COMMIT_FILE", "SIGNED_COMMITS_FILE"):
+            self.assertNotIn(token, text)
+
+    def test_the_floor_runs_after_both_verifications_and_reads_their_file(self):
+        for (file_name, job), verify_steps in self.VERIFY_STEPS.items():
+            names = job_step_names(file_name, job)
+            for verify in verify_steps:
+                with self.subTest(workflow=file_name, step=verify):
+                    self.assertLess(
+                        names.index(verify),
+                        names.index(FLOOR_STEP),
+                        f"{file_name}: the floor must run after {verify!r}",
+                    )
+                    step = workflow_step(file_name, job, verify)
+                    self.assertEqual((step.get("env") or {}).get("VERIFIED_COMMIT_FILE"), self.COMMIT_FILE)
+            floor = workflow_step(file_name, job, FLOOR_STEP)
+            self.assertEqual(floor["env"].get("SIGNED_COMMITS_FILE"), self.COMMIT_FILE, file_name)
+            self.assertNotIn("VERIFIED_COMMIT_FILE", floor["env"])
 
 
 class MigrationFloorFastRedeployShellTests(_ShellStepTestCase):
@@ -4014,7 +4074,7 @@ class WebTLSFloorWiringTests(unittest.TestCase):
         jobs = yaml.safe_load((WORKFLOWS / workflow).read_text(encoding="utf-8"))["jobs"]
         names = job_step_names(workflow, "policy-gates")
         self.assertLess(names.index(FLOOR_STEP), names.index(name))
-        self.assertLess(names.index(name), names.index("Set up Terraform"))
+        self.assertLess(names.index(name), names.index("Resolve Terraform backend targets"))
         self.assertNotIn("if", workflow_step(workflow, "policy-gates", name))
         self.assertEqual(jobs["policy-gates"]["outputs"]["web_tls_mode"], "${{ steps.web_tls_floor.outputs.mode }}")
         resolve = workflow_step(workflow, "plan", "Resolve and validate image references")
@@ -4049,7 +4109,7 @@ class WebMigrationGuardTests(unittest.TestCase):
         names = job_step_names(workflow, "policy-gates")
         step = workflow_step(workflow, "policy-gates", gate)
         self.assertLess(names.index(FLOOR_STEP), names.index(gate))
-        self.assertLess(names.index(gate), names.index("Set up Terraform"))
+        self.assertLess(names.index(gate), names.index("Resolve Terraform backend targets"))
         self.assertNotIn("if", step)
         self.assertEqual(step["env"]["GH_TOKEN"], "${{ steps.core-token.outputs.token }}")
         self.assertEqual(

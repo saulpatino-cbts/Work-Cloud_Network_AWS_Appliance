@@ -12,6 +12,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **The migration floor can order the signed build commit (Core #361,
+  [AWS #238](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/238)).**
+  A new repository variable, `REQUIRE_SIGNED_IMAGE_COMMIT`, parsed like
+  `REQUIRE_SIGNED_IMAGE_ROLE` (`true` on; unset, empty or `false` off; anything
+  else fails), makes `scripts/ci/verify_image_signature.sh` extract the core's
+  signed `commit=<sha>` annotation, require one 40-hex value whose prefix is the
+  tag's short SHA, re-verify it with `cosign verify -a commit=<sha>` under both
+  timestamp policies, and append `<role>=<sha>` to `$VERIFIED_COMMIT_FILE`.
+  `scripts/ci/check_rollback_schema_floor.py` then reads that file
+  (`SIGNED_COMMITS_FILE`) and compares the signed full commit against each
+  floor, refusing when a role has no signed commit or the tag disagrees with
+  it, instead of trusting the tag's 7-character prefix. In `210` (`policy-gates`)
+  and `220` (`refresh`) the floor step now runs after both the Docker Hub and the
+  ECR verification so it can read what they recorded. Off by default; with it
+  off, behaviour and output are unchanged. `320` is unchanged. **Owner step:**
+  set `REQUIRE_SIGNED_IMAGE_COMMIT=true`, together with
+  `REQUIRE_SIGNED_IMAGE_ROLE`, after the first core `200` publish that follows
+  Core #363. The verifier and the floor checker are shared byte-for-byte with the Azure appliance, which mirrors this change (Azure #193).
 - **Migration drain gate before every migrator run (CORE #341, CORE #356).**
   `scripts/ci/run_ecs_migrator.sh` now refuses to start the migrator unless no
   prior migrator task is `RUNNING`, `PENDING` or stopping, and the web ECS
