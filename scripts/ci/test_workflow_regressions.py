@@ -834,6 +834,12 @@ class WorkflowRegressionTests(unittest.TestCase):
             ("digest of another namespace", altered(digests__cli="docker.io/attacker/cna@sha256:" + "2" * 64), "", 1),
             ("digest carrying a newline", altered(digests__cli=digest + "\nINJECTED=yes"), "", 1),
             ("image carrying a newline", altered(images__cli=image + "\nINJECTED=yes"), "", 1),
+            # A v1 reading of a manifest carrying v2 keys would skip the SBOM.
+            ("v2 evidence without schema_version", {**good, "evidence": {"sbom": "buildkit-spdx"}}, "", 1),
+            ("v2 registries without schema_version", {**good, "registries": {"aws": []}}, "", 1),
+            ("schema_version 1 with v2 keys", {**good, "schema_version": 1, "evidence": {}}, "", 1),
+            ("schema_version as a string", {**good, "schema_version": "2"}, "", 1),
+            ("unknown schema_version", {**good, "schema_version": 3}, "", 1),
         )
         script = self.publish_portal_resolve_step()
         for label, manifest, requested, expected in cases:
@@ -842,6 +848,8 @@ class WorkflowRegressionTests(unittest.TestCase):
                 path.write_text(json.dumps(manifest), encoding="utf-8")
                 github_env = Path(directory) / "github_env"
                 github_env.touch()
+                github_output = Path(directory) / "github_output"
+                github_output.touch()
                 result = subprocess.run(
                     ["bash", "-e", "-o", "pipefail", "-c", script],
                     capture_output=True,
@@ -854,6 +862,7 @@ class WorkflowRegressionTests(unittest.TestCase):
                         "IMAGE_REPOSITORY": "cna",
                         "REQUESTED_TAG": requested,
                         "GITHUB_ENV": str(github_env),
+                        "GITHUB_OUTPUT": str(github_output),
                     },
                 )
                 self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
@@ -861,8 +870,10 @@ class WorkflowRegressionTests(unittest.TestCase):
                 self.assertNotIn("INJECTED=yes", written, "a manifest value must never add a line to $GITHUB_ENV")
                 if expected == 0:
                     self.assertEqual(written, [f"CLI_IMAGE={image}@sha256:" + "1" * 64])
+                    self.assertEqual(github_output.read_text(encoding="utf-8").splitlines(), ["schema_version=1"])
                 else:
                     self.assertEqual(written, [])
+
     def test_app_tokens_narrow_their_permissions(self):
         # AWS ARCH-21: without a `permission-*` input create-github-app-token
         # mints a token holding every permission the App installation has, for
@@ -8387,6 +8398,44 @@ class RegistryCatalogV2Tests(_ShellStepTestCase):
         )
         self.assertIn("image_repository: $image_repository", manifest["run"])
 
+    def test_docker_hub_mode_checks_the_catalog_v2_sbom(self):
+        # The shared signature step checks no SBOM; this one does, only in
+        # Docker Hub mode, after the `docker login` the signature path performs
+        # and with the core-read token check_web_tls_floor.py --sbom-required
+        # needs to find the catalog entry that decides whether one is owed.
+        name = "Verify the Docker Hub SBOMs (catalog v2)"
+        cases = (
+            ("210-deploy.yml", "policy-gates", "Validate Docker Hub image pull access",
+             {"api": "$EFFECTIVE_API_IMAGE", "web": "$EFFECTIVE_WEB_IMAGE", "migrator": "$EFFECTIVE_MIGRATOR_IMAGE"}),
+            ("220-fast-redeploy.yml", "refresh", "Verify image signatures and provenance",
+             {"api": "$INPUT_API_IMAGE", "web": "$INPUT_WEB_IMAGE"}),
+        )
+        for file, job, login, roles in cases:
+            with self.subTest(workflow=file):
+                steps = yaml.safe_load((WORKFLOWS / file).read_text(encoding="utf-8"))["jobs"][job]["steps"]
+                index = {s.get("name"): i for i, s in enumerate(steps)}
+                token = next(i for i, s in enumerate(steps) if s.get("id") == "core-token")
+                step = steps[index[name]]
+                self.assertEqual(step["if"], "steps.image_registry.outputs.repository == ''")
+                self.assertEqual(step["env"]["GH_TOKEN"], "${{ steps.core-token.outputs.token }}")
+                self.assertEqual(step["env"]["CORE_OWNER"], "${{ vars.CORE_OWNER }}")
+                self.assertEqual(step["env"]["CORE_REPO"], "${{ vars.CORE_REPO }}")
+                self.assertIn("docker login", steps[index[login]]["run"])
+                for before in (index["Resolve the image registry (catalog v2)"], index[login],
+                               index["Verify image signatures and provenance"], token):
+                    self.assertLess(before, index[name])
+                calls = re.findall(
+                    r"(?:image_registry\.sh|\"\$REGISTRY\")\s+sbom-check\s+(\w+)\s+\"([^\"]+)\"", step["run"]
+                )
+                self.assertEqual(dict(calls), roles)
+                if '"$REGISTRY"' in step["run"]:
+                    self.assertRegex(step["run"], r'REGISTRY="\$GITHUB_WORKSPACE/scripts/ci/image_registry\.sh"')
+                if file.startswith("220"):
+                    for role, variable in roles.items():
+                        self.assertEqual(step["env"][variable[1:]], f"${{{{ inputs.{role}_image }}}}")
+                        # Either image is optional in 220; an empty one is skipped, not checked.
+                        self.assertRegex(step["run"], rf'\[ -z "\{variable}" \] \|\| \S*image_registry\.sh sbom-check {role} ')
+
     def test_drift_plans_use_the_recorded_registry(self):
         for name in ("350-drift-dev.yml", "360-drift-prod.yml"):
             with self.subTest(workflow=name):
@@ -8560,6 +8609,7 @@ class RegistryCatalogV2Tests(_ShellStepTestCase):
         log = calls.read_text(encoding="utf-8") if calls.exists() else ""
         return first, second, outputs, github_env.read_text(encoding="utf-8"), log
 
+    @unittest.skipUnless(shutil.which("jq"), "jq is not installed (GitHub-hosted runners have it)")
     def test_320_runs_the_cli_from_the_verified_ecr_copy(self):
         tail = "cna:sha-abcdef1@sha256:" + "1" * 64
         with self.subTest("ecr"):

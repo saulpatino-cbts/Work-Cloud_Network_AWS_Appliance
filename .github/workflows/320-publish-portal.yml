@@ -314,10 +314,17 @@ jobs:
           # Registry catalog v2 (core CORE #355, AWS #174). A v1 manifest has
           # no schema_version and keeps its old meaning. A v2 one must state the
           # evidence every digest carries and name its repositories in the
-          # shapes the core's schema allows; any other version is refused.
-          SCHEMA_VERSION=$(jq -r '.schema_version // 1' "$M")
+          # shapes the core's schema allows; any other version is refused, and
+          # so is a v1 manifest carrying v2 keys: read as v1 it would skip the
+          # SBOM check below.
+          SCHEMA_VERSION=$(jq -r 'if has("schema_version") then (.schema_version | if type == "number" then tostring else "non-numeric " + tojson end) else "1" end' "$M")
           case "$SCHEMA_VERSION" in
-            1) ;;
+            1)
+              if jq -e 'has("evidence") or has("registries")' "$M" >/dev/null; then
+                echo "::error::The core manifest has no schema_version 2 but carries catalog v2 keys (evidence/registries); refusing to read it as v1."
+                exit 1
+              fi
+              ;;
             2)
               jq -e '.evidence == {"role_annotation": true, "provenance": "slsaprovenance02", "sbom": "buildkit-spdx", "signature_storage": "oci-referrers"}' "$M" >/dev/null \
                 || { echo "::error::Catalog v2 evidence{} is not the contract's (role_annotation, slsaprovenance02, buildkit-spdx, oci-referrers)."; exit 1; }

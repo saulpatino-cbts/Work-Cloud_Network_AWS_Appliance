@@ -42,6 +42,9 @@ cp "$WORK/registry/nosbom" "$WORK/registry/$NOSBOM"
 cp "$WORK/registry/noatt" "$WORK/registry/$NOATT"
 cp "$WORK/registry/att-sbom" "$WORK/registry/$ATT_SBOM"
 cp "$WORK/registry/att-nosbom" "$WORK/registry/$ATT_NOSBOM"
+# The decoded SBOM payload `imagetools inspect --format '{{json .SBOM}}'`
+# returns for the good index; MOCK_SBOM overrides it (`missing` = unreadable).
+printf '%s' '{"SPDX":{"spdxVersion":"SPDX-2.3","name":"cna"}}' > "$WORK/registry/$GOOD.sbom"
 
 # The mock registry serves by digest; MOCK_SERVE_AS swaps in other bytes (a
 # registry returning content that does not match the pinned digest) and
@@ -56,6 +59,14 @@ if [ "$1 $2 $3 $4" = "buildx imagetools inspect --raw" ]; then
   [ -f "$MOCK_REGISTRY/$digest" ] || exit 1
   cat "$MOCK_REGISTRY/$digest"
   [ "${MOCK_NEWLINE:-0}" = 1 ] && echo
+  exit 0
+fi
+if [ "$1 ${2:-} ${3:-} ${5:-} ${6:-}" = "buildx imagetools inspect --format {{json .SBOM}}" ]; then
+  [ "${MOCK_SBOM:-}" = missing ] && exit 1
+  [ -n "${MOCK_SBOM:-}" ] && { printf '%s' "$MOCK_SBOM"; exit 0; }
+  digest="${4##*@}"
+  [ -f "$MOCK_REGISTRY/$digest.sbom" ] || exit 1
+  cat "$MOCK_REGISTRY/$digest.sbom"
   exit 0
 fi
 [ "$1" = login ] && { cat > /dev/null; exit 0; }
@@ -74,7 +85,7 @@ chmod +x "$WORK/bin/"*
 
 export DOCKER_BIN="$WORK/bin/docker" AWS_BIN="$WORK/bin/aws" VERIFY_SIGNATURE_BIN="$WORK/bin/verify"
 export MOCK_REGISTRY="$WORK/registry" MOCK_LOG="$WORK/log"
-unset VENDOR_ECR_REPOSITORY IMAGE_REGISTRY_FALLBACK REGISTRY_FALLBACK_INPUT SBOM_POLICY_BIN DEPLOY_MODE CATALOG_DIR EFFECTIVE_API_IMAGE EFFECTIVE_WEB_IMAGE MOCK_SERVE_AS MOCK_NEWLINE
+unset VENDOR_ECR_REPOSITORY IMAGE_REGISTRY_FALLBACK REGISTRY_FALLBACK_INPUT SBOM_POLICY_BIN DEPLOY_MODE CATALOG_DIR EFFECTIVE_API_IMAGE EFFECTIVE_WEB_IMAGE MOCK_SERVE_AS MOCK_NEWLINE MOCK_SBOM
 
 canonical() { echo "docker.io/acme/cna:$1-sha-abc1234@$2"; }
 run() { : > "$MOCK_LOG"; bash "$SUT" "$@" 2> "$WORK/err"; }
@@ -90,6 +101,10 @@ VENDOR_ECR_REPOSITORY="$REPO" REGISTRY_FALLBACK_INPUT=ecr run resolve-repository
 [ "$(VENDOR_ECR_REPOSITORY="$REPO" REGISTRY_FALLBACK_INPUT=none IMAGE_REGISTRY_FALLBACK=dockerhub run resolve-repository)" = "" ] && pass "fallback input 'none' defers to the standing variable" || bad "fallback input none defers"
 VENDOR_ECR_REPOSITORY="$REPO" REGISTRY_FALLBACK_INPUT=ecr IMAGE_REGISTRY_FALLBACK=dockerhub run resolve-repository > /dev/null && bad "unknown fallback input masked by the variable" || pass "unknown fallback input refused even with the variable set"
 VENDOR_ECR_REPOSITORY="docker.io/acme/cna" run resolve-repository > /dev/null && bad "non-ECR repository accepted" || pass "non-ECR repository refused"
+VENDOR_ECR_REPOSITORY="$REPO" REGISTRY_FALLBACK_INPUT=dockerhub IMAGE_REGISTRY_FALLBACK=true run resolve-repository > /dev/null \
+  && bad "invalid standing fallback hidden by the per-run input" || pass "invalid standing fallback refused even with the input set"
+[ "$(VENDOR_ECR_REPOSITORY="docker.io/acme/cna" REGISTRY_FALLBACK_INPUT=dockerhub run resolve-repository)" = "" ] \
+  && pass "forced fallback works while the repository variable is misconfigured" || bad "forced fallback with a bad repository"
 
 mkdir -p "$WORK/catalog"
 API="$(canonical api "$GOOD")" WEB="$(canonical web "$GOOD")"
@@ -128,6 +143,11 @@ run verify-sbom api "$(canonical api "$NOSBOM")" > /dev/null && bad "Docker Hub 
 run verify-sbom api "$(canonical api "$NOATT")" > /dev/null && bad "Docker Hub missing attestation accepted" || pass "Docker Hub missing attestation refused"
 run verify-sbom api "$REPO:api-sha-abc1234@$GOOD" > /dev/null && pass "ECR reference accepted by verify-sbom" || bad "verify-sbom ECR"
 run verify-sbom api "docker.io/acme/cna:api-sha-abc1234" > /dev/null && bad "unpinned reference accepted" || pass "unpinned reference refused"
+MOCK_SBOM=missing run verify-sbom api "$API" > /dev/null && bad "unreadable SBOM payload accepted" || pass "unreadable SBOM payload refused"
+MOCK_SBOM='{"SPDX":{"name":"not spdx"}}' run verify-sbom api "$API" > /dev/null && bad "non-SPDX SBOM payload accepted" || pass "non-SPDX SBOM payload refused"
+MOCK_SBOM='not json' run verify-sbom api "$API" > /dev/null && bad "corrupt SBOM payload accepted" || pass "corrupt SBOM payload refused"
+MOCK_SBOM=missing run verify api "$API" "$REPO" > /dev/null && bad "ECR copy with unreadable SBOM accepted" || pass "ECR copy with unreadable SBOM refused"
+grep -q '^verify ' "$MOCK_LOG" && bad "signature checked after an SBOM payload failure" || pass "nothing verified after an SBOM payload failure"
 
 # --- sbom-check (Docker Hub mode, catalog policy) ---
 printf '#!/usr/bin/env bash\nprintf "policy %%s\\n" "$*" >> "$MOCK_LOG"\necho "$MOCK_POLICY"\n' > "$WORK/bin/policy"

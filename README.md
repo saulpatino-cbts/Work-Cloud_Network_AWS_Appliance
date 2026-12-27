@@ -2299,7 +2299,8 @@ variable is set ([AWS #174](https://github.com/saulpatino-cbts/Work-Cloud_Networ
 
 - **Verification, per role, on the ECR copy** (`scripts/ci/image_registry.sh`):
   the manifest bytes ECR returns must hash to the pinned digest (compared, never
-  assumed); the image index must carry the BuildKit SPDX SBOM; and
+  assumed); the image index must carry the BuildKit SBOM attestation and its
+  payload must read back as an SPDX document; and
   `verify_image_signature.sh` checks the signer, the SLSA provenance and — when
   `REQUIRE_SIGNED_IMAGE_ROLE` is `true` — the role annotation against the ECR
   reference itself, because the signatures are stored as registry-scoped OCI
@@ -2314,7 +2315,13 @@ variable is set ([AWS #174](https://github.com/saulpatino-cbts/Work-Cloud_Networ
   (`image_repository` in its manifest). A rollback reads the record of the release
   it restores: a release from before AWS #174 has none and is restored from
   Docker Hub, with the signatures it was released with (including ones without a
-  role annotation, under `REQUIRE_SIGNED_IMAGE_ROLE` unset).
+  role annotation, under `REQUIRE_SIGNED_IMAGE_ROLE` unset). The deploy and
+  execution roles are granted read on the **current** repository only, so after
+  `VENDOR_ECR_REPOSITORY` moves from one repository to another, a rollback to a
+  release recorded in the old one fails closed at pull. Restore it with
+  `registry_fallback=dockerhub` (the fallback is decided before the recorded
+  repository is read, so that run uses Docker Hub and verifies it in full), or
+  grant read on the old repository for the run.
 - **`220`** swaps an image only within the registry the live task already pulls
   from; changing registries is a `210` release.
 - **`320`** runs the CLI from the vendor repository when it is set: it maps the
@@ -2329,8 +2336,11 @@ variable is set ([AWS #174](https://github.com/saulpatino-cbts/Work-Cloud_Networ
   `registry_fallback` (choice `none` | `dockerhub`, default `none`; the same
   input as the Azure sibling). `dockerhub` forces Docker Hub for this run;
   `none` defers to the standing repository variable
-  `IMAGE_REGISTRY_FALLBACK=dockerhub`; any other value fails the run, even with
-  the variable set. The input is preferred because it lasts one run. `210`'s
+  `IMAGE_REGISTRY_FALLBACK=dockerhub`. Both are validated before either is
+  used: any other input value fails the run even with the variable set, and an
+  invalid variable fails it even when the input is `dockerhub`. Either one
+  selecting `dockerhub` skips the repository check, so a forced fallback still
+  works while `VENDOR_ECR_REPOSITORY` is malformed. The input is preferred because it lasts one run. `210`'s
   `workflow_call` declares it too (string, default `none`). Under
   `workflow_call` (`230` → `210`) the input is absent, which is `none`, so `230`
   is unchanged. A fallback run still verifies the Docker Hub image in full, and
@@ -2358,6 +2368,13 @@ after setting the variable so the identity apply adds it; `320` uses the same
 role, so `AWS_DEPLOY_ROLE_ARN` must be visible to its environment; and a
 repository encrypted with a customer-managed KMS key needs a grant for both
 roles. Until then the ECR path fails closed at login.
+
+When re-running the bootstrap with `-VendorEcrRepository`, pass every option
+the first run used as well (`-VendorHostedDiscovery`, `-Route53ZoneId`, and the
+rest): the script rewrites the inline policy and the boundary from the options
+it is given, so an option left out drops its grant. Once `210` has applied the
+identity root and the Terraform-managed policy carries the same ECR read, run
+the script again with `-RemoveBootstrapPolicy` to delete the inline copy.
 
 ## Repository conventions
 - **Three documents, one wiki, one board.** `README.md`, `CHANGELOG.md` and `CLAUDE.md`;

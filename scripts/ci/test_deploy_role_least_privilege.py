@@ -1530,7 +1530,11 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
         cases = (
             (
                 "the inline bootstrap policy ($bootstrapPolicy)",
-                statements("powershell", self.ps_bootstrap_region) + scoped,
+                # The optional vendor ECR read (AWS #174) is spliced into the
+                # inline policy only; the boundary already allows ecr:*.
+                statements("powershell", self.ps_bootstrap_region)
+                + scoped
+                + statements("powershell", self.ps_vendor_image_region),
                 INLINE_POLICY_CHAR_LIMIT,
             ),
         )

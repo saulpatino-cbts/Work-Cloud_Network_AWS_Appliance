@@ -213,10 +213,32 @@ def check_ai_epoch(references: list[str]) -> int:
     return 0
 
 
+CATALOG_V2_KEYS = ("evidence", "registries")
+
+
 def sbom_required(manifest: dict) -> bool:
-    """Catalog v2 makes the SBOM part of the evidence; a v1 entry never promised one."""
-    evidence = manifest.get("evidence")
-    return manifest.get("schema_version") == 2 or (isinstance(evidence, dict) and "sbom" in evidence)
+    """Catalog v2 makes the SBOM part of the evidence; a v1 entry never promised one.
+
+    No `schema_version` (or the integer 1) is v1, and a v1 entry carrying v2
+    keys is refused rather than read as v1, which would skip the SBOM. Only
+    the integer 2 is v2; any other version is a schema this script does not
+    know, and guessing it would be guessing the evidence it promises.
+    """
+    version = manifest.get("schema_version")
+    if version is None or (type(version) is int and version == 1):
+        mixed = [key for key in CATALOG_V2_KEYS if key in manifest]
+        if mixed:
+            raise CannotVerify(
+                f"the catalog entry has no schema_version 2 but carries catalog v2 key(s) {', '.join(mixed)}; "
+                "Core must publish it with schema_version 2"
+            )
+        return False
+    if type(version) is int and version == 2:
+        return True
+    raise CannotVerify(
+        f"the catalog entry declares schema_version {json.dumps(version)}; this appliance knows 1 and 2. "
+        "Update image_registry.sh and check_web_tls_floor.py for the new schema before deploying it"
+    )
 
 
 def check_sbom_required(reference: str) -> int:
@@ -228,11 +250,12 @@ def check_sbom_required(reference: str) -> int:
         if role is None:
             raise CannotVerify("expected a digest-pinned Core api, web, migrator or cli reference")
         manifest = published_entry(reference, history.owner, history.repo, role=role)
+        required = sbom_required(manifest)
     except CannotVerify as error:
         print(f"::error::SBOM requirement unknown: {annotation(error)}. "
               "Deploy references the Core catalog published.", file=sys.stderr)
         return 1
-    print("true" if sbom_required(manifest) else "false")
+    print("true" if required else "false")
     return 0
 
 
