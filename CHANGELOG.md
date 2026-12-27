@@ -27,8 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not count), then fails closed with an `::error::` naming what is still
   running and the recovery path (settle the web service with
   `aws ecs update-service`, `aws ecs wait services-stable`, then a fresh `210`;
-  `220-fast-redeploy` cannot replace web once the floor is at `44003d0`, because
-  it only takes web images older than `e635c3f`); an unreadable state —
+  `220-fast-redeploy` cannot replace web: it refuses every web image, AWS #240);
+  an unreadable state —
   including a service with no target group, a target with no reported state or
   a target-group list that cannot be read — fails at
   once, and a web service that does not exist yet passes. All calls are
@@ -130,6 +130,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   statically and by unit tests only; nothing was run against ECR.
 
 ### Changed
+- **`220-fast-redeploy` is api-only (AWS #240).** With the migration floor at
+  core `44003d0` (CORE #356) no web image can both pass the floor and predate
+  the shared rate-limit migration (core `e635c3f`), which is all 220 used to
+  accept for web because it runs no migrator. Its first step now refuses any
+  run with a `web_image` — before checkout, the core token or any AWS
+  credential — with an `::error::` that names the floor and the recovery:
+  `210` to replace web; `aws ecs update-service --force-new-deployment` (or
+  `--task-definition`), `aws ecs wait services-stable` and a fresh `210` to
+  settle a stuck rollout. `scripts/ci/check_fast_web_redeploy.py` and its step
+  are removed. The `web_image` input keeps its shape (a shared contract); the
+  later web steps stay but cannot run. API-only swaps are unchanged. The Azure
+  appliance must mirror the refusal (no shared file changed).
 - **The T-118 `removed` blocks are retired ([#49](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/49), AWS T-106).**
   The three `removed { lifecycle { destroy = false } }` blocks in each workload
   root (`module.storage.aws_s3_bucket.static_site`,

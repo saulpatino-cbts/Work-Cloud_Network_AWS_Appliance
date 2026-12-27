@@ -32,7 +32,7 @@ on:
         default: ""
         type: string
       web_image:
-        description: Published web image from before the shared rate-limit migration (otherwise use 210; empty = leave unchanged)
+        description: "Leave empty — 220 refuses every web image past the CORE #356 migration floor; replace web with 210"
         required: false
         default: ""
         type: string
@@ -75,6 +75,18 @@ jobs:
       AWS_REGION: ${{ vars.AWS_REGION }}
       AWS_REGION_SHORT: ${{ vars.AWS_REGION_SHORT }}
     steps:
+      # AWS #240 (owner decision): 220 is api-only. It runs no migrator, so it
+      # cannot prove the shared rate-limit migration is applied for a web image,
+      # and the only web images it could prove that for (e635c3f and older) are
+      # below the CORE #356 rollback floor (44003d0). Refuse before checkout or
+      # any credential. The later web steps stay so the input keeps its shape;
+      # they cannot run while this refusal stands.
+      - name: Refuse web images (220 is api-only past the CORE 356 floor)
+        if: inputs.web_image != ''
+        run: |
+          echo "::error::220 cannot replace web: the migration floor is CORE #356 (core 44003d0), and 220 runs no migrator, so no web image can both pass the floor and be proven safe without the shared rate-limit migration. Nothing was changed. Leave web_image empty for an api-only swap. To replace web, run 210 · Deploy (it runs the matching migrator). To settle a stuck web rollout, fix the cause and run aws ecs update-service --force-new-deployment (or --task-definition with a revision whose image passes the floor), then aws ecs wait services-stable, then a fresh 210."
+          exit 1
+
       # Inputs reach the shell only through env (never expanded into the script).
       # Every image given must be a pinned reference of this appliance
       # (docker.io/<ns>/cna:<role>-sha-<7>@sha256:<digest>); floating tags are
@@ -222,17 +234,6 @@ jobs:
           [ -z "$INPUT_API_IMAGE" ] || REFS+=("$INPUT_API_IMAGE")
           [ -z "$INPUT_WEB_IMAGE" ] || REFS+=("$INPUT_WEB_IMAGE")
           python3 "$GITHUB_WORKSPACE/scripts/ci/check_rollback_schema_floor.py" "${REFS[@]}"
-
-      # 220 uses no migrator and cannot infer the database schema from the
-      # task definition or release catalog. Refuse before either service rolls.
-      - name: Refuse web images that may require the shared rate-limit migration
-        if: inputs.web_image != ''
-        env:
-          INPUT_WEB_IMAGE: ${{ inputs.web_image }}
-          GH_TOKEN: ${{ steps.core-token.outputs.token }}
-          CORE_OWNER: ${{ vars.CORE_OWNER }}
-          CORE_REPO: ${{ vars.CORE_REPO }}
-        run: python3 scripts/ci/check_fast_web_redeploy.py "$INPUT_WEB_IMAGE"
 
       - name: Validate AWS target inputs
         env:

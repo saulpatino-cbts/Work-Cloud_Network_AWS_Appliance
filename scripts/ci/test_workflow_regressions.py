@@ -20,7 +20,6 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import tf_source  # noqa: E402
-import check_fast_web_redeploy  # noqa: E402
 import check_web_tls_floor as image_compatibility  # noqa: E402
 
 
@@ -3515,6 +3514,7 @@ case "$1 $2 $3" in
       inactive) echo '{"services":[{"serviceName":"web","status":"INACTIVE","deployments":[]}],"failures":[]}'; exit 0 ;;
       denied) exit 254 ;;
       no-target-group) lb='[]'; deployments="$one" ;;
+      slow-steady) sleep 2; deployments="$one" ;;
       rolling) deployments='[{"id":"ecs-svc/2","status":"PRIMARY","rolloutState":"IN_PROGRESS"},{"id":"ecs-svc/1","status":"ACTIVE","rolloutState":"COMPLETED"}]' ;;
       rolling-then-done|rolling-then-slow-done)
         if [[ -f "$WEB_SETTLED" ]]; then
@@ -3774,6 +3774,23 @@ esac
         self.assertIn("still rolling or draining after 1s", result.stderr)
         self.assertNotIn("ecs run-task", calls)
 
+    def test_a_slow_first_probe_does_not_pass_a_positive_timeout(self):
+        result, calls = self.run_migrator(
+            "success", WEB_SCENARIO="slow-steady",
+            MIGRATION_DRAIN_TIMEOUT_SECONDS="1", MIGRATION_DRAIN_POLL_SECONDS="0",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("only after the 1s deadline", result.stdout)
+        self.assertNotIn("ecs run-task", calls)
+
+    def test_a_zero_timeout_is_one_probe_that_counts_however_slow(self):
+        result, calls = self.run_migrator(
+            "success", WEB_SCENARIO="slow-steady",
+            MIGRATION_DRAIN_TIMEOUT_SECONDS="0", MIGRATION_DRAIN_POLL_SECONDS="0",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(calls.count("ecs describe-services"), 1)
+        self.assertIn("Database migration completed", result.stdout)
     def test_invalid_drain_timeout_refuses_before_aws(self):
         result, calls = self.run_migrator("success", MIGRATION_DRAIN_TIMEOUT_SECONDS="ten")
         self.assertNotEqual(result.returncode, 0)
@@ -4027,66 +4044,48 @@ class WebMigrationGuardTests(unittest.TestCase):
             'python3 "$GITHUB_WORKSPACE/scripts/ci/check_web_tls_floor.py" --release-pair "$EFFECTIVE_WEB_IMAGE" "$EFFECTIVE_MIGRATOR_IMAGE"',
         )
 
-    def test_220_guards_the_web_input_even_when_api_is_also_requested(self):
-        workflow = "220-fast-redeploy.yml"
-        gate = "Refuse web images that may require the shared rate-limit migration"
-        names = job_step_names(workflow, "refresh")
-        step = workflow_step(workflow, "refresh", gate)
-        self.assertLess(names.index(FLOOR_STEP), names.index(gate))
-        self.assertLess(names.index(gate), names.index("Configure AWS credentials (OIDC)"))
-        for update in ("Update cna-api image", "Update cna-web image"):
-            self.assertLess(names.index(gate), names.index(update))
+
+class FastRedeployWebRefusalTests(_ShellStepTestCase):
+    """AWS #240: 220 is api-only once the rollback floor is at CORE #356."""
+
+    WORKFLOW = "220-fast-redeploy.yml"
+    STEP = "Refuse web images (220 is api-only past the CORE 356 floor)"
+
+    def test_the_refusal_is_the_first_step_and_runs_only_for_a_web_image(self):
+        names = job_step_names(self.WORKFLOW, "refresh")
+        self.assertEqual(names[0], self.STEP)
+        step = workflow_step(self.WORKFLOW, "refresh", self.STEP)
         self.assertEqual(step["if"], "inputs.web_image != ''")
-        self.assertEqual(step["env"]["INPUT_WEB_IMAGE"], "${{ inputs.web_image }}")
-        self.assertEqual(step["env"]["GH_TOKEN"], "${{ steps.core-token.outputs.token }}")
-        self.assertEqual(step["run"], 'python3 scripts/ci/check_fast_web_redeploy.py "$INPUT_WEB_IMAGE"')
+        self.assertNotIn("env", step)
+        self.assertNotIn("${{", step["run"])
 
-    def test_only_published_ancestors_of_pre_migration_main_are_allowed(self):
-        env = {
-            "CORE_OWNER": "owner",
-            "CORE_REPO": "core",
-            "GH_TOKEN": "fixture",
-            "IMAGE_SIGNING_IDENTITY": "https://github.com/owner/core/.github/workflows/200-build-images.yml@refs/heads/main",
-        }
-        reference = pinned("web", "a")
-        cutoff = check_fast_web_redeploy.PRE_MIGRATION_MAIN
-        older = "a" * 40
-        for status, source, base, expected in (
-            ("identical", cutoff, cutoff, 0),
-            ("ahead", older, older, 0),
-            ("behind", older, cutoff, 1),
-            ("diverged", older, cutoff, 1),
-            ("ahead", older, cutoff, 1),
+    def test_the_web_input_description_survives_yaml_parsing(self):
+        # An unquoted " #" starts a YAML comment and truncates the dialog text.
+        workflow = yaml.safe_load((WORKFLOWS / self.WORKFLOW).read_text(encoding="utf-8"))
+        description = workflow[True]["workflow_dispatch"]["inputs"]["web_image"]["description"]
+        self.assertIn("CORE #356 migration floor", description)
+        self.assertTrue(description.endswith("replace web with 210"), description)
+    def test_a_web_image_is_refused_with_the_recovery(self):
+        result = self.run_script(workflow_step(self.WORKFLOW, "refresh", self.STEP)["run"], {})
+        self.assertEqual(result.returncode, 1)
+        for text in (
+            "::error::220 cannot replace web",
+            "CORE #356",
+            "44003d0",
+            "Nothing was changed",
+            "api-only",
+            "210 · Deploy",
+            "force-new-deployment",
+            "services-stable",
         ):
-            with (
-                self.subTest(status=status, source=source, base=base),
-                patch.dict(os.environ, env),
-                patch("check_web_tls_floor.published_commit", return_value=source) as published,
-                patch(
-                    "check_rollback_schema_floor.GitHubCoreHistory._get",
-                    return_value={"status": status, "merge_base_commit": {"sha": base}},
-                ) as compare,
-            ):
-                self.assertEqual(check_fast_web_redeploy.main(reference), expected)
-                published.assert_called_once_with(reference, "owner", "core", None)
-                compare.assert_called_once_with(f"compare/{source}...{cutoff}?per_page=1")
+            self.assertIn(text, result.stdout)
 
-    def test_missing_digest_evidence_does_not_fall_back_to_the_tag(self):
-        env = {
-            "CORE_OWNER": "owner",
-            "CORE_REPO": "core",
-            "GH_TOKEN": "fixture",
-            "IMAGE_SIGNING_IDENTITY": "https://github.com/owner/core/.github/workflows/200-build-images.yml@refs/heads/main",
-        }
-        with (
-            patch.dict(os.environ, env),
-            patch("check_web_tls_floor.published_commit",
-                  side_effect=check_fast_web_redeploy.CannotVerify("no matching digest")),
-            patch("check_rollback_schema_floor.GitHubCoreHistory._get") as compare,
-        ):
-            self.assertEqual(check_fast_web_redeploy.main(pinned("web", "a")), 1)
-            compare.assert_not_called()
-
+    def test_the_pre_migration_web_allowance_is_gone(self):
+        self.assertFalse((ROOT / "scripts" / "ci" / "check_fast_web_redeploy.py").exists())
+        for path in WORKFLOWS.glob("*.yml"):
+            self.assertNotIn("check_fast_web_redeploy", path.read_text(encoding="utf-8"), path.name)
+        names = job_step_names(self.WORKFLOW, "refresh")
+        self.assertNotIn("Refuse web images that may require the shared rate-limit migration", names)
 
 class WebTLSFloorShellTests(_ShellStepTestCase):
     arn = "arn:aws:ecs:us-east-1:123456789012:task-definition/cna-web:42"

@@ -193,8 +193,9 @@ check_web_drained() {
 
 # Probes once, then sleeps no further than the deadline before each retry. A
 # probe only counts as clean if it finished by the deadline (a slow AWS
-# response cannot carry a pass past it); the first probe always counts, so a
-# timeout of 0 probes once. Timed in microseconds: bash's SECONDS is too coarse.
+# response cannot carry a pass past it). Only a timeout of 0 is a single probe
+# that counts however long it takes; a positive timeout never passes late.
+# Timed in microseconds: bash's SECONDS is too coarse.
 now_us() { local t="${EPOCHREALTIME:?bash 5 or later is required}"; echo "$((10#${t//[!0-9]/}))"; }
 
 wait_for_web_drained() {
@@ -207,13 +208,13 @@ wait_for_web_drained() {
     remaining=$((deadline - $(now_us)))
     case "$status" in
       0)
-        if (( first || remaining >= 0 )); then return 0; fi
+        if (( (first && MIGRATION_DRAIN_TIMEOUT_SECONDS == 0) || remaining >= 0 )); then return 0; fi
         echo "The web service was confirmed drained only after the ${MIGRATION_DRAIN_TIMEOUT_SECONDS}s deadline." ;;
       2) return 1 ;;
     esac
     first=0
     if (( remaining <= 0 )); then
-      echo "::error::Older web traffic is still rolling or draining after ${MIGRATION_DRAIN_TIMEOUT_SECONDS}s (see above); the migrator was not started. Let the web rollout finish and retry 210. 220-fast-redeploy cannot help: it only takes web images older than the migration floor. If a bad image keeps the rollout from finishing, settle $MIGRATION_WEB_SERVICE yourself: aws ecs update-service --force-new-deployment once the cause is fixed, or --task-definition <revision> only for a revision whose image passes the migration floor; then aws ecs wait services-stable and run a fresh 210." >&2
+      echo "::error::Older web traffic is still rolling or draining after ${MIGRATION_DRAIN_TIMEOUT_SECONDS}s (see above); the migrator was not started. Let the web rollout finish and retry 210. 220-fast-redeploy cannot help: it refuses every web image (AWS #240). If a bad image keeps the rollout from finishing, settle $MIGRATION_WEB_SERVICE yourself: aws ecs update-service --force-new-deployment once the cause is fixed, or --task-definition <revision> only for a revision whose image passes the migration floor; then aws ecs wait services-stable and run a fresh 210." >&2
       return 1
     fi
     if (( MIGRATION_DRAIN_POLL_SECONDS * 1000000 < remaining )); then
