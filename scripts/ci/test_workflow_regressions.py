@@ -3514,6 +3514,7 @@ case "$1 $2 $3" in
       inactive) echo '{"services":[{"serviceName":"web","status":"INACTIVE","deployments":[]}],"failures":[]}'; exit 0 ;;
       denied) exit 254 ;;
       no-target-group) lb='[]'; deployments="$one" ;;
+      slow-steady) sleep 2; deployments="$one" ;;
       rolling) deployments='[{"id":"ecs-svc/2","status":"PRIMARY","rolloutState":"IN_PROGRESS"},{"id":"ecs-svc/1","status":"ACTIVE","rolloutState":"COMPLETED"}]' ;;
       rolling-then-done|rolling-then-slow-done)
         if [[ -f "$WEB_SETTLED" ]]; then
@@ -3773,6 +3774,23 @@ esac
         self.assertIn("still rolling or draining after 1s", result.stderr)
         self.assertNotIn("ecs run-task", calls)
 
+    def test_a_slow_first_probe_does_not_pass_a_positive_timeout(self):
+        result, calls = self.run_migrator(
+            "success", WEB_SCENARIO="slow-steady",
+            MIGRATION_DRAIN_TIMEOUT_SECONDS="1", MIGRATION_DRAIN_POLL_SECONDS="0",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("only after the 1s deadline", result.stdout)
+        self.assertNotIn("ecs run-task", calls)
+
+    def test_a_zero_timeout_is_one_probe_that_counts_however_slow(self):
+        result, calls = self.run_migrator(
+            "success", WEB_SCENARIO="slow-steady",
+            MIGRATION_DRAIN_TIMEOUT_SECONDS="0", MIGRATION_DRAIN_POLL_SECONDS="0",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(calls.count("ecs describe-services"), 1)
+        self.assertIn("Database migration completed", result.stdout)
     def test_invalid_drain_timeout_refuses_before_aws(self):
         result, calls = self.run_migrator("success", MIGRATION_DRAIN_TIMEOUT_SECONDS="ten")
         self.assertNotEqual(result.returncode, 0)
