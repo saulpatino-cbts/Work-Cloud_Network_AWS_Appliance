@@ -585,13 +585,19 @@ class OverrideBehaviourTests(unittest.TestCase):
         code, _ = self._check_secret("change-me", "all workflows")
         self.assertEqual(code, 1)
 
-    def _overrides(self, pg="", nextauth="", key="", previous="", byo="", byo_previous=""):
+    OVERRIDE_ENV = {
+        "pg": "PG_PASSWORD", "nextauth": "NEXTAUTH_SECRET_OVERRIDE",
+        "key": "CREDENTIAL_KEY_OVERRIDE", "previous": "CREDENTIAL_KEYS_PREVIOUS",
+        "byo": "BYO_KEY_OVERRIDE", "byo_previous": "BYO_KEYS_PREVIOUS",
+    }
+
+    def _overrides(self, **values):
         step = _step(self.deploy, r"Check the optional generated-secret overrides")
+        env = {var: values.pop(name, "") for name, var in self.OVERRIDE_ENV.items()}
+        self.assertEqual(values, {}, "unknown override")
         result = subprocess.run(
             [BASH, "-e", "-c", _run_script(step)], capture_output=True, text=True, timeout=60,
-            env={**os.environ, "PG_PASSWORD": pg, "NEXTAUTH_SECRET_OVERRIDE": nextauth,
-                 "CREDENTIAL_KEY_OVERRIDE": key, "CREDENTIAL_KEYS_PREVIOUS": previous,
-                 "BYO_KEY_OVERRIDE": byo, "BYO_KEYS_PREVIOUS": byo_previous},
+            env={**os.environ, **env},
         )
         return result.returncode, result.stdout + result.stderr
 
