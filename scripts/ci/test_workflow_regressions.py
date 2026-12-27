@@ -27,7 +27,6 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github" / "workflows"
 TERRAFORM = ROOT / "infra" / "terraform"
 WORKER = re.compile(r"\bworker", re.IGNORECASE)
-RETIRED_LOG_GROUP = "module.observability.aws_cloudwatch_log_group.worker"
 
 APP_TOKEN_ACTION = "actions/create-github-app-token@"
 CHECKOUT_ACTION = re.compile(r"actions/checkout@([0-9a-f]{40})")
@@ -1717,29 +1716,22 @@ class RetiredWorkerTests(unittest.TestCase):
                 hits = [n for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1) if WORKER.search(line)]
                 self.assertEqual(hits, [])
 
-    def test_terraform_declares_no_worker_except_the_log_group_removal(self):
-        # The only worker left in Terraform is the `removed` block that takes the
-        # log group out of state without deleting it (comments around it aside).
+    def test_terraform_declares_no_worker(self):
+        # The `removed` block that forgot module.observability's worker log
+        # group was retired under #49: no environment had applied anything, so
+        # nothing worker-shaped is left in Terraform code (comments aside). A
+        # clone whose state still holds the group gets a plan that
+        # refuse_destructive_plan.py refuses, never a deletion.
         files = tf_source.terraform_files(TERRAFORM)
         self.assertTrue(files)
         for path in files:
             with self.subTest(path=path.relative_to(ROOT).as_posix()):
-                for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-                    stripped = line.strip()
-                    if not WORKER.search(stripped) or stripped.startswith("#"):
-                        continue
-                    self.assertEqual(stripped, f"from = {RETIRED_LOG_GROUP}", f"line {number}")
-
-    def test_each_workload_root_forgets_the_worker_log_group_without_destroying_it(self):
-        # refuse_destructive_plan.py protects aws_cloudwatch_log_group: without
-        # `destroy = false` the plan would delete it and every apply would refuse.
-        pattern = re.compile(
-            r"removed\s*\{\s*from\s*=\s*" + re.escape(RETIRED_LOG_GROUP) + r"\s*lifecycle\s*\{\s*destroy\s*=\s*false\s*\}\s*\}"
-        )
-        for environment in ("dev", "prod"):
-            with self.subTest(environment=environment):
-                text = (TERRAFORM / "environments" / environment / "workload" / "main.tf").read_text(encoding="utf-8")
-                self.assertEqual(len(pattern.findall(text)), 1)
+                hits = [
+                    number
+                    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+                    if WORKER.search(line) and not line.strip().startswith("#")
+                ]
+                self.assertEqual(hits, [])
 
 
 def _bash_runs():

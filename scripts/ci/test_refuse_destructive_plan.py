@@ -40,20 +40,21 @@ the object is destroyed. (The Azure appliance reproduced the same asymmetry
 with `terraform_data`; two different resource types means this is core
 behaviour, not a quirk of one of them.)
 
-What that means here. This repository has SIX `removed` blocks — three
+What that means here. This repository carried SIX `removed` blocks — three
 addresses in each of the two workload roots:
 
     module.storage.aws_s3_bucket.static_site
     module.observability.aws_cloudwatch_log_group.worker
     module.observability.aws_cloudwatch_log_group.contributor_insights
 
-Each is a type `210-deploy`'s `PROTECTED_RESOURCE_TYPES` covers, which is why
-the blocks exist: without `destroy = false` the plan would delete them and the
-deploy guard would refuse every apply. On the teardown path none of them is
-protected, and for all three that is the wanted outcome — deleting them is
-what a teardown is for. The danger is not the behaviour, it is a reader who
-believes the block is a general promise. `removed_block_findings` fails the
-build on any `removed` block whose comment does not say otherwise.
+#49 (T-106) retired all six: no environment had ever been applied, so they
+were no-ops everywhere, and the tree now has NONE. Each address is a type
+`210-deploy`'s `PROTECTED_RESOURCE_TYPES` covers, so a clone whose state still
+holds one gets a plan this guard refuses, not a deletion; the fix there is to
+re-add the block from git history for one apply. Should a `removed` block come
+back, the danger is not its behaviour, it is a reader who believes the block
+is a general promise. `removed_block_findings` fails the build on any
+`removed` block whose comment does not say otherwise.
 
 WHY THE TEARDOWN GUARD PROTECTS ADDRESSES, NOT TYPES
 ====================================================
@@ -175,6 +176,10 @@ class DestructivePlanTests(unittest.TestCase):
 
         `terraform plan -destroy` turns the very address that planned as
         `forget` into a `delete`. Fed to this guard, it must be refused.
+
+        Since #49 retired the `removed` blocks, this is also what protects a
+        clone whose state still holds one of these addresses: a normal plan
+        deletes it, and the guard refuses that plan.
         """
         for address in (
             "module.observability.aws_cloudwatch_log_group.worker",
@@ -479,16 +484,17 @@ removed {
         self.assertGreater(len(sources), 30, sorted(sources))
 
     def test_the_repositorys_own_removed_blocks_are_all_seen(self):
-        """Three addresses in each of the two workload roots.
+        """None since #49 (T-106) retired the six the workload roots carried.
 
         A caveat guard that silently stopped matching `removed` blocks would
-        pass for the wrong reason, so the count is pinned rather than assumed.
+        pass for the wrong reason, so the count is pinned rather than assumed;
+        the synthetic cases below prove the matcher still fires.
         """
         total = sum(
             len(REMOVED_BLOCK.findall(text)) for text in _terraform_sources().values()
         )
         self.assertEqual(
-            6,
+            0,
             total,
             "This count is a tripwire for a caveat check that silently stopped "
             "matching, not a cap on `removed` blocks. If you legitimately "

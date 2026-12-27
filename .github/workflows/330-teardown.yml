@@ -297,18 +297,14 @@ jobs:
           #
           # <prefix>-static-* stays in this list even though the static-site
           # bucket was removed from the configuration with the unused CloudFront
-          # origin access control (board AWS ARCH-04). The workload roots carry a
-          # `removed` block with `destroy = false` for it, which makes a NORMAL
-          # plan forget the bucket instead of deleting it — but `terraform
-          # destroy` ignores that lifecycle option and plans the deletion anyway
-          # (reproduced on Terraform 1.17.2 with a `removed` block over a
-          # hand-written state: `plan` reports "forget", `plan -destroy` reports
-          # "will be destroyed"). So on the teardown path the bucket is still
-          # destroyed, and it is still versioned with no force_destroy: drop it
-          # from this sweep and the DeleteBucket fails with BucketNotEmpty.
-          # Deleting it here is also what teardown is for. Remove this entry only
-          # once every environment has applied the forget and the bucket is gone
-          # from state.
+          # origin access control (board AWS ARCH-04), and the `removed` block
+          # that used to forget it was retired under #49 (no environment had
+          # applied anything). A clone that applied an older revision can still
+          # hold the bucket — in state, or in the account after a forget — and
+          # it is versioned with no force_destroy, so a destroy that reaches it
+          # fails with BucketNotEmpty unless it is emptied here first. Deleting
+          # it is also what teardown is for. The entry costs nothing where no such
+          # bucket exists.
           ARTIFACTS=$(terraform output -raw artifacts_bucket 2>/dev/null || echo "")
           [ -n "$ARTIFACTS" ] && empty_bucket "$ARTIFACTS"
           for B in $(aws s3api list-buckets --query "Buckets[?starts_with(Name, \`${NAME_PREFIX}-static-\`) || starts_with(Name, \`${NAME_PREFIX}-artifacts-\`) || starts_with(Name, \`${NAME_PREFIX}-logs-\`)].Name" --output text); do

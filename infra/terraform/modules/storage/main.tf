@@ -88,8 +88,12 @@ resource "aws_s3_bucket_lifecycle_configuration" "artifacts" {
 # Removed under board AWS ARCH-04; the reasoning is recorded in full next to
 # the removed OAC in modules/security/main.tf.
 #
-# The workload roots carry a `removed` block with `destroy = false` for it, so
-# an environment that already applied the bucket forgets it rather than deleting
+# The `removed { lifecycle { destroy = false } }` block that let an applied
+# environment forget the bucket was retired under #49 (T-106): no environment
+# had ever been applied, so it was a no-op everywhere. A clone whose state still
+# holds module.storage.aws_s3_bucket.static_site gets a plan that
+# refuse_destructive_plan.py refuses (aws_s3_bucket is a protected type) rather
+# than a deletion; re-add the block from git history for one apply, then drop
 # it. Do not re-add the bucket on its own: if the portal should be served from
 # S3, the bucket, an S3 origin, a cache behaviour and the OAC land together, and
 # scripts/ci/test_cloudfront_origin_wiring.py enforces that.

@@ -68,6 +68,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   statically and by unit tests only; nothing was run against ECR.
 
 ### Changed
+- **The T-118 `removed` blocks are retired ([#49](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/49), AWS T-106).**
+  The three `removed { lifecycle { destroy = false } }` blocks in each workload
+  root (`module.storage.aws_s3_bucket.static_site`,
+  `module.observability.aws_cloudwatch_log_group.worker`,
+  `module.observability.aws_cloudwatch_log_group.contributor_insights`) are
+  deleted. No environment has ever been applied (`210-deploy` has no runs and
+  `.deployment-catalog/{dev,prod}` hold only `.gitkeep`), so they were no-ops
+  everywhere. A clone that applied an older revision is protected fail-closed:
+  its plan would delete a protected log group or bucket and
+  `refuse_destructive_plan.py` refuses it; re-add the block from git history
+  for one apply. The guards keep watching: `test_refuse_destructive_plan.py`
+  pins the `removed` block count at 0, `test_log_group_consumers.py` still
+  requires `destroy = false` on any future log-group `removed` block, and
+  `RetiredWorkerTests` now forbids any `worker` in Terraform. `330-teardown`
+  keeps its `<prefix>-static-*` bucket emptying for such clones. The live
+  first apply is left to the owner runbook
+  ([#222](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/222)).
 - **`320` publishes only an attested engagement bundle ([#225](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/225),
   mirror of AZURE #167; core #351).** New `310 · Build Engagement Bundle` runs
   `cna bundle create` from the default branch of a private repository with no
