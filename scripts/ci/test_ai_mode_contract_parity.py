@@ -52,18 +52,29 @@ def setUpModule():
         SOURCES[relative] = tf_source.strip_comments(text)
 
 
-def merge_argument(body, name):
-    """The text inside `name = merge( ... )`, or None."""
-    mask = tf_source.code_mask(body)
-    for match in re.finditer(r"(?m)^[ \t]*" + re.escape(name) + r"[ \t]*=[ \t]*merge\(", body):
-        depth, i = 1, match.end()
-        while depth and i < len(body):
-            if mask[i]:
-                depth += body[i] == "("
-                depth -= body[i] == ")"
-            i += 1
-        return body[match.end() : i - 1] if depth == 0 else None
+DEPTH_STEP = {"(": 1, "{": 1, "[": 1, ")": -1, "}": -1, "]": -1}
+
+
+def split_call(text, start):
+    """The comma-separated arguments of the call whose `(` ends at `start`,
+    split at depth 0 only, or None when the call is not closed."""
+    mask = tf_source.code_mask(text)
+    items, depth, begin = [], 0, start
+    for i in range(start, len(text)):
+        char = text[i] if mask[i] else ""
+        if depth == 0 and char in ",)":
+            items.append(" ".join(text[begin:i].split()))
+            begin = i + 1
+            if char == ")":
+                return [item for item in items if item]
+        depth += DEPTH_STEP.get(char, 0)
     return None
+
+
+def merge_arguments(body, name):
+    """The arguments of `name = merge( ... )`, or None."""
+    match = re.search(r"(?m)^[ \t]*" + re.escape(name) + r"[ \t]*=[ \t]*merge\(", body)
+    return split_call(body, match.end()) if match else None
 
 
 def local_body(text, name):
@@ -79,62 +90,46 @@ def local_body(text, name):
 
 def key_write(key):
     """A write of `key` as an HCL object key: bare or quoted, `=` or `:`."""
-    return re.compile(r'(?<![\w.])"?%s"?\s*[=:](?!=)' % re.escape(key))
+    return re.compile(r'(?<![\w.])"?(%s)"?\s*[=:](?!=)' % key)
 
 
-def top_level_items(argument):
-    """The comma-separated arguments of a call, split at depth 0 only."""
-    mask = tf_source.code_mask(argument)
-    items, depth, start = [], 0, 0
-    for i, char in enumerate(argument):
-        if not mask[i]:
-            continue
-        if char in "({[":
-            depth += 1
-        elif char in ")}]":
-            depth -= 1
-        elif char == "," and depth == 0:
-            items.append(argument[start:i])
-            start = i + 1
-    items.append(argument[start:])
-    return [" ".join(item.split()) for item in items if item.strip()]
-
-
+CONTRACT_WRITE = key_write("|".join(CONTRACT_KEYS))
+CONTRACT_REFERENCE = re.compile(r"\blocal\.(?:%s)\b" % "|".join(CONTRACT_LOCALS))
 BARE_LOCAL = re.compile(r"local\.(\w+)")
+LITERAL_MAP = re.compile(r"\{(?!\s*for\b).*\}", re.DOTALL)
 
 
-def merge_findings(label, name, argument, locals_text):
+def item_findings(where, item):
+    found = ["%s sets %s directly; it must come only from locals.tf" % (where, m.group(1)) for m in CONTRACT_WRITE.finditer(item)]
+    if not (BARE_LOCAL.fullmatch(item) or LITERAL_MAP.fullmatch(item)):
+        found.append("%s merges `%s`, which is neither a bare local nor a literal map" % (where, item))
+    return found
+
+
+def other_local_finding(where, name, locals_text):
+    value = local_body(locals_text, name)
+    if value is None:
+        return "%s merges local.%s, which this guard cannot read" % (where, name)
+    if CONTRACT_WRITE.search(value) or CONTRACT_REFERENCE.search(value):
+        return "%s merges local.%s, which redefines the AI mode contract" % (where, name)
+    return None
+
+
+def merge_findings(label, name, items, locals_text):
     """Every merged argument is a bare `local.x` or a literal map, the two
     contract locals each appear once, and nothing else carries a contract key
     or a contract local, so no later argument can override either key on one
     tier alone."""
-    found = []
-    merged = []
-    for item in top_level_items(argument):
-        bare = BARE_LOCAL.fullmatch(item)
-        if bare:
-            merged.append(bare.group(1))
-        elif not (item.startswith("{") and item.endswith("}")) or re.match(r"\{\s*for\b", item):
-            found.append("%s: %s merges `%s`, which is neither a bare local nor a literal map" % (label, name, item))
-        for key in CONTRACT_KEYS:
-            if key_write(key).search(item):
-                found.append("%s: %s sets %s directly; it must come only from locals.tf" % (label, name, key))
-    for wanted in CONTRACT_LOCALS:
-        if merged.count(wanted) != 1:
-            found.append(
-                "%s: %s merges local.%s %d times, expected exactly once as a bare argument"
-                % (label, name, wanted, merged.count(wanted))
-            )
-    for other in sorted(set(merged) - set(CONTRACT_LOCALS)):
-        value = local_body(locals_text, other)
-        if value is None:
-            found.append("%s: %s merges local.%s, which this guard cannot read" % (label, name, other))
-        elif any(key_write(key).search(value) for key in CONTRACT_KEYS) or any(
-            re.search(r"\blocal\.%s\b" % c, value) for c in CONTRACT_LOCALS
-        ):
-            found.append("%s: %s merges local.%s, which redefines the AI mode contract" % (label, name, other))
-    return found
-
+    where = "%s: %s" % (label, name)
+    found = [finding for item in items for finding in item_findings(where, item)]
+    merged = [m.group(1) for m in map(BARE_LOCAL.fullmatch, items) if m]
+    found += [
+        "%s merges local.%s %d times, expected exactly once as a bare argument" % (where, wanted, merged.count(wanted))
+        for wanted in CONTRACT_LOCALS
+        if merged.count(wanted) != 1
+    ]
+    others = (other_local_finding(where, other, locals_text) for other in sorted(set(merged) - set(CONTRACT_LOCALS)))
+    return found + [finding for finding in others if finding]
 
 def compute_findings(label, main_text, locals_text):
     computes = [body for m, body in tf_source.blocks(main_text, MODULE_HEADER) if m.group("first") == "compute"]
@@ -142,11 +137,11 @@ def compute_findings(label, main_text, locals_text):
         return ['%s: found %d module "compute" blocks, expected exactly 1' % (label, len(computes))]
     found = []
     for name in ENVIRONMENTS:
-        argument = merge_argument(computes[0], name)
-        if argument is None:
+        items = merge_arguments(computes[0], name)
+        if items is None:
             found.append("%s: %s is not a literal merge(...)" % (label, name))
         else:
-            found += merge_findings(label, name, argument, locals_text)
+            found += merge_findings(label, name, items, locals_text)
     return found
 
 

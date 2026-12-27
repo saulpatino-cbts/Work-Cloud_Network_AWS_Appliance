@@ -169,23 +169,15 @@ RETAG_SID = "DenyRetaggingOtherProjectsResources"
 #: (route53resolver and ACM pages, read 2026-12-21). Each acts on a resource
 #: that already exists, so a missing Project tag is a reason to refuse.
 DENIED_UNLESS_OWNED = frozenset(
-    {
-        "route53resolver:DeleteFirewallDomainList",
-        "route53resolver:DeleteFirewallRule",
-        "route53resolver:DeleteFirewallRuleGroup",
-        "route53resolver:DisassociateFirewallRuleGroup",
-        "route53resolver:DeleteResolverQueryLogConfig",
-        "route53resolver:DisassociateResolverQueryLogConfig",
-        "route53resolver:UpdateFirewallDomains",
-        "route53resolver:ImportFirewallDomains",
-        "route53resolver:UpdateFirewallRule",
-        "route53resolver:CreateFirewallRule",
-        "route53resolver:UpdateFirewallRuleGroupAssociation",
-        "route53resolver:AssociateResolverQueryLogConfig",
-        "route53resolver:UntagResource",
-        "acm:DeleteCertificate",
-        "acm:RemoveTagsFromCertificate",
-    }
+    ["route53resolver:" + action for action in """
+    DeleteFirewallDomainList DeleteFirewallRule DeleteFirewallRuleGroup
+    DisassociateFirewallRuleGroup DeleteResolverQueryLogConfig
+    DisassociateResolverQueryLogConfig UpdateFirewallDomains
+    ImportFirewallDomains UpdateFirewallRule CreateFirewallRule
+    UpdateFirewallRuleGroupAssociation AssociateResolverQueryLogConfig
+    UntagResource
+    """.split()]
+    + ["acm:DeleteCertificate", "acm:RemoveTagsFromCertificate"]
 )
 #: Authorized by the create calls too (CreateFirewallDomainList,
 #: CreateFirewallRuleGroup, AssociateFirewallRuleGroup,
