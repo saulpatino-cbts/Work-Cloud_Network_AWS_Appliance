@@ -793,14 +793,20 @@ $boundaryPolicyDocument = [ordered]@{
                 "acm:RemoveTagsFromCertificate",
                 "route53:GetHostedZone",
                 "route53:GetChange",
-                "route53:ListResourceRecordSets",
-                # The lasting BYO marker (AWS #245): exactly the three
-                # parameter actions the deploy role's ByoApiMarker uses.
-                "ssm:GetParameter",
-                "ssm:PutParameter",
-                "ssm:DeleteParameter"
+                "route53:ListResourceRecordSets"
             )
             Resource = @("*")
+        },
+        [ordered]@{
+            # The lasting BYO marker (AWS #245): exactly the three parameter
+            # actions the deploy role's ByoApiMarker uses, on that one
+            # parameter. A statement of its own, not the `*` list above: the
+            # deploy role can re-version its own managed policies, so a
+            # ceiling of `*` would let it reach every SSM parameter.
+            Sid      = "ByoApiMarkerCeiling"
+            Effect   = "Allow"
+            Action   = @("ssm:GetParameter", "ssm:PutParameter", "ssm:DeleteParameter")
+            Resource = @("arn:${partition}:ssm:${Region}:${accountId}:parameter/${namePrefix}/byo-api-active")
         },
         [ordered]@{
             # The boundary intersects the API role policy. Do not let the

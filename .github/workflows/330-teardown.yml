@@ -522,6 +522,24 @@ jobs:
           echo "prefix=${PREFIX}" >> "$GITHUB_OUTPUT"
           echo "kms_key_arn=${KEY}" >> "$GITHUB_OUTPUT"
 
+      # AWS #245: seed the lasting BYO marker before anything is destroyed.
+      # An environment whose last byo-api release predates the marker (or
+      # whose marker write was lost) would otherwise leave no record once the
+      # services and state are gone, while a final RDS snapshot can still hold
+      # BYO AI credentials. It writes the marker when the workload state, the
+      # release catalog or live ECS says byo-api, and never fails the teardown
+      # (a read or write error is a warning).
+      - name: Seed the lasting BYO marker before the destroy
+        if: steps.plan_workload.outputs.planned == 'true'
+        working-directory: infra/terraform/environments/${{ github.event.inputs.environment }}/workload
+        env:
+          DEPLOYED_PREFIX: ${{ steps.deployed.outputs.prefix }}
+          CATALOG_FILE: ${{ github.workspace }}/.deployment-catalog/${{ github.event.inputs.environment }}/latest.json
+          STATE_LABEL: teardown
+        run: |
+          STATE=$(terraform state pull) || { echo "::warning::workload state could not be read; seeding from the catalog and live ECS only."; STATE=""; }
+          printf '%s' "$STATE" | NAME_PREFIX="${DEPLOYED_PREFIX:-$NAME_PREFIX}" python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_byo_api_exit.py" seed || true
+
       # The deploy identity must survive a teardown: the step above took it out
       # of state precisely so the destroy cannot reach it. This proves it did.
       #

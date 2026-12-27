@@ -78,12 +78,16 @@ def task_definition_mode(aws, arn: str, cache: dict):
 
 
 def _deployment_definitions(service: dict) -> list:
-    """(where, task definition) for every deployment that still has running or pending tasks."""
+    """(where, task definition) for the PRIMARY deployment and every deployment with running or pending tasks.
+
+    The PRIMARY counts even with no tasks: ECS starts its task definition again
+    when it replaces a failed task or scales up."""
     name = service.get("serviceName", "?")
     return [
         (f"{name} deployment {deployment.get('status', '?')}", deployment.get("taskDefinition"))
         for deployment in service.get("deployments") or []
-        if (deployment.get("runningCount") or 0) + (deployment.get("pendingCount") or 0) > 0
+        if deployment.get("status") == "PRIMARY"
+        or (deployment.get("runningCount") or 0) + (deployment.get("pendingCount") or 0) > 0
     ]
 
 
@@ -130,9 +134,8 @@ def live_task_definitions(aws, cluster: str, services: tuple) -> list:
         return []
     _failures(described, "ecs describe-services")
     found = []
+    # An INACTIVE (deleted) service is read too: its tasks can still be STOPPING.
     for service in described.get("services") or []:
-        if service.get("status") == "INACTIVE":
-            continue
         name = service.get("serviceName", "?")
         found.extend(_deployment_definitions(service))
         found.extend(_task_definitions(aws, cluster, name, _task_arns(aws, cluster, name)))

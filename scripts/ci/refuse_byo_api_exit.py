@@ -36,18 +36,24 @@ decision update):
   definition with no readable CNA_AI_MODE counts as byo-api.
 * the SSM parameter `/<NAME_PREFIX>/byo-api-active`, second, for when ECS has
   no tasks. Terraform does not manage it. `check` writes it on every byo-api
-  request, before any apply, so a failed apply cannot lose it; only `clear`
-  removes it, after a confirmed saas release, once every web and api task and
-  deployment runs a saas task definition.
+  request, before any apply, so a failed apply cannot lose it, and on every
+  saas request that sees byo-api in any source, before it refuses or allows;
+  only `clear` removes it, after a confirmed saas release is recorded, once
+  every web and api task and deployment runs a saas task definition.
 
 Any ECS or SSM read error other than a missing cluster, service, task or
 parameter fails the run, even when the exit is confirmed.
 The ECS reads live in `byo_api_live.py` and the marker in `byo_api_marker.py`.
 
 Subcommands (argv[1]):
-  check   (default) the guard; stdin is the workload state. On a byo-api request
-          it then writes the marker.
-  clear   after a saas release: remove the marker once nothing live is byo-api.
+  check   (default) the guard; stdin is the workload state. It writes the
+          marker whenever the request or a source is byo-api.
+  drain   before a saas release is recorded: wait until no live web or api
+          task runs byo-api (writing a missing marker), else fail.
+  clear   after a confirmed saas release is recorded: remove the marker if
+          nothing live is byo-api.
+  seed    330, before a destroy: write the marker if the state (stdin), the
+          catalog or live ECS is byo-api; never fails.
   report  print whether the marker exists; never fails (330 teardown).
 
 Environment:
@@ -57,7 +63,7 @@ Environment:
   CATALOG_FILE            path of the release catalog's latest.json; may be absent.
   NAME_PREFIX             `cna-<env>-<region short>`; names the ECS cluster and
                           services (compute module locals) and the marker.
-  CLEAR_WAIT_SECONDS      how long `clear` waits for old tasks to drain (480).
+  CLEAR_WAIT_SECONDS      how long `drain` waits for old tasks to drain (480).
   STATE_LABEL             optional name for messages.
 """
 
@@ -70,7 +76,7 @@ from pathlib import Path
 
 # scripts/ci is on sys.path: Python puts the running script's directory first.
 from byo_api_live import BYO, CONFIRM_VARIABLE, SAAS, Refusal, names, parse_confirmation, run_aws
-from byo_api_marker import clear, lasting_sources, report, write_marker
+from byo_api_marker import clear, drain, lasting_sources, report, write_marker
 
 RECOVERY = (
     "Recovery: while the environment is still in byo-api, run 210 with ai_mode=byo-api (with every provider "
@@ -126,19 +132,23 @@ def catalog_mode(path: str):
     return mode
 
 
-def check(requested: str, confirmation: str, raw_state: str, catalog_path: str, lasting=None) -> tuple:
+def check(requested: str, confirmation: str, raw_state: str, catalog_path: str, hooks=(None, None)) -> tuple:
     """Return (informational lines, whether a `true` confirmation went unused); raise Refusal to refuse.
 
-    `lasting` reads the live ECS and marker sources; it is called only for a saas request."""
+    `hooks` is (lasting, on_byo). `lasting` reads the live ECS and marker sources; it is
+    called only for a saas request. `on_byo` is called, before any refusal or decision, whenever the request or a
+    source is byo-api (it writes the lasting marker); it returns a line to print."""
+    lasting, on_byo = hooks
     confirmed = parse_confirmation(confirmation)
     if requested not in (SAAS, BYO):
         raise Refusal(f"the requested ai_mode `{requested}` is neither `{SAAS}` nor `{BYO}`.")
     recorded = {"workload state": state_mode(raw_state), "release catalog": catalog_mode(catalog_path)}
     if requested == SAAS and lasting is not None:
         recorded.update(lasting())
-    leaving = [source for source, mode in recorded.items() if mode == BYO]
-    if requested != SAAS or not leaving:
-        return ["this release does not leave byo-api."], confirmed
+    leaving = [source for source, mode in recorded.items() if mode == BYO] if requested == SAAS else []
+    noted = [on_byo()] if on_byo is not None and (requested == BYO or leaving) else []
+    if not leaving:
+        return [*noted, "this release does not leave byo-api."], confirmed
     if not confirmed:
         raise Refusal(
             "ai_mode would change from byo-api (recorded in the "
@@ -147,15 +157,19 @@ def check(requested: str, confirmation: str, raw_state: str, catalog_path: str, 
             + RECOVERY
         )
     return [
+        *noted,
         f"ai_mode changes byo-api -> saas; {CONFIRM_VARIABLE}=true confirms the BYO credentials were removed. "
-        "Delete the variable after this release."
+        "Delete the variable after this release.",
     ], False
 
 
+MARKER_COMMANDS = {"clear": clear, "drain": drain, "report": report}
+
+
 def _marker_command(command: str, aws, env, label: str) -> int:
-    """`clear` or `report`: the marker lifecycle in byo_api_live."""
+    """`clear`, `drain` or `report`: the marker lifecycle in byo_api_marker."""
     try:
-        code, lines = (clear if command == "clear" else report)(aws, env)
+        code, lines = MARKER_COMMANDS[command](aws, env)
     except Refusal as refusal:
         print(f"::error::{label}: BYO marker {command} failed: {refusal}", file=sys.stderr)
         return 1
@@ -164,25 +178,46 @@ def _marker_command(command: str, aws, env, label: str) -> int:
     return code
 
 
-def _guard(aws, env, stdin) -> tuple:
-    """Run the check; on a byo-api request write the marker. (lines, unused confirmation); Refusal to refuse."""
+def _read_state(stdin) -> str:
     try:
-        raw = stdin.read()
+        return stdin.read()
     except (OSError, ValueError):
         raise Refusal("the workload state could not be read.") from None
-    requested = env.get("AI_MODE", "").strip()
-    info, unused = check(
-        requested,
+
+
+def _marker_writer(aws, env):
+    """A callback that writes the marker and says so."""
+    marker = names(env.get("NAME_PREFIX", ""))["marker"]
+
+    def write() -> str:
+        write_marker(aws, marker)
+        return f"wrote the BYO marker {marker}: this release or a deployed source is byo-api."
+
+    return write
+
+
+def _guard(aws, env, stdin) -> tuple:
+    """Run the check, writing the marker whenever byo-api is seen. (lines, unused confirmation); Refusal to refuse."""
+    return check(
+        env.get("AI_MODE", "").strip(),
         env.get(CONFIRM_VARIABLE, ""),
-        raw,
+        _read_state(stdin),
         env.get("CATALOG_FILE", ""),
-        lambda: lasting_sources(aws, env.get("NAME_PREFIX", "")),
+        (lambda: lasting_sources(aws, env.get("NAME_PREFIX", "")), _marker_writer(aws, env)),
     )
-    if requested == BYO:
-        target = names(env.get("NAME_PREFIX", ""))
-        write_marker(aws, target["marker"])
-        info.append(f"wrote the BYO marker {target['marker']} before any byo-api apply.")
-    return info, unused
+
+
+def _seed_command(aws, env, stdin, label: str) -> int:
+    """330, before a destroy: write the marker if the state, the catalog or live ECS is byo-api; never fails."""
+    try:
+        raw = _read_state(stdin)
+        info, _ = check(SAAS, "true", raw, env.get("CATALOG_FILE", ""),
+                        (lambda: lasting_sources(aws, env.get("NAME_PREFIX", "")), _marker_writer(aws, env)))
+    except Refusal as refusal:
+        print(f"::warning::{label}: the BYO marker could not be seeded before the destroy: {refusal}")
+        return 0
+    print(f"{label}: {info[0]}")
+    return 0
 
 
 def _check_command(aws, env, stdin, label: str) -> int:
@@ -206,10 +241,12 @@ def main(argv=None, env=None, stdin=None, aws=run_aws) -> int:
     env = os.environ if env is None else env
     command = argv[0] if argv else "check"
     label = env.get("STATE_LABEL", "state")
-    if command in ("clear", "report"):
+    if command in MARKER_COMMANDS:
         return _marker_command(command, aws, env, label)
     if command == "check":
         return _check_command(aws, env, stdin, label)
+    if command == "seed":
+        return _seed_command(aws, env, sys.stdin if stdin is None else stdin, label)
     print(f"::error::unknown subcommand `{command}`.", file=sys.stderr)
     return 2
 

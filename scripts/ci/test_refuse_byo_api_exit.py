@@ -345,11 +345,10 @@ class LastingSourceTests(unittest.TestCase):
         self.assertFalse(aws.marker)
         self.assertIn(f"removed {MARKER}", out)
 
-    def test_clear_waits_for_old_tasks_then_gives_up_keeping_the_marker(self):
+    def test_drain_waits_for_old_tasks_then_fails_keeping_the_marker(self):
         aws = FakeAws(
             services={WEB: service(WEB, ("PRIMARY", "td:saas", 1))},
             tasks={"old": {"service": WEB, "desired": "STOPPED", "last": "DEACTIVATING", "td": "td:byo"}},
-            marker=True,
         )
         ticks = iter(range(0, 10_000, 15))
         sleeps = []
@@ -359,17 +358,27 @@ class LastingSourceTests(unittest.TestCase):
             if len(sleeps) == 2:
                 aws.tasks["old"]["last"] = "STOPPED"
 
-        code, _ = guard.clear(aws, {"AI_MODE": "saas", "CNA_BYO_EXIT_CONFIRMED": "true", "NAME_PREFIX": PREFIX,
-                                         "CLEAR_WAIT_SECONDS": "60"}, sleep, lambda: next(ticks))
+        env = {"AI_MODE": "saas", "NAME_PREFIX": PREFIX, "CLEAR_WAIT_SECONDS": "60"}
+        code, lines = guard.drain(aws, env, sleep, lambda: next(ticks))
         self.assertEqual((code, len(sleeps)), (0, 2))
-        self.assertFalse(aws.marker)
+        self.assertTrue(aws.marker, "a live byo-api task with no marker writes the marker (#245 review)")
+        self.assertIn("wrote the missing BYO marker", lines[0])
+        self.assertNotIn(["ssm", "delete-parameter"], [c[:2] for c in aws.calls], "drain never deletes")
         aws.tasks["old"]["last"] = "RUNNING"
-        aws.marker = True
-        code, lines = guard.clear(aws, {"AI_MODE": "saas", "CNA_BYO_EXIT_CONFIRMED": "true", "NAME_PREFIX": PREFIX,
-                                        "CLEAR_WAIT_SECONDS": "30"}, lambda _: None, lambda: next(ticks))
+        code, lines = guard.drain(aws, {**env, "CLEAR_WAIT_SECONDS": "30"}, lambda _: None, lambda: next(ticks))
         self.assertEqual(code, 1)
         self.assertTrue(aws.marker)
-        self.assertIn(f"aws ssm delete-parameter --name {MARKER}", lines[0])
+        self.assertIn("is not recorded in the catalog", lines[-1])
+        self.assertEqual(guard.drain(FakeAws(errors={"ecs describe-services": "x"}), {"AI_MODE": "byo-api"})[0], 0)
+
+    def test_clear_rereads_live_ecs_even_without_a_marker(self):
+        """#245 review: a byo-api task with no marker (an older release) must not pass silently."""
+        aws = FakeAws(services={API: service(API, ("PRIMARY", "td:byo", 1))})
+        code, out, err = self.run_main(aws, ("clear",), AI_MODE="saas", CNA_BYO_EXIT_CONFIRMED="true")
+        self.assertEqual(code, 1)
+        self.assertTrue(aws.marker)
+        self.assertIn("wrote the missing BYO marker", out)
+        self.assertIn("run a byo-api task definition again", out)
 
     def test_clear_keeps_the_marker_without_a_confirmation_or_outside_saas(self):
         for env in ({"AI_MODE": "saas", "CNA_BYO_EXIT_CONFIRMED": ""}, {"AI_MODE": "byo-api", "CNA_BYO_EXIT_CONFIRMED": "true"}):
@@ -391,6 +400,59 @@ class LastingSourceTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertTrue(aws.marker)
         self.assertIn("BYO marker clear failed", err)
+
+    def test_a_primary_deployment_with_no_tasks_counts(self):
+        """#245 review: ECS starts the PRIMARY's task definition again on a replacement or scale-up."""
+        aws = FakeAws(services={WEB: service(WEB, ("PRIMARY", "td:byo", 0))})
+        code, _, err = self.run_main(aws, AI_MODE="saas")
+        self.assertEqual(code, 1)
+        self.assertIn(f"{WEB} deployment PRIMARY", err)
+
+    def test_an_inactive_service_with_a_stopping_task_counts(self):
+        """#245 review: a deleted (INACTIVE) service's tasks can still be stopping."""
+        aws = FakeAws(
+            services={API: service(API, status="INACTIVE")},
+            tasks={"old": {"service": API, "desired": "STOPPED", "last": "STOPPING", "td": "td:byo"}},
+        )
+        code, _, err = self.run_main(aws, AI_MODE="saas")
+        self.assertEqual(code, 1)
+        self.assertIn(f"{API} task STOPPING", err)
+
+    def test_a_saas_check_that_sees_byo_api_writes_the_marker_before_deciding(self):
+        """#245 review: refused or confirmed, a saas check that sees byo-api persists the marker."""
+        for confirmation, expected in (("", 1), ("true", 0)):
+            for raw, catalog_mode in ((state("byo-api"), None), (state("saas"), "byo-api")):
+                aws = FakeAws()
+                env = {"AI_MODE": "saas", "CNA_BYO_EXIT_CONFIRMED": confirmation}
+                with tempfile.TemporaryDirectory() as tmp:
+                    if catalog_mode:
+                        path = Path(tmp) / "latest.json"
+                        path.write_text(json.dumps({"ai_mode": catalog_mode}), encoding="utf-8")
+                        env["CATALOG_FILE"] = str(path)
+                    with self.subTest(confirmation=confirmation, catalog=catalog_mode):
+                        code, out, _ = self.run_main(aws, raw=raw, **env)
+                        self.assertEqual(code, expected)
+                        self.assertTrue(aws.marker)
+                        self.assertIn(["ssm", "put-parameter"], [c[:2] for c in aws.calls])
+                        if expected == 0:
+                            self.assertIn(f"wrote the BYO marker {MARKER}", out)
+        aws = self.saas_everywhere()
+        self.assertEqual(self.run_main(aws, AI_MODE="saas")[0], 0)
+        self.assertFalse(aws.marker, "a saas check that sees no byo-api writes nothing")
+
+    def test_seed_writes_the_marker_before_a_destroy_and_never_fails(self):
+        aws = FakeAws()
+        code, out, _ = self.run_main(aws, ("seed",), raw=state("byo-api"))
+        self.assertEqual(code, 0)
+        self.assertTrue(aws.marker)
+        self.assertIn("wrote the BYO marker", out)
+        aws = self.saas_everywhere()
+        self.assertEqual(self.run_main(aws, ("seed",))[0], 0)
+        self.assertFalse(aws.marker)
+        failing = FakeAws(errors={"ssm put-parameter": "An error occurred (AccessDeniedException)"})
+        code, out, _ = self.run_main(failing, ("seed",), raw=state("byo-api"))
+        self.assertEqual(code, 0)
+        self.assertIn("::warning::", out)
 
     def test_report_never_fails(self):
         for aws in (FakeAws(marker=True), FakeAws(), FakeAws(errors={"ssm get-parameter": "AccessDeniedException"})):

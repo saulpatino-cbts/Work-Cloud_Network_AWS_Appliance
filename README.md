@@ -1364,7 +1364,8 @@ and `210` refuses it before the platform apply (AWS #243, #245) whenever any of 
   counts as not `saas`;
 - **the lasting BYO marker**, the SSM parameter `/<name prefix>/byo-api-active`, for when ECS has
   no tasks. Terraform does not manage it, so no apply or destroy removes it. The guard step writes
-  it on every `byo-api` run **before** any apply, so a failed `byo-api` apply still leaves it;
+  it on every `byo-api` run **before** any apply, so a failed `byo-api` apply still leaves it, and
+  on every `saas` run that finds `byo-api` in any source, before it decides;
 - the workload state's `ai_mode` output and the release catalog's `latest.json`. A state counts
   as greenfield only when it has no resources **and** no `ai_mode` output; an output that is
   present must be `saas` or `byo-api`, and anything else (`unknown`, `null`, `""`) fails the run
@@ -1372,7 +1373,8 @@ and `210` refuses it before the platform apply (AWS #243, #245) whenever any of 
 
 Any ECS or SSM read error other than a missing cluster, service or parameter fails the run,
 confirmed or not. The deploy role reads and writes only that one parameter (`ByoApiMarker` in
-both deploy-policy copies, and the three `ssm:` parameter actions in the bootstrap boundary), so
+both deploy-policy copies, and the `ByoApiMarkerCeiling` statement of the bootstrap boundary,
+scoped to the same parameter), so
 an environment bootstrapped before AWS #245 must **re-run the bootstrap** before its next `210`;
 until then the guard fails with `AccessDenied` and says so. Empty or `false`
 refuses; any other value (`True`, `yes`, `1`) fails every `210` run. `230` replays the recorded
@@ -1411,12 +1413,14 @@ and the exit stays refused).
    variable; a repository variable (`gh variable set CNA_BYO_EXIT_CONFIRMED --body true`) also
    satisfies the guard but confirms the exit for **every** environment.
 5. Run `210` with `ai_mode: saas`. Expected evidence: the step *Refuse leaving byo-api before
-   the BYO credentials are confirmed removed* logs `ai_mode changes byo-api -> saas`, and the
-   `verify` step *Clear the BYO marker once no web or api task runs byo-api* waits (up to eight
-   minutes) until every web and api deployment and every task not yet `STOPPED` runs a `saas`
-   task definition, then deletes the marker and logs it. If a `byo-api` task is still live at the
-   deadline, the step fails the run and keeps the marker: stop or wait out that task, then rerun
-   `210` in `saas` with the confirmation still `true`. The clear step is the post-drain check; to
+   the BYO credentials are confirmed removed* logs `ai_mode changes byo-api -> saas`; the
+   `verify` step *Wait until no web or api task runs byo-api* waits (up to eight minutes, before
+   the release is recorded in the catalog) until every web and api deployment and every task not
+   yet `STOPPED` runs a `saas` task definition; and the job's last step, *Clear the BYO marker
+   once no web or api task runs byo-api*, reads live ECS once more and deletes the marker. If a
+   `byo-api` task is still live at the deadline, the drain step fails the run before the catalog
+   records it, and the marker stays: stop or wait out that task, then rerun `210` in `saas` with
+   the confirmation still `true`. The clear step is the post-drain check; to
    confirm it by hand before lifting the freeze, compare
    `aws ecs describe-services --cluster "$CLUSTER" --services <web_service_name> --query 'services[0].[taskDefinition,length(deployments)]'`
    (expect one deployment) with the `taskDefinitionArn` and `lastStatus` of every ARN from
@@ -1431,8 +1435,10 @@ and the exit stays refused).
    warning and would approve a later exit unasked. Expected evidence:
    `gh variable list --env GH_ENV` and `gh variable list` no longer show it.
 
-**Teardown keeps the marker.** `330` reports the marker after the workload destroy and does not
-delete it: a final RDS snapshot (`db_skip_final_snapshot` false) can still hold BYO credentials,
+**Teardown keeps the marker.** `330` first seeds the marker when the workload state, the
+catalog or live ECS still says `byo-api` (an environment whose `byo-api` release predates the
+marker gets one; a failure there is only a warning), reports it after the workload destroy, and
+does not delete it: a final RDS snapshot (`db_skip_final_snapshot` false) can still hold BYO credentials,
 and a database restored from it would bring them back. The next `saas` `210` for that environment
 therefore needs `CNA_BYO_EXIT_CONFIRMED=true` once, and its clear step removes the marker. If no
 snapshot is kept and that is recorded on the board issue,
