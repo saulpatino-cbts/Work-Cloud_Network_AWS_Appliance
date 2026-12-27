@@ -4059,6 +4059,12 @@ class FastRedeployWebRefusalTests(_ShellStepTestCase):
         self.assertNotIn("env", step)
         self.assertNotIn("${{", step["run"])
 
+    def test_the_web_input_description_survives_yaml_parsing(self):
+        # An unquoted " #" starts a YAML comment and truncates the dialog text.
+        workflow = yaml.safe_load((WORKFLOWS / self.WORKFLOW).read_text(encoding="utf-8"))
+        description = workflow[True]["workflow_dispatch"]["inputs"]["web_image"]["description"]
+        self.assertIn("CORE #356 migration floor", description)
+        self.assertTrue(description.endswith("replace web with 210"), description)
     def test_a_web_image_is_refused_with_the_recovery(self):
         result = self.run_script(workflow_step(self.WORKFLOW, "refresh", self.STEP)["run"], {})
         self.assertEqual(result.returncode, 1)

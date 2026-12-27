@@ -32,7 +32,7 @@ on:
         default: ""
         type: string
       web_image:
-        description: Leave empty — 220 refuses every web image past the CORE #356 migration floor; replace web with 210
+        description: "Leave empty — 220 refuses every web image past the CORE #356 migration floor; replace web with 210"
         required: false
         default: ""
         type: string
