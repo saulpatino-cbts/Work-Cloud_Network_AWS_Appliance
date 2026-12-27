@@ -61,31 +61,44 @@ CURRENT_VERSION = ("module.runtime", "aws_secretsmanager_secret_version", "crede
 GENERATED_KEY = (None, "random_bytes", "credential_encryption_key")
 
 
+UNREADABLE_DEFINITIONS = "the api task definition's container_definitions is not readable."
+UNREADABLE_SECRETS = "the api task definition's container secrets are not readable."
+
+
+def _list_of_dicts(value, message: str) -> list:
+    """The value when it is a list of objects; refuse otherwise."""
+    if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+        raise Refusal(message)
+    return value
+
+
+def _parse_containers(container_definitions) -> list:
+    if not isinstance(container_definitions, str):
+        raise Refusal(UNREADABLE_DEFINITIONS)
+    try:
+        containers = json.loads(container_definitions)
+    except ValueError:
+        raise Refusal(UNREADABLE_DEFINITIONS) from None
+    return _list_of_dicts(containers, UNREADABLE_DEFINITIONS)
+
+
+def _names_previous(secret: dict) -> bool:
+    value_from = secret.get("valueFrom")
+    return secret.get("name") == PREVIOUS_ENV_NAME or (
+        isinstance(value_from, str) and PREVIOUS_SECRET_SUFFIX in value_from
+    )
+
+
 def api_references_previous(container_definitions) -> bool:
     """True when any container in the api task definition names the previous-keys secret."""
     if container_definitions is None:
         return False
-    try:
-        containers = json.loads(container_definitions) if isinstance(container_definitions, str) else None
-    except ValueError:
-        containers = None
-    if not isinstance(containers, list):
-        raise Refusal("the api task definition's container_definitions is not readable.")
-    for container in containers:
-        if not isinstance(container, dict):
-            raise Refusal("the api task definition's container_definitions is not readable.")
-        secrets = container.get("secrets") or []
-        if not isinstance(secrets, list):
-            raise Refusal("the api task definition's container secrets are not readable.")
-        for secret in secrets:
-            if not isinstance(secret, dict):
-                raise Refusal("the api task definition's container secrets are not readable.")
-            value_from = secret.get("valueFrom")
-            if secret.get("name") == PREVIOUS_ENV_NAME or (
-                isinstance(value_from, str) and PREVIOUS_SECRET_SUFFIX in value_from
-            ):
-                return True
-    return False
+    secrets = [
+        secret
+        for container in _parse_containers(container_definitions)
+        for secret in _list_of_dicts(container.get("secrets") or [], UNREADABLE_SECRETS)
+    ]
+    return any(_names_previous(secret) for secret in secrets)
 
 
 def previous_list_size(value) -> int:
@@ -138,25 +151,31 @@ def _required(attributes, key: tuple, name: str):
     return value
 
 
-def _state_attributes(state: dict, key: tuple):
+def _matches(resource, key: tuple) -> bool:
+    if not isinstance(resource, dict):
+        raise Refusal("a state resource entry is not readable.")
     module, rtype, name = key
-    for resource in state["resources"]:
-        if not isinstance(resource, dict):
-            raise Refusal("a state resource entry is not readable.")
-        if (
-            resource.get("mode", "managed") == "managed"
-            and resource.get("module") == module
-            and resource.get("type") == rtype
-            and resource.get("name") == name
-        ):
-            instances = resource.get("instances")
-            if not isinstance(instances, list) or len(instances) != 1:
-                raise Refusal(f"{_address(key)}: the state does not hold exactly one instance.")
-            attributes = instances[0].get("attributes") if isinstance(instances[0], dict) else None
-            if not isinstance(attributes, dict):
-                raise Refusal(f"{_address(key)}: the state attributes are not readable.")
-            return attributes
-    return None
+    return (resource.get("mode", "managed"), resource.get("module"), resource.get("type"), resource.get("name")) == (
+        "managed",
+        module,
+        rtype,
+        name,
+    )
+
+
+def _single_instance_attributes(resource: dict, key: tuple) -> dict:
+    instances = resource.get("instances")
+    if not isinstance(instances, list) or len(instances) != 1:
+        raise Refusal(f"{_address(key)}: the state does not hold exactly one instance.")
+    attributes = instances[0].get("attributes") if isinstance(instances[0], dict) else None
+    if not isinstance(attributes, dict):
+        raise Refusal(f"{_address(key)}: the state attributes are not readable.")
+    return attributes
+
+
+def _state_attributes(state: dict, key: tuple):
+    match = next((resource for resource in state["resources"] if _matches(resource, key)), None)
+    return None if match is None else _single_instance_attributes(match, key)
 
 
 def _key_change_refusal(state: dict, before_mode: str, requested_mode: str, requested_key: str) -> None:
