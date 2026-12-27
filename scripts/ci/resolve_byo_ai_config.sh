@@ -5,7 +5,21 @@ resolve_byo_ai_config() {
   local mode="${1:-}"
   local configured_default="${2:-}"
   local configured_providers="${3:-}"
+  local configured_enable="${4-}"
   local providers_json
+
+  # AWS #217 (AWS R-021, mirror of Azure #173): CNA_ENABLE_BYO_API is the
+  # deploy-time gate for byo-api. Exactly "true" or "false"; unset or empty
+  # is false. Anything else (True, yes, 1, " true") fails rather than being
+  # read as either value, so a typo never opens provider egress or hides it.
+  case "$configured_enable" in
+    "" | false) configured_enable="false" ;;
+    true) ;;
+    *)
+      echo "::error::CNA_ENABLE_BYO_API must be exactly true or false (unset means false)."
+      return 1
+      ;;
+  esac
 
   case "$mode" in
     saas)
@@ -21,9 +35,14 @@ resolve_byo_ai_config() {
       fi
       export AI_ENGINE_DEFAULT="bedrock"
       export BYO_AI_PROVIDERS_JSON="[]"
+      export ENABLE_BYO_API="$configured_enable"
       return 0
       ;;
     byo-api)
+      if [[ "$configured_enable" != "true" ]]; then
+        echo "::error::ai_mode byo-api requires the repository variable CNA_ENABLE_BYO_API = true (AWS #217); set it only once a byo-api customer is approved."
+        return 1
+      fi
       if [[ "$configured_default" != "anthropic" && "$configured_default" != "openai" ]]; then
         echo "::error::CNA_AI_ENGINE_DEFAULT must be anthropic or openai when ai_mode is byo-api."
         return 1
@@ -47,6 +66,7 @@ resolve_byo_ai_config() {
       fi
       export AI_ENGINE_DEFAULT="$configured_default"
       export BYO_AI_PROVIDERS_JSON="$providers_json"
+      export ENABLE_BYO_API="true"
       return 0
       ;;
     *)

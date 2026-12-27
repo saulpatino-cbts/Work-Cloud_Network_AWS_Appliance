@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -258,13 +259,29 @@ class RootDiscoveryCliTests(unittest.TestCase):
 
     def test_discovering_nothing_exits_1_with_empty_stdout(self):
         """A caller looping over an empty list would validate nothing and
-        report success. Proven by calling `main` against a tree with no
-        Terraform in it, through the `--with-tests` filter, which no root in
-        this appliance satisfies today."""
+        report success. Proven by calling `main` with discovery returning no
+        root at all (the platform roots carry a suite since AWS #217, so the
+        real tree no longer gives an empty `--with-tests` list)."""
         stream = io.StringIO()
-        status = terraform_roots.main(["terraform_roots.py", "--with-tests"], stream)
+        with mock.patch.object(tf_source, "terraform_roots", return_value=[]):
+            status = terraform_roots.main(["terraform_roots.py", "--with-tests"], stream)
         self.assertEqual(status, 1)
         self.assertEqual(stream.getvalue(), "")
+
+    def test_with_tests_lists_exactly_the_platform_roots(self):
+        """AWS #217: the platform roots carry `tests/byo_egress.tftest.hcl`
+        and 300-validate runs `terraform test` over this list."""
+        stream = io.StringIO()
+        self.assertEqual(
+            terraform_roots.main(["terraform_roots.py", "--with-tests"], stream), 0
+        )
+        self.assertEqual(
+            stream.getvalue().split(),
+            [
+                "infra/terraform/environments/dev/platform",
+                "infra/terraform/environments/prod/platform",
+            ],
+        )
 
     def test_an_unknown_argument_is_refused(self):
         stream = io.StringIO()

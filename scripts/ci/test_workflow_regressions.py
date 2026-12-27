@@ -3248,10 +3248,12 @@ class AIConfigEpochWiringTests(unittest.TestCase):
                 (_, epoch), = hcl_blocks(locals_source, re.compile(r'resource "terraform_data" "ai_config_epoch"\s*\{'))
                 (_, triggers), = hcl_blocks(epoch, re.compile(r"triggers_replace\s*=\s*\{"))
                 self.assertRegex(triggers, r"\bmode\s*=\s*var\.ai_mode\b")
-                self.assertRegex(triggers, r"\bproviders\s*=\s*local\.effective_byo_ai_providers\b")
+                self.assertRegex(triggers, r"\bproviders\s*=\s*sort\(local\.effective_byo_ai_providers\)")
+                # #217: the configured order is the core's tie-break, so the
+                # contract keeps it; only the epoch trigger sorts it.
                 self.assertRegex(
                     locals_source,
-                    r"effective_byo_ai_providers\s*=\s*local\.ai_saas \? \[\] : sort\(distinct\(var\.byo_ai_providers\)\)",
+                    r"effective_byo_ai_providers\s*=\s*local\.ai_saas \? \[\] : distinct\(var\.byo_ai_providers\)",
                 )
                 (_, shared), = hcl_blocks(locals_source, re.compile(r"ai_mode_env_vars\s*=\s*\{"))
                 self.assertRegex(shared, r"CNA_AI_CONFIG_EPOCH\s*=\s*terraform_data\.ai_config_epoch\.id\b")
@@ -3333,6 +3335,68 @@ class AIConfigEpochWiringTests(unittest.TestCase):
                                 compare.assert_called_once_with(f"compare/{oldest}...{commit}?per_page=1")
                             else:
                                 compare.assert_not_called()
+
+
+class ByoDeployGateWiringTests(unittest.TestCase):
+    """AWS #217 (AWS R-021): CNA_ENABLE_BYO_API is checked before any AWS
+    session and reaches every Terraform plan that reads ai_mode or the BYO
+    egress allowlist, so no plan can run with the gate left at its default."""
+
+    RESOLVER_CALL = re.compile(r"^\s*resolve_byo_ai_config\b(.*)$", re.MULTILINE)
+    PLAN_STEP = re.compile(r"^Terraform (?:drift )?plan\b(?! summary)")
+    GATE_EXPORT = 'export TF_VAR_enable_byo_api="$ENABLE_BYO_API"'
+    PROVIDERS_EXPORT = 'export TF_VAR_byo_ai_providers="$BYO_AI_PROVIDERS_JSON"'
+    EXPECTED_PLAN_STEPS = {
+        "210-deploy.yml": 5,
+        "330-teardown.yml": 1,
+        "350-drift-dev.yml": 2,
+        "360-drift-prod.yml": 2,
+    }
+
+    @staticmethod
+    def _workflow(name):
+        return yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
+
+    def test_gate_runs_in_policy_gates_before_any_aws_session(self):
+        jobs = self._workflow("210-deploy.yml")["jobs"]
+        steps = jobs["policy-gates"]["steps"]
+        names = [step.get("name", "") for step in steps]
+        gate = names.index("Require the BYO deploy gate (R-021)")
+        oidc = next(i for i, step in enumerate(steps) if "configure-aws-credentials" in str(step.get("uses", "")))
+        self.assertLess(gate, oidc, "the R-021 gate must run before the policy-gates job opens an AWS session")
+        self.assertNotIn("if", steps[gate], "the gate must run in every mode: a bad spelling fails saas too")
+        self.assertEqual(steps[gate]["env"].get("VAR_ENABLE_BYO_API"), "${{ vars.CNA_ENABLE_BYO_API }}")
+        self.assertEqual(len(self.RESOLVER_CALL.findall(steps[gate]["run"])), 1)
+
+        def ancestors(job):
+            needs = jobs[job].get("needs") or []
+            needs = [needs] if isinstance(needs, str) else needs
+            return set(needs).union(*(ancestors(n) for n in needs)) if needs else set()
+
+        for name in jobs:
+            if name != "policy-gates":
+                with self.subTest(job=name):
+                    self.assertIn("policy-gates", ancestors(name), f"{name} could run before the R-021 gate")
+
+    def test_every_plan_step_carries_the_gate(self):
+        for workflow, expected in self.EXPECTED_PLAN_STEPS.items():
+            plans = [
+                step
+                for job in self._workflow(workflow)["jobs"].values()
+                for step in job.get("steps", [])
+                if self.PLAN_STEP.match(step.get("name", ""))
+            ]
+            self.assertEqual(len(plans), expected, f"{workflow}: plan step inventory changed; review its R-021 wiring")
+            for step in plans:
+                with self.subTest(workflow=workflow, step=step["name"]):
+                    script = step["run"]
+                    calls = self.RESOLVER_CALL.findall(script)
+                    self.assertEqual(len(calls), 1, "each plan step resolves the BYO config exactly once")
+                    self.assertEqual(len(re.findall(r'"\$\w+"', calls[0])), 4, "the resolver takes the gate as its 4th argument")
+                    self.assertIn(self.GATE_EXPORT, script)
+                    self.assertLess(script.index(calls[0]), script.index(self.GATE_EXPORT))
+                    if "(platform)" in step["name"]:
+                        self.assertIn(self.PROVIDERS_EXPORT, script, "the platform allowlist needs the resolved providers")
 
 
 class FastRedeployAIEpochTests(_ShellStepTestCase):

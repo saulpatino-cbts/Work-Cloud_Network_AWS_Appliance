@@ -22,11 +22,12 @@ shell body against a stubbed `terraform` and requires the set of directories
 the step actually reaches to EQUAL the discovered set.
 
 `--with-tests` narrows the list to the roots that carry a Terraform test suite.
-No root in this appliance carries one today, so no step reads it yet; it exists
-because the sibling's `terraform test` step hardcoded two paths for exactly the
-reason the validate loop hardcoded four, and the day a suite lands here the
-answer must already come from one place. Terraform looks for `*.tftest.hcl` in
-the root itself and in its `tests/` directory, so that is what this looks for.
+300-validate's `terraform test` step loops over it; the first suites are the
+platform roots' BYO egress tests (AWS #217). It exists because the sibling's
+`terraform test` step hardcoded two paths for exactly the reason the validate
+loop hardcoded four, so the answer comes from one place. Terraform looks for
+`*.tftest.hcl` in the root itself and in its `tests/` directory, so that is
+what this looks for.
 
 Output is sorted, LF-separated, posix-separated, and relative to the repository
 root, so it is safe to read with `while IFS= read -r`. LF is explicit: on

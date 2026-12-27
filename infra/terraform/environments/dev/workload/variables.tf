@@ -320,6 +320,17 @@ variable "ai_mode" {
     error_message = "ai_mode must be \"saas\" or \"byo-api\"."
   }
 }
+variable "enable_byo_api" {
+  description = "Deploy-time gate for ai_mode = byo-api (AWS #217, AWS R-021; mirror of Azure #173). Set from the repository variable CNA_ENABLE_BYO_API by 210-deploy, which must be exactly true or false. A byo-api plan is refused unless it is true; drift workflows derive it from the recorded catalog mode."
+  type        = bool
+  default     = false
+  nullable    = false
+
+  validation {
+    condition     = var.enable_byo_api || var.ai_mode != "byo-api"
+    error_message = "ai_mode = \"byo-api\" requires enable_byo_api = true. Set the repository variable CNA_ENABLE_BYO_API to true only once a byo-api customer is approved (AWS #217)."
+  }
+}
 
 variable "bedrock_model_id" {
   description = "Customer-selected Bedrock foundation model ID or source ARN for saas. Use an ID supported for on-demand inference in the target Region (regional processing), or a system-defined inference profile ID or ARN when that model is profile-only: a geographic prefix keeps processing inside that geography, and a global. profile also needs bedrock_allow_global_inference = true. No model is assumed."

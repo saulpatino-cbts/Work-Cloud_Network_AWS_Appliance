@@ -161,11 +161,27 @@ jobs:
           fi
           echo "failure_kind=check-failed" >> "$GITHUB_OUTPUT"
 
-      # The AWS platform root declares no ai_mode (no firewall egress rule to
-      # open); region and short code are the only inputs it takes from CI.
+      # The AWS platform root declares no ai_mode, but its DNS firewall admits
+      # the BYO provider hosts and learn.microsoft.com only under the R-021
+      # gate (AWS #217). Drift plans with the mode the release catalog
+      # recorded: a recorded byo-api release was deployed with the gate on, so
+      # enable_byo_api is derived as true and that release still plans, whatever
+      # CNA_ENABLE_BYO_API reads today.
       - name: Terraform drift plan (platform)
         working-directory: infra/terraform/environments/dev/platform
+        env:
+          VAR_AI_ENGINE_DEFAULT: ${{ vars.CNA_AI_ENGINE_DEFAULT }}
+          VAR_BYO_AI_PROVIDERS: ${{ vars.CNA_BYO_AI_PROVIDERS }}
         run: |
+          CATALOG="$GITHUB_WORKSPACE/.deployment-catalog/dev/latest.json"
+          AI_MODE="saas"
+          if [ -f "$CATALOG" ]; then AI_MODE=$(jq -r '.ai_mode // "saas"' "$CATALOG"); fi
+          ENABLE_BYO_API_FLAG=false
+          if [ "$AI_MODE" = "byo-api" ]; then ENABLE_BYO_API_FLAG=true; fi
+          source "$GITHUB_WORKSPACE/scripts/ci/resolve_byo_ai_config.sh"
+          resolve_byo_ai_config "$AI_MODE" "$VAR_AI_ENGINE_DEFAULT" "$VAR_BYO_AI_PROVIDERS" "$ENABLE_BYO_API_FLAG"
+          export TF_VAR_enable_byo_api="$ENABLE_BYO_API"
+          export TF_VAR_byo_ai_providers="$BYO_AI_PROVIDERS_JSON"
           # -detailed-exitcode: 0 = clean, 2 = drift (warn), anything else = the
           # plan itself failed and must fail the job, never be read as "no drift".
           EXIT=0
@@ -282,8 +298,13 @@ jobs:
             exit 1
           fi
           AI_MODE=$(catalog_value '.ai_mode' "saas")
+          # AWS #217: a recorded byo-api release was deployed with the R-021
+          # gate on, so drift derives it from the record, not today's variable.
+          ENABLE_BYO_API_FLAG=false
+          if [ "$AI_MODE" = "byo-api" ]; then ENABLE_BYO_API_FLAG=true; fi
           source "$GITHUB_WORKSPACE/scripts/ci/resolve_byo_ai_config.sh"
-          resolve_byo_ai_config "$AI_MODE" "$VAR_AI_ENGINE_DEFAULT" "$VAR_BYO_AI_PROVIDERS"
+          resolve_byo_ai_config "$AI_MODE" "$VAR_AI_ENGINE_DEFAULT" "$VAR_BYO_AI_PROVIDERS" "$ENABLE_BYO_API_FLAG"
+          export TF_VAR_enable_byo_api="$ENABLE_BYO_API"
           AZURE_MCP_ENDPOINT=$(optional_var "$VAR_AZURE_MCP_ENDPOINT")
           AZURE_MCP_TRANSPORT=$(optional_var "$VAR_AZURE_MCP_TRANSPORT")
           AWS_MCP_ENDPOINT=$(optional_var "$VAR_AWS_MCP_ENDPOINT")

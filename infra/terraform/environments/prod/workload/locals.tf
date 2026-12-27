@@ -1,7 +1,10 @@
 resource "terraform_data" "ai_config_epoch" {
   triggers_replace = {
-    mode      = var.ai_mode
-    providers = local.effective_byo_ai_providers
+    mode = var.ai_mode
+    # The epoch tracks the provider SET, not its order: reordering
+    # CNA_BYO_AI_PROVIDERS changes only Core's tie-break, not which keys are
+    # valid, so it must not invalidate stored keys. The env var is never sorted.
+    providers = sort(local.effective_byo_ai_providers)
   }
 }
 
@@ -25,8 +28,11 @@ locals {
   }
 
   # ── AI mode ─────────────────────────────────────────────────────────────────
-  ai_saas                    = var.ai_mode == "saas"
-  effective_byo_ai_providers = local.ai_saas ? [] : sort(distinct(var.byo_ai_providers))
+  ai_saas = var.ai_mode == "saas"
+  # Order is preserved (AWS #217 contract parity with Azure #153; AWS #52
+  # audit): the list order is Core's tie-break when both BYO keys are present,
+  # so it is passed through as configured, only de-duplicated.
+  effective_byo_ai_providers = local.ai_saas ? [] : distinct(var.byo_ai_providers)
 
   # Mode-independent runtime contract, injected into both services. The
   # app resolves its engine family from these (apps/cna-web/lib/ai-engine-rules.ts,
