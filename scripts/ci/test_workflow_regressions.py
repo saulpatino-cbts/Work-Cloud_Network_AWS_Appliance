@@ -9226,6 +9226,67 @@ class ByoExitGuardWiringTests(unittest.TestCase):
         )
         self._assert_guard_step(steps[recheck])
 
+    def test_the_recheck_precedes_every_step_that_changes_the_live_environment(self):
+        """AWS #248, mirroring Azure #198/#200: the recheck runs after the job's
+        approval, with no `if:`, before anything that changes the live environment.
+
+        On AWS no step changes the environment ahead of `Terraform apply
+        (workload)`: the database migration is not a workflow step but the
+        one-off migrator task that modules/compute/migrations.tf runs inside
+        that apply (scripts/ci/run_ecs_migrator.sh). So every step before the
+        recheck must be read-only, and the migrator and every live change come
+        after it."""
+        job = _deploy_workflow()["jobs"][APPLYING_JOB]
+        self.assertEqual(
+            job.get("environment"),
+            "${{ inputs.environment == 'prod' && 'hub' || inputs.environment }}",
+            "the recheck runs after the job's approval gate (prod: hub)",
+        )
+        steps = _steps(job)
+        names = [step.get("name") for step in steps]
+        recheck = names.index(BYO_EXIT_RECHECK_STEP)
+        self.assertNotIn("if", steps[recheck])
+        self.assertLess(recheck, names.index("Terraform apply (workload)"))
+        read_only = {
+            "Require a fresh 210 run",
+            "Checkout",
+            "Set up Terraform",
+            "Validate distinct client environment accounts",
+            "Configure AWS credentials (OIDC)",
+            "Verify target account",
+            "Resolve Terraform backend targets",
+            "Terraform init",
+            "Generate GitHub App Token",
+            "Terraform plan (workload) — post-platform",
+            "Refuse a workload plan the approval did not cover",
+            "Refuse a workload plan that destroys protected data",
+            "Refuse a workload plan that loses a credential key",
+        }
+        self.assertLessEqual(
+            set(names[:recheck]),
+            read_only,
+            "a step that can change the live environment was added ahead of the BYO exit recheck",
+        )
+        changing = (
+            "terraform apply",
+            "run_ecs_migrator",
+            "aws ecs run-task",
+            "aws ecs update-service",
+            "aws ssm put-parameter",
+            "aws ssm delete-parameter",
+            "aws rds",
+            "aws s3 cp",
+            "aws s3 sync",
+            "aws secretsmanager put",
+        )
+        for step in steps[:recheck]:
+            run = step.get("run", "").lower()
+            for verb in changing:
+                with self.subTest(step=step.get("name"), verb=verb):
+                    self.assertNotIn(verb, run)
+        migrations = (ROOT / "infra/terraform/modules/compute/migrations.tf").read_text(encoding="utf-8")
+        self.assertIn("run_ecs_migrator.sh", migrations, "the migrator still runs inside the workload apply")
+
     def test_only_210_reads_the_confirmation(self):
         for path in sorted(WORKFLOWS.glob("*.yml")):
             text = path.read_text(encoding="utf-8")

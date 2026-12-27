@@ -1365,7 +1365,10 @@ and `210` refuses it before the platform apply (AWS #243, #245) whenever any of 
 - **the lasting BYO marker**, the SSM parameter `/<name prefix>/byo-api-active`, for when ECS has
   no tasks. Terraform does not manage it, so no apply or destroy removes it. The guard step writes
   it on every `byo-api` run **before** any apply, so a failed `byo-api` apply still leaves it;
-- the workload state's `ai_mode` output and the release catalog's `latest.json`.
+- the workload state's `ai_mode` output and the release catalog's `latest.json`. A state counts
+  as greenfield only when it has no resources **and** no `ai_mode` output; an output that is
+  present must be `saas` or `byo-api`, and anything else (`unknown`, `null`, `""`) fails the run
+  (AWS #248).
 
 Any ECS or SSM read error other than a missing cluster, service or parameter fails the run,
 confirmed or not. The deploy role reads and writes only that one parameter (`ByoApiMarker` in
@@ -1373,8 +1376,10 @@ both deploy-policy copies, and the three `ssm:` parameter actions in the bootstr
 an environment bootstrapped before AWS #245 must **re-run the bootstrap** before its next `210`;
 until then the guard fails with `AccessDenied` and says so. Empty or `false`
 refuses; any other value (`True`, `yes`, `1`) fails every `210` run. `230` replays the recorded
-mode, so it never asks for the exit. The `apply` job runs the same check again right before
-the workload apply, after its own approval. To revoke a confirmation during prod's approval
+mode, so it never asks for the exit. The `apply` job runs the same check again after its own
+approval, with no condition, ahead of every step that changes the live environment: on AWS the
+database migration is the one-off migrator task that the workload apply itself runs, so no
+change precedes the recheck (AWS #248). To revoke a confirmation during prod's approval
 wait, set the environment variable to `false` (`gh variable set CNA_BYO_EXIT_CONFIRMED --env
 GH_ENV --body false`): deleting it would expose a repository-scoped `true`, if one exists, and
 the recheck would still allow the exit. The recheck then stops the workload apply only: the
@@ -1389,9 +1394,10 @@ and the exit stays refused).
 1. **Show every provider.** Core's AI Engine page lists only the providers in
    `CNA_BYO_AI_PROVIDERS`, so a key saved for a provider since removed from it is hidden. If the
    allowlist ever named a provider it no longer names, put every such provider back in the
-   `CNA_BYO_AI_PROVIDERS` variable of the `GH_ENV` GitHub environment (the one `210` reads) and
-   run `210` in `byo-api` (same images) first. Expected evidence: the page
-   shows every provider the environment ever allowed.
+   `CNA_BYO_AI_PROVIDERS` variable of the `GH_ENV` GitHub environment (the one `210` reads).
+   Then run `210` with `ai_mode: byo-api` (same images), so the AI Engine page shows the stored
+   credentials before step 3 removes them (AWS #248). Expected evidence: the run succeeds and the
+   page shows every provider the environment ever allowed.
 2. **Freeze BYO credential saves.** Tell every admin of the environment that no BYO credential
    may be saved from step 3 until the `saas` release in step 5 has finished and the old web tasks
    are gone, including prod's wait for the `apply` approval. A key saved inside that window makes

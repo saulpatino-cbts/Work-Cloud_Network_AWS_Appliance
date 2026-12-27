@@ -246,6 +246,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   statically and by unit tests only; nothing was run against ECR.
 
 ### Changed
+- **The byo-api exit guard takes Azure's review fixes
+  ([AWS #248](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/248),
+  mirroring [Azure #200](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/pull/200)).**
+  An empty workload state is greenfield only when it also has no `ai_mode` output; a present
+  output that is not `saas` or `byo-api` (`unknown`, `null`, `""`) now fails the run instead of
+  passing. The refusal's recovery text tells the owner to run `210` in `byo-api` first so the AI
+  Engine page shows the stored credentials before they are removed. The `apply` job's recheck
+  stays after its approval with no condition; a new regression test asserts that every step
+  ahead of it is read-only, because on AWS the database migration runs inside
+  `Terraform apply (workload)` (`modules/compute/migrations.tf`), not as a step before it.
 - **`220-fast-redeploy` is api-only (AWS #240).** With the migration floor at
   core `44003d0` (CORE #356) no web image can both pass the floor and predate
   the shared rate-limit migration (core `e635c3f`), which is all 220 used to

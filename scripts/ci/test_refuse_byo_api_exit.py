@@ -44,6 +44,13 @@ class ByoExitGuardTests(unittest.TestCase):
             message = self.assertRefused("nothing confirms", confirmation=confirmation)
             for step in ("Admin -> AI Engine", "CNA_BYO_EXIT_CONFIRMED", "`true`", "run 210", "delete the variable"):
                 self.assertIn(step, message)
+            self.assertIn(
+                "run 210 with ai_mode=byo-api (with every provider it ever allowed back in CNA_BYO_AI_PROVIDERS) "
+                "so the Admin -> AI Engine page shows the stored BYO credentials",
+                message,
+                "the owner must make the credentials visible before removing them (AWS #248)",
+            )
+            self.assertLess(message.index("run 210 with ai_mode=byo-api"), message.index("remove every stored BYO"))
 
     def test_the_catalog_alone_naming_byo_api_is_enough(self):
         message = self.assertRefused("release catalog", raw=state("saas"), catalog=self.catalog({"ai_mode": "byo-api"}))
@@ -83,6 +90,17 @@ class ByoExitGuardTests(unittest.TestCase):
         empty["outputs"]["ai_mode"]["value"] = "saas"
         info, _ = guard.check("saas", "", json.dumps(empty), "")
         self.assertIn("does not leave byo-api", info[0])
+
+    def test_an_empty_state_with_an_unreadable_ai_mode_output_fails_closed(self):
+        """AWS #248: a present output must be saas or byo-api; only an absent one is a greenfield."""
+        for output in ({"value": "unknown"}, {"value": None}, {"value": ""}, None, "byo-api"):
+            with self.subTest(output=output):
+                empty = {"version": 4, "resources": [], "outputs": {"ai_mode": output}}
+                for requested in ("saas", "byo-api"):
+                    self.assertRefused("no readable `ai_mode`", requested=requested, raw=json.dumps(empty))
+        for absent in ({"version": 4, "resources": []}, {"version": 4, "resources": [], "outputs": {}}):
+            info, _ = guard.check("saas", "", json.dumps(absent), "")
+            self.assertIn("does not leave byo-api", info[0])
 
     def test_an_unused_true_is_reported(self):
         _, unused = guard.check("byo-api", "true", state(), "")
