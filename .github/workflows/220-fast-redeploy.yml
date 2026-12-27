@@ -179,7 +179,8 @@ jobs:
       # roll ANY signed image, including one built before a core migration
       # that cannot be undone -- core cf4d389 dropped three Account columns,
       # so every image built before it fails every sign-in against the
-      # migrated schema while existing sessions keep working. A signature
+      # migrated schema while existing sessions keep working (core 9aab3d5,
+      # CORE #304, is a second floor: the v2 credential-ciphertext reader). A signature
       # proves who built an image, not when, so this is a separate gate:
       # scripts/ci/check_rollback_schema_floor.py (cloud-neutral, the same
       # bytes as the sibling appliance's copy, AZURE #127) reads each image's core commit from its tag, asks

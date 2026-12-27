@@ -1527,7 +1527,13 @@ An environment that has never been deployed is never touched by `230`.
   before one runs against a schema it does not understand. The first is core `cf4d389`
   (CORE #166, migration `20261213000017_audit_event_and_drop_oauth_tokens`), which drops three
   `Account` columns: an older image fails **every sign-in** while existing sessions keep
-  working, so the outage is quiet. `scripts/ci/check_rollback_schema_floor.py` holds the list
+  working, so the outage is quiet. The second is core `9aab3d5` (CORE #304, the CORE #165
+  keyring reader from core pull request #306): it adds no migration, but it is the first build
+  that can read the v2 credential ciphertext CORE #304 makes the core write, so an older image
+  could not decrypt any stored cloud credential or BYO AI key written after that switch. No
+  `210` rollback, release or `220` swap can reach an image from before it — including the
+  published `sha-cf4d389` release, which satisfied the first floor only.
+  `scripts/ci/check_rollback_schema_floor.py` holds the list
   of such floors. `210` (both release and rollback mode, so a pasted old reference, a stale
   update-available issue or a new `230` run that names old images is caught too; in the
   policy-gates job,

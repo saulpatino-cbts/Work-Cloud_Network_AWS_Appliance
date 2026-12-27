@@ -439,7 +439,9 @@ jobs:
       # floor). Core cf4d389
       # dropped three Account columns, so every image built before it fails
       # every sign-in against the migrated schema while existing sessions
-      # keep working: a quiet outage, and the schema cannot go back.
+      # keep working: a quiet outage, and the schema cannot go back. Core
+      # 9aab3d5 (CORE #304) is the v2 credential-ciphertext reader; an image
+      # before it cannot decrypt credentials the core writes after #304.
       # scripts/ci/check_rollback_schema_floor.py (cloud-neutral, the same
       # bytes as the sibling appliance's copy, AZURE #127) reads each
       # EFFECTIVE_* image's core commit from its tag, asks the core repository
