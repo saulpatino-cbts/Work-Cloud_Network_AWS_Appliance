@@ -17,9 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   prior migrator task is `RUNNING`, `PENDING` or stopping, and the web ECS
   service holds exactly one `COMPLETED` deployment with no `draining` target in
   its target groups (read from the live service, so a replaced target group is
-  covered). It polls for the new compute-module variable
-  `migration_drain_timeout_seconds` (default 600, 0–3600), then fails closed
-  with an `::error::` naming what is still running; an unreadable state fails at
+  covered). It polls for `migration_drain_timeout_seconds` (a variable of both
+  workload roots, forwarded to the compute module; default 600, 0–3600; the
+  sleep is capped so it never waits past it), then fails closed
+  with an `::error::` naming what is still running and the recovery path
+  (`220-fast-redeploy` to a healthy, floor-compatible image, then a fresh
+  `210`); an unreadable state — including a service with no target group or a
+  target with no reported state — fails at
   once, and a web service that does not exist yet passes. All calls are
   read-only and already granted to the deploy role, so no deploy-policy change
   is needed. The Azure appliance must mirror the gate structurally (its

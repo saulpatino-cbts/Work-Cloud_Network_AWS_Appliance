@@ -526,6 +526,13 @@ variable "web_tls_mode" {
   }
 }
 
+variable "migration_drain_timeout_seconds" {
+  description = "CORE #341 drain gate: seconds the migration runner waits for an older web rollout to finish and its targets to drain before it refuses to start the migrator. Whole seconds, 0-3600 (validated by the compute module). Raise it only if a slow rollout trips the gate. See \"Migration drain gate\" in README.md."
+  type        = number
+  default     = 600
+  nullable    = false
+}
+
 # ─── X-Ray / Observability ────────────────────────────────────────────────────
 variable "enable_xray" {
   description = "Enable X-Ray distributed tracing. Mirrors Azure Application Insights."

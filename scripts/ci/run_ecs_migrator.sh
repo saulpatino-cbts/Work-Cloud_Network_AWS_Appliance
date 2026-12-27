@@ -96,7 +96,11 @@ wait_for_prior_tasks() {
 # web rollout may be in flight while it runs. Terraform runs this script before
 # either service is updated (migrations.tf), so the web serving now is the
 # previous release; what must be gone is anything older still rolling or
-# draining (a failed or unfinished 210/220 rollout). The web service must hold
+# draining (a failed or unfinished 210/220 rollout). The previous release keeps
+# serving while the migrator runs: draining it too would need downtime, and on
+# AWS no break-glass local admin is ever seeded (no LOCAL_ADMIN_PASSWORD), so
+# there is no local-admin login for that older web to race against the
+# revocation. The web service must hold
 # exactly one deployment with no rollout in progress, and no target in any of
 # its target groups may be draining. Prints what is still pending and returns
 # 1; returns 2 when the state cannot be read. A missing or inactive service
@@ -132,9 +136,12 @@ check_web_drained() {
     ' <<< "$described"
     return 1
   fi
+  # The web service always declares a target group (compute main.tf); an empty
+  # or malformed list is unreadable state, not proof that nothing is draining.
   if ! target_groups=$(jq -r '
-    if (.services[0].loadBalancers // [] | all(.[]; .targetGroupArn | type == "string" and startswith("arn:")))
-    then (.services[0].loadBalancers // [])[].targetGroupArn else error("Invalid web load balancer list") end
+    if (.services[0].loadBalancers | type == "array" and length > 0 and
+        all(.[]; .targetGroupArn | type == "string" and startswith("arn:")))
+    then .services[0].loadBalancers[].targetGroupArn else error("Invalid web load balancer list") end
   ' <<< "$described"); then
     echo "::error::Could not read the web service target groups." >&2
     return 2
@@ -143,14 +150,18 @@ check_web_drained() {
   while IFS= read -r target_group; do
     [[ -n "$target_group" ]] || continue
     if ! health=$(aws_here elbv2 describe-target-health --target-group-arn "$target_group" --output json) ||
-       ! jq -e '.TargetHealthDescriptions | type == "array"' <<< "$health" >/dev/null; then
+       ! jq -e '.TargetHealthDescriptions | type == "array" and
+         all(.[]; .TargetHealth.State | type == "string" and length > 0)' <<< "$health" >/dev/null; then
       echo "::error::Could not read target health for $target_group." >&2
       return 2
     fi
-    pending=$(jq -r --arg tg "$target_group" '
+    if ! pending=$(jq -r --arg tg "$target_group" '
       .TargetHealthDescriptions[] | select(.TargetHealth.State == "draining") |
         "Draining web target \(.Target.Id):\(.Target.Port // "?") in \($tg)"
-    ' <<< "$health")
+    ' <<< "$health"); then
+      echo "::error::Could not parse target health for $target_group." >&2
+      return 2
+    fi
     [[ -z "$pending" ]] || draining+="${pending}"$'\n'
   done <<< "$target_groups"
   if [[ -n "$draining" ]]; then
@@ -160,8 +171,11 @@ check_web_drained() {
   echo "Web service $MIGRATION_WEB_SERVICE has one completed deployment and no draining targets."
 }
 
+# Probes once, then sleeps no further than the deadline before each retry, so
+# the last probe happens at the deadline and nothing is accepted after it. A
+# timeout of 0 probes once.
 wait_for_web_drained() {
-  local deadline=$((SECONDS + MIGRATION_DRAIN_TIMEOUT_SECONDS)) status
+  local deadline=$((SECONDS + MIGRATION_DRAIN_TIMEOUT_SECONDS)) status remaining
   while :; do
     status=0
     check_web_drained || status=$?
@@ -169,11 +183,12 @@ wait_for_web_drained() {
       0) return 0 ;;
       2) return 1 ;;
     esac
-    if (( SECONDS >= deadline )); then
-      echo "::error::Older web traffic is still rolling or draining after ${MIGRATION_DRAIN_TIMEOUT_SECONDS}s (see above). Let the web rollout finish (or fix it) before a fresh 210; the migrator was not started." >&2
+    remaining=$((deadline - SECONDS))
+    if (( remaining <= 0 )); then
+      echo "::error::Older web traffic is still rolling or draining after ${MIGRATION_DRAIN_TIMEOUT_SECONDS}s (see above); the migrator was not started. Let the web rollout finish and retry 210. If a bad image keeps it rolling, every 210 (rollback included) stops here: run 220-fast-redeploy to a healthy, floor-compatible image, then a fresh 210." >&2
       return 1
     fi
-    sleep "$MIGRATION_DRAIN_POLL_SECONDS"
+    sleep $(( MIGRATION_DRAIN_POLL_SECONDS < remaining ? MIGRATION_DRAIN_POLL_SECONDS : remaining ))
   done
 }
 

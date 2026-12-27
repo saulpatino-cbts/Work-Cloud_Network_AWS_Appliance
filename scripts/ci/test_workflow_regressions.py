@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from unittest.mock import patch
 
@@ -3449,6 +3450,7 @@ case "$1 $2 $3" in
       greenfield) echo '{"services":[],"failures":[{"reason":"MISSING"}]}'; exit 0 ;;
       inactive) echo '{"services":[{"serviceName":"web","status":"INACTIVE","deployments":[]}],"failures":[]}'; exit 0 ;;
       denied) exit 254 ;;
+      no-target-group) lb='[]'; deployments="$one" ;;
       rolling) deployments='[{"id":"ecs-svc/2","status":"PRIMARY","rolloutState":"IN_PROGRESS"},{"id":"ecs-svc/1","status":"ACTIVE","rolloutState":"COMPLETED"}]' ;;
       rolling-then-done)
         if [[ -f "$WEB_SETTLED" ]]; then deployments="$one"
@@ -3460,6 +3462,7 @@ case "$1 $2 $3" in
     [[ "$4" == "$WEB_TG" ]] || exit 113
     case "$WEB_SCENARIO" in
       draining) echo '{"TargetHealthDescriptions":[{"Target":{"Id":"10.0.1.5","Port":3000},"TargetHealth":{"State":"healthy"}},{"Target":{"Id":"10.0.1.9","Port":3000},"TargetHealth":{"State":"draining"}}]}' ;;
+      no-state) echo '{"TargetHealthDescriptions":[{"Target":{"Id":"10.0.1.5","Port":3000},"TargetHealth":{}}]}' ;;
       *) echo '{"TargetHealthDescriptions":[{"Target":{"Id":"10.0.1.5","Port":3000},"TargetHealth":{"State":"healthy"}}]}' ;;
     esac ;;
   "ecs run-task --cluster")
@@ -3617,6 +3620,7 @@ esac
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(evidence, result.stdout)
                 self.assertIn("still rolling or draining after 2s", result.stderr)
+                self.assertIn("220-fast-redeploy", result.stderr)
                 self.assertGreater(calls.count("ecs describe-services"), 1)
                 self.assertNotIn("ecs run-task", calls)
                 self.assertNotIn("ecs stop-task", calls)
@@ -3628,6 +3632,31 @@ esac
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Could not describe the web service test-web", result.stderr)
         self.assertEqual(calls.count("ecs describe-services"), 1)
+        self.assertNotIn("ecs run-task", calls)
+
+    def test_unconfirmed_target_health_refuses_without_waiting(self):
+        for web, evidence in (
+            ("no-target-group", "Could not read the web service target groups"),
+            ("no-state", "Could not read target health for"),
+        ):
+            with self.subTest(web=web):
+                result, calls = self.run_migrator(
+                    "success", WEB_SCENARIO=web, MIGRATION_DRAIN_TIMEOUT_SECONDS="60",
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(evidence, result.stderr)
+                self.assertEqual(calls.count("ecs describe-services"), 1)
+                self.assertNotIn("ecs run-task", calls)
+
+    def test_the_poll_never_sleeps_past_the_drain_deadline(self):
+        started = time.monotonic()
+        result, calls = self.run_migrator(
+            "success", WEB_SCENARIO="rolling",
+            MIGRATION_DRAIN_TIMEOUT_SECONDS="1", MIGRATION_DRAIN_POLL_SECONDS="30",
+        )
+        self.assertLess(time.monotonic() - started, 20)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("still rolling or draining after 1s", result.stderr)
         self.assertNotIn("ecs run-task", calls)
 
     def test_rollout_that_finishes_within_the_wait_lets_the_migrator_run(self):

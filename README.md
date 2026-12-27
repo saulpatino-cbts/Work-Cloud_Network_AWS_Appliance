@@ -1526,11 +1526,18 @@ An environment that has never been deployed is never touched by `230`.
   target `draining` in any of its target groups. Terraform runs the migrator
   before either service changes, so the web serving then is the previous
   release; the gate refuses anything older still rolling or draining (an
-  unfinished `210` or `220` rollout). It polls read-only (`ecs:List*`,
+  unfinished `210` or `220` rollout). The previous release keeps serving while
+  the migrator runs (draining it would need downtime); that is safe here because
+  AWS seeds no break-glass local admin, so no local-admin login can race the
+  revocation. It polls read-only (`ecs:List*`,
   `ecs:Describe*`, `elasticloadbalancing:DescribeTargetHealth`, all already in
-  the deploy role) for `migration_drain_timeout_seconds` (compute module,
-  default 600, 0–3600), then fails with an `::error::` naming what is still
-  running and never starts the migrator. A web service that does not exist yet
+  the deploy role) for `migration_drain_timeout_seconds` (a workload-root
+  variable, default 600, 0–3600; never sleeping past it), then fails with an
+  `::error::` naming what is still running and never starts the migrator. A
+  service with no target group or a target with no reported state is unreadable
+  and refused at once. If a bad image leaves the web rollout stuck, every `210`
+  (rollback included) stops here: run `220-fast-redeploy` to a healthy,
+  floor-compatible image, then a fresh `210`. A web service that does not exist yet
   passes. Since the core's rollback floor includes CORE #356 (see *Migration
   floor*), rollback to an older web/migrator pair is refused.
 - **Rollback:** `210` with `deploy_mode: rollback`. With every `previous_*` reference empty,
