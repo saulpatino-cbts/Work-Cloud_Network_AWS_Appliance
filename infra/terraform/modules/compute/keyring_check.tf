@@ -26,6 +26,8 @@ locals {
   keyring_check_script  = "${path.module}/../../../../scripts/ci/run_ecs_keyring_check.sh"
   # Fixed by the core image (WORKDIR /app); the same commands the README's
   # owner runbook passes as overrides.
+  # Fails closed on a pre-core-#357 web image: its parser accepts only --apply
+  # and --help and exits 2 on any other argument; older images lack the script.
   keyring_check_command = ["node", "credential-tools/scripts/reencrypt-credentials.mjs", "--check-keyrings"]
   byo_readiness_command = ["node", "credential-tools/scripts/reencrypt-credentials.mjs", "--byo"]
   # The BYO keyring and DATABASE_URL only: the readiness check, like the

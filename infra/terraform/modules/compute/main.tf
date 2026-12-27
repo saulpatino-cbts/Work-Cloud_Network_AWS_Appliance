@@ -340,7 +340,9 @@ resource "aws_lb_listener_rule" "origin_verify" {
   # after the migrator's preflight saw no web rollout and no draining target
   # (scripts/ci/run_ecs_migrator.sh). Without this edge, a web_tls_mode flip
   # could switch traffic to the new, empty group in parallel with the gate.
-  depends_on = [terraform_data.migration]
+  # AWS #231: likewise behind the BYO readiness gate, so a refusal leaves the
+  # rule on the old group instead of an empty one returning 503s.
+  depends_on = [terraform_data.migration, terraform_data.byo_readiness]
 }
 
 # ─── Service Connect (private web → api path) ─────────────────────────────────

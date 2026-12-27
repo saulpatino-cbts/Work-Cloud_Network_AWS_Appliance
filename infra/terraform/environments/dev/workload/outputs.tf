@@ -125,20 +125,20 @@ output "credential_encryption_keys_previous_secret_name" {
   value       = module.runtime.credential_encryption_keys_previous_secret_name
 }
 
-# AWS #231. Version IDs and names only, never values, of the BYO keyring;
-# null outside byo-api mode.
+# AWS #231. Version IDs and names only, never values, of the BYO keyring.
+# The secrets exist in every AI mode; only byo-api injects them.
 output "byo_keyring_version" {
-  description = "Current BYO keyring version: <current key version id>+<previous keys version id>, or null outside byo-api mode."
+  description = "Current BYO keyring version: <current key version id>+<previous keys version id>. Present in every AI mode; injected only in byo-api."
   value       = module.runtime.byo_keyring_version
 }
 
 output "byo_key_encryption_key_secret_name" {
-  description = "Secrets Manager name of the current BYO key encryption key, or null outside byo-api mode."
+  description = "Secrets Manager name of the current BYO key encryption key. Present in every AI mode; injected only in byo-api."
   value       = module.runtime.byo_key_encryption_key_secret_name
 }
 
 output "byo_key_encryption_keys_previous_secret_name" {
-  description = "Secrets Manager name of the retired (decrypt-only) BYO keys list, or null outside byo-api mode."
+  description = "Secrets Manager name of the retired (decrypt-only) BYO keys list. Present in every AI mode; injected only in byo-api."
   value       = module.runtime.byo_key_encryption_keys_previous_secret_name
 }
 

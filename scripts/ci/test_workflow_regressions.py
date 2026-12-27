@@ -3846,6 +3846,8 @@ class MigrationDrainGateTerraformWiringTests(unittest.TestCase):
                 depends = re.search(r"depends_on\s*=\s*\[([^\]]*)\]", self.block("main.tf", header))
                 self.assertIsNotNone(depends)
                 self.assertIn("terraform_data.migration", depends.group(1))
+                # AWS #231: a BYO readiness refusal must not move traffic either.
+                self.assertIn("terraform_data.byo_readiness", depends.group(1))
 
     def test_the_gate_receives_what_it_needs_to_find_an_outgoing_target_group(self):
         body = self.block("migrations.tf", 'resource "terraform_data" "migration" {')

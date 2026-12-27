@@ -121,7 +121,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`terraform_data.byo_readiness`, `--byo` dry run with the BYO ring and `DATABASE_URL` only),
   refuses to roll either service while any stored BYO value is unreadable with the BYO ring
   alone. Every task definition pins the keyring secrets to the Secrets Manager version the gates
-  checked; the keyring check waits for the new web and api task definitions, so a refused apply leaves the cutover's web revision registered; `byo-api` requires the api and web images from the same Core build; the 210 BYO
+  checked; the keyring check waits for the new web and api task definitions, so a refused apply leaves the cutover's web revision registered; the web listener rule also waits for BYO readiness, so a refusal never moves traffic to an empty target group; `byo-api` requires the api and web images from the same Core build; the 210 BYO
   override must be canonical Base64 and the overlap check compares canonical forms. `--verify` and the quiesced cutover
   migration are owner runbook steps in README "BYO key encryption keyring"; do not roll back
   images alone after the migration. `100`, `210`, `330`, `350` and `360` carry the new secrets, and the #181 mode-change guard is kept as a conservative "no mode change mid-rotation" gate (its api check now only matters for pre-#231 state);
