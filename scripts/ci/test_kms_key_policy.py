@@ -141,7 +141,7 @@ EXTERNAL_CMK_CONSUMERS = {
     # ("observability", "aws_cloudwatch_log_group", "contributor_insights") was
     # here until board AWS ARCH-08 follow-up (#118) removed the orphan group.
     ("observability", "aws_sns_topic", "alarms"),
-    # The eight Secrets Manager secret BLOCKS (board AWS ARCH-05). They take
+    # The ten Secrets Manager secret BLOCKS (board AWS ARCH-05). They take
     # the key through var.kms_key_arn, so the same limit applies: this guard
     # checks that each one asks for a CMK, not which key arrives.
     # `origin_verify` is one block but two secrets — it is for_each over the
@@ -152,6 +152,9 @@ EXTERNAL_CMK_CONSUMERS = {
     ("runtime", "aws_secretsmanager_secret", "credential_encryption_key"),
     # Retired, decrypt-only credential keys (AWS #181).
     ("runtime", "aws_secretsmanager_secret", "credential_encryption_keys_previous"),
+    # The independent BYO key ring, byo-api mode only (AWS #231).
+    ("runtime", "aws_secretsmanager_secret", "byo_key_encryption_key"),
+    ("runtime", "aws_secretsmanager_secret", "byo_key_encryption_keys_previous"),
     ("runtime", "aws_secretsmanager_secret", "api_token"),
     ("runtime", "aws_secretsmanager_secret", "dockerhub"),
     ("runtime", "aws_secretsmanager_secret", "origin_verify"),
@@ -806,11 +809,14 @@ class RuntimeSecretScopeTests(unittest.TestCase):
         # Operator-only origin proof and agent-only registry credentials must
         # not enter the application's list of names.
         app_secret_ids = (
-            "api_token", "credential_encryption_key",
-            "credential_encryption_keys_previous", "database_url",
+            "api_token", "byo_key_encryption_key",
+            "byo_key_encryption_keys_previous", "database_url",
             "entra_client_secret", "nextauth_secret",
         )
-        for name in (*app_secret_ids, "dockerhub"):
+        # The cloud credential keyring is web-only (AWS #231, core #346): it is
+        # a separate list so the api's roles can be built without it.
+        cloud_keyring_ids = ("credential_encryption_key", "credential_encryption_keys_previous")
+        for name in (*app_secret_ids, *cloud_keyring_ids, "dockerhub"):
             leaf = "dockerhub-credentials" if name == "dockerhub" else name.replace("_", "-")
             self.assertEqual(runtime_names[name], f'"${{var.name_prefix}}/{leaf}"')
 
@@ -821,6 +827,25 @@ class RuntimeSecretScopeTests(unittest.TestCase):
         self.assertCountEqual(
             re.findall(r'"([^"]+)"', names.group(1)),
             [name.replace("_", "-") for name in app_secret_ids],
+        )
+        cloud = re.search(r"(?s)\bcloud_keyring_secret_names\s*=\s*\[(.*?)\]", locals_source)
+        self.assertIsNotNone(cloud, "expected an explicit cloud keyring secret list")
+        self.assertCountEqual(
+            re.findall(r'"([^"]+)"', cloud.group(1)),
+            [name.replace("_", "-") for name in cloud_keyring_ids],
+        )
+        self.assertEqual(
+            expression(locals_source, "cloud_keyring_secret_arns"),
+            '[for name in local.cloud_keyring_secret_names : "${local.runtime_arn_prefix}${name}-??????"]',
+        )
+        tiers = re.search(r"(?s)\becs_secret_arns\s*=\s*\{(.*?)\}", locals_source)
+        self.assertIsNotNone(tiers, "expected per-tier secret scopes")
+        self.assertEqual(
+            {k: v.strip() for k, v in re.findall(r"(?m)^\s*(\w+)\s*=\s*(.+)$", tiers.group(1))},
+            {
+                "web": "concat(local.app_secret_arns, local.cloud_keyring_secret_arns)",
+                "api": "local.app_secret_arns",
+            },
         )
         self.assertEqual(
             expression(locals_source, "runtime_arn_prefix"),
@@ -838,8 +863,8 @@ class RuntimeSecretScopeTests(unittest.TestCase):
         main = (identity / "main.tf").read_text(encoding="utf-8")
         policies = {name: body for (name,), body in blocks(main, POLICY_DOCUMENT)}
         expected = (
-            ("ecs_task_app", "local.app_secret_arns"),
-            ("ecs_task_execution_secrets", "concat(local.app_secret_arns, [local.dockerhub_pull_secret_arn])"),
+            ("ecs_task_app", "each.value"),
+            ("ecs_task_execution_secrets", "concat(each.value, [local.dockerhub_pull_secret_arn])"),
         )
         for policy, scope in expected:
             with self.subTest(policy=policy):
@@ -1187,7 +1212,7 @@ class KmsKeyPolicyGuardTests(unittest.TestCase):
             with self.subTest(file=path.relative_to(ROOT).as_posix()):
                 self.assertEqual(cmk_required_problems(source), [])
         # A rename or a move would otherwise let this pass on an empty tree.
-        self.assertEqual(seen, 8, "expected eight Secrets Manager secret blocks")
+        self.assertEqual(seen, 10, "expected ten Secrets Manager secret blocks")
 
     def test_the_key_policy_lets_iam_grant_on_the_key(self):
         declaring = [

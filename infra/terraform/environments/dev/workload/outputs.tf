@@ -125,6 +125,23 @@ output "credential_encryption_keys_previous_secret_name" {
   value       = module.runtime.credential_encryption_keys_previous_secret_name
 }
 
+# AWS #231. Version IDs and names only, never values, of the BYO keyring;
+# null outside byo-api mode.
+output "byo_keyring_version" {
+  description = "Current BYO keyring version: <current key version id>+<previous keys version id>, or null outside byo-api mode."
+  value       = module.runtime.byo_keyring_version
+}
+
+output "byo_key_encryption_key_secret_name" {
+  description = "Secrets Manager name of the current BYO key encryption key, or null outside byo-api mode."
+  value       = module.runtime.byo_key_encryption_key_secret_name
+}
+
+output "byo_key_encryption_keys_previous_secret_name" {
+  description = "Secrets Manager name of the retired (decrypt-only) BYO keys list, or null outside byo-api mode."
+  value       = module.runtime.byo_key_encryption_keys_previous_secret_name
+}
+
 # The one-off re-encryption task (README 'Credential encryption key rotation')
 # runs on this service's task definition and network configuration.
 output "web_service_name" {

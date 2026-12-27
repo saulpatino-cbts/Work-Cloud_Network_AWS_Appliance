@@ -48,6 +48,10 @@ resource "aws_ecs_task_definition" "migrator" {
 }
 
 resource "terraform_data" "migration" {
+  # AWS #231: in byo-api mode the keyring preflight must pass before the
+  # schema moves, so a refused keyring stops the release with nothing changed.
+  depends_on = [terraform_data.keyring_check]
+
   # Terraform can persist this resource before local-exec completes. Never
   # trust its presence as success on a future release: a fresh GitHub run
   # replaces it even if a hard stop left the previous marker untainted.

@@ -32,6 +32,15 @@ output "task_role_arn" {
   value       = aws_iam_role.ecs_task.arn
 }
 
+output "api_task_execution_role_arn" {
+  description = "ARN of the api tier's ECS task execution role (AWS #231): the shared role's pull and log grants, every container secret but the cloud credential keyring. Passed to the compute module."
+  value       = aws_iam_role.ecs_api_task_execution.arn
+  depends_on = [
+    aws_iam_role_policy.ecs_api_task_execution_pull,
+    aws_iam_role_policy.ecs_api_task_execution_secrets,
+  ]
+}
+
 output "api_task_role_arn" {
   description = "Stable API task role ARN for client scanner trust policies."
   value       = aws_iam_role.ecs_api_task.arn

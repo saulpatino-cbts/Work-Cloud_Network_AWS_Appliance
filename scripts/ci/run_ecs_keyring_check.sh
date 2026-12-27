@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# AWS #231 (core #346). Invoked only by the create-time Terraform provisioner
+# terraform_data.keyring_check in modules/compute, during a byo-api 210 apply.
+# It runs the web image's `reencrypt-credentials.mjs --check-keyrings` as a
+# one-off ECS task and fails the apply -- before the schema migration and
+# before either service rolls -- unless the container exits 0. The task needs
+# no database. ECS resolves both keyrings from Secrets Manager at launch; no
+# key value ever passes through this script or its logs.
+set -euo pipefail
+
+: "${KEYRING_CHECK_REGION:?}" "${KEYRING_CHECK_CLUSTER:?}" "${KEYRING_CHECK_TASK_DEFINITION:?}"
+: "${KEYRING_CHECK_CONTAINER:?}" "${KEYRING_CHECK_RUN_ID:?}" "${KEYRING_CHECK_SUBNETS:?}"
+: "${KEYRING_CHECK_SECURITY_GROUP:?}" "${KEYRING_CHECK_PROJECT:?}" "${KEYRING_CHECK_LOG_GROUP:?}"
+: "${KEYRING_CHECK_TOKEN:?}"
+
+if [[ ! "$KEYRING_CHECK_RUN_ID" =~ ^[1-9][0-9]*$ || "$KEYRING_CHECK_RUN_ID" != "${GITHUB_RUN_ID:-}" ]]; then
+  echo "::error::Keyring check does not match this GitHub Actions run. Start a fresh 210." >&2
+  exit 1
+fi
+
+export AWS_PAGER=""
+aws_here() { aws --region "$KEYRING_CHECK_REGION" "$@"; }
+
+task_arn=""
+cleanup() {
+  local status=$?
+  if [[ "$status" != 0 && -n "$task_arn" ]]; then
+    if ! aws_here ecs stop-task --cluster "$KEYRING_CHECK_CLUSTER" --task "$task_arn" \
+      --reason "210 keyring check did not complete the waiter" >/dev/null; then
+      echo "::warning::Could not stop $task_arn; it reads no database and stops on its own." >&2
+    fi
+  fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+echo "Starting the keyring preflight using $KEYRING_CHECK_TASK_DEFINITION."
+started=$(aws_here ecs run-task \
+  --cluster "$KEYRING_CHECK_CLUSTER" \
+  --launch-type FARGATE \
+  --task-definition "$KEYRING_CHECK_TASK_DEFINITION" \
+  --network-configuration "awsvpcConfiguration={subnets=[$KEYRING_CHECK_SUBNETS],securityGroups=[$KEYRING_CHECK_SECURITY_GROUP],assignPublicIp=DISABLED}" \
+  --client-token "$KEYRING_CHECK_TOKEN" \
+  --started-by "210-keyring-${KEYRING_CHECK_RUN_ID}" \
+  --tags "key=Project,value=$KEYRING_CHECK_PROJECT" \
+  --output json)
+task_arn=$(jq -r '.tasks[0].taskArn // empty' <<< "$started")
+if [[ -z "$task_arn" ]] || ! jq -e '
+  (.tasks | length == 1) and (.failures | length == 0)
+' <<< "$started" >/dev/null; then
+  echo "::error::ECS did not start exactly one keyring check task without failures." >&2
+  exit 1
+fi
+echo "Keyring check: $task_arn. Logs: $KEYRING_CHECK_LOG_GROUP, stream keyring-check/$KEYRING_CHECK_CONTAINER/${task_arn##*/}."
+
+# Three standard waiter windows (about ten minutes each) for a slow first pull;
+# never proceed without a successful waiter.
+for attempt in 1 2 3; do
+  if aws_here ecs wait tasks-stopped --cluster "$KEYRING_CHECK_CLUSTER" --tasks "$task_arn"; then
+    break
+  fi
+  if [[ "$attempt" == 3 ]]; then
+    echo "::error::ECS did not confirm the keyring check stopped after three waiter attempts." >&2
+    exit 1
+  fi
+done
+
+stopped_task_arn="$task_arn"
+task_arn=""
+described=$(aws_here ecs describe-tasks --cluster "$KEYRING_CHECK_CLUSTER" --tasks "$stopped_task_arn" --output json)
+if ! jq -e --arg task "$stopped_task_arn" --arg definition "$KEYRING_CHECK_TASK_DEFINITION" --arg container "$KEYRING_CHECK_CONTAINER" '
+  (.failures | length == 0) and (.tasks | length == 1) and
+  (.tasks[0] | .taskArn == $task and .taskDefinitionArn == $definition and
+    .lastStatus == "STOPPED" and
+    ([.containers[] | select(.name == $container) | .exitCode] == [0]))
+' <<< "$described" >/dev/null; then
+  # Exit 2 is the image refusing a keyring (malformed, or the two rings
+  # overlap); its message names the variable, never a key.
+  echo "::error::The web image's --check-keyrings did not exit 0 on the requested task definition. Check the CloudWatch stream above; see README 'BYO key encryption keyring'." >&2
+  exit 1
+fi
+echo "Cloud and BYO keyrings are valid and disjoint."

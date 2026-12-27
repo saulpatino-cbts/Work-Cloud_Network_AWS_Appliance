@@ -104,6 +104,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refuses a looping cursor), and guards pin the deploy role's
   `TF_VAR_vendor_image_repository` passthrough to the repository variable and
   `320`'s ECR session policy to the exact five repository reads.
+- **Independent BYO key encryption keyring; the api loses the cloud keyring (AWS #231,
+  core #346 / core PR #357).** In `byo-api` mode only, Terraform now creates
+  `CNA_BYO_KEY_ENCRYPTION_KEY` (generated with `random_bytes` unless the new optional GitHub
+  environment secret of that name overrides it) and the optional decrypt-only
+  `CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS` in Secrets Manager, and injects both into web and api.
+  `CREDENTIAL_ENCRYPTION_KEY` and `CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` now reach the web
+  container only, in every mode: the api gets its own task execution role, and neither it nor
+  the api task role can read the cloud keyring secrets. `210`, the workload validations and
+  `modules/runtime` refuse a BYO ring that overlaps the cloud ring, without printing a key. A
+  byo-api apply runs the web image's `--check-keyrings` as a one-off ECS task
+  (`terraform_data.keyring_check`, `scripts/ci/run_ecs_keyring_check.sh`) before the schema
+  migration and either service rolls, and fails closed. `--verify` and the quiesced cutover
+  migration are owner runbook steps in README "BYO key encryption keyring"; do not roll back
+  images alone after the migration. `100`, `210`, `330`, `350` and `360` carry the new secrets, and the #181 mode-change guard is kept as a conservative "no mode change mid-rotation" gate (its api check now only matters for pre-#231 state);
+  `enable_byo_api` (#217) is untouched, so `byo-api` stays off by default. Structural mirror for
+  the Azure appliance; no sibling-shared file changed.
 - **Credential keyring follow-ups: AI mode guard, plan preview, 100/330 wiring
   ([#181](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/181)).**
   `210`'s `apply_platform` runs the new

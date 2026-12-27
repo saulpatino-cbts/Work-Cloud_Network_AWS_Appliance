@@ -76,7 +76,7 @@ resource "aws_iam_role" "ecs_api_task" {
 resource "aws_iam_role_policy" "ecs_api_task_app" {
   name   = "${var.name_prefix}-ecs-task-app"
   role   = aws_iam_role.ecs_api_task.id
-  policy = data.aws_iam_policy_document.ecs_task_app.json
+  policy = data.aws_iam_policy_document.ecs_task_app["api"].json
 }
 
 resource "aws_iam_role_policy" "ecs_api_task_bedrock" {

@@ -49,6 +49,11 @@ variable "task_execution_role_arn" {
   type        = string
 }
 
+variable "api_task_execution_role_arn" {
+  description = "ECS task execution role ARN for the api task (AWS #231): the shared role's pull and log grants, without read access to the cloud credential keyring."
+  type        = string
+}
+
 variable "task_role_arn" {
   description = "ECS task role ARN for the web task."
   type        = string
@@ -276,6 +281,21 @@ variable "web_secrets" {
   description = "Secret-backed env vars for the web container. Map key is the env var name, value is the Secrets Manager secret ARN."
   type        = map(string)
   default     = {}
+  nullable    = false
+}
+
+# ─── Keyring preflight (AWS #231, core #346) ──────────────────────────────────
+variable "keyring_check_secrets" {
+  description = "Secret-backed env vars for the one-off web-image `--check-keyrings` task: both keyrings (CREDENTIAL_ENCRYPTION_KEY[S_PREVIOUS], CNA_BYO_KEY_ENCRYPTION_KEY[S_PREVIOUS]). Empty (saas mode) creates no task and runs no check. Map key is the env var name, value is the Secrets Manager secret ARN."
+  type        = map(string)
+  default     = {}
+  nullable    = false
+}
+
+variable "keyring_versions" {
+  description = "Secrets Manager version IDs (never values) of both keyrings; a change re-runs the keyring preflight."
+  type        = string
+  default     = ""
   nullable    = false
 }
 

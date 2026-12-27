@@ -8,6 +8,8 @@ locals {
   # them, so they must match the container_definitions name exactly.
   api_container_name = "cna-api"
   web_container_name = "cna-web"
+  # The one-off web-image keyring preflight (keyring_check.tf, AWS #231).
+  keyring_check_container_name = "cna-keyring-check"
 
   # HTTPS listener exists only when a cert ARN is supplied — an ACM cert is
   # created/validated externally (spec §12.2).

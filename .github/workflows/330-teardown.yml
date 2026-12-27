@@ -412,6 +412,8 @@ jobs:
           TF_VAR_dockerhub_token: ${{ secrets.DOCKERHUB_TOKEN }}
           TF_VAR_credential_encryption_key: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
           TF_VAR_credential_encryption_keys_previous: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS }}
+          TF_VAR_byo_key_encryption_key: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEY }}
+          TF_VAR_byo_key_encryption_keys_previous: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS }}
           TF_VAR_github_token: ${{ steps.app-token.outputs.token }}
           # AWS #180: the raw variable; `run` resolves it case-sensitively, because an
           # expression's `==` ignores case and would let SELF-SIGNED opt in.
@@ -887,7 +889,7 @@ jobs:
             echo "No secrets under $PREFIX/ are pending deletion."
             exit 0
           fi
-          echo "::warning::Secrets under $PREFIX/ are kept in their recovery window and are NOT force-deleted (AWS #200). A redeploy inside the window fails on these names until the owner restores them or deliberately purges them (aws secretsmanager delete-secret --force-delete-without-recovery). To restore: restore the secret (aws secretsmanager restore-secret), then before the next 210 import each aws_secretsmanager_secret and its current aws_secretsmanager_secret_version (<arn>|<version-id>) and pin the generated values: set CNA_POSTGRES_ADMIN_PASSWORD, CNA_NEXTAUTH_SECRET and CNA_CREDENTIAL_ENCRYPTION_KEY to the restored values (or import the random_password/random_bytes resources by value). Importing the secret alone is not enough: 210 would generate a fresh credential key and the restored database's stored credentials could no longer be decrypted (AWS #200)."
+          echo "::warning::Secrets under $PREFIX/ are kept in their recovery window and are NOT force-deleted (AWS #200). A redeploy inside the window fails on these names until the owner restores them or deliberately purges them (aws secretsmanager delete-secret --force-delete-without-recovery). To restore: restore the secret (aws secretsmanager restore-secret), then before the next 210 import each aws_secretsmanager_secret and its current aws_secretsmanager_secret_version (<arn>|<version-id>) and pin the generated values: set CNA_POSTGRES_ADMIN_PASSWORD, CNA_NEXTAUTH_SECRET, CNA_CREDENTIAL_ENCRYPTION_KEY and (byo-api) CNA_BYO_KEY_ENCRYPTION_KEY to the restored values (or import the random_password/random_bytes resources by value). Importing the secret alone is not enough: 210 would generate a fresh credential key and the restored database's stored credentials could no longer be decrypted (AWS #200; the BYO key likewise, AWS #231)."
           {
             echo "### Secrets kept in their recovery window"
             echo ""
@@ -895,7 +897,7 @@ jobs:
             echo ""
             echo "Recoverable until the window elapses. Purging is a deliberate owner action, never part of a routine teardown."
             echo ""
-            echo "To restore before the next \`210\`: \`aws secretsmanager restore-secret\`; import each \`aws_secretsmanager_secret\` **and** its current \`aws_secretsmanager_secret_version\` (\`<arn>|<version-id>\`); and pin the generated values — set the \`CNA_POSTGRES_ADMIN_PASSWORD\`, \`CNA_NEXTAUTH_SECRET\` and \`CNA_CREDENTIAL_ENCRYPTION_KEY\` environment secrets to the restored values (or import the \`random_password\`/\`random_bytes\` resources by value). Without the pinned values, \`210\` mints a fresh credential key and the restored database's stored credentials can no longer be decrypted."
+            echo "To restore before the next \`210\`: \`aws secretsmanager restore-secret\`; import each \`aws_secretsmanager_secret\` **and** its current \`aws_secretsmanager_secret_version\` (\`<arn>|<version-id>\`); and pin the generated values — set the \`CNA_POSTGRES_ADMIN_PASSWORD\`, \`CNA_NEXTAUTH_SECRET\`, \`CNA_CREDENTIAL_ENCRYPTION_KEY\` and (byo-api) \`CNA_BYO_KEY_ENCRYPTION_KEY\` environment secrets to the restored values (or import the \`random_password\`/\`random_bytes\` resources by value). Without the pinned values, \`210\` mints a fresh credential key and the restored database's stored credentials can no longer be decrypted."
           } >> "$GITHUB_STEP_SUMMARY"
 
   # ── Optional: wipe this environment's isolated TF state backend ──────────────

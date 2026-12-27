@@ -135,6 +135,11 @@ module "runtime" {
   dockerhub_username                  = var.dockerhub_username
   dockerhub_token                     = var.dockerhub_token
 
+  # AWS #231 (core #346): the independent BYO keyring, byo-api mode only.
+  byo_keyring_enabled              = !local.ai_saas
+  byo_key_encryption_key           = local.byo_key_encryption_key
+  byo_key_encryption_keys_previous = var.byo_key_encryption_keys_previous
+
   # AWS ARCH-13: both origin-verify slots are generated here. Only the rotation
   # ids travel in; the values never do.
   origin_verify_slot_rotation_ids = var.alb_origin_verify_rotation_ids
@@ -153,6 +158,19 @@ locals {
   # sentinel in Secrets Manager is not a key. Whether the list is empty is not
   # itself secret, so it may decide the shape of the task definition.
   credential_keys_previous_secret = nonsensitive(var.credential_encryption_keys_previous != "") ? { CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS = module.runtime.credential_encryption_keys_previous_secret_arn } : {}
+  credential_keyring_secrets = merge(
+    { CREDENTIAL_ENCRYPTION_KEY = module.runtime.credential_encryption_key_secret_arn },
+    local.credential_keys_previous_secret,
+  )
+
+  # AWS #231 (core #346): the BYO keyring encrypts the admin-entered AI keys.
+  # byo-api mode only, to web and api; the previous list only while non-empty,
+  # by the same rule as above.
+  byo_keys_previous_secret = nonsensitive(var.byo_key_encryption_keys_previous != "") ? { CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS = module.runtime.byo_key_encryption_keys_previous_secret_arn } : {}
+  byo_keyring_secrets = local.ai_saas ? {} : merge(
+    { CNA_BYO_KEY_ENCRYPTION_KEY = module.runtime.byo_key_encryption_key_secret_arn },
+    local.byo_keys_previous_secret,
+  )
 }
 
 module "compute" {
@@ -168,9 +186,10 @@ module "compute" {
   alb_security_group_id = var.alb_security_group_id
   app_security_group_id = var.app_security_group_id
 
-  task_execution_role_arn = module.identity.task_execution_role_arn
-  task_role_arn           = module.identity.task_role_arn
-  api_task_role_arn       = module.identity.api_task_role_arn
+  task_execution_role_arn     = module.identity.task_execution_role_arn
+  api_task_execution_role_arn = module.identity.api_task_execution_role_arn
+  task_role_arn               = module.identity.task_role_arn
+  api_task_role_arn           = module.identity.api_task_role_arn
 
   alb_certificate_arn = var.alb_certificate_arn
   enable_autoscaling  = true
@@ -211,6 +230,12 @@ module "compute" {
   migration_run_id          = var.migration_run_id
   migration_database        = module.database.migration_database
   migration_secret_versions = module.runtime.migration_secret_versions
+
+  # AWS #231 (core #346): in byo-api mode the apply runs the web image's
+  # --check-keyrings against both keyrings before the migration and before
+  # either service rolls. Empty in saas mode: no BYO keyring, no check.
+  keyring_check_secrets = local.ai_saas ? {} : merge(local.credential_keyring_secrets, local.byo_keyring_secrets)
+  keyring_versions      = local.ai_saas ? "" : join("/", compact([module.runtime.credential_keyring_version, module.runtime.byo_keyring_version]))
 
   api_log_group_name = module.observability.api_log_group_name
   web_log_group_name = module.observability.web_log_group_name
@@ -254,26 +279,26 @@ module "compute" {
 
   # CNA_API_TOKEN is the bearer token the api requires on every request and
   # the web tier presents (core contract); both read the same generated secret.
-  # In byo-api mode cna-api decrypts the admin-entered AI keys from AppSetting,
-  # so it needs the same encryption key the web tier uses.
+  # In byo-api mode cna-api decrypts the admin-entered AI keys from AppSetting
+  # with the BYO keyring (core #346). It never receives the cloud credential
+  # keyring, in any mode, and its execution role cannot read it (AWS #231).
   api_secrets = merge(
     {
       DATABASE_URL  = module.runtime.database_url_secret_arn
       CNA_API_TOKEN = module.runtime.api_token_secret_arn
     },
-    local.ai_saas ? {} : { CREDENTIAL_ENCRYPTION_KEY = module.runtime.credential_encryption_key_secret_arn },
-    local.ai_saas ? {} : local.credential_keys_previous_secret,
+    local.byo_keyring_secrets,
   )
 
   web_secrets = merge(
     {
-      DATABASE_URL              = module.runtime.database_url_secret_arn
-      AUTH_SECRET               = module.runtime.nextauth_secret_arn
-      AZURE_AD_CLIENT_SECRET    = module.runtime.entra_client_secret_arn
-      CREDENTIAL_ENCRYPTION_KEY = module.runtime.credential_encryption_key_secret_arn
-      CNA_API_TOKEN             = module.runtime.api_token_secret_arn
+      DATABASE_URL           = module.runtime.database_url_secret_arn
+      AUTH_SECRET            = module.runtime.nextauth_secret_arn
+      AZURE_AD_CLIENT_SECRET = module.runtime.entra_client_secret_arn
+      CNA_API_TOKEN          = module.runtime.api_token_secret_arn
     },
-    local.credential_keys_previous_secret,
+    local.credential_keyring_secrets,
+    local.byo_keyring_secrets,
     # The password key of the same Secrets Manager secret ECS pulls with
     # (repositoryCredentials); the execution role already reads it.
     var.dockerhub_username != "" ? { CNA_IMAGE_REGISTRY_TOKEN = "${module.runtime.dockerhub_secret_arn}:password::" } : {},

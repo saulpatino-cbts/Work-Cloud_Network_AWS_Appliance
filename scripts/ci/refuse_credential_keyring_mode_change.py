@@ -11,6 +11,10 @@ rotation has been finished and confirmed. Finish the rotation first: re-encrypt,
 retire the previous keys under confirmation, deploy, then change the mode
 (README 'Credential encryption key rotation').
 
+Since AWS #231 the api receives the cloud keyring in no mode (web only), so
+the api reference check only matters for state deployed before #231; the
+rule is kept as a conservative "no mode change mid-rotation" gate.
+
 210-deploy runs this against the committed workload state BEFORE the platform
 apply, so a refused mode change touches nothing:
 

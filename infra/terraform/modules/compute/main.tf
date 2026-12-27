@@ -40,8 +40,10 @@ resource "aws_ecs_task_definition" "api" {
   requires_compatibilities = ["FARGATE"]
   cpu                      = var.api_cpu
   memory                   = var.api_memory
-  execution_role_arn       = var.task_execution_role_arn
-  task_role_arn            = var.api_task_role_arn
+  # The api's own execution role (AWS #231): it cannot fetch the cloud
+  # credential keyring, which never reaches the api (core #346).
+  execution_role_arn = var.api_task_execution_role_arn
+  task_role_arn      = var.api_task_role_arn
 
   # A list of container OBJECTS, sidecar appended only when enabled. The earlier
   # jsonencode(compact([jsonencode(...)])) produced a JSON array of strings,
@@ -451,6 +453,7 @@ resource "aws_ecs_service" "api" {
   # deleted after your Amazon ECS service." Both lists are empty when
   # var.enable_service_connect_tls is false.
   depends_on = [
+    terraform_data.keyring_check,
     terraform_data.migration,
     aws_vpc_security_group_ingress_rule.app_to_api,
     aws_acmpca_certificate_authority_certificate.service_connect,
@@ -510,6 +513,7 @@ resource "aws_ecs_service" "web" {
   # CreateService first — "the target group ... does not have an associated
   # load balancer" — failing the first deploy of an environment partway through.
   depends_on = [
+    terraform_data.keyring_check,
     terraform_data.migration,
     aws_ecs_service.api,
     aws_lb_listener.https,

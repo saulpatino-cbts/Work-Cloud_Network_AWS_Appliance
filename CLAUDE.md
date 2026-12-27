@@ -77,7 +77,10 @@ core and is mirrored into both appliances by the core's own `CLAUDE.md` rule:
 - The runtime environment contract Terraform injects into the images:
   `CNA_AI_MODE` (`saas` | `byo-api`), `CNA_APPLIANCE_CLOUD` (`aws`),
   `CNA_AI_ENGINE_DEFAULT`, the SaaS engine variables (`CNA_BEDROCK_MODEL_ID`, `CNA_BEDROCK_INFERENCE_PROFILE_ARN`),
-  `CREDENTIAL_ENCRYPTION_KEY`, and — web container only — `CNA_WEB_TLS_MODE`
+  `CREDENTIAL_ENCRYPTION_KEY` and `CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` (web container only,
+  every mode; the api must never receive or be able to read them, AWS #231 / core #346), the
+  independent BYO keyring `CNA_BYO_KEY_ENCRYPTION_KEY` and `CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS`
+  (web and api, `byo-api` only, disjoint from the cloud keyring), and — web container only — `CNA_WEB_TLS_MODE`
   (`off` | `self-signed`, core CORE #251; from `var.web_tls_mode`, default `off`;
   `self-signed` makes the ALB target group HTTPS, AWS #180; the Azure appliance
   keeps it `off`, Azure #115).

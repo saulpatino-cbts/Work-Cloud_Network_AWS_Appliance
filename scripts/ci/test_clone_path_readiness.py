@@ -202,6 +202,7 @@ def audit_override_validations(variables_tf):
         "db_admin_password": r"length\(var\.db_admin_password\)\s*>=\s*8\b",
         "nextauth_secret": r"length\(var\.nextauth_secret\)\s*>=\s*32\b",
         "credential_encryption_key": r"\{43\}=\$",
+        "byo_key_encryption_key": r"\{43\}=\$",
     }
     code = _hcl_code(variables_tf)
     for variable, floor in floors.items():
@@ -241,7 +242,7 @@ def audit_generated_secrets(root_files):
             findings.append("random_password.db_admin shorter than 24")
         if "keepers" in db:
             findings.append("random_password.db_admin has keepers; a keeper change regenerates it")
-    for name in ("nextauth_secret", "credential_encryption_key"):
+    for name in ("nextauth_secret", "credential_encryption_key", "byo_key_encryption_key"):
         body = _block(secrets_tf, rf'resource\s+"random_bytes"\s+"{name}"')
         if body is None:
             findings.append(f"random_bytes.{name} missing")
@@ -584,12 +585,13 @@ class OverrideBehaviourTests(unittest.TestCase):
         code, _ = self._check_secret("change-me", "all workflows")
         self.assertEqual(code, 1)
 
-    def _overrides(self, pg="", nextauth="", key=""):
+    def _overrides(self, pg="", nextauth="", key="", previous="", byo="", byo_previous=""):
         step = _step(self.deploy, r"Check the optional generated-secret overrides")
         result = subprocess.run(
             [BASH, "-e", "-c", _run_script(step)], capture_output=True, text=True, timeout=60,
             env={**os.environ, "PG_PASSWORD": pg, "NEXTAUTH_SECRET_OVERRIDE": nextauth,
-                 "CREDENTIAL_KEY_OVERRIDE": key},
+                 "CREDENTIAL_KEY_OVERRIDE": key, "CREDENTIAL_KEYS_PREVIOUS": previous,
+                 "BYO_KEY_OVERRIDE": byo, "BYO_KEYS_PREVIOUS": byo_previous},
         )
         return result.returncode, result.stdout + result.stderr
 
@@ -609,6 +611,31 @@ class OverrideBehaviourTests(unittest.TestCase):
             with self.subTest(case=kwargs):
                 code, output = self._overrides(**kwargs)
                 self.assertEqual(code, expected, output)
+
+    def test_210_refuses_overlapping_cloud_and_byo_keyrings(self):
+        # AWS #231 / core #346: the two keyrings must be disjoint, and the
+        # refusal never prints a key.
+        a, b, c, d = (base64.b64encode(bytes([n]) * 32).decode() for n in (1, 2, 3, 4))
+        cases = (
+            ({"byo": a}, 0),
+            ({"key": a, "byo": b}, 0),
+            ({"key": a, "previous": b, "byo": c, "byo_previous": d}, 0),
+            ({"key": a, "byo": a}, 1),
+            ({"key": a, "previous": b, "byo": b}, 1),
+            ({"key": a, "byo": c, "byo_previous": a}, 1),
+            ({"key": a, "previous": b, "byo": c, "byo_previous": b}, 1),
+            ({"byo": c, "byo_previous": c}, 1),
+            ({"byo": c, "byo_previous": d + "," + d}, 1),
+            ({"byo": "not base64 at all"}, 1),
+        )
+        for kwargs, expected in cases:
+            with self.subTest(case=sorted(kwargs)):
+                code, output = self._overrides(**kwargs)
+                self.assertEqual(code, expected, output)
+                for value in kwargs.values():
+                    for key in value.split(","):
+                        if expected and len(key) == 44:
+                            self.assertNotIn(key, output)
 
 
 @unittest.skipIf(BASH is None, "no bash on this host that can start a process")

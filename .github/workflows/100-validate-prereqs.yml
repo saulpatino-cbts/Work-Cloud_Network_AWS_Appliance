@@ -55,6 +55,7 @@ jobs:
           V_CNA_ENTRA_CLIENT_SECRET:       ${{ secrets.CNA_ENTRA_CLIENT_SECRET }}
           V_CNA_NEXTAUTH_SECRET:           ${{ secrets.CNA_NEXTAUTH_SECRET }}
           V_CNA_CREDENTIAL_ENCRYPTION_KEY: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
+          V_CNA_BYO_KEY_ENCRYPTION_KEY:    ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEY }}
           V_DOCKERHUB_TOKEN:               ${{ secrets.DOCKERHUB_TOKEN }}
           V_GH_APP_ID:                     ${{ secrets.GH_APP_ID }}
           V_GH_APP_PRIVATE_KEY:            ${{ secrets.GH_APP_PRIVATE_KEY }}
@@ -110,6 +111,8 @@ jobs:
           check_secret "CNA_POSTGRES_ADMIN_PASSWORD"   "$V_CNA_POSTGRES_ADMIN_PASSWORD"   "override only (generated when unset)"
           check_secret "CNA_NEXTAUTH_SECRET"           "$V_CNA_NEXTAUTH_SECRET"           "override only (generated when unset)"
           check_secret "CNA_CREDENTIAL_ENCRYPTION_KEY" "$V_CNA_CREDENTIAL_ENCRYPTION_KEY" "override only (generated when unset)"
+          # AWS #231: byo-api mode only; 210 checks it against the credential keyring.
+          check_secret "CNA_BYO_KEY_ENCRYPTION_KEY"    "$V_CNA_BYO_KEY_ENCRYPTION_KEY"    "override only (byo-api mode; generated when unset)"
 
           # Optional — required only for specific workflows
           check_secret "CNA_AWS_ROLE_ARN"   "$V_CNA_AWS_ROLE_ARN"   "workflow 320 (publish portal)"

@@ -8461,6 +8461,95 @@ class CredentialKeyringWiringTests(unittest.TestCase):
         )
 
 
+class ByoKeyringWiringTests(unittest.TestCase):
+    """AWS #231 (core #346): an independent BYO key ring for web and api in
+    byo-api mode, the cloud credential keyring for web only, and the web
+    image's --check-keyrings gate inside the 210 apply."""
+
+    def test_every_workload_plan_gets_both_byo_variables(self):
+        for name in ("210-deploy.yml", "350-drift-dev.yml", "360-drift-prod.yml"):
+            with self.subTest(workflow=name):
+                text = (WORKFLOWS / name).read_text(encoding="utf-8")
+                current = text.count("TF_VAR_credential_encryption_key:")
+                self.assertEqual(
+                    text.count("TF_VAR_byo_key_encryption_key: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEY }}"), current
+                )
+                self.assertEqual(
+                    text.count(
+                        "TF_VAR_byo_key_encryption_keys_previous: "
+                        "${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS }}"
+                    ),
+                    current,
+                )
+
+    def test_the_api_gets_the_byo_ring_and_never_the_cloud_ring(self):
+        for environment in ("dev", "prod"):
+            with self.subTest(environment=environment):
+                root = (TERRAFORM / "environments" / environment / "workload" / "main.tf").read_text(encoding="utf-8")
+                api = re.search(r"(?s)\bapi_secrets\s*=\s*merge\((.*?)\n  \)", root)
+                web = re.search(r"(?s)\bweb_secrets\s*=\s*merge\((.*?)\n  \)", root)
+                self.assertIsNotNone(api)
+                self.assertIsNotNone(web)
+                self.assertNotIn("CREDENTIAL_ENCRYPTION_KEY", api.group(1))
+                self.assertNotIn("credential_keyring_secrets", api.group(1))
+                self.assertIn("local.byo_keyring_secrets", api.group(1))
+                self.assertIn("local.credential_keyring_secrets", web.group(1))
+                self.assertIn("local.byo_keyring_secrets", web.group(1))
+                self.assertRegex(root, r"byo_keyring_secrets\s*=\s*local\.ai_saas \? \{\} :")
+                self.assertRegex(root, r"byo_keyring_enabled\s*=\s*!local\.ai_saas\b")
+
+    def test_the_api_roles_cannot_read_the_cloud_ring(self):
+        identity = TERRAFORM / "modules" / "identity"
+        main = (identity / "main.tf").read_text(encoding="utf-8")
+        discovery = (identity / "aws_discovery.tf").read_text(encoding="utf-8")
+        (_, role), = hcl_blocks(main, re.compile(r'resource "aws_iam_role_policy" "ecs_api_task_execution_secrets"\s*\{'))
+        self.assertIn('data.aws_iam_policy_document.ecs_task_execution_secrets["api"].json', role)
+        self.assertIn('data.aws_iam_policy_document.ecs_task_app["api"]', discovery)
+        self.assertNotIn('ecs_task_app["web"]', discovery)
+        compute = (TERRAFORM / "modules" / "compute" / "main.tf").read_text(encoding="utf-8")
+        (_, api_task), = hcl_blocks(compute, re.compile(r'resource "aws_ecs_task_definition" "api"\s*\{'))
+        self.assertRegex(api_task, r"\bexecution_role_arn\s*=\s*var\.api_task_execution_role_arn\b")
+
+    def test_check_keyrings_runs_before_the_migration_and_both_services(self):
+        directory = TERRAFORM / "modules" / "compute"
+        gate_tf = (directory / "keyring_check.tf").read_text(encoding="utf-8")
+        compute = (directory / "main.tf").read_text(encoding="utf-8")
+        migration = (directory / "migrations.tf").read_text(encoding="utf-8")
+        self.assertIn('"--check-keyrings"', gate_tf)
+        self.assertIn('"credential-tools/scripts/reencrypt-credentials.mjs"', gate_tf)
+        self.assertRegex(gate_tf, r"keyring_check_enabled\s*=\s*length\(var\.keyring_check_secrets\) > 0")
+        (_, task), = hcl_blocks(gate_tf, re.compile(r'resource "aws_ecs_task_definition" "keyring_check"\s*\{'))
+        self.assertRegex(task, r"\bimage\s*=\s*local\.pull_web_image\b")
+        self.assertRegex(task, r"\bexecution_role_arn\s*=\s*var\.task_execution_role_arn\b")
+        self.assertNotRegex(task, r"\btask_role_arn\s*=")
+        (_, gate), = hcl_blocks(gate_tf, re.compile(r'resource "terraform_data" "keyring_check"\s*\{'))
+        self.assertIn('provisioner "local-exec"', gate)
+        self.assertNotIn("on_failure", gate)
+        self.assertNotIn("when = destroy", gate)
+        (_, triggers), = hcl_blocks(gate, re.compile(r"triggers_replace\s*=\s*\{"))
+        for ref in ("var.migration_run_id", "var.web_image", "var.keyring_versions",
+                    "aws_ecs_task_definition.keyring_check[0].arn"):
+            self.assertIn(ref, triggers)
+        for role in ("api", "web"):
+            with self.subTest(role=role):
+                (_, service), = hcl_blocks(compute, re.compile(rf'resource "aws_ecs_service" "{role}"\s*\{{'))
+                self.assertRegex(service, r"depends_on\s*=\s*\[[^]]*\bterraform_data\.keyring_check\b")
+        (_, migration_gate), = hcl_blocks(migration, re.compile(r'resource "terraform_data" "migration"\s*\{'))
+        self.assertRegex(migration_gate, r"depends_on\s*=\s*\[[^]]*\bterraform_data\.keyring_check\b")
+        for environment in ("dev", "prod"):
+            with self.subTest(environment=environment):
+                root = (TERRAFORM / "environments" / environment / "workload" / "main.tf").read_text(encoding="utf-8")
+                self.assertRegex(root, r"keyring_check_secrets\s*=\s*local\.ai_saas \? \{\} :")
+
+    def test_the_runner_script_fails_closed_and_prints_no_values(self):
+        script = (ROOT / "scripts" / "ci" / "run_ecs_keyring_check.sh").read_text(encoding="utf-8")
+        self.assertIn("set -euo pipefail", script)
+        self.assertIn("GITHUB_RUN_ID", script)
+        self.assertIn("ecs run-task", script)
+        self.assertIn("exitCode", script)
+        self.assertNotRegex(script, r"secretsmanager\s+get-secret-value")
+
+
 class RegistryCatalogV2Tests(_ShellStepTestCase):
     """AWS #174: the core's digest-only registry catalog v2 (core #355).
 

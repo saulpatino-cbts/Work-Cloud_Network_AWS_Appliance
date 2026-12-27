@@ -130,6 +130,78 @@ resource "aws_secretsmanager_secret_version" "credential_encryption_keys_previou
   }
 }
 
+# ─── BYO key encryption keyring (AWS #231, core #346) ─────────────────────────
+# The BYO AI API keys a user enters on the AI Engine page are encrypted under a
+# keyring of their own, independent of the cloud credential keyring above: the
+# api reads the BYO keys but must never hold the cloud ring (core #346). Exists
+# only in byo-api mode. The current key is managed exactly like the credential
+# key: the workload root's value -- the CNA_BYO_KEY_ENCRYPTION_KEY override, or
+# the generated key when it is unset -- is the only source. A rotation stages
+# the incoming key in the previous list first, and the web image's
+# `--check-keyrings` job (scripts/ci/run_ecs_keyring_check.sh, run by the
+# compute module before either service rolls) refuses a ring it cannot load.
+resource "aws_secretsmanager_secret" "byo_key_encryption_key" {
+  count = var.byo_keyring_enabled ? 1 : 0
+
+  name                    = "${var.name_prefix}/byo-key-encryption-key"
+  description             = "AES-256 key for encrypting the BYO AI API keys (byo-api only)"
+  recovery_window_in_days = local.recovery_window
+  kms_key_id              = var.kms_key_arn
+
+  tags = merge(var.tags, { Name = "${var.name_prefix}-byo-key-encryption-key" })
+}
+
+resource "aws_secretsmanager_secret_version" "byo_key_encryption_key" {
+  count = var.byo_keyring_enabled ? 1 : 0
+
+  secret_id     = aws_secretsmanager_secret.byo_key_encryption_key[0].id
+  secret_string = var.byo_key_encryption_key
+
+  lifecycle {
+    # Repeats the workload root's checks at the module boundary, and the web
+    # image's `--check-keyrings` rule: a key in both rings would let a holder of
+    # one ring read data the other protects. Values are never printed.
+    precondition {
+      condition     = var.byo_key_encryption_key != ""
+      error_message = "byo_key_encryption_key is empty while the BYO keyring is enabled; the workload root generates one when CNA_BYO_KEY_ENCRYPTION_KEY is unset."
+    }
+    precondition {
+      condition = length(setintersection(
+        toset(concat([var.byo_key_encryption_key], compact(split(",", var.byo_key_encryption_keys_previous)))),
+        toset(concat([var.credential_encryption_key], compact(split(",", var.credential_encryption_keys_previous)))),
+      )) == 0
+      error_message = "Cloud and BYO keyrings must not overlap: a key in CNA_BYO_KEY_ENCRYPTION_KEY or CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS is also in the credential keyring. Generate a fresh BYO key; see README 'BYO key encryption keyring'."
+    }
+  }
+}
+
+# Retired, decrypt-only BYO keys. Always present while the ring is enabled
+# (the sentinel when empty) for the same reason as the credential list above.
+resource "aws_secretsmanager_secret" "byo_key_encryption_keys_previous" {
+  count = var.byo_keyring_enabled ? 1 : 0
+
+  name                    = "${var.name_prefix}/byo-key-encryption-keys-previous"
+  description             = "Comma-separated retired AES-256 BYO keys (decrypt-only); '${local.credential_keys_previous_none}' when there are none"
+  recovery_window_in_days = local.recovery_window
+  kms_key_id              = var.kms_key_arn
+
+  tags = merge(var.tags, { Name = "${var.name_prefix}-byo-key-encryption-keys-previous" })
+}
+
+resource "aws_secretsmanager_secret_version" "byo_key_encryption_keys_previous" {
+  count = var.byo_keyring_enabled ? 1 : 0
+
+  secret_id     = aws_secretsmanager_secret.byo_key_encryption_keys_previous[0].id
+  secret_string = var.byo_key_encryption_keys_previous == "" ? local.credential_keys_previous_none : var.byo_key_encryption_keys_previous
+
+  lifecycle {
+    precondition {
+      condition     = !contains(split(",", var.byo_key_encryption_keys_previous), var.byo_key_encryption_key)
+      error_message = "CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS contains the current BYO key. The previous-keys list holds only retired keys; see README 'BYO key encryption keyring'."
+    }
+  }
+}
+
 # ─── API bearer token ─────────────────────────────────────────────────────────
 # Shared secret the web tier presents as `Authorization: Bearer` on every call
 # to the api over the private Service Connect path; the api refuses requests

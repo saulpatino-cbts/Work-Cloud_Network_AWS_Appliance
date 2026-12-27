@@ -22,6 +22,13 @@
 # CNA_CREDENTIAL_ENCRYPTION_KEY is such a change. Rotation remains the owner
 # procedure in README "Credential rotation and BYO-AI".
 #
+# The BYO key encryption key (AWS #231, core #346) is generated the same way,
+# only in byo-api mode, and likewise follows this value: the optional
+# CNA_BYO_KEY_ENCRYPTION_KEY environment secret overrides it. It is a second,
+# independent keyring: modules/runtime refuses any overlap with the credential
+# keyring, and 210's apply runs the web image's --check-keyrings before either
+# service rolls. README "BYO key encryption keyring" is the owner procedure.
+#
 # The values live in Terraform state, exactly as the supplied TF_VAR_* values
 # always have. The state bucket is SSE-KMS encrypted and versioned and the saved
 # plan never leaves the runner (board AWS R-010).
@@ -46,8 +53,17 @@ resource "random_bytes" "credential_encryption_key" {
   length = 32
 }
 
+# AES-256-GCM key for the admin-entered BYO AI keys (core #346,
+# CNA_BYO_KEY_ENCRYPTION_KEY): byo-api mode only, same shape as above.
+resource "random_bytes" "byo_key_encryption_key" {
+  count  = local.ai_saas ? 0 : 1
+  length = 32
+}
+
 locals {
   db_admin_password         = var.db_admin_password != "" ? var.db_admin_password : random_password.db_admin.result
   nextauth_secret           = var.nextauth_secret != "" ? var.nextauth_secret : random_bytes.nextauth_secret.base64
   credential_encryption_key = var.credential_encryption_key != "" ? var.credential_encryption_key : random_bytes.credential_encryption_key.base64
+  # Empty in saas mode, where modules/runtime creates no BYO secret.
+  byo_key_encryption_key = var.byo_key_encryption_key != "" ? var.byo_key_encryption_key : try(random_bytes.byo_key_encryption_key[0].base64, "")
 }
