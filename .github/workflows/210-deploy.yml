@@ -667,7 +667,7 @@ jobs:
       # comma-separated canonical Base64 of exactly 32 bytes, no repeats, never
       # the current override. No value is ever echoed. The BYO keyring (AWS
       # #231, core #346: CNA_BYO_KEY_ENCRYPTION_KEY and its optional _PREVIOUS
-      # list, byo-api mode only) gets the same checks, plus the core's rule
+      # list, present in every AI mode) gets the same checks, plus the core's rule
       # that the two keyrings never share a key, and the core's stricter
       # current-key form: the BYO key must be canonical Base64. The cross-ring
       # comparison uses canonical forms, so a legacy noncanonical cloud key
@@ -694,7 +694,7 @@ jobs:
               echo "$name not set: Terraform generates the value and stores it in Secrets Manager. Setting it later rotates the key; follow README 'Credential encryption key rotation'."
               return 0
             elif [[ -z "$value" && "$name" == CNA_BYO_KEY_ENCRYPTION_KEY ]]; then
-              echo "$name not set: in byo-api mode Terraform generates the value and stores it in Secrets Manager. Setting it later rotates the key; follow README 'BYO key encryption keyring'."
+              echo "$name not set: Terraform generates the value and stores it in Secrets Manager. Setting it later rotates the key; follow README 'BYO key encryption keyring'."
               return 0
             elif [[ -z "$value" ]]; then
               echo "$name not set: Terraform generates the value and stores it in Secrets Manager. Adding this override after the first apply is ignored; do not."

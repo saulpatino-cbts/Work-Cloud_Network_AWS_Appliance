@@ -110,17 +110,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `CNA_BYO_KEY_ENCRYPTION_KEY` (generated with `random_bytes` unless the new optional GitHub
   environment secret of that name overrides it) and the optional decrypt-only
   `CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS` in Secrets Manager, and in `byo-api` only injects both
-  into web and api and grants both tiers read access.
+  into web and api and grants the api read access (the web execution role may read them in
+  every mode, for the gates).
   `CREDENTIAL_ENCRYPTION_KEY` and `CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` now reach the web
   container only, in every mode: the api gets its own task execution role, and neither it nor
   the api task role can read the cloud keyring secrets. `210`, the workload validations and
   `modules/runtime` refuse a BYO ring that overlaps the cloud ring, without printing a key. A
-  byo-api apply runs the web image's `--check-keyrings` as a one-off ECS task
+  `210` apply runs the web image's `--check-keyrings` as a one-off ECS task
   (`terraform_data.keyring_check`, `scripts/ci/run_ecs_keyring_check.sh`) before the schema
   migration and fails closed; after the migration a second one-off task, the BYO readiness check
   (`terraform_data.byo_readiness`, `--byo` dry run with the BYO ring and `DATABASE_URL` only),
   refuses to roll either service while any stored BYO value is unreadable with the BYO ring
-  alone. Every task definition pins the keyring secrets to the Secrets Manager version the gates
+  alone. Both gates run in every AI mode (owner decision on #231: a `saas` environment can hold
+  BYO rows from an earlier `byo-api` period): every release in `byo-api`, and in `saas` only on a
+  keyring version change and once when first created, so a BYO key change is never unchecked.
+  Every task definition pins the keyring secrets to the Secrets Manager version the gates
   checked; the keyring check waits for the new web and api task definitions, so a refused apply leaves the cutover's web revision registered; the web listener rule also waits for BYO readiness, so a refusal never moves traffic to an empty target group; `byo-api` requires the api and web images from the same Core build; the 210 BYO
   override must be canonical Base64 and the overlap check compares canonical forms. `--verify` and the quiesced cutover
   migration are owner runbook steps in README "BYO key encryption keyring"; do not roll back

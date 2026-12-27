@@ -827,8 +827,8 @@ class RuntimeSecretScopeTests(unittest.TestCase):
             re.findall(r'"([^"]+)"', names.group(1)),
             [name.replace("_", "-") for name in app_secret_ids],
         )
-        byo = re.search(r"(?s)\bbyo_keyring_secret_names\s*=\s*var\.byo_keyring_enabled \? \[(.*?)\] : \[\]", locals_source)
-        self.assertIsNotNone(byo, "the BYO keyring grant must depend on byo_keyring_enabled")
+        byo = re.search(r"(?s)\bbyo_keyring_secret_names\s*=\s*\[(.*?)\]", locals_source)
+        self.assertIsNotNone(byo, "expected an explicit BYO keyring secret list")
         self.assertCountEqual(
             re.findall(r'"([^"]+)"', byo.group(1)),
             [name.replace("_", "-") for name in byo_keyring_ids],
@@ -848,8 +848,8 @@ class RuntimeSecretScopeTests(unittest.TestCase):
         self.assertEqual(
             {k: v.strip() for k, v in re.findall(r"(?m)^\s*(\w+)\s*=\s*(.+)$", tiers.group(1))},
             {
-                "web": "concat(local.app_secret_arns, local.cloud_keyring_secret_arns)",
-                "api": "local.app_secret_arns",
+                "web": "concat(local.app_secret_arns, local.cloud_keyring_secret_arns, local.byo_keyring_secret_arns)",
+                "api": "concat(local.app_secret_arns, var.byo_keyring_enabled ? local.byo_keyring_secret_arns : [])",
             },
         )
         self.assertEqual(
@@ -859,7 +859,11 @@ class RuntimeSecretScopeTests(unittest.TestCase):
         )
         self.assertEqual(
             expression(locals_source, "app_secret_arns"),
-            '[for name in concat(local.app_secret_names, local.byo_keyring_secret_names) : "${local.runtime_arn_prefix}${name}-??????"]',
+            '[for name in local.app_secret_names : "${local.runtime_arn_prefix}${name}-??????"]',
+        )
+        self.assertEqual(
+            expression(locals_source, "byo_keyring_secret_arns"),
+            '[for name in local.byo_keyring_secret_names : "${local.runtime_arn_prefix}${name}-??????"]',
         )
         self.assertEqual(
             expression(locals_source, "dockerhub_pull_secret_arn"),

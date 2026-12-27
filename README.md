@@ -1222,18 +1222,23 @@ secret `CNA_BYO_KEY_ENCRYPTION_KEY` overrides it; the previous list reaches Terr
 the GitHub environment secret `CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS`. Both live in Secrets
 Manager under the platform KMS key and are injected as container secrets into **both** web and
 api, and only in `byo-api`. Both secrets exist in every AI mode, so moving an environment from
-`byo-api` to `saas` and back never deletes the BYO key, but only `byo-api` grants either tier
-read access to them. The api never holds the cloud
+`byo-api` to `saas` and back never deletes the BYO key. The web execution role may read them in
+every mode (the two gates below run on it); the api roles only in `byo-api`. The api never holds the cloud
 credential keyring, so a compromised api cannot decrypt stored cloud credentials.
 
 **The two rings must be disjoint.** `210`'s override check, the workload variable validation and
 `modules/runtime` refuse a BYO key or previous key that is also the credential key or in the
 credential previous list; none of them prints a key. `enable_byo_api` (#217, `CNA_ENABLE_BYO_API`)
-stays `false` by default and `byo-api` requires it; this keyring changes nothing in `saas`.
+stays `false` by default and `byo-api` requires it; in `saas` no container receives the BYO
+keyring, but a BYO key change is still checked (below).
 
-**Two automatic gates.** A `byo-api` apply runs two one-off ECS tasks on the web image (the web
-execution role, no task role) through `scripts/ci/run_ecs_keyring_check.sh`, and either one
-failing fails the `210` apply with both services still on their previous task definitions:
+**Two automatic gates, in every AI mode.** The apply runs two one-off ECS tasks on the web image
+(the web execution role, no task role) through `scripts/ci/run_ecs_keyring_check.sh`, and either
+one failing fails the `210` apply with both services still on their previous task definitions.
+They run in `saas` too (owner decision on
+[#231](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/231#issuecomment-8115288072)):
+the BYO secrets exist in every mode and a `saas` environment can still hold BYO rows from an
+earlier `byo-api` period, so a BYO key change made while in `saas` must never go unchecked:
 
 - **`--check-keyrings`** (`<prefix>-keyring-check`, both keyrings, no database): after the
   secrets and task definitions exist and **before** the schema migration. Any exit other than `0`
@@ -1247,8 +1252,11 @@ failing fails the `210` apply with both services still on their previous task de
   below has run; a new environment with no stored BYO key passes. Log stream prefix
   `byo-readiness/`.
 
-Both run again on every fresh `210` run, image change, registry credential change or keyring
-version change. Every task definition pins each keyring secret to the Secrets Manager
+In `byo-api` both run again on every fresh `210` run, image change, registry credential change
+or keyring version change. In `saas` they run only when a keyring version changes, and once when
+the gates are first created; that first `saas` run fails if the web image predates Core #357
+(it has no `--check-keyrings`) or if stored BYO rows are still under the cloud key, in which case
+run the quiesced cutover below first. Every task definition pins each keyring secret to the Secrets Manager
 **version** the gate checked (`arn:::version_id`), so a scale-out or task replacement never loads
 an unchecked key. `byo-api` also requires the api and web images from the **same Core build**
 (a plan-time precondition), because only an api built with Core #357 reads the BYO ring; and

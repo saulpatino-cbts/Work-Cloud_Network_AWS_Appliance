@@ -172,13 +172,15 @@ locals {
   )
 
   # AWS #231 (core #346): the BYO keyring encrypts the admin-entered AI keys.
-  # byo-api mode only, to web and api; the previous list only while non-empty,
-  # by the same rule as above.
+  # Injected in byo-api mode only, to web and api; the previous list only
+  # while non-empty, by the same rule as above. The keyring gates read it in
+  # every mode (byo_keyring_ring).
   byo_keys_previous_secret = nonsensitive(var.byo_key_encryption_keys_previous != "") ? { CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS = local.keyring_value_from.CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS } : {}
-  byo_keyring_secrets = local.ai_saas ? {} : merge(
+  byo_keyring_ring = merge(
     { CNA_BYO_KEY_ENCRYPTION_KEY = local.keyring_value_from.CNA_BYO_KEY_ENCRYPTION_KEY },
     local.byo_keys_previous_secret,
   )
+  byo_keyring_secrets = local.ai_saas ? {} : local.byo_keyring_ring
 }
 
 module "compute" {
@@ -239,11 +241,15 @@ module "compute" {
   migration_database        = module.database.migration_database
   migration_secret_versions = module.runtime.migration_secret_versions
 
-  # AWS #231 (core #346): in byo-api mode the apply runs the web image's
-  # --check-keyrings against both keyrings before the migration and before
-  # either service rolls. Empty in saas mode: no BYO keyring, no check.
-  keyring_check_secrets = local.ai_saas ? {} : merge(local.credential_keyring_secrets, local.byo_keyring_secrets)
-  keyring_versions      = local.ai_saas ? "" : join("/", compact([module.runtime.credential_keyring_version, module.runtime.byo_keyring_version]))
+  # AWS #231 (core #346): the apply runs the web image's --check-keyrings
+  # against both keyrings before the migration, and the BYO readiness dry run
+  # after it, before either service rolls. Every AI mode (owner decision on
+  # #231): the BYO secrets exist in saas too and may still protect BYO rows
+  # from an earlier byo-api period. byo-api runs both on every release; saas
+  # only when a keyring version changes.
+  keyring_check_secrets = merge(local.credential_keyring_secrets, local.byo_keyring_ring)
+  keyring_versions      = join("/", compact([module.runtime.credential_keyring_version, module.runtime.byo_keyring_version]))
+  byo_keyring_injected  = !local.ai_saas
 
   api_log_group_name = module.observability.api_log_group_name
   web_log_group_name = module.observability.web_log_group_name

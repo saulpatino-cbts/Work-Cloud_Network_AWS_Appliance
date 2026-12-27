@@ -8529,7 +8529,7 @@ class ByoKeyringWiringTests(unittest.TestCase):
         self.assertNotIn("on_failure", gate)
         self.assertNotIn("when = destroy", gate)
         (_, triggers), = hcl_blocks(gate, re.compile(r"triggers_replace\s*=\s*\{"))
-        for ref in ("var.migration_run_id", "var.web_image", "var.keyring_versions",
+        for ref in ("var.migration_run_id", "var.web_image", "var.api_image", "var.keyring_versions",
                     "aws_ecs_task_definition.keyring_check[0].arn"):
             self.assertIn(ref, triggers)
         for role in ("api", "web"):
@@ -8541,7 +8541,9 @@ class ByoKeyringWiringTests(unittest.TestCase):
         for environment in ("dev", "prod"):
             with self.subTest(environment=environment):
                 root = (TERRAFORM / "environments" / environment / "workload" / "main.tf").read_text(encoding="utf-8")
-                self.assertRegex(root, r"keyring_check_secrets\s*=\s*local\.ai_saas \? \{\} :")
+                self.assertRegex(
+                    root, r"keyring_check_secrets\s*=\s*merge\(local\.credential_keyring_secrets, local\.byo_keyring_ring\)"
+                )
 
     def test_the_runner_script_fails_closed_and_prints_no_values(self):
         script = (ROOT / "scripts" / "ci" / "run_ecs_keyring_check.sh").read_text(encoding="utf-8")
@@ -8597,9 +8599,45 @@ class ByoKeyringWiringTests(unittest.TestCase):
         gate_tf = (TERRAFORM / "modules" / "compute" / "keyring_check.tf").read_text(encoding="utf-8")
         (_, gate), = hcl_blocks(gate_tf, re.compile(r'resource "terraform_data" "keyring_check"\s*\{'))
         self.assertRegex(gate, r"\bdockerhub\s*=\s*var\.migration_secret_versions\.dockerhub\b")
-        (_, task), = hcl_blocks(gate_tf, re.compile(r'resource "aws_ecs_task_definition" "keyring_check"\s*\{'))
+        # The same-build rule sits on the gate, which an api or web image change
+        # replaces, not on the web-only task definition an api-only change
+        # leaves untouched.
+        self.assertRegex(gate, r"\bapi_image\s*=\s*var\.api_image\b")
+        self.assertRegex(gate, r"\bweb_image\s*=\s*var\.web_image\b")
+        (_, lifecycle), = hcl_blocks(gate, re.compile(r"lifecycle\s*\{"))
         self.assertIn(
-            "local.api_image_build != null && local.api_image_build == local.web_image_build", task
+            "!var.byo_keyring_injected || (local.api_image_build != null && "
+            "local.api_image_build == local.web_image_build)",
+            lifecycle,
+        )
+        (_, task), = hcl_blocks(gate_tf, re.compile(r'resource "aws_ecs_task_definition" "keyring_check"\s*\{'))
+        self.assertNotIn("api_image", task)
+
+    def test_both_gates_guard_byo_key_changes_in_every_ai_mode(self):
+        # Owner decision on AWS #231: a saas environment may still hold BYO
+        # rows, so a BYO key change made in saas is checked, never unchecked.
+        gate_tf = (TERRAFORM / "modules" / "compute" / "keyring_check.tf").read_text(encoding="utf-8")
+        for name in ("keyring_check", "byo_readiness"):
+            with self.subTest(gate=name):
+                (_, gate), = hcl_blocks(gate_tf, re.compile(rf'resource "terraform_data" "{name}"\s*\{{'))
+                (_, triggers), = hcl_blocks(gate, re.compile(r"triggers_replace\s*=\s*\{"))
+                (_, release), = hcl_blocks(triggers, re.compile(r"release\s*=\s*var\.byo_keyring_injected \? \{"))
+                # A keyring change reruns the gate in every mode; only the
+                # per-release triggers are byo-api only.
+                self.assertRegex(triggers.replace(release, ""), r"\bkeyrings\s*=\s*var\.keyring_versions\b")
+                self.assertNotIn("keyring_versions", release)
+                self.assertIn("var.migration_run_id", release)
+                self.assertRegex(triggers, r"\}\s*:\s*null\s*$")
+        for environment in ("dev", "prod"):
+            with self.subTest(environment=environment):
+                root = (TERRAFORM / "environments" / environment / "workload" / "main.tf").read_text(encoding="utf-8")
+                self.assertNotRegex(root, r"keyring_check_secrets\s*=\s*local\.ai_saas")
+                self.assertNotRegex(root, r"keyring_versions\s*=\s*local\.ai_saas")
+                self.assertRegex(root, r"byo_keyring_injected\s*=\s*!local\.ai_saas\b")
+        identity = (TERRAFORM / "modules" / "identity" / "locals.tf").read_text(encoding="utf-8")
+        self.assertRegex(
+            identity,
+            r"web\s*=\s*concat\(local\.app_secret_arns, local\.cloud_keyring_secret_arns, local\.byo_keyring_secret_arns\)",
         )
 
     def test_both_rings_are_pinned_to_the_version_the_gate_checked(self):
@@ -8654,10 +8692,13 @@ class ByoKeyringWiringTests(unittest.TestCase):
             r'check_secret "CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS"\s+"\$V_CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS"\s+"[^"]+"',
         )
 
-    def test_identity_grants_the_byo_ring_only_in_byo_api(self):
+    def test_identity_grants_the_api_the_byo_ring_only_in_byo_api(self):
         identity = TERRAFORM / "modules" / "identity"
         locals_source = (identity / "locals.tf").read_text(encoding="utf-8")
-        self.assertRegex(locals_source, r"byo_keyring_secret_names\s*=\s*var\.byo_keyring_enabled \? \[")
+        self.assertRegex(
+            locals_source,
+            r"api\s*=\s*concat\(local\.app_secret_arns, var\.byo_keyring_enabled \? local\.byo_keyring_secret_arns : \[\]\)",
+        )
         variables = (identity / "variables.tf").read_text(encoding="utf-8")
         self.assertRegex(variables, r'variable "byo_keyring_enabled"')
 

@@ -91,7 +91,7 @@ variable "attach_task_bedrock_policy" {
 
 # AWS #231 (core #346). Plan-time mode, like attach_task_bedrock_policy above.
 variable "byo_keyring_enabled" {
-  description = "Let the web and api ECS roles read the BYO key encryption keyring secrets. The workload root sets this from ai_mode (true only for byo-api)."
+  description = "Let the api ECS roles read the BYO key encryption keyring secrets (the web roles always may: the keyring gates run on them in every AI mode). The workload root sets this from ai_mode (true only for byo-api)."
   type        = bool
   default     = false
   nullable    = false
