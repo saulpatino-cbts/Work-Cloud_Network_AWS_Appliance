@@ -67,30 +67,6 @@ module "storage" {
   edge_access_log_retention_days = var.edge_access_log_retention_days
 }
 
-
-# The static-site bucket was removed with the unused CloudFront origin access
-# control and its bucket policy (board AWS ARCH-04): nothing wrote to it and no
-# origin served it. aws_s3_bucket is a type 210-deploy's
-# refuse_destructive_plan.py guard protects, so a plain removal would make every
-# apply refuse. This block takes it out of state without deleting it: the plan
-# shows "forget", not "delete"; any objects an environment happens to hold stay
-# in the account for a human to inspect and delete by hand. A no-op where the
-# bucket was never created. Delete this block once every environment has
-# applied it.
-#
-# `destroy = false` covers the DEPLOY path only. `terraform destroy` ignores it
-# and plans the deletion anyway (reproduced on Terraform 1.17.2), so 330-teardown
-# still empties <prefix>-static-* before it destroys — see the comment on its
-# "Lift deletion guards" step. Do not take that entry out of 330 on the strength
-# of this block.
-removed {
-  from = module.storage.aws_s3_bucket.static_site
-
-  lifecycle {
-    destroy = false
-  }
-}
-
 # ─── Database (RDS PostgreSQL) ────────────────────────────────────────────────
 module "database" {
   source = "../../../modules/database"
@@ -136,79 +112,6 @@ module "observability" {
   alarm_notification_email = var.alarm_notification_email
   enable_dashboard         = var.enable_dashboard
   alb_arn_suffix           = module.compute.alb_arn_suffix
-}
-
-# The worker service was retired with the cna-worker image (core REVIEW.md
-# R-016). Its log group is an aws_cloudwatch_log_group, a type 210-deploy's
-# refuse_destructive_plan.py guard protects, so a plain removal would make
-# every apply refuse. This block takes it out of state without deleting it:
-# the plan shows "forget", not "delete"; the logs stay readable and expire on
-# their retention; the empty group is left for a human to delete by hand.
-# A no-op where the group was never created. Delete this block once every
-# environment has applied it.
-#
-# `destroy = false` covers the DEPLOY path only — so "the logs stay readable"
-# above is a statement about an apply, not a promise about every path.
-# `terraform destroy` ignores the option and plans a real deletion of the same
-# address, reproduced on Terraform v1.17.2 against a hand-written state:
-# `plan` reports `["forget"]` while `plan -destroy` reports `["delete"]`.
-# HashiCorp's `removed` block reference is silent on `plan -destroy` and never
-# uses the word "forget", so this is observed behaviour, not documented
-# behaviour. On the teardown path the group and its logs are deleted, which is
-# what a teardown is for. 330-teardown needs no entry for it either way, but
-# mind WHICH mechanism removes it, because that changes once the forget lands:
-#
-#   * BEFORE an environment applies the forget, the group is still in state,
-#     so `terraform destroy` deletes it.
-#   * AFTER the forget is applied, the address is gone from state and a
-#     destroy plans nothing for it. What removes it then is 330's "Delete
-#     drifted resources" step, and only when the run is dispatched with
-#     delete_drifted_resources = true. Otherwise 330 lists it in the preview
-#     and leaves it for a human.
-#
-# Do not read this block as protection during a teardown.
-removed {
-  from = module.observability.aws_cloudwatch_log_group.worker
-
-  lifecycle {
-    destroy = false
-  }
-}
-
-# The Contributor Insights log group was an orphan: created on every deploy,
-# never written to, and read by no aws_cloudwatch_contributor_insight_rule
-# (board AWS ARCH-08 follow-up, #118 — see the note in
-# modules/observability/main.tf). Same shape as the worker group above: it is
-# an aws_cloudwatch_log_group, a type 210-deploy's refuse_destructive_plan.py
-# guard protects, so a plain removal would make every apply refuse. This block
-# takes it out of state without deleting it; the plan shows "forget", not
-# "delete". The group is empty by construction, so nothing is left behind but
-# the group itself, for a human to delete by hand. A no-op where it was never
-# created. Delete this block once every environment has applied it.
-#
-# `destroy = false` covers the DEPLOY path only. `terraform destroy` ignores it
-# and plans "delete" anyway — reproduced on Terraform 1.17.2 against a
-# hand-written state: `plan` reports `["forget"]` for the removed address while
-# `plan -destroy` reports `["delete"]` for the same address. Do not read this
-# block as protection during a teardown.
-#
-# 330-teardown needs no entry for this group either way, but mind WHICH
-# mechanism cleans it up, because it changes with time:
-#
-#   * BEFORE an environment applies the forget, the group is still in state, so
-#     `terraform destroy` deletes it. That is the wanted outcome for an empty
-#     group, and unlike <prefix>-static-* there is nothing to empty first.
-#   * AFTER the forget is applied, the address is gone from state and a destroy
-#     plans nothing for it. What removes it then is 330's "Delete drifted
-#     resources" step, which sweeps every /ecs/<prefix> log group — and only
-#     when the run is dispatched with delete_drifted_resources = true.
-#     Otherwise 330 lists it in the preview and leaves it for a human.
-removed {
-  from = module.observability.aws_cloudwatch_log_group.contributor_insights
-
-  lifecycle {
-    destroy = false
-  }
 }
 
 # ─── Runtime (Secrets Manager) ────────────────────────────────────────────────

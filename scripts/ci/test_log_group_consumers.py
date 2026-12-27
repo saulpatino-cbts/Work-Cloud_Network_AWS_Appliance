@@ -37,18 +37,23 @@ WHAT THIS GUARD ASSERTS, exactly:
    may exist unless the tree also declares at least one
    `aws_cloudwatch_contributor_insight_rule`, and `enable_contributor_insights`
    is declared nowhere.
-3. THE FORGET BLOCKS. Both workload roots carry a `removed` block for
-   `module.observability.aws_cloudwatch_log_group.contributor_insights` with
-   `lifecycle { destroy = false }`. `aws_cloudwatch_log_group` is in
-   210-deploy's `PROTECTED_RESOURCE_TYPES`, so dropping the resource without
-   this block makes `scripts/ci/refuse_destructive_plan.py` refuse every apply
-   until each environment has forgotten it.
+3. THE FORGET BLOCKS. Every `removed` block in a workload root whose `from`
+   is an `aws_cloudwatch_log_group` sets `lifecycle { destroy = false }`, as
+   code inside the `lifecycle` block. The roots carried one for
+   `module.observability.aws_cloudwatch_log_group.contributor_insights` until
+   #49 (T-106) retired it: no environment had ever been applied, so it was a
+   no-op everywhere, and today the roots carry none. A clone whose state still
+   holds the group gets a plan that `scripts/ci/refuse_destructive_plan.py`
+   refuses (`aws_cloudwatch_log_group` is in 210-deploy's
+   `PROTECTED_RESOURCE_TYPES`), never a deletion; the fix there is to re-add
+   the block from git history for one apply. This check is what keeps that
+   re-added block from being written as a delete.
 
 WHAT IT DOES NOT PROVE:
 
   * Nothing about a live account. No plan, no apply, no AWS call. It cannot
     show that a log line was ever delivered, that the log group exists, or that
-    an environment has applied the forget.
+    a clone's state is free of the retired address.
   * It matches the Terraform ADDRESS `aws_cloudwatch_log_group.<name>`. A
     consumer that reaches a group by rebuilding its name as a string, rather
     than through the resource or an output of it, is invisible here and is
@@ -93,6 +98,7 @@ WORKLOAD_ROOTS = (
 LOG_GROUP_TYPE = "aws_cloudwatch_log_group"
 INSIGHT_RULE_TYPE = "aws_cloudwatch_contributor_insight_rule"
 RETIRED_VARIABLE = "enable_contributor_insights"
+# The log group address the roots forgot until #49; the self-tests use it.
 FORGOTTEN_ADDRESS = (
     "module.observability.aws_cloudwatch_log_group.contributor_insights"
 )
@@ -400,19 +406,17 @@ def destroy_is_false(removed_body):
     return False
 
 
-def forget_findings(root_text, address=FORGOTTEN_ADDRESS):
-    matching = [body for target, body in removed_blocks(root_text) if target == address]
-    if not matching:
-        return [
-            f"no `removed` block for {address}. {LOG_GROUP_TYPE} is in "
-            "210-deploy's PROTECTED_RESOURCE_TYPES, so dropping the resource "
-            "without one makes refuse_destructive_plan.py refuse every apply."
-        ]
+def forget_findings(root_text):
+    """One finding per `removed` block for a log group that would delete it.
+
+    Having no such block is not a finding: the roots carry none since #49."""
     findings = []
-    for body in matching:
+    for target, body in removed_blocks(root_text):
+        if f"{LOG_GROUP_TYPE}." not in target:
+            continue
         if not destroy_is_false(body):
             findings.append(
-                f"the `removed` block for {address} does not set "
+                f"the `removed` block for {target} does not set "
                 "`lifecycle { destroy = false }`, so the apply would DELETE the "
                 "log group instead of forgetting it."
             )
@@ -441,7 +445,7 @@ class RepositoryTests(unittest.TestCase):
         findings = contributor_findings(self.tree)
         self.assertEqual(findings, [], "\n".join(findings))
 
-    def test_both_workload_roots_forget_the_orphan_group(self):
+    def test_no_workload_root_removes_a_log_group_by_deleting_it(self):
         for root in WORKLOAD_ROOTS:
             with self.subTest(root=root.parent.name):
                 findings = forget_findings(documents(root))
@@ -627,10 +631,13 @@ class GuardCatchesTheDefectTests(unittest.TestCase):
         self.assertEqual(len(findings), 1, findings)
         self.assertIn("declared again", findings[0])
 
-    def test_a_missing_forget_block_is_a_finding(self):
-        findings = forget_findings('module "observability" {\n}\n')
-        self.assertEqual(len(findings), 1, findings)
-        self.assertIn("PROTECTED_RESOURCE_TYPES", findings[0])
+    def test_a_root_with_no_forget_block_is_not_a_finding(self):
+        # Since #49 the roots carry none; absence must not fail the build.
+        self.assertEqual(forget_findings('module "observability" {\n}\n'), [])
+
+    def test_a_removed_block_for_another_type_is_out_of_scope(self):
+        text = "removed {\n  from = module.network.aws_flow_log.this\n}\n"
+        self.assertEqual(forget_findings(text), [])
 
     def test_a_forget_block_without_destroy_false_is_a_finding(self):
         text = f"removed {{\n  from = {FORGOTTEN_ADDRESS}\n}}\n"

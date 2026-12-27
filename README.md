@@ -1261,7 +1261,12 @@ repository supplies a default account, Region, domain or credential. Board issue
 ([#48](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/48)), T-106
 ([#49](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/49)) and T-108
 ([#50](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/50)) track the
-live run of these steps.
+live run of these steps, and the owner runbook
+([#222](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/222)) sequences
+it. The workload roots carry no `removed` blocks: the three that forgot retired resources were
+deleted under [#49](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/49) before any environment had been applied. A clone that applied an older revision
+gets a first plan that `refuse_destructive_plan.py` refuses (it would delete a protected log group
+or bucket); re-add the matching block from git history for one apply, then drop it.
 
 **Inputs you must have before step 1.** Values go where the table says, never into a file, a
 workflow input or a `-var`.
