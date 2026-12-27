@@ -17,9 +17,14 @@ This guard pins the decision:
    catch-all "*" rule whose action is BLOCK only in block mode, ALERT
    otherwise; the VPC fails closed only in block mode.
 3. The allowlist carries the hosts the appliance resolves (AWS APIs, Docker
-   Hub, Entra ID, the two CNA_BYO_AI_PROVIDERS hosts) and no entry that would
-   make it meaningless ("*", a bare TLD wildcard, a generic CDN or object
-   store wildcard).
+   Hub, Entra ID) and no entry that would make it meaningless ("*", a bare
+   TLD wildcard, a generic CDN or object store wildcard). The two
+   CNA_BYO_AI_PROVIDERS hosts and learn.microsoft.com are NOT in the static
+   list (AWS #217): they are added per provider only when `enable_byo_api`
+   (CNA_ENABLE_BYO_API, the R-021 gate) is true and `byo_ai_providers` is
+   non-empty, and that case is refused unless `dns_firewall_mode` is block
+   (Core #179). The behaviour is proven by the platform roots'
+   `tests/byo_egress.tftest.hcl`, which 300-validate runs.
 4. Every decision lands in a Resolver query log associated with the VPC.
 5. The deploy role holds the resolver actions as suffix patterns, never
    `route53resolver:*`; expanded against a snapshot of the Service
@@ -83,9 +88,10 @@ REQUIRED_DOMAINS = {
     "docker-images-prod.6aa30f8b08e16409b46e0173d6de2f56.r2.cloudflarestorage.com",
     "public.ecr.aws",
     "login.microsoftonline.com",
-    "api.anthropic.com",
-    "api.openai.com",
 }
+
+#: AWS #217: allowed only under the BYO gate, never unconditionally.
+BYO_DOMAINS = ("api.anthropic.com", "api.openai.com", "learn.microsoft.com")
 
 #: Entries that would turn the allowlist into decoration. `*.internal` is the
 #: VPC-private namespace (EC2 hostnames, ECS Service Connect), not internet DNS.
@@ -303,6 +309,38 @@ class DnsFirewallEgressTests(unittest.TestCase):
             hollow = [d for d in domains if FORBIDDEN_DOMAINS.match(d)]
             self.assertFalse(hollow, "%s allowlist carries %s, which defeats it" % (root, hollow))
             self.assertIn("var.dns_firewall_additional_domains", firewall(root), root)
+
+    def test_byo_hosts_are_gated_never_static(self):
+        for root in PLATFORM_ROOTS:
+            static = set(allowlist(root)) & set(BYO_DOMAINS)
+            self.assertFalse(
+                static,
+                "%s allows %s unconditionally; BYO egress must wait for the R-021 gate (AWS #217)"
+                % (root, sorted(static)),
+            )
+            text = " ".join(firewall(root).split())
+            self.assertIn(
+                "dns_firewall_byo_enabled = var.enable_byo_api && length(var.byo_ai_providers) > 0", text, root
+            )
+            self.assertIn("local.dns_firewall_byo_domains,", text, root)
+            for host in BYO_DOMAINS:
+                self.assertIn('"%s"' % host, text, "%s no longer admits %s under the gate" % (root, host))
+
+    def test_byo_gate_variables_require_block_mode(self):
+        bodies = []
+        for root in PLATFORM_ROOTS:
+            text = SOURCES["%s/variables.tf" % root]
+            gate = only(text, VARIABLE_HEADER, "enable_byo_api")
+            providers = only(text, VARIABLE_HEADER, "byo_ai_providers")
+            self.assertEqual(attribute(gate, "default"), "false", root)
+            self.assertEqual(attribute(providers, "default"), "[]", root)
+            self.assertIn(
+                '!(var.enable_byo_api && length(var.byo_ai_providers) > 0) || var.dns_firewall_mode == "block"',
+                " ".join(providers.split()),
+                "%s must refuse BYO egress unless dns_firewall_mode is block (Core #179)" % root,
+            )
+            bodies.append((gate, providers))
+        self.assertEqual(bodies[0], bodies[1], "the two platform roots declare the BYO egress variables differently")
 
     def test_every_decision_is_logged(self):
         for root in PLATFORM_ROOTS:

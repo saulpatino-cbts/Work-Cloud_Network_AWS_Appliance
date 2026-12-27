@@ -159,3 +159,33 @@ variable "dns_firewall_additional_domains" {
     error_message = "Each dns_firewall_additional_domains entry must be a bare domain name such as mcp.example.com or *.example.com (letters, digits, hyphens and dots, optional leading *. followed by at least two labels, so neither * nor *.com; no scheme, path or port; at most 255 characters)."
   }
 }
+
+variable "enable_byo_api" {
+  description = "Deploy-time BYO gate (AWS #217, AWS R-021; mirror of Azure #173). 210-deploy sets it from the repository variable CNA_ENABLE_BYO_API (exactly true or false); drift derives it from the recorded catalog mode. Only when it is true and byo_ai_providers is non-empty does dns_firewall.tf allow the provider hosts and learn.microsoft.com."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "byo_ai_providers" {
+  description = "BYO AI providers resolved by scripts/ci/resolve_byo_ai_config.sh: [] in saas, the CNA_BYO_AI_PROVIDERS list in byo-api. Each one adds its API host (anthropic => api.anthropic.com, openai => api.openai.com) to the DNS Firewall allowlist, together with learn.microsoft.com, only when enable_byo_api is true. Keys still arrive only through the cna-web AI Engine page."
+  type        = list(string)
+  default     = []
+  nullable    = false
+
+  validation {
+    condition = (
+      length(var.byo_ai_providers) == length(distinct(var.byo_ai_providers)) &&
+      alltrue([for p in var.byo_ai_providers : contains(["anthropic", "openai"], p)])
+    )
+    error_message = "byo_ai_providers may contain only unique values from: anthropic, openai."
+  }
+
+  # Owner decision on Core #179: set dns_firewall_mode = block before turning
+  # BYO egress on; alert is acceptable only in saas. off is refused too, since
+  # it would leave provider egress with no DNS control at all.
+  validation {
+    condition     = !(var.enable_byo_api && length(var.byo_ai_providers) > 0) || var.dns_firewall_mode == "block"
+    error_message = "BYO provider egress (enable_byo_api = true with a non-empty byo_ai_providers) requires dns_firewall_mode = \"block\"; alert and off are accepted only in saas (Core #179, AWS #217)."
+  }
+}

@@ -53,11 +53,16 @@
 #   Entra ID sign-in    login.microsoftonline.com, graph.microsoft.com
 #   Azure discovery     management.azure.com, api.loganalytics.io (the cna
 #                       scanner's azure-mgmt-* and LogsQueryClient defaults)
-#   BYO AI providers    api.anthropic.com, api.openai.com — the two IDs
-#                       core's CNA_BYO_AI_PROVIDERS accepts (anthropic, openai),
-#                       reached with the default SDK base URLs. Keys arrive only
-#                       through the cna-web AI Engine page, never through a
-#                       Terraform or workflow input; nothing here changes that.
+#   BYO AI providers    only when var.enable_byo_api is true (CNA_ENABLE_BYO_API,
+#                       AWS #217) and var.byo_ai_providers is non-empty, which
+#                       is byo-api only: api.anthropic.com for anthropic,
+#                       api.openai.com for openai (the IDs core's
+#                       CNA_BYO_AI_PROVIDERS accepts, reached with the default
+#                       SDK base URLs), plus learn.microsoft.com for the Learn
+#                       citations the BYO engines fetch (Core #305). That case
+#                       also requires dns_firewall_mode = block (Core #179).
+#                       Keys arrive only through the cna-web AI Engine page,
+#                       never through a Terraform or workflow input.
 #   VPC-internal names  *.internal
 # plus var.dns_firewall_additional_domains for hosts only the customer knows
 # (MCP endpoints, a CDN a registry redirects to). Review the ALERT entries in
@@ -81,12 +86,19 @@ locals {
       "graph.microsoft.com",
       "management.azure.com",
       "api.loganalytics.io",
-      "api.anthropic.com",
-      "api.openai.com",
       "*.internal",
     ],
+    local.dns_firewall_byo_domains,
     var.dns_firewall_additional_domains,
   ))
+
+  # AWS #217: BYO provider egress exists only when the deploy gate is on and a
+  # provider is configured; in saas byo_ai_providers is [] and nothing is added.
+  dns_firewall_byo_enabled = var.enable_byo_api && length(var.byo_ai_providers) > 0
+  dns_firewall_byo_domains = local.dns_firewall_byo_enabled ? concat(
+    [for p in var.byo_ai_providers : p == "anthropic" ? "api.anthropic.com" : "api.openai.com"],
+    ["learn.microsoft.com"],
+  ) : []
 }
 
 resource "aws_route53_resolver_firewall_domain_list" "allowed" {

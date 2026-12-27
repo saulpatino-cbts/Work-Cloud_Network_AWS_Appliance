@@ -1035,6 +1035,22 @@ This application allowlist does **not** constrain SDK network egress by itself; 
 the DNS allowlist below, which limits names, not IP addresses. Enter API keys only on the
 application's AI Engine page, never GitHub or Terraform; no workflow input or Terraform variable
 accepts one.
+
+`byo-api` also needs the R-021 deploy gate `CNA_ENABLE_BYO_API=true` (AWS #217, the mirror of the
+Azure appliance's #173; [Core #179](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/179)).
+Unset means `false`; any value other than exactly `true` or `false` (`True`, `yes`, `1`) fails the
+run. Without it `210` stops in its policy gates and the `enable_byo_api` validation in the
+workload roots refuses the plan; the platform roots then create no provider egress. Set it only
+after the owner approves BYO for this appliance, and only after `dns_firewall_mode` is `block` in
+both platform roots: the platform roots refuse BYO egress in `alert` or `off` (Core #179 owner
+decision: alert is acceptable only in `saas`). Drift (`350`/`360`) and teardown (`330`) take the
+gate from the mode recorded in the release catalog (a recorded `byo-api` release reads as `true`),
+so a deployed BYO release still plans. Web and api always receive the same `CNA_AI_MODE` and
+`CNA_BYO_AI_PROVIDERS` (pinned by `scripts/ci/test_ai_mode_contract_parity.py`), and the provider
+order is passed through as configured, only de-duplicated: it is the core's tie-break.
+After the first `byo-api` deploy of `sha-8b990c2` or later, an admin must re-acknowledge data
+egress once on **Admin → AI Engine** before BYO engines run again: the core binds that
+acknowledgement to the mode contract (Core #305).
 The ALB can open outbound connections only to the app security group on TCP 3000, including its
 health checks. Interface endpoint security groups allow replies to app traffic but initiate no
 connections. The ECS task group's NAT egress is unchanged: Docker Hub, public ECR, external
@@ -1221,8 +1237,13 @@ The allowlist was derived from this repository and the core: AWS service APIs
 Personal and anonymous pulls,
 [Docker allowlist](https://docs.docker.com/desktop/setup/allow-list/), read 2026-12-21; no
 `*.cloudfront.net` or `*.r2.cloudflarestorage.com` wildcard), `public.ecr.aws`, Entra ID and Azure
-discovery hosts, the two `CNA_BYO_AI_PROVIDERS` endpoints (`api.anthropic.com`,
-`api.openai.com`) and VPC-private `*.internal` names. To review what alert mode saw, run this in
+discovery hosts and VPC-private `*.internal` names. The BYO hosts are **not** in that list
+(AWS #217): only when `CNA_ENABLE_BYO_API` is `true` and the deployment is `byo-api` does each
+configured `CNA_BYO_AI_PROVIDERS` entry add its endpoint (`api.anthropic.com` for `anthropic`,
+`api.openai.com` for `openai`), together with `learn.microsoft.com` for the core's Microsoft Learn
+citations (Core #305), and that combination is refused unless `dns_firewall_mode` is `block`. In
+`saas` none of the three is allowed. The platform roots' `tests/byo_egress.tftest.hcl` proves
+each case, and `300` runs it. To review what alert mode saw, run this in
 CloudWatch Logs Insights against the query log group:
 
 ```
@@ -1424,12 +1445,15 @@ Region and backend variables are written by the initializer in step 3.
      before configuring. First-use model access (Marketplace subscription, Anthropic First Time
      Use form) is still an owner step; see [Bedrock model access and the task role's grant](#bedrock-model-access-and-the-task-roles-grant).
    - **`byo-api`** — only after the owner confirms board issue AWS R-006 ([#59](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/59)) and the required non-empty
-     `CNA_BYO_AI_PROVIDERS` allowlist includes `CNA_AI_ENGINE_DEFAULT`. **No cloud AI resources
+     `CNA_BYO_AI_PROVIDERS` allowlist includes `CNA_AI_ENGINE_DEFAULT`, `CNA_ENABLE_BYO_API` is
+     `true` and `dns_firewall_mode` is `block` (AWS #217). **No cloud AI resources
      are provisioned.** After the deploy, an admin opens **AI Engine** in the app and enters keys
      only for the allowlisted Anthropic/OpenAI providers; the core stores them encrypted in the
      database. Existing AWS BYO deployments fail closed until the allowlist is configured and
      applied to both web and api. Outbound lookups are limited by the
-     [egress DNS allowlist](#egress-dns-allowlist-aws-r-006), not by this setting.
+     [egress DNS allowlist](#egress-dns-allowlist-aws-r-006), not by this setting. After the
+     first `byo-api` deploy of `sha-8b990c2` or later, re-acknowledge data egress once on
+     **Admin → AI Engine**.
 
    `prod` applies run under the `hub` environment and wait for its required reviewers.
 
@@ -2210,6 +2234,7 @@ Configuration comes from three places, in this order of authority:
 | Variable | `CNA_PORTAL_LINK_TTL_HOURS` | Optional: lifetime of the direct link `320` delivers as a private one-day artifact, in whole hours from 1 to 12; unset means 1. `320` requests a role session of the same length, so the client's publishing role needs a `MaxSessionDuration` at least that long, or the run fails before publishing. `320` issues no `/api/portal/` token; the 30-day client link comes from the appliance UI's own publishing flow |
 | Variable | `CNA_AZURE_MCP_ENDPOINT`, `CNA_AZURE_MCP_TRANSPORT`, `CNA_AWS_MCP_ENDPOINT`, `CNA_AWS_MCP_TRANSPORT`, `CNA_DRAWIO_MCP_URL` | Optional MCP integrations (transports default to `streamable-http`) |
 | Environment variables | `CNA_AI_ENGINE_DEFAULT`, `CNA_BYO_AI_PROVIDERS` | Set in `dev` and `hub` when using BYO; the default engine must be in the non-empty JSON allowlist (e.g. `["anthropic"]`). Empty `[]` is the fail-closed placeholder and is rejected for a BYO plan |
+| Variable | `CNA_ENABLE_BYO_API` | R-021 BYO deploy gate (AWS #217, [Core #179](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/179)). Unset means `false`; `210` and Terraform refuse `byo-api` unless it is exactly `true`, and any other value (`True`, `yes`, `1`) fails. Set it only after the owner approves BYO for this appliance and `dns_firewall_mode` is `block`; it reaches Terraform as `TF_VAR_enable_byo_api`. Drift and teardown derive it from the recorded catalog mode |
 | Environment variable | `CNA_BEDROCK_MODEL_ID` | Required for `ai_mode: saas` in each environment; choose a current Region-supported on-demand model ID, or a system-defined inference profile as its ARN or bare ID. No product/model default is assumed; Terraform validates the input shape and the deployment probe checks live invocation |
 | Secret | `PROJECT_BOARD_TOKEN` | Optional: token `380` adds issues and PRs to the shared project board with — board issue CORE R-012 ([#162](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/issues/162)) decides which kind; until then `380` is inert |
 | Variable | `PROJECT_BOARD_URL` | Optional: the shared GitHub Project, `https://github.com/users/<owner>/projects/<n>`; unset skips `380` entirely |

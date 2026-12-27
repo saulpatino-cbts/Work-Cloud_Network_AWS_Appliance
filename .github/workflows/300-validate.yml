@@ -187,6 +187,8 @@ jobs:
         run: python3 scripts/ci/test_artifact_storage_scope.py
       - name: DNS Firewall egress allowlist (#59)
         run: python3 scripts/ci/test_dns_firewall_egress.py
+      - name: Web and api share one AI mode contract (#217)
+        run: python3 scripts/ci/test_ai_mode_contract_parity.py
       - name: Optional Route 53-validated CloudFront certificate (#51)
         run: python3 scripts/ci/test_cloudfront_certificate_validation.py
       - name: Alarm delivery and reachability guard (ARCH-08)
@@ -265,6 +267,30 @@ jobs:
               failed=1
             elif ! terraform -chdir="${dir}" validate -no-color; then
               echo "::error::terraform validate failed for ${dir}"
+              failed=1
+            fi
+            echo "::endgroup::"
+          done <<< "${roots}"
+          exit "$failed"
+
+      - name: Terraform test (every root with a test suite)
+        # Same discovery as the validate step, narrowed with --with-tests to
+        # the roots that carry a *.tftest.hcl suite (AWS #217: the platform
+        # roots' BYO egress tests). Plan-only against mocked providers: no
+        # cloud credentials. A suite added to another root is picked up with
+        # no edit here.
+        run: |
+          set -euo pipefail
+          failed=0
+          roots="$(python3 scripts/ci/terraform_roots.py --with-tests)"
+          while IFS= read -r dir; do
+            [ -n "${dir}" ] || continue
+            echo "::group::terraform test ${dir}"
+            if ! terraform -chdir="${dir}" init -backend=false -input=false >/dev/null; then
+              echo "::error::terraform init failed for ${dir}"
+              failed=1
+            elif ! terraform -chdir="${dir}" test -no-color; then
+              echo "::error::terraform test failed for ${dir}"
               failed=1
             fi
             echo "::endgroup::"

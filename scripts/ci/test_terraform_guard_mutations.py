@@ -47,6 +47,7 @@ CI_DIR = Path(__file__).resolve().parent
 #: guards any one mutation targets: that is what makes the equality assertion
 #: say something.
 TERRAFORM_GUARDS = (
+    "test_ai_mode_contract_parity.py",
     "test_alarm_delivery.py",
     "test_alb_ingress_restricted.py",
     "test_artifact_storage_scope.py",
@@ -119,6 +120,7 @@ NON_TERRAFORM_GUARDS = (
 #: Every one of them was green on both files before AWS #140.
 REFUSE_UNREADABLE_TREE = frozenset(
     {
+        "test_ai_mode_contract_parity.py",
         "test_alarm_delivery.py",
         "test_alb_ingress_restricted.py",
         "test_artifact_storage_scope.py",

@@ -3248,10 +3248,12 @@ class AIConfigEpochWiringTests(unittest.TestCase):
                 (_, epoch), = hcl_blocks(locals_source, re.compile(r'resource "terraform_data" "ai_config_epoch"\s*\{'))
                 (_, triggers), = hcl_blocks(epoch, re.compile(r"triggers_replace\s*=\s*\{"))
                 self.assertRegex(triggers, r"\bmode\s*=\s*var\.ai_mode\b")
-                self.assertRegex(triggers, r"\bproviders\s*=\s*local\.effective_byo_ai_providers\b")
+                self.assertRegex(triggers, r"\bproviders\s*=\s*sort\(local\.effective_byo_ai_providers\)")
+                # #217: the configured order is the core's tie-break, so the
+                # contract keeps it; only the epoch trigger sorts it.
                 self.assertRegex(
                     locals_source,
-                    r"effective_byo_ai_providers\s*=\s*local\.ai_saas \? \[\] : sort\(distinct\(var\.byo_ai_providers\)\)",
+                    r"effective_byo_ai_providers\s*=\s*local\.ai_saas \? \[\] : distinct\(var\.byo_ai_providers\)",
                 )
                 (_, shared), = hcl_blocks(locals_source, re.compile(r"ai_mode_env_vars\s*=\s*\{"))
                 self.assertRegex(shared, r"CNA_AI_CONFIG_EPOCH\s*=\s*terraform_data\.ai_config_epoch\.id\b")

@@ -446,8 +446,13 @@ jobs:
           API_IMAGE=$(catalog_value '.api_image' "docker.io/${DOCKERHUB_NAMESPACE}/cna:api-latest")
           WEB_IMAGE=$(catalog_value '.web_image' "docker.io/${DOCKERHUB_NAMESPACE}/cna:web-latest")
           AI_MODE=$(catalog_value '.ai_mode' "saas")
+          # AWS #217: a recorded byo-api release was deployed with the R-021
+          # gate on; derive it from the record so its teardown still plans.
+          ENABLE_BYO_API_FLAG=false
+          if [ "$AI_MODE" = "byo-api" ]; then ENABLE_BYO_API_FLAG=true; fi
           source "$GITHUB_WORKSPACE/scripts/ci/resolve_byo_ai_config.sh"
-          resolve_byo_ai_config "$AI_MODE" "$VAR_AI_ENGINE_DEFAULT" "$VAR_BYO_AI_PROVIDERS"
+          resolve_byo_ai_config "$AI_MODE" "$VAR_AI_ENGINE_DEFAULT" "$VAR_BYO_AI_PROVIDERS" "$ENABLE_BYO_API_FLAG"
+          export TF_VAR_enable_byo_api="$ENABLE_BYO_API"
           PLATFORM_OUT=$(terraform -chdir=../platform output -json 2>/dev/null || echo '{}')
           tf_out() { echo "$PLATFORM_OUT" | jq -r --arg k "$1" '.[$k].value // empty'; }
           tf_out_json() { echo "$PLATFORM_OUT" | jq -c --arg k "$1" '.[$k].value // []'; }

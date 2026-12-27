@@ -500,6 +500,21 @@ jobs:
           CORE_REPO: ${{ vars.CORE_REPO }}
         run: python3 "$GITHUB_WORKSPACE/scripts/ci/check_web_tls_floor.py" --release-pair "$EFFECTIVE_WEB_IMAGE" "$EFFECTIVE_MIGRATOR_IMAGE"
 
+      # AWS #217 (AWS R-021, Azure #173): byo-api sends customer data to public
+      # AI providers, so it deploys only when the Actions variable
+      # CNA_ENABLE_BYO_API is exactly `true`. Unset means false; `True`, `yes`,
+      # `1` and every other spelling fail in either mode. Checked here, before
+      # any AWS session, and again by the plan steps that export it as
+      # TF_VAR_enable_byo_api (the roots' own validations refuse it too).
+      - name: Require the BYO deploy gate (R-021)
+        env:
+          AI_MODE: ${{ inputs.ai_mode }}
+          VAR_AI_ENGINE_DEFAULT: ${{ vars.CNA_AI_ENGINE_DEFAULT }}
+          VAR_BYO_AI_PROVIDERS: ${{ vars.CNA_BYO_AI_PROVIDERS }}
+          VAR_ENABLE_BYO_API: ${{ vars.CNA_ENABLE_BYO_API }}
+        run: |
+          source "$GITHUB_WORKSPACE/scripts/ci/resolve_byo_ai_config.sh"
+          resolve_byo_ai_config "$AI_MODE" "$VAR_AI_ENGINE_DEFAULT" "$VAR_BYO_AI_PROVIDERS" "$VAR_ENABLE_BYO_API"
       - name: Require epoch-aware images in BYO mode
         if: inputs.ai_mode == 'byo-api'
         env:
@@ -1074,14 +1089,30 @@ jobs:
           repositories: ${{ github.event.repository.name }}
           permission-metadata: read
 
-      # Platform = networking only (VPC, subnets, NAT, VPC endpoints, flow logs).
-      # It declares no app variables — passing them here would error with "an
-      # argument named X is not expected here" — and, unlike Azure, no ai_mode
-      # either (egress to the BYO AI providers goes through the NAT gateway, not
-      # a firewall rule). Region and short code come from the repository
-      # variables so the roots' defaults never silently pick the region.
+      # Platform = networking only (VPC, subnets, NAT, VPC endpoints, flow logs,
+      # DNS firewall). It declares no app variables — passing them here would
+      # error with "an argument named X is not expected here" — and no ai_mode.
+      # It does take the BYO egress inputs (AWS #217): the DNS firewall allows
+      # the approved BYO provider hosts and learn.microsoft.com only when
+      # enable_byo_api is true and the resolved provider list is non-empty, and
+      # then only in block mode (Core #179). They travel as TF_VAR_* so the
+      # -var list stays the region and ingress inputs. Region and short code
+      # come from the repository variables so the roots' defaults never
+      # silently pick the region.
       - name: Terraform plan (platform)
+        env:
+          AI_MODE: ${{ inputs.ai_mode }}
+          VAR_AI_ENGINE_DEFAULT: ${{ vars.CNA_AI_ENGINE_DEFAULT }}
+          VAR_BYO_AI_PROVIDERS: ${{ vars.CNA_BYO_AI_PROVIDERS }}
+          VAR_ENABLE_BYO_API: ${{ vars.CNA_ENABLE_BYO_API }}
         run: |
+          # AWS #217: the DNS firewall admits the BYO provider hosts and
+          # learn.microsoft.com only under the R-021 gate. The same resolver
+          # the workload uses yields [] in saas, so saas allows none of them.
+          source "$GITHUB_WORKSPACE/scripts/ci/resolve_byo_ai_config.sh"
+          resolve_byo_ai_config "$AI_MODE" "$VAR_AI_ENGINE_DEFAULT" "$VAR_BYO_AI_PROVIDERS" "$VAR_ENABLE_BYO_API"
+          export TF_VAR_enable_byo_api="$ENABLE_BYO_API"
+          export TF_VAR_byo_ai_providers="$BYO_AI_PROVIDERS_JSON"
           terraform plan -out=tfplan \
             -var="region=$AWS_REGION" \
             -var="region_short=$AWS_REGION_SHORT" \
@@ -1118,6 +1149,7 @@ jobs:
           BEDROCK_MODEL_ID: ${{ vars.CNA_BEDROCK_MODEL_ID }}
           VAR_AI_ENGINE_DEFAULT: ${{ vars.CNA_AI_ENGINE_DEFAULT }}
           VAR_BYO_AI_PROVIDERS: ${{ vars.CNA_BYO_AI_PROVIDERS }}
+          VAR_ENABLE_BYO_API: ${{ vars.CNA_ENABLE_BYO_API }}
           VAR_AZURE_MCP_ENDPOINT: ${{ vars.CNA_AZURE_MCP_ENDPOINT }}
           VAR_AZURE_MCP_TRANSPORT: ${{ vars.CNA_AZURE_MCP_TRANSPORT }}
           VAR_AWS_MCP_ENDPOINT: ${{ vars.CNA_AWS_MCP_ENDPOINT }}
@@ -1149,7 +1181,8 @@ jobs:
             fi
           }
           source "$GITHUB_WORKSPACE/scripts/ci/resolve_byo_ai_config.sh"
-          resolve_byo_ai_config "$AI_MODE" "$VAR_AI_ENGINE_DEFAULT" "$VAR_BYO_AI_PROVIDERS"
+          resolve_byo_ai_config "$AI_MODE" "$VAR_AI_ENGINE_DEFAULT" "$VAR_BYO_AI_PROVIDERS" "$VAR_ENABLE_BYO_API"
+          export TF_VAR_enable_byo_api="$ENABLE_BYO_API"
           AZURE_MCP_ENDPOINT=$(optional_var "$VAR_AZURE_MCP_ENDPOINT")
           AZURE_MCP_TRANSPORT=$(optional_var "$VAR_AZURE_MCP_TRANSPORT")
           AWS_MCP_ENDPOINT=$(optional_var "$VAR_AWS_MCP_ENDPOINT")
@@ -1467,9 +1500,22 @@ jobs:
 
       # The platform plan is recomputed here rather than downloaded — no plan
       # file travels between jobs as an artifact (see the plan job). Platform
-      # takes only the region variables, so the re-plan is cheap and identical.
+      # takes the same region, ingress and BYO egress inputs as there, so the
+      # re-plan is cheap and identical.
       - name: Terraform plan (platform)
+        env:
+          AI_MODE: ${{ inputs.ai_mode }}
+          VAR_AI_ENGINE_DEFAULT: ${{ vars.CNA_AI_ENGINE_DEFAULT }}
+          VAR_BYO_AI_PROVIDERS: ${{ vars.CNA_BYO_AI_PROVIDERS }}
+          VAR_ENABLE_BYO_API: ${{ vars.CNA_ENABLE_BYO_API }}
         run: |
+          # AWS #217: the DNS firewall admits the BYO provider hosts and
+          # learn.microsoft.com only under the R-021 gate. The same resolver
+          # the workload uses yields [] in saas, so saas allows none of them.
+          source "$GITHUB_WORKSPACE/scripts/ci/resolve_byo_ai_config.sh"
+          resolve_byo_ai_config "$AI_MODE" "$VAR_AI_ENGINE_DEFAULT" "$VAR_BYO_AI_PROVIDERS" "$VAR_ENABLE_BYO_API"
+          export TF_VAR_enable_byo_api="$ENABLE_BYO_API"
+          export TF_VAR_byo_ai_providers="$BYO_AI_PROVIDERS_JSON"
           terraform plan -out=tfplan \
             -var="region=$AWS_REGION" \
             -var="region_short=$AWS_REGION_SHORT" \
@@ -1552,6 +1598,7 @@ jobs:
           BEDROCK_MODEL_ID: ${{ vars.CNA_BEDROCK_MODEL_ID }}
           VAR_AI_ENGINE_DEFAULT: ${{ vars.CNA_AI_ENGINE_DEFAULT }}
           VAR_BYO_AI_PROVIDERS: ${{ vars.CNA_BYO_AI_PROVIDERS }}
+          VAR_ENABLE_BYO_API: ${{ vars.CNA_ENABLE_BYO_API }}
           VAR_AZURE_MCP_ENDPOINT: ${{ vars.CNA_AZURE_MCP_ENDPOINT }}
           VAR_AZURE_MCP_TRANSPORT: ${{ vars.CNA_AZURE_MCP_TRANSPORT }}
           VAR_AWS_MCP_ENDPOINT: ${{ vars.CNA_AWS_MCP_ENDPOINT }}
@@ -1581,7 +1628,8 @@ jobs:
             fi
           }
           source "$GITHUB_WORKSPACE/scripts/ci/resolve_byo_ai_config.sh"
-          resolve_byo_ai_config "$AI_MODE" "$VAR_AI_ENGINE_DEFAULT" "$VAR_BYO_AI_PROVIDERS"
+          resolve_byo_ai_config "$AI_MODE" "$VAR_AI_ENGINE_DEFAULT" "$VAR_BYO_AI_PROVIDERS" "$VAR_ENABLE_BYO_API"
+          export TF_VAR_enable_byo_api="$ENABLE_BYO_API"
           AZURE_MCP_ENDPOINT=$(optional_var "$VAR_AZURE_MCP_ENDPOINT")
           AZURE_MCP_TRANSPORT=$(optional_var "$VAR_AZURE_MCP_TRANSPORT")
           AWS_MCP_ENDPOINT=$(optional_var "$VAR_AWS_MCP_ENDPOINT")
@@ -1875,6 +1923,7 @@ jobs:
           BEDROCK_MODEL_ID: ${{ vars.CNA_BEDROCK_MODEL_ID }}
           VAR_AI_ENGINE_DEFAULT: ${{ vars.CNA_AI_ENGINE_DEFAULT }}
           VAR_BYO_AI_PROVIDERS: ${{ vars.CNA_BYO_AI_PROVIDERS }}
+          VAR_ENABLE_BYO_API: ${{ vars.CNA_ENABLE_BYO_API }}
           VAR_AZURE_MCP_ENDPOINT: ${{ vars.CNA_AZURE_MCP_ENDPOINT }}
           VAR_AZURE_MCP_TRANSPORT: ${{ vars.CNA_AZURE_MCP_TRANSPORT }}
           VAR_AWS_MCP_ENDPOINT: ${{ vars.CNA_AWS_MCP_ENDPOINT }}
@@ -1904,7 +1953,8 @@ jobs:
             fi
           }
           source "$GITHUB_WORKSPACE/scripts/ci/resolve_byo_ai_config.sh"
-          resolve_byo_ai_config "$AI_MODE" "$VAR_AI_ENGINE_DEFAULT" "$VAR_BYO_AI_PROVIDERS"
+          resolve_byo_ai_config "$AI_MODE" "$VAR_AI_ENGINE_DEFAULT" "$VAR_BYO_AI_PROVIDERS" "$VAR_ENABLE_BYO_API"
+          export TF_VAR_enable_byo_api="$ENABLE_BYO_API"
           AZURE_MCP_ENDPOINT=$(optional_var "$VAR_AZURE_MCP_ENDPOINT")
           AZURE_MCP_TRANSPORT=$(optional_var "$VAR_AZURE_MCP_TRANSPORT")
           AWS_MCP_ENDPOINT=$(optional_var "$VAR_AWS_MCP_ENDPOINT")
