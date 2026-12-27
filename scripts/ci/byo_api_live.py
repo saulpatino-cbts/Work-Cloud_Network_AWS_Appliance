@@ -123,12 +123,17 @@ def _task_definitions(aws, cluster: str, name: str, arns: list) -> list:
 
 
 def _require_services(described, cluster: str, services: tuple) -> None:
-    """After a release applied the workload, a missing cluster or service means the wrong names, not a drain."""
-    found = {service.get("serviceName") for service in (described or {}).get("services") or []}
+    """After a release applied the workload, a missing or INACTIVE service means the wrong names or a
+    workload that is not fully deployed, not a drain."""
+    found = {
+        service.get("serviceName")
+        for service in (described or {}).get("services") or []
+        if service.get("status") == "ACTIVE"
+    }
     missing = [name for name in services if name not in found]
     if described is None or missing:
         raise Refusal(
-            f"the ECS cluster {cluster} or the services {', '.join(missing or services)} were not found after the "
+            f"the ECS cluster {cluster} or the ACTIVE services {', '.join(missing or services)} were not found after the "
             "release applied them, so NAME_PREFIX does not name the deployed workload (did AWS_REGION_SHORT change "
             "during the run?); a live byo-api task cannot be ruled out."
         )

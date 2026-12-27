@@ -26,8 +26,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   recorded, until no web or api task runs a `byo-api` task definition, and fails the run (keeping
   the marker) if one is still live after eight minutes; the job's last step, after the catalog
   commit and the provenance upload, rereads live ECS and clears the marker only when the exit is
-  confirmed; both fail closed when the cluster or a web or api service is missing after the
-  apply, since that means the derived names are wrong. The `verify` timeout rises from 20 to 45
+  confirmed; both fail closed when the cluster or a web or api service is missing or not
+  `ACTIVE` after the apply, since that means the derived names are wrong or the workload is not
+  fully deployed. A `saas` check that sees a live `byo-api` task writes the marker before it
+  reads SSM, so a failing read cannot lose that evidence; the read error still fails the run.
+  Before restoring or importing an RDS snapshot that can hold BYO credentials, the README has the
+  owner recreate the marker with `aws ssm put-parameter`. The `verify` timeout rises from 20 to 45
   minutes. `330` seeds the marker before the destroy when any readable source (state, catalog or
   live ECS, each read on its own) still says `byo-api`, then reports it and keeps it, because a
   final RDS snapshot can still hold BYO credentials. The deploy role gains `ByoApiMarker`

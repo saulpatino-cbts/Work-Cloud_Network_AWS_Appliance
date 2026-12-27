@@ -399,6 +399,9 @@ class LastingSourceTests(unittest.TestCase):
             "no service": FakeAws(marker=True),
             "web only": FakeAws(services={WEB: service(WEB, ("PRIMARY", "td:saas", 1))}, marker=True),
             "no cluster": FakeAws(errors={"ecs describe-services": "An error occurred (ClusterNotFoundException)"}, marker=True),
+            "api INACTIVE": FakeAws(
+                services={WEB: service(WEB, ("PRIMARY", "td:saas", 1)), API: service(API, status="INACTIVE")}, marker=True
+            ),
         }
         for case, aws in cases.items():
             for command in ("drain", "clear"):
@@ -407,6 +410,19 @@ class LastingSourceTests(unittest.TestCase):
                     self.assertEqual(code, 1)
                     self.assertIn("NAME_PREFIX does not name the deployed workload", err)
                     self.assertTrue(aws.marker)
+
+    def test_live_byo_api_writes_the_marker_before_a_failing_ssm_read(self):
+        """#245 review: a throttled marker read must not lose the live byo-api evidence."""
+        aws = FakeAws(
+            services={API: service(API, ("PRIMARY", "td:byo", 1))},
+            errors={"ssm get-parameter": "An error occurred (ThrottlingException)"},
+        )
+        code, _, err = self.run_main(aws, AI_MODE="saas", CNA_BYO_EXIT_CONFIRMED="true")
+        self.assertEqual(code, 1, "the read error still fails the run, confirmed or not")
+        self.assertIn("ssm get-parameter", err)
+        self.assertTrue(aws.marker)
+        calls = [c[:2] for c in aws.calls]
+        self.assertLess(calls.index(["ssm", "put-parameter"]), calls.index(["ssm", "get-parameter"]))
 
     def test_seed_reads_each_source_on_its_own(self):
         """#245 review: an unreadable state or ECS must not hide a catalog that says byo-api."""

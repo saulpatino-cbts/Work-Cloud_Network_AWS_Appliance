@@ -41,6 +41,9 @@ def lasting_sources(aws, prefix: str) -> dict:
     """The live ECS and marker sources, read only for a saas request."""
     target = names(prefix)
     live = live_not_saas(aws, target["cluster"], target["services"], {})
+    if live:
+        # Persist the live byo-api evidence before the SSM read, which can still fail the run.
+        write_marker(aws, target["marker"])
     return {
         "live ECS (" + ", ".join(live) + ")" if live else "live ECS": BYO if live else None,
         f"SSM marker {target['marker']}": BYO if marker_present(aws, target["marker"]) else None,

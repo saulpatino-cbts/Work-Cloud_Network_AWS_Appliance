@@ -9200,6 +9200,16 @@ class ByoExitGuardWiringTests(unittest.TestCase):
         self.assertNotIn("if", step, "the guard runs in every mode so a malformed value always fails")
         self.assertNotIn("continue-on-error", step, "a refusal must fail the run, not annotate it")
 
+    def test_readme_recreates_the_marker_before_a_snapshot_restore(self):
+        """#245 review: a restored snapshot can bring BYO credentials back after the marker was cleared."""
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        put = "aws ssm put-parameter --name /<name prefix>/byo-api-active"
+        self.assertGreaterEqual(readme.count(put), 2, "both the 330 restore notes and 'Leaving byo-api'")
+        leaving = readme[readme.index("Recreate the marker before any snapshot restore") :]
+        self.assertIn(put, leaving[:800])
+        restore = readme[readme.index("credentials the restored database holds can no longer be decrypted") :]
+        self.assertIn(put, restore[:600])
+
     def test_the_guard_reads_state_and_catalog_before_the_platform_apply(self):
         steps = _steps(_deploy_workflow()["jobs"][PUBLISHING_JOB])
         names = [step.get("name") for step in steps]

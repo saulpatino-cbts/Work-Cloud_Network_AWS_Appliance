@@ -895,7 +895,11 @@ configure the required controls, and verify the effective settings (see board is
      setting `CNA_POSTGRES_ADMIN_PASSWORD`, `CNA_NEXTAUTH_SECRET` and
      `CNA_CREDENTIAL_ENCRYPTION_KEY` to the restored values (or importing the `random_password` /
      `random_bytes` resources by value). Otherwise `210` mints a fresh credential key, and the
-     credentials the restored database holds can no longer be decrypted.
+     credentials the restored database holds can no longer be decrypted. If the environment was
+     ever in `byo-api`, the snapshot can hold BYO AI credentials: **recreate the BYO marker first**
+     (`aws ssm put-parameter --name /<name prefix>/byo-api-active --type String --value byo-api --overwrite`)
+     before restoring or importing the snapshot, so the next `saas` `210` still needs
+     `CNA_BYO_EXIT_CONFIRMED=true` (see "Leaving `byo-api`").
    - **Backend deletion is an owner action, with the owner's own credentials.** The deploy role
      cannot purge state, and its permissions boundary explicitly denies it (see the
      least-privilege section above), so no temporary grant to that role can work either.
@@ -1448,6 +1452,14 @@ and a database restored from it would bring them back. The next `saas` `210` for
 therefore needs `CNA_BYO_EXIT_CONFIRMED=true` once, and its clear step removes the marker. If no
 snapshot is kept and that is recorded on the board issue,
 `aws ssm delete-parameter --name /<name prefix>/byo-api-active` removes it at once.
+
+**Recreate the marker before any snapshot restore.** Once a confirmed `saas` release has cleared
+the marker, a retained RDS snapshot (a final snapshot or a manual one) taken while the
+environment was in `byo-api` can still hold BYO credentials, and live ECS, state and catalog all
+say `saas`. Before restoring or importing such a snapshot, run
+`aws ssm put-parameter --name /<name prefix>/byo-api-active --type String --value byo-api --overwrite`;
+the next `saas` `210` then refuses until the restored credentials are removed and
+`CNA_BYO_EXIT_CONFIRMED=true` is set again.
 
 The `saas` apply removes the BYO secrets from both containers and revokes the **api** roles' read grant on them in
 the same apply that rolls the services to revisions that no longer name them; the web execution
