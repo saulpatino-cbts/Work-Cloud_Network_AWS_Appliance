@@ -12,6 +12,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Migration drain gate before every migrator run (CORE #341, CORE #356).**
+  `scripts/ci/run_ecs_migrator.sh` now refuses to start the migrator unless no
+  prior migrator task is `RUNNING`, `PENDING` or stopping, and the web ECS
+  service holds exactly one `COMPLETED` deployment with no `draining` target in
+  any web target group (those the live service names, plus any other group in
+  the VPC named as one of this environment's web target groups, so the
+  outgoing group of a `web_tls_mode` flip is covered; the HTTPS listener rule
+  now also `depends_on` the migration, so traffic cannot move to a new group
+  while the gate runs). It polls for `migration_drain_timeout_seconds` (a
+  variable of both workload roots, forwarded to the compute module; default
+  600, 0–1800 so it fits `210`'s 60-minute apply job; the sleep is capped so it
+  never waits past it, and a clean probe that returns after the deadline does
+  not count), then fails closed with an `::error::` naming what is still
+  running and the recovery path (settle the web service with
+  `aws ecs update-service`, `aws ecs wait services-stable`, then a fresh `210`;
+  `220-fast-redeploy` cannot replace web once the floor is at `44003d0`, because
+  it only takes web images older than `e635c3f`); an unreadable state —
+  including a service with no target group, a target with no reported state or
+  a target-group list that cannot be read — fails at
+  once, and a web service that does not exist yet passes. All calls are
+  read-only and already granted to the deploy role, so no deploy-policy change
+  is needed. The Azure appliance must mirror the gate structurally (its
+  migrator runner is cloud-specific).
+- **Migration floor raised to the CORE #341 break-glass revocation (core
+  `44003d0`, core pull request #356).** `MIGRATION_FLOORS` in the byte-shared
+  `scripts/ci/check_rollback_schema_floor.py` gains a third row after
+  `9aab3d5`. Core #356 adds no schema migration, but its migrator records a
+  durable, audited break-glass revocation that an older web/migrator pair
+  neither honours nor keeps, so `210` (release and rollback) and `220` now
+  refuse any image whose core commit does not contain `44003d0` — including
+  `sha-9aab3d5`. New tests prove a `9aab3d5` image is refused by the new floor,
+  a `44003d0` image passes all three, and the CLI (`main()`) exits 1/0 against
+  the real floor order. The test file and both recorded digests in
+  `sibling_shared_files.py` change with it; the Azure appliance takes the same
+  bytes.
 - **Credential keyring follow-ups: AI mode guard, plan preview, 100/330 wiring
   ([#181](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/181)).**
   `210`'s `apply_platform` runs the new

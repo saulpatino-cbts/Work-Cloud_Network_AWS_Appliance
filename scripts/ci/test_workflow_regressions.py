@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from unittest.mock import patch
 
@@ -3200,6 +3201,16 @@ class WorkloadMigrationWiringTests(unittest.TestCase):
         self.assertRegex(triggers, r"\brun_id\s*=\s*var\.migration_run_id\b")
         self.assertRegex(gate, r"\bMIGRATION_TASK_FAMILY\s*=\s*local\.migrator_family\b")
         self.assertRegex(gate, r"\bMIGRATION_RUN_ID\s*=\s*var\.migration_run_id\b")
+        # CORE #341: the drain gate reads the live web service and is bounded
+        # by a module variable, then runs before the migrator is launched.
+        self.assertRegex(gate, r"\bMIGRATION_WEB_SERVICE\s*=\s*local\.web_service_name\b")
+        self.assertRegex(
+            gate, r"\bMIGRATION_DRAIN_TIMEOUT_SECONDS\s*=\s*tostring\(var\.migration_drain_timeout_seconds\)",
+        )
+        runner = (ROOT / "scripts" / "ci" / "run_ecs_migrator.sh").read_text(encoding="utf-8")
+        main_flow = runner[runner.index("\ntask_arn=\"\""):]
+        self.assertLess(main_flow.index("\nwait_for_prior_tasks"), main_flow.index("\nwait_for_web_drained"))
+        self.assertLess(main_flow.index("\nwait_for_web_drained"), main_flow.index("ecs run-task"))
         for environment in ("dev", "prod"):
             root = (TERRAFORM / "environments" / environment / "workload" / "main.tf").read_text(encoding="utf-8")
             self.assertRegex(root, r"migration_secret_versions\s*=\s*module\.runtime\.migration_secret_versions")
@@ -3484,12 +3495,58 @@ case "$1 $2 $3" in
           printf '{"taskArns":["%s"]}\\n' "$PRIOR" ;;
         *) echo '{"taskArns":[]}' ;;
       esac
+    elif [[ "$*" == *"--desired-status PENDING"* ]]; then
+      case "$SCENARIO" in
+        prior-pending) printf '{"taskArns":["%s"]}\\n' "$PRIOR" ;;
+        *) echo '{"taskArns":[]}' ;;
+      esac
     else
       case "$SCENARIO" in
         prior-stopping|prior-stopped) printf '{"taskArns":["%s"]}\\n' "$PRIOR" ;;
         *) echo '{"taskArns":[]}' ;;
       esac
     fi ;;
+  "ecs describe-services --cluster")
+    [[ "$*" == *"--services $MIGRATION_WEB_SERVICE "* ]] || exit 112
+    lb='[{"targetGroupArn":"'"$WEB_TG"'"}]'
+    one='[{"id":"ecs-svc/1","status":"PRIMARY","rolloutState":"COMPLETED"}]'
+    case "$WEB_SCENARIO" in
+      greenfield) echo '{"services":[],"failures":[{"reason":"MISSING"}]}'; exit 0 ;;
+      inactive) echo '{"services":[{"serviceName":"web","status":"INACTIVE","deployments":[]}],"failures":[]}'; exit 0 ;;
+      denied) exit 254 ;;
+      no-target-group) lb='[]'; deployments="$one" ;;
+      rolling) deployments='[{"id":"ecs-svc/2","status":"PRIMARY","rolloutState":"IN_PROGRESS"},{"id":"ecs-svc/1","status":"ACTIVE","rolloutState":"COMPLETED"}]' ;;
+      rolling-then-done|rolling-then-slow-done)
+        if [[ -f "$WEB_SETTLED" ]]; then
+          deployments="$one"
+          # A clean answer that arrives after the deadline must not count.
+          [[ "$WEB_SCENARIO" == rolling-then-slow-done ]] && sleep 2
+        else touch "$WEB_SETTLED"; deployments='[{"id":"ecs-svc/2","status":"PRIMARY","rolloutState":"IN_PROGRESS"}]'; fi ;;
+      *) deployments="$one" ;;
+    esac
+    printf '{"services":[{"serviceName":"web","status":"ACTIVE","deployments":%s,"loadBalancers":%s}],"failures":[]}\\n' "$deployments" "$lb" ;;
+  "elbv2 describe-target-groups --output")
+    [[ "$WEB_SCENARIO" != tg-list-denied ]] || exit 254
+    # The outgoing group of a replacement, plus groups the gate must ignore:
+    # another environment's, another VPC's, and a non-web group of this one.
+    printf '{"TargetGroups":[%s]}\n' "$(printf '{"TargetGroupArn":"%s","TargetGroupName":"%s","VpcId":"%s"},' \
+      "$WEB_TG" test-web vpc-a "$OLD_TG" test-tls vpc-a "$OTHER_TG" test-web vpc-b \
+      "$OTHER_TG" test-prod-web vpc-a "$OTHER_TG" test-api vpc-a | sed 's/,$//')" ;;
+  "elbv2 describe-target-health --target-group-arn")
+    if [[ "$4" == "$OLD_TG" ]]; then
+      if [[ "$WEB_SCENARIO" == old-group-draining ]]; then
+        echo '{"TargetHealthDescriptions":[{"Target":{"Id":"10.0.1.7","Port":3000},"TargetHealth":{"State":"draining"}}]}'
+      else
+        echo '{"TargetHealthDescriptions":[]}'
+      fi
+      exit 0
+    fi
+    [[ "$4" == "$WEB_TG" ]] || exit 113
+    case "$WEB_SCENARIO" in
+      draining) echo '{"TargetHealthDescriptions":[{"Target":{"Id":"10.0.1.5","Port":3000},"TargetHealth":{"State":"healthy"}},{"Target":{"Id":"10.0.1.9","Port":3000},"TargetHealth":{"State":"draining"}}]}' ;;
+      no-state) echo '{"TargetHealthDescriptions":[{"Target":{"Id":"10.0.1.5","Port":3000},"TargetHealth":{}}]}' ;;
+      *) echo '{"TargetHealthDescriptions":[{"Target":{"Id":"10.0.1.5","Port":3000},"TargetHealth":{"State":"healthy"}}]}' ;;
+    esac ;;
   "ecs run-task --cluster")
     case "$SCENARIO" in
       denied) exit 254 ;;
@@ -3536,9 +3593,21 @@ esac
         calls.write_text("", encoding="utf-8")
         drained = self.bin / "prior-drained"
         drained.unlink(missing_ok=True)
+        settled = self.bin / "web-settled"
+        settled.unlink(missing_ok=True)
         result = self.run_script('bash "$RUNNER"', {
             "CALLS": str(calls),
             "SCENARIO": scenario,
+            "WEB_SCENARIO": "steady",
+            "WEB_SETTLED": str(settled),
+            "WEB_TG": "arn:aws:elasticloadbalancing:us-east-1:111111111111:targetgroup/test-web/abc",
+            "OLD_TG": "arn:aws:elasticloadbalancing:us-east-1:111111111111:targetgroup/test-tls/def",
+            "OTHER_TG": "arn:aws:elasticloadbalancing:us-east-1:111111111111:targetgroup/other/fff",
+            "MIGRATION_WEB_SERVICE": "test-web",
+            "MIGRATION_NAME_PREFIX": "test",
+            "MIGRATION_VPC_ID": "vpc-a",
+            "MIGRATION_DRAIN_TIMEOUT_SECONDS": "0",
+            "MIGRATION_DRAIN_POLL_SECONDS": "0",
             "RUNNER": str(ROOT / "scripts" / "ci" / "run_ecs_migrator.sh"),
             "TASK": "arn:aws:ecs:us-east-1:111111111111:task/test/123",
             "PRIOR": "arn:aws:ecs:us-east-1:111111111111:task/test/previous",
@@ -3570,9 +3639,15 @@ esac
         self.assertIn("--client-token synthetic-id", calls)
         self.assertIn("--started-by 210-deploy-123456", calls)
         self.assertLess(calls.index("rds wait"), calls.index("ecs run-task"))
-        for status in ("RUNNING", "STOPPED"):
+        for status in ("RUNNING", "PENDING", "STOPPED"):
             query = f"ecs list-tasks --cluster test --family test --desired-status {status}"
             self.assertLess(calls.index(query), calls.index("ecs run-task"))
+        self.assertLess(calls.index("--desired-status STOPPED"), calls.index("ecs describe-services"))
+        self.assertLess(calls.index("ecs describe-services --cluster test --services test-web"), calls.index("ecs run-task"))
+        self.assertLess(calls.index("elbv2 describe-target-groups"), calls.index("ecs run-task"))
+        self.assertLess(calls.index("elbv2 describe-target-health"), calls.index("ecs run-task"))
+        self.assertIn("--target-group-arn arn:aws:elasticloadbalancing:us-east-1:111111111111:targetgroup/test-tls/def", calls)
+        self.assertNotIn("targetgroup/other/", calls)
         self.assertLess(calls.index("ecs wait"), calls.index("ecs describe-tasks"))
         self.assertNotIn("stop-task", calls)
 
@@ -3601,15 +3676,109 @@ esac
         self.assertNotIn("ecs wait tasks-stopped", before_launch)
 
     def test_prior_active_or_unconfirmed_task_blocks_launch(self):
-        for scenario in ("prior-running", "prior-wait-lied", "prior-missing", "prior-describe-denied", "list-denied", "list-malformed"):
+        for scenario in ("prior-running", "prior-pending", "prior-wait-lied", "prior-missing", "prior-describe-denied", "list-denied", "list-malformed"):
             with self.subTest(scenario=scenario):
                 result, calls = self.run_migrator(scenario)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertNotIn("ecs run-task", calls)
                 self.assertNotIn("ecs stop-task", calls)
-                if scenario in ("prior-running", "prior-wait-lied"):
+                if scenario in ("prior-running", "prior-pending", "prior-wait-lied"):
                     self.assertIn("still active", result.stderr)
                     self.assertIn("migrator/cna-migrator/previous", result.stdout)
+
+    # CORE #341: older web traffic must be drained before the reconciler runs.
+    def test_greenfield_or_inactive_web_service_passes_the_drain_gate(self):
+        for web in ("greenfield", "inactive"):
+            with self.subTest(web=web):
+                result, calls = self.run_migrator("success", WEB_SCENARIO=web)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("does not exist yet", result.stdout)
+                self.assertNotIn("describe-target-health", calls)
+                self.assertIn("ecs run-task", calls)
+
+    def test_web_rollout_or_draining_targets_refuse_after_the_bounded_wait(self):
+        for web, evidence in (
+            ("rolling", "rollout=IN_PROGRESS"),
+            ("draining", "Draining web target 10.0.1.9:3000"),
+            # A target-group replacement: the service names only the new
+            # group, while the outgoing one still drains.
+            ("old-group-draining", "Draining web target 10.0.1.7:3000"),
+        ):
+            with self.subTest(web=web):
+                result, calls = self.run_migrator(
+                    "success", WEB_SCENARIO=web,
+                    MIGRATION_DRAIN_TIMEOUT_SECONDS="2", MIGRATION_DRAIN_POLL_SECONDS="1",
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(evidence, result.stdout)
+                self.assertIn("still rolling or draining after 2s", result.stderr)
+                self.assertIn("220-fast-redeploy cannot help", result.stderr)
+                self.assertIn("force-new-deployment", result.stderr)
+                self.assertIn("services-stable", result.stderr)
+                self.assertGreater(calls.count("ecs describe-services"), 1)
+                self.assertNotIn("ecs run-task", calls)
+                self.assertNotIn("ecs stop-task", calls)
+
+    def test_unreadable_web_state_refuses_without_waiting(self):
+        result, calls = self.run_migrator(
+            "success", WEB_SCENARIO="denied", MIGRATION_DRAIN_TIMEOUT_SECONDS="60",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Could not describe the web service test-web", result.stderr)
+        self.assertEqual(calls.count("ecs describe-services"), 1)
+        self.assertNotIn("ecs run-task", calls)
+
+    def test_unconfirmed_target_health_refuses_without_waiting(self):
+        for web, evidence in (
+            ("no-target-group", "Could not read the web service target groups"),
+            ("no-state", "Could not read target health for"),
+            ("tg-list-denied", "Could not list the web target groups in vpc-a"),
+        ):
+            with self.subTest(web=web):
+                result, calls = self.run_migrator(
+                    "success", WEB_SCENARIO=web, MIGRATION_DRAIN_TIMEOUT_SECONDS="60",
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(evidence, result.stderr)
+                self.assertEqual(calls.count("ecs describe-services"), 1)
+                self.assertNotIn("ecs run-task", calls)
+
+    def test_the_poll_never_sleeps_past_the_drain_deadline(self):
+        started = time.monotonic()
+        result, calls = self.run_migrator(
+            "success", WEB_SCENARIO="rolling",
+            MIGRATION_DRAIN_TIMEOUT_SECONDS="1", MIGRATION_DRAIN_POLL_SECONDS="30",
+        )
+        self.assertLess(time.monotonic() - started, 20)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("still rolling or draining after 1s", result.stderr)
+        self.assertNotIn("ecs run-task", calls)
+
+    def test_rollout_that_finishes_within_the_wait_lets_the_migrator_run(self):
+        result, calls = self.run_migrator(
+            "success", WEB_SCENARIO="rolling-then-done",
+            MIGRATION_DRAIN_TIMEOUT_SECONDS="30", MIGRATION_DRAIN_POLL_SECONDS="0",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(calls.count("ecs describe-services"), 2)
+        self.assertIn("one completed deployment and no draining targets", result.stdout)
+        self.assertIn("Database migration completed", result.stdout)
+
+    def test_a_clean_probe_that_returns_after_the_deadline_does_not_count(self):
+        result, calls = self.run_migrator(
+            "success", WEB_SCENARIO="rolling-then-slow-done",
+            MIGRATION_DRAIN_TIMEOUT_SECONDS="1", MIGRATION_DRAIN_POLL_SECONDS="0",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("only after the 1s deadline", result.stdout)
+        self.assertIn("still rolling or draining after 1s", result.stderr)
+        self.assertNotIn("ecs run-task", calls)
+
+    def test_invalid_drain_timeout_refuses_before_aws(self):
+        result, calls = self.run_migrator("success", MIGRATION_DRAIN_TIMEOUT_SECONDS="ten")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("whole seconds", result.stderr)
+        self.assertEqual(calls, "")
 
     def test_failure_never_signals_success(self):
         for scenario in ("db-unavailable", "denied", "launch-failure", "timeout", "nonzero", "no-exit", "wrong-revision"):
@@ -3623,6 +3792,39 @@ esac
                     self.assertEqual(calls.count("ecs wait tasks-stopped"), 3)
                     self.assertNotIn("ecs describe-tasks", calls)
                     self.assertIn("ecs stop-task", calls)
+
+
+
+class MigrationDrainGateTerraformWiringTests(unittest.TestCase):
+    """CORE #341: traffic cannot move to a new web target group before the gate."""
+
+    COMPUTE = ROOT / "infra" / "terraform" / "modules" / "compute"
+
+    def block(self, file_name, header):
+        text = (self.COMPUTE / file_name).read_text(encoding="utf-8")
+        self.assertEqual(text.count(header), 1, header)
+        body = text.split(header, 1)[1]
+        return body[: body.index("\n}\n")]
+
+    def test_the_listener_rule_and_both_services_wait_for_the_migrator(self):
+        for header in (
+            'resource "aws_lb_listener_rule" "origin_verify" {',
+            'resource "aws_ecs_service" "web" {',
+            'resource "aws_ecs_service" "api" {',
+        ):
+            with self.subTest(resource=header):
+                depends = re.search(r"depends_on\s*=\s*\[([^\]]*)\]", self.block("main.tf", header))
+                self.assertIsNotNone(depends)
+                self.assertIn("terraform_data.migration", depends.group(1))
+
+    def test_the_gate_receives_what_it_needs_to_find_an_outgoing_target_group(self):
+        body = self.block("migrations.tf", 'resource "terraform_data" "migration" {')
+        for line in (
+            "MIGRATION_WEB_SERVICE           = local.web_service_name",
+            "MIGRATION_NAME_PREFIX           = var.name_prefix",
+            "MIGRATION_VPC_ID                = var.vpc_id",
+        ):
+            self.assertIn(line, body)
 
 
 # ---------------------------------------------------------------------------

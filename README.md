@@ -1546,6 +1546,38 @@ An environment that has never been deployed is never touched by `230`.
   attempt to a new plan. An image rollback does not undo schema changes.
   After the first release with the shared rate-limit migration, exercise one
   rate-limited action such as chat; HTTP health alone does not verify the limiter.
+- **Migration drain gate (CORE #341):** the migrator also reconciles the local
+  admin on every run (CORE #356), so before it starts, `run_ecs_migrator.sh`
+  refuses while an older migrator or older web traffic is still around. No prior
+  migrator task in the family may be `RUNNING`, `PENDING` or still stopping (a
+  prior task is never killed: stop it yourself). The `<prefix>-web` ECS service
+  must hold exactly one deployment whose `rolloutState` is `COMPLETED`, with no
+  target `draining` in any web target group: the ones the service names, and
+  any other group in the VPC named as a web target group of this environment
+  (`<prefix>-web`, `<prefix>-tls`, `<prefix>-<hash>`), so the outgoing group of a
+  `web_tls_mode` flip is covered too. Terraform runs the migrator
+  before either service or the HTTPS listener rule changes, so the web serving
+  then is the previous release; the gate refuses anything older still rolling
+  or draining (an unfinished `210` or `220` rollout). The previous release keeps
+  serving while the migrator runs (draining it would need downtime); that is
+  safe here because AWS seeds no break-glass local admin, so no local-admin
+  login can race the revocation. It polls read-only (`ecs:List*`,
+  `ecs:Describe*`, `elasticloadbalancing:DescribeTargetGroups` and
+  `DescribeTargetHealth`, all already in the deploy role) for
+  `migration_drain_timeout_seconds` (a workload-root variable, default 600,
+  0–1800 so the wait fits `210`'s 60-minute apply job; it never sleeps past it,
+  and a clean answer that arrives after the deadline does not count), then
+  fails with an `::error::` naming what is still running and never starts the
+  migrator. A service with no target group or a target with no reported state
+  is unreadable and refused at once. If a bad image leaves the web rollout
+  stuck, every `210` (rollback included) stops here, and `220-fast-redeploy`
+  cannot help: it only takes web images older than the migration floor. Settle
+  the service in the AWS console or CLI instead — fix the cause and
+  `aws ecs update-service --force-new-deployment`, or set `--task-definition` to
+  a revision whose image passes the floor — then `aws ecs wait services-stable`
+  and run a fresh `210`. A web service that does not exist yet
+  passes. Since the core's rollback floor includes CORE #356 (see *Migration
+  floor*), rollback to an older web/migrator pair is refused.
 - **Rollback:** `210` with `deploy_mode: rollback`. With every `previous_*` reference empty,
   `scripts/ci/resolve_rollback_target.py` picks the newest approved, healthy, promotion-ready
   record in `.deployment-catalog/<env>/` older than the release that is running — the release
@@ -1592,7 +1624,13 @@ An environment that has never been deployed is never touched by `230`.
   that can read the v2 credential ciphertext CORE #304 makes the core write, so an older image
   could not decrypt any stored cloud credential or BYO AI key written after that switch. No
   `210` rollback, release or `220` swap can reach an image from before it — including the
-  published `sha-cf4d389` release, which satisfied the first floor only.
+  published `sha-cf4d389` release, which satisfied the first floor only. The third is core
+  `44003d0` (CORE #341, core pull request #356): no migration either, but its migrator records
+  a durable, audited revocation of the break-glass local admin, and an older web/migrator pair
+  misses that marker and audit, so it could re-seed or accept a revoked local-admin login.
+  Rollback to an older web/migrator pair (including `sha-9aab3d5`) is therefore refused; the
+  *Migration drain gate* above keeps older web traffic and migrators out of the way when the
+  reconciler runs.
   `scripts/ci/check_rollback_schema_floor.py` holds the list
   of such floors. `210` (both release and rollback mode, so a pasted old reference, a stale
   update-available issue or a new `230` run that names old images is caught too; in the

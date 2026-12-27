@@ -185,6 +185,10 @@ module "compute" {
   # target group. The module injects CNA_WEB_TLS_MODE itself.
   web_tls_mode = var.web_tls_mode
 
+  # CORE #341: how long the migration runner waits for an older web rollout
+  # to finish and drain before it refuses to start the migrator.
+  migration_drain_timeout_seconds = var.migration_drain_timeout_seconds
+
   # AWS ARCH-13: the HTTPS listener's default action is a 403 and the only rule
   # that reaches the web target group conditions on this header. Both slots are
   # accepted so a rotation never has to be ordered against the distribution.
