@@ -92,6 +92,15 @@ environment whose boundary was created without it.
 The CloudFront custom domain (the CNA_CUSTOM_DOMAIN_NAME repository variable's value). Required with
 -Route53ZoneId and ignored without it.
 
+.PARAMETER VendorEcrRepository
+Optional (AWS #174). The vendor ECR repository the VENDOR_ECR_REPOSITORY
+repository variable names (<12-digit account>.dkr.ecr.<region>.amazonaws.com/<name>).
+Only when it is supplied does the inline bootstrap policy carry
+ecr:GetAuthorizationToken and the five ECR read actions on that one repository,
+so 210, 220 and 320 can verify the vendor copies before the first apply. The
+Terraform copy follows the workload's vendor_image_repository. The boundary
+already allows ecr:*. The repository's own policy must still allow this role.
+
 .PARAMETER VendorHostedDiscovery
 Deny the API task's keyless AWS discovery into the appliance organization.
 Use only when the appliance is vendor-hosted in an organization separate
@@ -161,6 +170,9 @@ param(
     [string]$Route53ZoneId = "",
 
     [string]$CustomDomainName = "",
+
+    # Optional (AWS #174): the vendor ECR repository CI verifies images in.
+    [string]$VendorEcrRepository = "",
 
     [switch]$VendorHostedDiscovery,
 
@@ -357,6 +369,17 @@ if ($Route53ZoneId) {
         throw "-Route53ZoneId requires -CustomDomainName, a DNS hostname without a scheme, wildcard, port, path or trailing dot."
     }
     Write-Ok "Route 53 validation grant: zone $Route53ZoneId, records _*.$CustomDomainName"
+}
+# AWS #174: same shape as the Terraform vendor_image_repository validation.
+$VendorEcrRepository = $VendorEcrRepository.Trim()
+if ($VendorEcrRepository) {
+    if ($VendorEcrRepository -cnotmatch '^([0-9]{12})\.dkr\.ecr\.([a-z0-9-]+)\.amazonaws\.com/([a-z0-9._/-]+)$') {
+        throw "-VendorEcrRepository must be an ECR repository URL: <12-digit account>.dkr.ecr.<region>.amazonaws.com/<name>."
+    }
+    $vendorEcrAccount = $Matches[1]
+    $vendorEcrRegion = $Matches[2]
+    $vendorEcrName = $Matches[3]
+    Write-Ok "Vendor ECR read grant: $VendorEcrRepository"
 }
 
 $identity = Invoke-Aws -Arguments @("sts", "get-caller-identity")
@@ -636,6 +659,31 @@ $certificateValidationStatements = @(
     }
 )
 
+# The deploy role's ECR read (AWS #174), spliced into the inline bootstrap
+# policy only (the boundary already allows ecr:*), and empty unless
+# -VendorEcrRepository is supplied. Must stay equivalent to the conditional
+# VendorImageRegistryAuth / VendorImageRepositoryRead statements in
+# infra/terraform/modules/identity/main.tf; the guard compares them.
+$vendorImageReadStatements = @(
+    if ($VendorEcrRepository) {
+        $vendorImageRepositoryArn = "arn:${partition}:ecr:${vendorEcrRegion}:${vendorEcrAccount}:repository/${vendorEcrName}"
+        [ordered]@{
+            Sid      = "VendorImageRegistryAuth"
+            Effect   = "Allow"
+            Action   = @("ecr:GetAuthorizationToken")
+            Resource = @("*")
+        }
+        [ordered]@{
+            Sid      = "VendorImageRepositoryRead"
+            Effect   = "Allow"
+            Action   = @(
+                "ecr:BatchCheckLayerAvailability", "ecr:BatchGetImage", "ecr:DescribeImages",
+                "ecr:GetDownloadUrlForLayer", "ecr:ListImages"
+            )
+            Resource = @($vendorImageRepositoryArn)
+        }
+    }
+)
 # Resolved before the boundary, which names the state backend (AWS #200).
 if ([string]::IsNullOrWhiteSpace($TfstateBucket)) {
     $TfstateBucket = "$ProjectName-$Environment-tfstate-$accountId-$RegionShort-$repoHash"
@@ -1173,6 +1221,8 @@ $bootstrapPolicy = [ordered]@{
                 StringNotEquals = @{ "aws:ResourceTag/Project" = $ProjectName }
             }
         }
+        # A separate statement inside @(): an empty array adds nothing.
+        $vendorImageReadStatements
     ) + $iamScopedStatements + $certificateValidationStatements
 }
 $policyFile = Write-TempJson -Document $bootstrapPolicy

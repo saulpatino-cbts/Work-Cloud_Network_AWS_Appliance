@@ -599,6 +599,7 @@ PS_LEAF_VARIABLES = frozenset(
         "TfstateLockTable",
         "Route53ZoneId",
         "CustomDomainName",
+        "vendorImageRepositoryArn",
     }
 )
 
@@ -613,6 +614,11 @@ CANONICAL_REWRITES = (
     (r"\$\{var\.route53_zone_id\}", "<zone>"),
     (r"\$\{?Route53ZoneId\}?", "<zone>"),
     (r"\$\{lower\(var\.custom_domain_name\)\}", "<domain>"),
+    # The optional vendor ECR read (AWS #174): both copies parse the same
+    # repository URL into an ARN, Terraform in a conditional local, PowerShell
+    # from the -VendorEcrRepository match, so neither is a literal to resolve.
+    (r"^local\.vendor_image_repository_arn$", "<vendorrepo>"),
+    (r"^\$\{?vendorImageRepositoryArn\}?$", "<vendorrepo>"),
     (r"\$\{?CustomDomainName\}?", "<domain>"),
     (r"\$\{?namePrefix\}?", "<prefix>"),
     (r"\$\{data\.aws_partition\.current\.partition\}", "<partition>"),
@@ -651,6 +657,7 @@ PLACEHOLDER_WIDTHS = {
     "<locktable>": len("project-prod-tfstate-123456789012-apse4-a1b2c3d4"),
     "<zone>": 32,
     "<domain>": len("customer-portal.engagement.example.com"),
+    "<vendorrepo>": len("arn:aws-us-gov:ecr:ap-southeast-4:123456789012:repository/") + 64,
 }
 
 
@@ -799,6 +806,26 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
                 "$certificateValidationStatements."
             )
         cls.ps_statements += statements("powershell", cls.ps_certificate_region)
+
+        # The optional vendor ECR read (AWS #174) is spliced into the
+        # bootstrap policy only (the boundary already allows ecr:*), empty
+        # unless -VendorEcrRepository is passed. Read in its enabled shape,
+        # like the Route 53 grant above.
+        marker = "$vendorImageReadStatements = "
+        at = cls.script.find(marker)
+        if at < 0:
+            raise AssertionError(
+                f"{SCRIPT.name} no longer assigns $vendorImageReadStatements; "
+                "the deploy role's vendor ECR read is gone or was renamed."
+            )
+        start, stop = balanced(cls.script, at + len(marker), "(", ")")
+        cls.ps_vendor_image_region = cls.script[start + 1 : stop - 1]
+        if "$vendorImageReadStatements" not in cls.ps_bootstrap_region:
+            raise AssertionError(
+                f"{SCRIPT.name}: $bootstrapPolicy no longer splices in "
+                "$vendorImageReadStatements."
+            )
+        cls.ps_statements += statements("powershell", cls.ps_vendor_image_region)
 
         # The grant is split across two managed policies because one document
         # holding both halves renders past AWS's 6144-character limit (see
@@ -1503,7 +1530,11 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
         cases = (
             (
                 "the inline bootstrap policy ($bootstrapPolicy)",
-                statements("powershell", self.ps_bootstrap_region) + scoped,
+                # The optional vendor ECR read (AWS #174) is spliced into the
+                # inline policy only; the boundary already allows ecr:*.
+                statements("powershell", self.ps_bootstrap_region)
+                + scoped
+                + statements("powershell", self.ps_vendor_image_region),
                 INLINE_POLICY_CHAR_LIMIT,
             ),
         )
@@ -2023,6 +2054,50 @@ class DeployRoleLeastPrivilegeTests(unittest.TestCase):
         which v2 actions depend on it, so narrowing it is a visible decision."""
         self.assertIn("cloudfront:AllowVendedLogDeliveryForResource", self.identity_raw)
         self.assertIn("logs:PutDeliverySource", self.identity_raw)
+
+    def test_the_vendor_ecr_read_is_optional_read_only_and_scoped(self):
+        """AWS #174: CI verifies the vendor ECR copies under the deploy role.
+
+        Both copies grant it only when a vendor repository is configured, the
+        repository statement reads only that repository, and nothing in
+        either copy grants an ECR write (push, delete, repository policy).
+        """
+        self.assertRegex(
+            self.identity,
+            r"local\.vendor_image_repository_arn\s*==\s*null\s*\?\s*\[\]\s*:\s*\[\s*\{\s*Sid\s*=\s*\"VendorImageRegistryAuth\"",
+            "the Terraform ECR read must be absent when vendor_image_repository is unset",
+        )
+        self.assertRegex(
+            self.ps_vendor_image_region,
+            r"^\s*if\s*\(\$VendorEcrRepository\)\s*\{",
+            "the bootstrap ECR read must be absent unless -VendorEcrRepository is passed",
+        )
+        expected = {
+            "ecr:BatchCheckLayerAvailability",
+            "ecr:BatchGetImage",
+            "ecr:DescribeImages",
+            "ecr:GetDownloadUrlForLayer",
+            "ecr:ListImages",
+        }
+        for source in ("powershell", "terraform"):
+            by_sid = {
+                s.sid: s for s in self.all_statements if s.source == source
+            }
+            auth = by_sid["VendorImageRegistryAuth"]
+            self.assertEqual(set(auth.actions), {"ecr:GetAuthorizationToken"}, source)
+            read = by_sid["VendorImageRepositoryRead"]
+            self.assertEqual(set(read.actions), expected, source)
+            self.assertEqual(
+                [_canonical(r) for r in read.resources], ["<vendorrepo>"], source
+            )
+            ecr = {
+                a
+                for s in self.all_statements
+                if s.source == source and s.effect == "Allow"
+                for a in s.actions
+                if a.lower().startswith("ecr:")
+            }
+            self.assertEqual(ecr, expected | {"ecr:GetAuthorizationToken"}, source)
 
 
 if __name__ == "__main__":

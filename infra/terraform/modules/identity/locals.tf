@@ -40,6 +40,11 @@ locals {
   _image_repository_parts = var.image_repository == "" ? null : regex("^([0-9]{12})\\.dkr\\.ecr\\.([a-z0-9-]+)\\.amazonaws\\.com/(.+)$", var.image_repository)
   image_repository_arn    = local._image_repository_parts == null ? null : "arn:${data.aws_partition.current.partition}:ecr:${local._image_repository_parts[1]}:${local._image_repository_parts[0]}:repository/${local._image_repository_parts[2]}"
 
+  # The vendor repository the deploy role may read for CI's image verification
+  # (AWS #174); null = none configured, and the deploy grant omits ECR entirely.
+  _vendor_image_repository_parts = var.vendor_image_repository == "" ? null : regex("^([0-9]{12})\\.dkr\\.ecr\\.([a-z0-9-]+)\\.amazonaws\\.com/(.+)$", var.vendor_image_repository)
+  vendor_image_repository_arn    = local._vendor_image_repository_parts == null ? null : "arn:${data.aws_partition.current.partition}:ecr:${local._vendor_image_repository_parts[1]}:${local._vendor_image_repository_parts[0]}:repository/${local._vendor_image_repository_parts[2]}"
+
   # OIDC trust subjects for the GitHub deploy role (review AWS-F-03 / R-011).
   # Each environment role trusts only the protected GitHub environment that
   # selects it. Production operations use the separately protected hub gate.

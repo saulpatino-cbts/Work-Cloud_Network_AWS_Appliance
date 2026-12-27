@@ -36,6 +36,14 @@ on:
         required: false
         default: ""
         type: string
+      registry_fallback:
+        description: "Image registry fallback for this run: none = the configured vendor registry (or Docker Hub when none is set); dockerhub = Docker Hub by explicit choice"
+        required: false
+        default: none
+        type: choice
+        options:
+          - none
+          - dockerhub
 
 env:
   # Image signing (core TODO.md T-703): the exact Sigstore identity the core's
@@ -144,7 +152,8 @@ jobs:
 
       # Registry catalog v2 (core CORE #355, AWS #174): the same choice 210
       # makes -- the vendor ECR repository when VENDOR_ECR_REPOSITORY is set,
-      # Docker Hub when it is unset or IMAGE_REGISTRY_FALLBACK is `dockerhub`.
+      # Docker Hub when it is unset or when this run's `registry_fallback`
+      # input (preferred) or the IMAGE_REGISTRY_FALLBACK variable is `dockerhub`.
       # The inputs stay the canonical docker.io references; in ECR mode the
       # copy is verified after the AWS login below, and the step before the
       # swap refuses to change the registry a live task definition pulls from
@@ -154,10 +163,15 @@ jobs:
         env:
           VENDOR_ECR_REPOSITORY: ${{ vars.VENDOR_ECR_REPOSITORY }}
           IMAGE_REGISTRY_FALLBACK: ${{ vars.IMAGE_REGISTRY_FALLBACK }}
+          REGISTRY_FALLBACK_INPUT: ${{ inputs.registry_fallback }}
         run: |
           set -euo pipefail
           REPOSITORY="$(scripts/ci/image_registry.sh resolve-repository)"
           echo "repository=${REPOSITORY}" >> "$GITHUB_OUTPUT"
+          {
+            echo "Image registry: ${REPOSITORY:-docker.io (Docker Hub)}"
+            echo "Per-run registry fallback (registry_fallback): ${REGISTRY_FALLBACK_INPUT:-none}"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       # Shared across both appliances (T-703) — keep byte-identical. 220 bypasses
       # Terraform and the catalog but not the signature gate: every image it is
@@ -218,6 +232,23 @@ jobs:
           owner: ${{ vars.CORE_OWNER }}
           repositories: ${{ vars.CORE_REPO }}
           permission-contents: read
+
+      # Catalog v2 on Docker Hub (AWS #174): the SBOM the contract requires
+      # from v2, which the shared signature step does not check. Core main's
+      # catalog entry decides whether an image promised one (a v1 image did
+      # not, and stays deployable); the `docker login` above is reused.
+      - name: Verify the Docker Hub SBOMs (catalog v2)
+        if: steps.image_registry.outputs.repository == ''
+        env:
+          INPUT_API_IMAGE: ${{ inputs.api_image }}
+          INPUT_WEB_IMAGE: ${{ inputs.web_image }}
+          GH_TOKEN: ${{ steps.core-token.outputs.token }}
+          CORE_OWNER: ${{ vars.CORE_OWNER }}
+          CORE_REPO: ${{ vars.CORE_REPO }}
+        run: |
+          set -euo pipefail
+          [ -z "$INPUT_API_IMAGE" ] || scripts/ci/image_registry.sh sbom-check api "$INPUT_API_IMAGE"
+          [ -z "$INPUT_WEB_IMAGE" ] || scripts/ci/image_registry.sh sbom-check web "$INPUT_WEB_IMAGE"
 
       - name: Refuse images older than an irreversible migration floor
         env:

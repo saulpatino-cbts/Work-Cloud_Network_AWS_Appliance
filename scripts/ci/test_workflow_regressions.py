@@ -2,6 +2,7 @@
 
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -9,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import textwrap
 import time
@@ -833,6 +835,12 @@ class WorkflowRegressionTests(unittest.TestCase):
             ("digest of another namespace", altered(digests__cli="docker.io/attacker/cna@sha256:" + "2" * 64), "", 1),
             ("digest carrying a newline", altered(digests__cli=digest + "\nINJECTED=yes"), "", 1),
             ("image carrying a newline", altered(images__cli=image + "\nINJECTED=yes"), "", 1),
+            # A v1 reading of a manifest carrying v2 keys would skip the SBOM.
+            ("v2 evidence without schema_version", {**good, "evidence": {"sbom": "buildkit-spdx"}}, "", 1),
+            ("v2 registries without schema_version", {**good, "registries": {"aws": []}}, "", 1),
+            ("schema_version 1 with v2 keys", {**good, "schema_version": 1, "evidence": {}}, "", 1),
+            ("schema_version as a string", {**good, "schema_version": "2"}, "", 1),
+            ("unknown schema_version", {**good, "schema_version": 3}, "", 1),
         )
         script = self.publish_portal_resolve_step()
         for label, manifest, requested, expected in cases:
@@ -841,6 +849,8 @@ class WorkflowRegressionTests(unittest.TestCase):
                 path.write_text(json.dumps(manifest), encoding="utf-8")
                 github_env = Path(directory) / "github_env"
                 github_env.touch()
+                github_output = Path(directory) / "github_output"
+                github_output.touch()
                 result = subprocess.run(
                     ["bash", "-e", "-o", "pipefail", "-c", script],
                     capture_output=True,
@@ -853,6 +863,7 @@ class WorkflowRegressionTests(unittest.TestCase):
                         "IMAGE_REPOSITORY": "cna",
                         "REQUESTED_TAG": requested,
                         "GITHUB_ENV": str(github_env),
+                        "GITHUB_OUTPUT": str(github_output),
                     },
                 )
                 self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
@@ -860,8 +871,10 @@ class WorkflowRegressionTests(unittest.TestCase):
                 self.assertNotIn("INJECTED=yes", written, "a manifest value must never add a line to $GITHUB_ENV")
                 if expected == 0:
                     self.assertEqual(written, [f"CLI_IMAGE={image}@sha256:" + "1" * 64])
+                    self.assertEqual(github_output.read_text(encoding="utf-8").splitlines(), ["schema_version=1"])
                 else:
                     self.assertEqual(written, [])
+
     def test_app_tokens_narrow_their_permissions(self):
         # AWS ARCH-21: without a `permission-*` input create-github-app-token
         # mints a token holding every permission the App installation has, for
@@ -4395,7 +4408,8 @@ class PublishSessionPolicyTests(unittest.TestCase):
     @staticmethod
     def login_step():
         return publish_step(
-            lambda step: "configure-aws-credentials" in str(step.get("uses", "")),
+            lambda step: "configure-aws-credentials" in str(step.get("uses", ""))
+            and step.get("id") == "aws",
             "that assumes the AWS publishing role",
         )
 
@@ -4544,7 +4558,10 @@ class PublishSessionPolicyTests(unittest.TestCase):
 
 #: The dispatch inputs 320 shares with the Azure sibling's 320. The link
 #: lifetime is a repository variable precisely so this contract does not move.
-PUBLISH_DISPATCH_INPUTS = {"environment", "engagement_id", "image_tag", "bundle_run_id"}
+#: `registry_fallback` (AWS #174) is the per-run registry fallback 210,
+#: 220 and 320 share; optional with a default, so it changes no existing call.
+#: The Azure sibling has none yet; the mirror is tracked on the board.
+PUBLISH_DISPATCH_INPUTS = {"environment", "engagement_id", "image_tag", "bundle_run_id", "registry_fallback"}
 #: STS never grants a role session longer than this
 #: (AssumeRoleWithWebIdentity, DurationSeconds).
 STS_MAX_SESSION_HOURS = 12
@@ -4977,7 +4994,10 @@ class PortalBundleTrustTests(unittest.TestCase):
             self.index(lambda s: s.get("id") == "bundle_run"),
             self.index(lambda s: s.get("name") == "Download the engagement bundle"),
             self.index(lambda s: s.get("name") == "Verify the bundle attestation"),
+            self.index(lambda s: s.get("name") == "Refuse unsafe bundle members (offline)"),
+            self.index(lambda s: s.get("id") == "ecr_session"),
             self.index(lambda s: "verify_image_signature.sh cli" in str(s.get("run", ""))),
+            self.index(lambda s: s.get("name") == "End the ECR pull session"),
             self.index(lambda s: s.get("name") == "Extract the verified bundle"),
             self.index(lambda s: s.get("id") == "aws"),
             self.index(lambda s: s.get("name") == "Run cna publish"),
@@ -4993,6 +5013,46 @@ class PortalBundleTrustTests(unittest.TestCase):
         publish = self.step("Run cna publish")["run"]
         self.assertIn('-v "$ENGAGEMENTS_DIR:/app/engagements:ro"', publish)
         self.assertNotIn("GITHUB_WORKSPACE/engagements", publish)
+
+    def test_unsafe_members_are_refused_offline_before_any_session(self):
+        """Core #351 item 3 before either credential step (AWS #174 review):
+        the offline listing refuses links, devices, absolute paths and `..`."""
+        body = self.step("Refuse unsafe bundle members (offline)")["run"]
+        self.assertNotIn("AWS_", body)
+        program = body.split("<<'PY'\n", 1)[1].rsplit("PY", 1)[0]
+        def run(*members):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "bundle.tar.gz")
+                with tarfile.open(path, "w:gz") as archive:
+                    for info in members:
+                        archive.addfile(info, io.BytesIO(b"x" * info.size) if info.isfile() else None)
+                return subprocess.run([sys.executable, "-c", program], env={**os.environ, "BUNDLE_ARCHIVE": path},
+                                      capture_output=True, text=True)
+
+        def member(name, kind=tarfile.REGTYPE, link=""):
+            info = tarfile.TarInfo(name)
+            info.type, info.linkname, info.size = kind, link, 1 if kind == tarfile.REGTYPE else 0
+            return info
+
+        self.assertEqual(run(member("eng", tarfile.DIRTYPE), member("eng/manifest.json")).returncode, 0)
+        for label, bad in (
+            ("symlink", member("eng/link", tarfile.SYMTYPE, "/etc/passwd")),
+            ("hard link", member("eng/hard", tarfile.LNKTYPE, "eng/manifest.json")),
+            ("device", member("eng/dev", tarfile.CHRTYPE)),
+            ("absolute", member("/etc/cron.d/x")),
+            ("parent", member("eng/../../x")),
+        ):
+            with self.subTest(label):
+                self.assertNotEqual(run(member("eng/manifest.json"), bad).returncode, 0)
+        with self.subTest("empty"):
+            self.assertNotEqual(run().returncode, 0)
+
+    def test_the_ecr_session_is_bound_and_ended_before_extraction(self):
+        session = next(s for s in self.steps if s.get("id") == "ecr_session")
+        self.assertEqual(session["with"]["allowed-account-ids"], "${{ vars.AWS_TARGET_ACCOUNT_ID }}")
+        end = self.step("End the ECR pull session")
+        self.assertEqual(end["if"], "always() && steps.image_registry.outputs.repository != ''")
+        self.assertIn('docker logout "$host"', end["run"])
 
     def test_the_session_reaches_the_container_only_as_three_variables(self):
         """The AWS reading of the sibling's credential-handoff criteria (AWS #225).
@@ -8382,11 +8442,73 @@ class RegistryCatalogV2Tests(_ShellStepTestCase):
         )
         self.assertIn("image_repository: $image_repository", manifest["run"])
 
+    def test_docker_hub_mode_checks_the_catalog_v2_sbom(self):
+        # The shared signature step checks no SBOM; this one does, only in
+        # Docker Hub mode, after the `docker login` the signature path performs
+        # and with the core-read token check_web_tls_floor.py --sbom-required
+        # needs to find the catalog entry that decides whether one is owed.
+        name = "Verify the Docker Hub SBOMs (catalog v2)"
+        cases = (
+            ("210-deploy.yml", "policy-gates", "Validate Docker Hub image pull access",
+             {"api": "$EFFECTIVE_API_IMAGE", "web": "$EFFECTIVE_WEB_IMAGE", "migrator": "$EFFECTIVE_MIGRATOR_IMAGE"}),
+            ("220-fast-redeploy.yml", "refresh", "Verify image signatures and provenance",
+             {"api": "$INPUT_API_IMAGE", "web": "$INPUT_WEB_IMAGE"}),
+        )
+        for file, job, login, roles in cases:
+            with self.subTest(workflow=file):
+                steps = yaml.safe_load((WORKFLOWS / file).read_text(encoding="utf-8"))["jobs"][job]["steps"]
+                index = {s.get("name"): i for i, s in enumerate(steps)}
+                token = next(i for i, s in enumerate(steps) if s.get("id") == "core-token")
+                step = steps[index[name]]
+                self.assertEqual(step["if"], "steps.image_registry.outputs.repository == ''")
+                self.assertEqual(step["env"]["GH_TOKEN"], "${{ steps.core-token.outputs.token }}")
+                self.assertEqual(step["env"]["CORE_OWNER"], "${{ vars.CORE_OWNER }}")
+                self.assertEqual(step["env"]["CORE_REPO"], "${{ vars.CORE_REPO }}")
+                self.assertIn("docker login", steps[index[login]]["run"])
+                for before in (index["Resolve the image registry (catalog v2)"], index[login],
+                               index["Verify image signatures and provenance"], token):
+                    self.assertLess(before, index[name])
+                calls = re.findall(
+                    r"(?:image_registry\.sh|\"\$REGISTRY\")\s+sbom-check\s+(\w+)\s+\"([^\"]+)\"", step["run"]
+                )
+                self.assertEqual(dict(calls), roles)
+                if '"$REGISTRY"' in step["run"]:
+                    self.assertRegex(step["run"], r'REGISTRY="\$GITHUB_WORKSPACE/scripts/ci/image_registry\.sh"')
+                if file.startswith("220"):
+                    for role, variable in roles.items():
+                        self.assertEqual(step["env"][variable[1:]], f"${{{{ inputs.{role}_image }}}}")
+                        # Either image is optional in 220; an empty one is skipped, not checked.
+                        self.assertRegex(step["run"], rf'\[ -z "\{variable}" \] \|\| \S*image_registry\.sh sbom-check {role} ')
+
     def test_drift_plans_use_the_recorded_registry(self):
         for name in ("350-drift-dev.yml", "360-drift-prod.yml"):
             with self.subTest(workflow=name):
                 text = (WORKFLOWS / name).read_text(encoding="utf-8")
                 self.assertIn("export TF_VAR_image_repository=\"$(catalog_value '.image_repository' \"\")\"", text)
+
+    def test_the_deploy_role_ecr_read_follows_the_repository_variable(self):
+        # The deploy role's vendor ECR read comes from the standing
+        # VENDOR_ECR_REPOSITORY, never from a release record: a Docker Hub
+        # rollback or fallback must not withdraw (or plan away) the grant.
+        expected = "${{ vars.VENDOR_ECR_REPOSITORY }}"
+        planners = {p.name for p in WORKFLOWS.glob("*.yml")
+                    if "TF_VAR_image_repository" in p.read_text(encoding="utf-8")}
+        self.assertTrue({"210-deploy.yml", "330-teardown.yml", "350-drift-dev.yml", "360-drift-prod.yml"} <= planners)
+        for name in sorted(planners):
+            with self.subTest(workflow=name):
+                text = (WORKFLOWS / name).read_text(encoding="utf-8")
+                workflow = yaml.safe_load(text)
+                self.assertEqual(workflow["env"]["TF_VAR_vendor_image_repository"], expected)
+                # Declared once, at the top: no job, step or `export` overrides it.
+                self.assertEqual(text.count("TF_VAR_vendor_image_repository"), 1)
+                self.assertNotIn("vendor_image_repository'", text)
+                self.assertNotIn(".vendor_image_repository", text)
+        for env in ("dev", "prod"):
+            with self.subTest(root=env):
+                main = (TERRAFORM / "environments" / env / "workload" / "main.tf").read_text(encoding="utf-8")
+                identity = re.search(r'module "identity" \{(.*?)\n\}', main, re.S)
+                self.assertIsNotNone(identity)
+                self.assertRegex(identity.group(1), r"(?m)^\s*vendor_image_repository\s*=\s*var\.vendor_image_repository\s*$")
 
     def test_220_resolves_the_registry_and_swaps_the_verified_reference(self):
         file = "220-fast-redeploy.yml"
@@ -8497,9 +8619,6 @@ class RegistryCatalogV2Tests(_ShellStepTestCase):
             ("foreign dockerhub", variant(lambda m: m["registries"].__setitem__("dockerhub", "docker.io/attacker/cna")), {}, 1),
             ("bad ecr", variant(lambda m: m["registries"].__setitem__("ecr", "ecr.example.com/cna")), {}, 1),
             ("unknown registry", variant(lambda m: m["registries"].__setitem__("gcr", "gcr.io/x/cna")), {}, 1),
-            ("ecr configured, no fallback", v2, {"VENDOR_ECR_REPOSITORY": self.ECR}, 1),
-            ("ecr configured, explicit fallback", v2,
-             {"VENDOR_ECR_REPOSITORY": self.ECR, "IMAGE_REGISTRY_FALLBACK": "dockerhub"}, 0),
         )
         workflow = yaml.safe_load((WORKFLOWS / "320-publish-portal.yml").read_text(encoding="utf-8"))
         script = next(s for s in workflow["jobs"]["publish"]["steps"] if s.get("id") == "resolve")["run"]
@@ -8509,6 +8628,8 @@ class RegistryCatalogV2Tests(_ShellStepTestCase):
                 path.write_text(json.dumps(manifest), encoding="utf-8")
                 github_env = self.bin / "github_env"
                 github_env.write_text("", encoding="utf-8")
+                github_output = self.bin / "github_output"
+                github_output.write_text("", encoding="utf-8")
                 result = self.run_script(
                     script,
                     {
@@ -8517,12 +8638,131 @@ class RegistryCatalogV2Tests(_ShellStepTestCase):
                         "IMAGE_REPOSITORY": "cna",
                         "REQUESTED_TAG": "",
                         "GITHUB_ENV": github_env.as_posix(),
-                        "VENDOR_ECR_REPOSITORY": "",
-                        "IMAGE_REGISTRY_FALLBACK": "",
+                        "GITHUB_OUTPUT": github_output.as_posix(),
                         **extra,
                     },
                 )
                 self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                if expected == 0:
+                    self.assertEqual(github_output.read_text(encoding="utf-8"), "schema_version=2\n")
+
+    def publish_registry(self, env, schema="2"):
+        """Run 320's registry resolution and CLI copy check with a stubbed image_registry.sh."""
+        workspace = self.bin / "ws"
+        (workspace / "scripts" / "ci").mkdir(parents=True, exist_ok=True)
+        calls = self.bin / "calls.log"
+        calls.unlink(missing_ok=True)
+        real = (ROOT / "scripts" / "ci" / "image_registry.sh").as_posix()
+        registry = workspace / "scripts" / "ci" / "image_registry.sh"
+        registry.write_text(
+            "#!/usr/bin/env bash\n"
+            f'echo "$*" >> "{calls.as_posix()}"\n'
+            f'case "$1" in resolve-repository|effective-ref) exec bash "{real}" "$@" ;; esac\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        registry.chmod(0o755)
+        output, github_env = self.bin / "out", self.bin / "env"
+        output.write_text("", encoding="utf-8")
+        github_env.write_text("", encoding="utf-8")
+        cli = "docker.io/example/cna:sha-abcdef1@sha256:" + "1" * 64
+        base = {"GITHUB_WORKSPACE": workspace.as_posix(), "GITHUB_OUTPUT": output.as_posix(),
+                "GITHUB_ENV": github_env.as_posix(), "CLI_IMAGE": cli, "VENDOR_ECR_REPOSITORY": "",
+                "IMAGE_REGISTRY_FALLBACK": "", "REGISTRY_FALLBACK_INPUT": "", **env}
+        resolve = publish_step(lambda s: s.get("id") == "image_registry", "that resolves the registry")
+        first = self.run_script(resolve["run"], base)
+        outputs = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
+        check = publish_step(lambda s: s.get("name") == "Verify the CLI copy and its SBOM (catalog v2)", "that checks the copy")
+        second = self.run_script(check["run"], dict(base, VENDOR_REPOSITORY=outputs.get("repository", ""), SCHEMA_VERSION=schema))
+        log = calls.read_text(encoding="utf-8") if calls.exists() else ""
+        return first, second, outputs, github_env.read_text(encoding="utf-8"), log
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is not installed (GitHub-hosted runners have it)")
+    def test_320_runs_the_cli_from_the_verified_ecr_copy(self):
+        tail = "cna:sha-abcdef1@sha256:" + "1" * 64
+        with self.subTest("ecr"):
+            first, second, outputs, env, log = self.publish_registry({"VENDOR_ECR_REPOSITORY": self.ECR})
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertEqual(second.returncode, 0, second.stderr)
+            self.assertEqual(outputs["repository"], self.ECR)
+            self.assertEqual(outputs["region"], "us-east-1")
+            policy = json.loads(outputs["session_policy"])
+            self.assertEqual(
+                [s["Resource"] for s in policy["Statement"]],
+                ["*", "arn:aws:ecr:us-east-1:123456789012:repository/vendor/cna"],
+            )
+            self.assertEqual(policy["Statement"][0]["Action"], "ecr:GetAuthorizationToken")
+            # Exactly the five repository reads the deploy role holds
+            # (test_deploy_role_least_privilege.py); one more is a widening.
+            actions = policy["Statement"][1]["Action"]
+            self.assertIsInstance(actions, list)
+            self.assertEqual(len(actions), len(set(actions)))
+            self.assertEqual(set(actions), {
+                "ecr:BatchGetImage", "ecr:DescribeImages", "ecr:ListImages",
+                "ecr:BatchCheckLayerAvailability", "ecr:GetDownloadUrlForLayer",
+            })
+            self.assertIn(f"verify-sbom cli {self.ECR[:-4]}/{tail}", log)
+            self.assertEqual(env, f"CLI_IMAGE={self.ECR[:-4]}/{tail}\n")
+        for label, extra in (("input", {"REGISTRY_FALLBACK_INPUT": "dockerhub"}),
+                             ("variable", {"IMAGE_REGISTRY_FALLBACK": "dockerhub"})):
+            with self.subTest(f"fallback by {label}"):
+                first, second, outputs, env, log = self.publish_registry({"VENDOR_ECR_REPOSITORY": self.ECR, **extra})
+                self.assertEqual((first.returncode, second.returncode), (0, 0), first.stderr + second.stderr)
+                self.assertEqual(outputs, {"repository": ""})
+                self.assertIn("verify-sbom cli docker.io/example/" + tail, log)
+                self.assertEqual(env, "")
+        with self.subTest("docker hub, catalog v1"):
+            first, second, outputs, env, log = self.publish_registry({}, schema="1")
+            self.assertEqual((first.returncode, second.returncode), (0, 0))
+            self.assertNotIn("verify-sbom", log)
+        with self.subTest("unknown fallback value"):
+            first, *_ = self.publish_registry({"REGISTRY_FALLBACK_INPUT": "acr"})
+            self.assertNotEqual(first.returncode, 0)
+
+    def test_320_wires_the_ecr_session_login_and_shared_check(self):
+        steps = publish_steps()
+        names = [s.get("name") for s in steps]
+        session = publish_step(lambda s: s.get("id") == "ecr_session", "that opens the ECR read session")
+        self.assertEqual(session["if"], "steps.image_registry.outputs.repository != ''")
+        self.assertEqual(session["with"]["role-to-assume"], "${{ secrets.AWS_DEPLOY_ROLE_ARN }}")
+        self.assertEqual(session["with"]["inline-session-policy"], "${{ steps.image_registry.outputs.session_policy }}")
+        self.assertEqual(str(session["with"]["output-env-credentials"]).lower(), "false")
+        hub = publish_step(lambda s: s.get("name") == "Log in to Docker Hub", "that logs in to Docker Hub")
+        self.assertEqual(hub["if"], "steps.image_registry.outputs.repository == ''")
+        order = [names.index(n) for n in (
+            "Verify the bundle attestation", "Resolve the image registry (catalog v2)",
+            "Configure the ECR read session (OIDC)", "Log in to the vendor ECR repository",
+            "Verify the CLI copy and its SBOM (catalog v2)", "Verify image signature and provenance",
+            "Pull CNA image", "Configure AWS credentials (OIDC)",
+        )]
+        self.assertEqual(order, sorted(order))
+        fallback = publish_workflow()[True]["workflow_dispatch"]["inputs"]["registry_fallback"]
+        self.assertEqual((fallback["type"], fallback["default"], fallback["options"]), ("choice", "none", ["none", "dockerhub"]))
+
+    def test_registry_fallback_is_a_shared_per_run_input(self):
+        """The contract's explicit per-run fallback (AWS #174, Azure #134): the
+        same input as the Azure sibling on 210 (dispatch and call), 220 and
+        320, wired into every registry resolution next to the standing
+        variable. 230 does not pass it, so a call gets the `none` default."""
+        for file in ("210-deploy.yml", "220-fast-redeploy.yml", "320-publish-portal.yml"):
+            workflow = yaml.safe_load((WORKFLOWS / file).read_text(encoding="utf-8"))
+            spec = workflow[True]["workflow_dispatch"]["inputs"]["registry_fallback"]
+            with self.subTest(workflow=file):
+                self.assertEqual(spec["type"], "choice")
+                self.assertEqual(spec["options"], ["none", "dockerhub"])
+                self.assertEqual(spec["default"], "none")
+                self.assertFalse(spec["required"])
+                resolves = [
+                    s for j in workflow["jobs"].values() for s in j.get("steps", [])
+                    if "image_registry.sh resolve-repository" in str(s.get("run", ""))
+                ]
+                self.assertEqual(len(resolves), 1)
+                self.assertEqual(resolves[0]["env"]["REGISTRY_FALLBACK_INPUT"], "${{ inputs.registry_fallback }}")
+                self.assertEqual(resolves[0]["env"]["IMAGE_REGISTRY_FALLBACK"], "${{ vars.IMAGE_REGISTRY_FALLBACK }}")
+        call = yaml.safe_load((WORKFLOWS / "210-deploy.yml").read_text(encoding="utf-8"))[True]["workflow_call"]["inputs"]
+        self.assertEqual(call["registry_fallback"], {"required": False, "default": "none", "type": "string"})
+        update = (WORKFLOWS / "230-image-update.yml").read_text(encoding="utf-8")
+        self.assertNotIn("registry_fallback", update)
 
 
 if __name__ == "__main__":

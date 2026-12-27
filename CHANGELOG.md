@@ -47,6 +47,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the real floor order. The test file and both recorded digests in
   `sibling_shared_files.py` change with it; the Azure appliance takes the same
   bytes.
+- **Registry catalog v2 follow-ups ([#174](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/174)).**
+  `320-publish-portal` runs the CLI from `VENDOR_ECR_REPOSITORY` when it is set:
+  the CLI digest from the core manifest is mapped to the ECR reference, read
+  through a separate 15-minute `AWS_DEPLOY_ROLE_ARN` session narrowed by an
+  inline session policy to that one repository (credentials kept in step
+  outputs), verified there (digest, SBOM, signer, provenance) and run by that
+  reference; the S3 publishing session is still minted last. `210`, `220` and
+  `320` gain the optional dispatch input `registry_fallback` (choice
+  `none` | `dockerhub`, default `none`; named and worded as the Azure
+  sibling's): `dockerhub` forces Docker Hub for the run, `none` defers to the
+  existing variable `IMAGE_REGISTRY_FALLBACK`, and any other value fails;
+  `210`'s `workflow_call` declares it with default `none`, so `230` needs no
+  change. Docker Hub runs now require the SBOM for catalog-v2 images
+  (`image_registry.sh verify-sbom` / `sbom-check`); v1 and pre-v2 rollback
+  targets stay deployable. `330` passes the catalog's `image_repository` to the
+  workload destroy plan. The deploy role gains ECR read
+  (`ecr:GetAuthorizationToken` on `*`; `BatchGetImage`, `DescribeImages`,
+  `ListImages`, `BatchCheckLayerAvailability`, `GetDownloadUrlForLayer` on the
+  vendor repository ARN) in both copies of its policy: the identity module's
+  new `vendor_image_repository` variable (fed from `VENDOR_ECR_REPOSITORY` by
+  `210`, `330`, `350` and `360`) and the bootstrap's `-VendorEcrRepository`
+  parameter; absent when no repository is configured. Review follow-ups: the
+  input and the variable are both validated before either is used, and either
+  choosing `dockerhub` skips the repository check in `220` and `320` (`210`
+  still hands the variable to Terraform's grant validation, so a malformed one
+  must be corrected or unset); the SBOM check also reads the attestation
+  payload and requires a complete SPDX 2.x document (version, document id,
+  data licence, name, namespace and creation info); the catalog-v2 floor and
+  `320`'s manifest resolver refuse an entry that mixes v1 and v2 shapes or
+  carries a non-integer or null `schema_version`. `320` now lists the bundle
+  offline and refuses unsafe members before the ECR read session as well as
+  the publishing one, binds the ECR session to `AWS_TARGET_ACCOUNT_ID`, and
+  logs out of the registry before extracting. The SBOM check now requires an
+  SPDX attestation and document for every runnable platform in the verified
+  index (one platform missing or empty fails), the catalog-v2 SBOM floor
+  searches the whole core catalog history rather than the last 20 pages (and
+  refuses a looping cursor), and guards pin the deploy role's
+  `TF_VAR_vendor_image_repository` passthrough to the repository variable and
+  `320`'s ECR session policy to the exact five repository reads.
 - **Credential keyring follow-ups: AI mode guard, plan preview, 100/330 wiring
   ([#181](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/181)).**
   `210`'s `apply_platform` runs the new
