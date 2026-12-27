@@ -705,6 +705,35 @@ class WebTLSFloorTests(unittest.TestCase):
         with patch.dict(os.environ, {**environ, "IMAGE_SIGNING_IDENTITY": "foreign"}, clear=True), patch("builtins.print"):
             self.assertEqual(tls_floor.check_sbom_required(self.reference), 1)
 
+    def test_the_sbom_lookup_has_no_age_cutoff_but_refuses_a_looping_cursor(self):
+        environ = {
+            "CORE_OWNER": "owner",
+            "CORE_REPO": "core",
+            "GH_TOKEN": "synthetic-token",
+            "IMAGE_SIGNING_IDENTITY": "https://github.com/owner/core/.github/workflows/200-build-images.yml@refs/heads/main",
+        }
+
+        def older(cursor):
+            page = self.page(digest=f"sha256:{'c' * 64}", more=True)
+            page["history"]["pageInfo"]["endCursor"] = cursor
+            return page
+
+        beyond = tls_floor.MAX_PAGES + 5
+        history = [older(f"cursor-{n}") for n in range(beyond)] + [self.page()]
+        with patch.dict(os.environ, environ, clear=True), patch("builtins.print") as output:
+            with patch.object(tls_floor, "catalog_page", side_effect=history) as pages:
+                self.assertEqual(tls_floor.check_sbom_required(self.reference), 0)
+            output.assert_called_once_with("false")
+            self.assertEqual(pages.call_count, beyond + 1)
+            # The other gates keep their window; only the SBOM lookup reads it all.
+            with patch.object(tls_floor, "catalog_page", side_effect=history):
+                with self.assertRaisesRegex(tls_floor.CannotVerify, "history limit reached"):
+                    tls_floor.published_commit(self.reference, "owner", "core")
+            looping = [older("cursor-a"), older("cursor-b"), older("cursor-a"), self.page()]
+            with patch.object(tls_floor, "catalog_page", side_effect=looping) as pages:
+                self.assertEqual(tls_floor.check_sbom_required(self.reference), 1)
+            self.assertEqual(pages.call_count, 3)
+
 
 class RepositoryTests(unittest.TestCase):
     def test_the_variable_is_declared_with_a_safe_default_everywhere(self):

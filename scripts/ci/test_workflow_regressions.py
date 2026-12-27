@@ -8487,6 +8487,30 @@ class RegistryCatalogV2Tests(_ShellStepTestCase):
                 text = (WORKFLOWS / name).read_text(encoding="utf-8")
                 self.assertIn("export TF_VAR_image_repository=\"$(catalog_value '.image_repository' \"\")\"", text)
 
+    def test_the_deploy_role_ecr_read_follows_the_repository_variable(self):
+        # The deploy role's vendor ECR read comes from the standing
+        # VENDOR_ECR_REPOSITORY, never from a release record: a Docker Hub
+        # rollback or fallback must not withdraw (or plan away) the grant.
+        expected = "${{ vars.VENDOR_ECR_REPOSITORY }}"
+        planners = {p.name for p in WORKFLOWS.glob("*.yml")
+                    if "TF_VAR_image_repository" in p.read_text(encoding="utf-8")}
+        self.assertTrue({"210-deploy.yml", "330-teardown.yml", "350-drift-dev.yml", "360-drift-prod.yml"} <= planners)
+        for name in sorted(planners):
+            with self.subTest(workflow=name):
+                text = (WORKFLOWS / name).read_text(encoding="utf-8")
+                workflow = yaml.safe_load(text)
+                self.assertEqual(workflow["env"]["TF_VAR_vendor_image_repository"], expected)
+                # Declared once, at the top: no job, step or `export` overrides it.
+                self.assertEqual(text.count("TF_VAR_vendor_image_repository"), 1)
+                self.assertNotIn("vendor_image_repository'", text)
+                self.assertNotIn(".vendor_image_repository", text)
+        for env in ("dev", "prod"):
+            with self.subTest(root=env):
+                main = (TERRAFORM / "environments" / env / "workload" / "main.tf").read_text(encoding="utf-8")
+                identity = re.search(r'module "identity" \{(.*?)\n\}', main, re.S)
+                self.assertIsNotNone(identity)
+                self.assertRegex(identity.group(1), r"(?m)^\s*vendor_image_repository\s*=\s*var\.vendor_image_repository\s*$")
+
     def test_220_resolves_the_registry_and_swaps_the_verified_reference(self):
         file = "220-fast-redeploy.yml"
         names = job_step_names(file, "refresh")
@@ -8669,7 +8693,15 @@ class RegistryCatalogV2Tests(_ShellStepTestCase):
                 ["*", "arn:aws:ecr:us-east-1:123456789012:repository/vendor/cna"],
             )
             self.assertEqual(policy["Statement"][0]["Action"], "ecr:GetAuthorizationToken")
-            self.assertTrue(all(a.startswith("ecr:") and not a.startswith(("ecr:Put", "ecr:Delete")) for a in policy["Statement"][1]["Action"]))
+            # Exactly the five repository reads the deploy role holds
+            # (test_deploy_role_least_privilege.py); one more is a widening.
+            actions = policy["Statement"][1]["Action"]
+            self.assertIsInstance(actions, list)
+            self.assertEqual(len(actions), len(set(actions)))
+            self.assertEqual(set(actions), {
+                "ecr:BatchGetImage", "ecr:DescribeImages", "ecr:ListImages",
+                "ecr:BatchCheckLayerAvailability", "ecr:GetDownloadUrlForLayer",
+            })
             self.assertIn(f"verify-sbom cli {self.ECR[:-4]}/{tail}", log)
             self.assertEqual(env, f"CLI_IMAGE={self.ECR[:-4]}/{tail}\n")
         for label, extra in (("input", {"REGISTRY_FALLBACK_INPUT": "dockerhub"}),

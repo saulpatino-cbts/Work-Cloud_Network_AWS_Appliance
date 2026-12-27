@@ -2301,8 +2301,9 @@ variable is set ([AWS #174](https://github.com/saulpatino-cbts/Work-Cloud_Networ
 
 - **Verification, per role, on the ECR copy** (`scripts/ci/image_registry.sh`):
   the manifest bytes ECR returns must hash to the pinned digest (compared, never
-  assumed); the image index must carry the BuildKit SBOM attestation and its
-  payload must read back as an SPDX document; and
+  assumed); every runnable platform in the image index must carry its own
+  BuildKit SBOM attestation, and the payload must read back as an SPDX
+  document for each of those platforms; and
   `verify_image_signature.sh` checks the signer, the SLSA provenance and — when
   `REQUIRE_SIGNED_IMAGE_ROLE` is `true` — the role annotation against the ECR
   reference itself, because the signatures are stored as registry-scoped OCI

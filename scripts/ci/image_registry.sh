@@ -56,18 +56,31 @@ set -euo pipefail
 ECR_REPOSITORY_RE='^[0-9]{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com/[a-z0-9._/-]+$'
 CANONICAL_RE='^docker\.io/[a-z0-9][a-z0-9_-]*/cna(:[A-Za-z0-9_.-]+)(@sha256:[0-9a-f]{64})$'
 SBOM_PREDICATE='https://spdx.dev/Document'
-# True when the decoded SBOM holds at least one `SPDX` statement and every one
-# is a document with the SPDX 2.x required document-creation fields.
+# True when the decoded SBOM holds at least one `SPDX` statement, every one is
+# a document with the SPDX 2.x required document-creation fields, and each
+# runnable platform in $platforms has its own (buildx keys the payload by
+# platform; a one-platform index may print the statement unkeyed).
 SPDX_DOCUMENTS='def nonempty: type == "string" and length > 0;
-  [.. | objects | select(has("SPDX")) | .SPDX] as $docs
-  | ($docs | length) > 0 and all($docs[];
-      type == "object"
+  def spdx: type == "object"
       and (.spdxVersion | type == "string" and test("^SPDX-2\\.[0-9]+$"))
       and .SPDXID == "SPDXRef-DOCUMENT"
       and (.dataLicense | nonempty) and (.name | nonempty) and (.documentNamespace | nonempty)
       and (.creationInfo | type == "object")
       and (.creationInfo.created | nonempty)
-      and (.creationInfo.creators | type == "array" and length > 0 and all(.[]; nonempty)))'
+      and (.creationInfo.creators | type == "array" and length > 0 and all(.[]; nonempty));
+  . as $sbom
+  | [.. | objects | select(has("SPDX")) | .SPDX] as $docs
+  | ($docs | length) > 0 and all($docs[]; spdx)
+    and ($platforms | length) > 0
+    and all($platforms[]; . as $p
+      | ($sbom[$p]?.SPDX // (if ($platforms | length) == 1 then $sbom.SPDX? else null end)) | spdx)'
+# The runnable platforms of an index, `os/architecture[/variant]`; an entry
+# without a readable platform is an error rather than skipped.
+INDEX_PLATFORMS='[.manifests[]? | select(.annotations["vnd.docker.reference.type"] != "attestation-manifest")
+  | .platform
+  | if type == "object" and (.os | type == "string") and (.architecture | type == "string")
+    then .os + "/" + .architecture + (if (.variant // "") != "" then "/" + .variant else "" end)
+    else error("platform") end]'
 
 DOCKER_BIN="${DOCKER_BIN:-docker}"
 AWS_BIN="${AWS_BIN:-aws}"
@@ -166,11 +179,28 @@ fetch_verified() {
   [ "$actual" = "$digest" ] || fail "${reference}: the registry returned content with digest ${actual}, not the pinned ${digest}."
 }
 
-# The index <reference> pins must hash to its digest and carry a BuildKit SPDX
-# SBOM attestation; the attestation manifests are read from the same
-# repository, so this works against the ECR copy and against Docker Hub.
+# The index <reference> pins must hash to its digest, and every runnable
+# platform manifest in it must have a BuildKit attestation manifest (linked by
+# `vnd.docker.reference.digest`) carrying an SPDX SBOM layer; the attestation
+# manifests are read from the same repository, so this works against the ECR
+# copy and against Docker Hub.
+sbom_covered_subjects() { # <role> <reference> <repository> <index> <work dir>
+  local role="$1" reference="$2" repository="$3" index="$4" work="$5" attestations one subject
+  attestations="$(jq -r '.manifests[]? | select(.annotations["vnd.docker.reference.type"] == "attestation-manifest")
+    | "\(.digest) \(.annotations["vnd.docker.reference.digest"] // "")"' "$index")"
+  [ -n "$attestations" ] || fail "${role}: ${reference} carries no BuildKit attestation manifest, so it has no SBOM; catalog v2 requires one."
+  while read -r one subject; do
+    subject="${subject%$'\r'}"
+    [[ "$one" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "${role}: malformed attestation digest '${one}'."
+    fetch_verified "${repository}@${one}" "$one" "$work/attestation.json"
+    if jq -e --arg p "$SBOM_PREDICATE" 'any(.layers[]?; .annotations["in-toto.io/predicate-type"] == $p)' "$work/attestation.json" > /dev/null; then
+      printf '%s\n' "$subject"
+    fi
+  done <<< "$attestations"
+}
+
 verify_sbom() {
-  local role="$1" reference="$2" repository digest index attestation
+  local role="$1" reference="$2" repository digest index platforms covered one
   [[ "$reference" =~ $PINNED_RE ]] || fail "${role}: '${reference}' is not pinned to a sha256 digest."
   digest="${reference##*@}"
   repository="${reference%@*}"
@@ -180,25 +210,23 @@ verify_sbom() {
   echo "${role}: comparing ${repository}'s copy with ${digest} and looking for its SBOM"
   fetch_verified "$reference" "$digest" "$work/index.json"
   index="$work/index.json"
-  attestation="$(jq -r '[.manifests[]? | select(.annotations["vnd.docker.reference.type"] == "attestation-manifest") | .digest] | .[]' "$index")"
-  [ -n "$attestation" ] || fail "${role}: ${reference} carries no BuildKit attestation manifest, so it has no SBOM; catalog v2 requires one."
-  local found_sbom="" one
+  platforms="$(jq -c "$INDEX_PLATFORMS" "$index" 2> /dev/null)" \
+    || fail "${role}: ${reference} lists a runnable manifest without a platform; cannot tell which SBOM covers it."
+  [ "$platforms" != "[]" ] || fail "${role}: ${reference} lists no runnable platform manifest."
+  covered="$(sbom_covered_subjects "$role" "$reference" "$repository" "$index" "$work")"
   while IFS= read -r one; do
-    [[ "$one" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "${role}: malformed attestation digest '${one}'."
-    fetch_verified "${repository}@${one}" "$one" "$work/attestation.json"
-    if jq -e --arg p "$SBOM_PREDICATE" 'any(.layers[]?; .annotations["in-toto.io/predicate-type"] == $p)' "$work/attestation.json" > /dev/null; then
-      found_sbom=1
-    fi
-  done <<< "$attestation"
-  [ -n "$found_sbom" ] || fail "${role}: ${reference} has no SPDX SBOM attestation (${SBOM_PREDICATE}); catalog v2 requires one."
+    one="${one%$'\r'}"
+    grep -qxF -- "$one" <<< "$covered" \
+      || fail "${role}: ${reference}'s platform manifest ${one} has no SPDX SBOM attestation (${SBOM_PREDICATE}); catalog v2 requires one per platform."
+  done < <(jq -r '.manifests[]? | select(.annotations["vnd.docker.reference.type"] != "attestation-manifest") | .digest' "$index")
   # The annotation alone proves nothing about the payload: buildx fetches the
   # SBOM blob itself (its content store refuses bytes that do not hash to the
-  # descriptor's digest) and every decoded `SPDX` statement (one per platform)
-  # must be an SPDX 2.x document carrying the fields that spec requires.
+  # descriptor's digest) and every runnable platform's decoded `SPDX`
+  # statement must be an SPDX 2.x document carrying the fields that spec requires.
   "$DOCKER_BIN" buildx imagetools inspect "$reference" --format '{{json .SBOM}}' > "$work/sbom.json" \
     || fail "${role}: could not read the SBOM payload of ${reference}."
-  jq -e "$SPDX_DOCUMENTS" "$work/sbom.json" > /dev/null 2>&1 \
-    || fail "${role}: ${reference}'s SBOM attestation does not carry a readable SPDX document."
+  jq -e --argjson platforms "$platforms" "$SPDX_DOCUMENTS" "$work/sbom.json" > /dev/null 2>&1 \
+    || fail "${role}: ${reference}'s SBOM attestation does not carry a readable SPDX document for every platform (${platforms})."
 }
 
 verify() {

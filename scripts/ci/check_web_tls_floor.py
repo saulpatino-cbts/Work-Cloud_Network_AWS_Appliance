@@ -154,17 +154,29 @@ def scan_page(page: dict, target: CatalogTarget, start: str, after: str | None) 
         raise CannotVerify("GitHub returned malformed Core catalog history") from None
 
 
-def published_entry(target: CatalogTarget, owner: str, repo: str) -> dict:
-    """The newest Core catalog entry on main that published this exact tag and digest."""
+def published_entry(target: CatalogTarget, owner: str, repo: str, *, max_pages: int | None = MAX_PAGES) -> dict:
+    """The newest Core catalog entry on main that published this exact tag and digest.
+
+    `max_pages=None` reads the whole history: the SBOM lookup gates every
+    Docker Hub deploy, so an age cutoff there would refuse an old but valid
+    release. Termination then rests on the history's end, and a cursor GitHub
+    has already returned is refused rather than followed again.
+    """
     start = "refs/heads/main"
     after = None
-    for _ in range(MAX_PAGES):
+    seen: set[str] = set()
+    pages = 0
+    while max_pages is None or pages < max_pages:
+        pages += 1
         # Further pages must use the same immutable main snapshot as the first.
         start, manifest, after = scan_page(catalog_page(owner, repo, start, after), target, start, after)
         if manifest is not None:
             return manifest
         if after is None:
             break
+        if after in seen:
+            raise CannotVerify("GitHub returned invalid Core catalog pagination")
+        seen.add(after)
     else:
         raise CannotVerify(f"Core catalog history limit reached without a matching {target.role} image")
     if target.migrator is not None:
@@ -270,7 +282,7 @@ def check_sbom_required(reference: str) -> int:
         role = next((name for name, pattern in ROLE_REFERENCES.items() if pattern.fullmatch(reference)), None)
         if role is None:
             raise CannotVerify("expected a digest-pinned Core api, web, migrator or cli reference")
-        manifest = published_entry(catalog_target(reference, role=role), history.owner, history.repo)
+        manifest = published_entry(catalog_target(reference, role=role), history.owner, history.repo, max_pages=None)
         required = sbom_required(manifest)
     except CannotVerify as error:
         print(f"::error::SBOM requirement unknown: {annotation(error)}. "

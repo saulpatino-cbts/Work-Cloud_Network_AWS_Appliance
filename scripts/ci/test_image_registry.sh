@@ -24,28 +24,39 @@ printf '%s' '{"layers":[{"annotations":{"in-toto.io/predicate-type":"https://sls
 digest_of() { echo "sha256:$(sha256sum < "$1" | cut -d' ' -f1)"; }
 ATT_SBOM="$(digest_of "$WORK/registry/att-sbom")"
 ATT_NOSBOM="$(digest_of "$WORK/registry/att-nosbom")"
-make_index() { # <name> <attestation digest or empty>
-  if [ -n "$2" ]; then
-    printf '{"manifests":[{"digest":"sha256:%064d"},{"digest":"%s","annotations":{"vnd.docker.reference.type":"attestation-manifest"}}]}' 0 "$2" > "$WORK/registry/$1"
-  else
-    printf '{"manifests":[{"digest":"sha256:%064d"}]}' 0 > "$WORK/registry/$1"
-  fi
+AMD64="sha256:$(printf '%064d' 0)" ARM64="sha256:$(printf '%064d' 1)"
+runnable() { printf '{"digest":"%s","platform":{"os":"linux","architecture":"%s"}}' "$1" "$2"; }
+attests() { printf '{"digest":"%s","annotations":{"vnd.docker.reference.type":"attestation-manifest","vnd.docker.reference.digest":"%s"}}' "$1" "$2"; }
+make_index() { # <name> <manifest descriptor>...
+  local name="$1"
+  shift
+  printf '{"manifests":[%s]}' "$(IFS=,; echo "$*")" > "$WORK/registry/$name"
 }
-make_index good "$ATT_SBOM"
-make_index nosbom "$ATT_NOSBOM"
-make_index noatt ""
+make_index good "$(runnable "$AMD64" amd64)" "$(attests "$ATT_SBOM" "$AMD64")"
+make_index nosbom "$(runnable "$AMD64" amd64)" "$(attests "$ATT_NOSBOM" "$AMD64")"
+make_index noatt "$(runnable "$AMD64" amd64)"
+# Two platforms: both covered; only arm64 covered; a runnable entry with no platform.
+make_index multi "$(runnable "$AMD64" amd64)" "$(runnable "$ARM64" arm64)" "$(attests "$ATT_SBOM" "$AMD64")" "$(attests "$ATT_SBOM" "$ARM64")"
+make_index partial "$(runnable "$AMD64" amd64)" "$(runnable "$ARM64" arm64)" "$(attests "$ATT_NOSBOM" "$AMD64")" "$(attests "$ATT_SBOM" "$ARM64")"
+make_index noplatform '{"digest":"'"$AMD64"'"}' "$(attests "$ATT_SBOM" "$AMD64")"
 GOOD="$(digest_of "$WORK/registry/good")"
 NOSBOM="$(digest_of "$WORK/registry/nosbom")"
 NOATT="$(digest_of "$WORK/registry/noatt")"
-cp "$WORK/registry/good" "$WORK/registry/$GOOD"
-cp "$WORK/registry/nosbom" "$WORK/registry/$NOSBOM"
-cp "$WORK/registry/noatt" "$WORK/registry/$NOATT"
+MULTI="$(digest_of "$WORK/registry/multi")"
+PARTIAL="$(digest_of "$WORK/registry/partial")"
+NOPLATFORM="$(digest_of "$WORK/registry/noplatform")"
+for name in good nosbom noatt multi partial noplatform; do
+  cp "$WORK/registry/$name" "$WORK/registry/$(digest_of "$WORK/registry/$name")"
+done
 cp "$WORK/registry/att-sbom" "$WORK/registry/$ATT_SBOM"
 cp "$WORK/registry/att-nosbom" "$WORK/registry/$ATT_NOSBOM"
 # The decoded SBOM payload `imagetools inspect --format '{{json .SBOM}}'`
-# returns for the good index; MOCK_SBOM overrides it (`missing` = unreadable).
+# returns for an index; MOCK_SBOM overrides it (`missing` = unreadable).
 SPDX_DOC='{"spdxVersion":"SPDX-2.3","dataLicense":"CC0-1.0","SPDXID":"SPDXRef-DOCUMENT","name":"cna","documentNamespace":"https://example.com/spdx/cna","creationInfo":{"created":"2026-01-01T00:00:00Z","creators":["Tool: buildkit"]}}'
 printf '{"SPDX":%s}' "$SPDX_DOC" > "$WORK/registry/$GOOD.sbom"
+printf '{"linux/amd64":{"SPDX":%s},"linux/arm64":{"SPDX":%s}}' "$SPDX_DOC" "$SPDX_DOC" > "$WORK/registry/$MULTI.sbom"
+cp "$WORK/registry/$MULTI.sbom" "$WORK/registry/$PARTIAL.sbom"
+cp "$WORK/registry/$GOOD.sbom" "$WORK/registry/$NOPLATFORM.sbom"
 
 # The mock registry serves by digest; MOCK_SERVE_AS swaps in other bytes (a
 # registry returning content that does not match the pinned digest) and
@@ -150,6 +161,15 @@ MOCK_SBOM='{"SPDX":{"spdxVersion":"SPDX-"}}' run verify-sbom api "$API" > /dev/n
 MOCK_SBOM="{\"SPDX\":$(jq -c 'del(.creationInfo.creators)' <<< "$SPDX_DOC")}" run verify-sbom api "$API" > /dev/null && bad "SPDX document without creators accepted" || pass "SPDX document without creators refused"
 MOCK_SBOM="{\"linux/amd64\":{\"SPDX\":${SPDX_DOC}},\"linux/arm64\":{\"SPDX\":{\"spdxVersion\":\"SPDX-2.3\"}}}" run verify-sbom api "$API" > /dev/null && bad "one incomplete platform SBOM accepted" || pass "one incomplete platform SBOM refused"
 MOCK_SBOM="{\"linux/amd64\":{\"SPDX\":${SPDX_DOC}}}" run verify-sbom api "$API" > /dev/null && pass "per-platform SPDX document accepted" || bad "per-platform SPDX document refused"
+run verify-sbom api "$(canonical api "$MULTI")" > /dev/null && pass "two-platform index with an SBOM per platform accepted" || bad "two-platform index refused"
+run verify-sbom api "$(canonical api "$PARTIAL")" > /dev/null && bad "platform without an SBOM attestation accepted" || pass "platform without an SBOM attestation refused"
+MOCK_SBOM="{\"linux/arm64\":{\"SPDX\":${SPDX_DOC}}}" run verify-sbom api "$(canonical api "$MULTI")" > /dev/null \
+  && bad "SBOM payload missing a platform accepted" || pass "SBOM payload missing a platform refused"
+MOCK_SBOM="{\"linux/amd64\":{},\"linux/arm64\":{\"SPDX\":${SPDX_DOC}}}" run verify-sbom api "$(canonical api "$MULTI")" > /dev/null \
+  && bad "empty platform SBOM accepted" || pass "empty platform SBOM refused"
+MOCK_SBOM="{\"SPDX\":${SPDX_DOC}}" run verify-sbom api "$(canonical api "$MULTI")" > /dev/null \
+  && bad "one unkeyed SBOM accepted for two platforms" || pass "one unkeyed SBOM refused for two platforms"
+run verify-sbom api "$(canonical api "$NOPLATFORM")" > /dev/null && bad "runnable manifest without a platform accepted" || pass "runnable manifest without a platform refused"
 MOCK_SBOM='not json' run verify-sbom api "$API" > /dev/null && bad "corrupt SBOM payload accepted" || pass "corrupt SBOM payload refused"
 MOCK_SBOM=missing run verify api "$API" "$REPO" > /dev/null && bad "ECR copy with unreadable SBOM accepted" || pass "ECR copy with unreadable SBOM refused"
 grep -q '^verify ' "$MOCK_LOG" && bad "signature checked after an SBOM payload failure" || pass "nothing verified after an SBOM payload failure"

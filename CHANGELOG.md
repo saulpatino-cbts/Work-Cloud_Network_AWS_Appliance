@@ -79,7 +79,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   carries a non-integer or null `schema_version`. `320` now lists the bundle
   offline and refuses unsafe members before the ECR read session as well as
   the publishing one, binds the ECR session to `AWS_TARGET_ACCOUNT_ID`, and
-  logs out of the registry before extracting.
+  logs out of the registry before extracting. The SBOM check now requires an
+  SPDX attestation and document for every runnable platform in the verified
+  index (one platform missing or empty fails), the catalog-v2 SBOM floor
+  searches the whole core catalog history rather than the last 20 pages (and
+  refuses a looping cursor), and guards pin the deploy role's
+  `TF_VAR_vendor_image_repository` passthrough to the repository variable and
+  `320`'s ECR session policy to the exact five repository reads.
 - **Credential keyring follow-ups: AI mode guard, plan preview, 100/330 wiring
   ([#181](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/181)).**
   `210`'s `apply_platform` runs the new
