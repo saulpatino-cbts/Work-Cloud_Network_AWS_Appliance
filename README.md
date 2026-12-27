@@ -1255,8 +1255,11 @@ earlier `byo-api` period, so a BYO key change made while in `saas` must never go
 In `byo-api` both run again on every fresh `210` run, image change, registry credential change
 or keyring version change. In `saas` they run only when a keyring version changes, and once when
 the gates are first created; that first `saas` run fails if the web image predates Core #357
-(it has no `--check-keyrings`) or if stored BYO rows are still under the cloud key, in which case
-run the quiesced cutover below first. Every task definition pins each keyring secret to the Secrets Manager
+(it has no `--check-keyrings`) or if stored BYO rows are still under the cloud key. The cutover
+below cannot run in `saas`: the `saas` web task definition carries no BYO ring, so `run_web` has
+no current BYO key, and this appliance ships no every-mode maintenance task with `DATABASE_URL`
+and both rings yet. Recovering such a `saas` environment is a board issue and a human decision
+(for example, a deliberate return to `byo-api` to run the cutover). Every task definition pins each keyring secret to the Secrets Manager
 **version** the gate checked (`arn:::version_id`), so a scale-out or task replacement never loads
 an unchecked key. `byo-api` also requires the api and web images from the **same Core build**
 (a plan-time precondition), because only an api built with Core #357 reads the BYO ring; and
@@ -1348,10 +1351,12 @@ set:
    apply has already restored the desired counts its plan manages), and check health.
 
 **Leaving `byo-api`.** A `byo-api` → `saas` apply (itself a board issue and a human decision)
-revokes both tiers' read grant on the BYO secrets in the same apply that rolls the services to
-revisions that no longer name them. If that apply fails part-way, an old `byo-api` task that ECS
-replaces cannot fetch its BYO key and stays down: finish with a fresh `210` in the new mode
-rather than restoring the old one.
+removes the BYO secrets from both containers and revokes the **api** roles' read grant on them in
+the same apply that rolls the services to revisions that no longer name them; the web execution
+role keeps read access in every mode, because the gates run on it. If that apply fails part-way,
+an old `byo-api` api task that ECS replaces cannot fetch its BYO key and stays down (an old web
+task can still start): finish with a fresh `210` in the new mode rather than restoring the old
+one.
 
 **Do not roll back the images alone after the migration.** An older image reads BYO keys under
 the cloud key and cannot read the migrated rows. Recover only by restoring the step 3 snapshot
