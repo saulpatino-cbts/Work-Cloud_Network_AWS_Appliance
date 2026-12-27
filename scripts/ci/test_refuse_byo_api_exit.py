@@ -75,6 +75,14 @@ class ByoExitGuardTests(unittest.TestCase):
                 self.assertIn("does not leave byo-api", info[0])
                 self.assertFalse(unused)
 
+    def test_an_empty_state_that_still_records_byo_api_is_refused(self):
+        empty = {"version": 4, "resources": [], "outputs": {"ai_mode": {"value": "byo-api", "type": "string"}}}
+        message = self.assertRefused("nothing confirms", raw=json.dumps(empty))
+        self.assertIn("workload state", message)
+        empty["outputs"]["ai_mode"]["value"] = "saas"
+        info, _ = guard.check("saas", "", json.dumps(empty), "")
+        self.assertIn("does not leave byo-api", info[0])
+
     def test_an_unused_true_is_reported(self):
         _, unused = guard.check("byo-api", "true", state(), "")
         self.assertTrue(unused)

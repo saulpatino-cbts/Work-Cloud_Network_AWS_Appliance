@@ -1369,7 +1369,8 @@ and the exit stays refused).
 1. **Show every provider.** Core's AI Engine page lists only the providers in
    `CNA_BYO_AI_PROVIDERS`, so a key saved for a provider since removed from it is hidden. If the
    allowlist ever named a provider it no longer names, put every such provider back in the
-   `GH_ENV` variable and run `210` in `byo-api` (same images) first. Expected evidence: the page
+   `CNA_BYO_AI_PROVIDERS` variable of the `GH_ENV` GitHub environment (the one `210` reads) and
+   run `210` in `byo-api` (same images) first. Expected evidence: the page
    shows every provider the environment ever allowed.
 2. **Freeze BYO credential saves.** Tell every admin of the environment that no BYO credential
    may be saved from step 3 until the `saas` release in step 5 has finished and the old web tasks

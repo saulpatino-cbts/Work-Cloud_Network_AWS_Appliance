@@ -18,7 +18,8 @@ enough to count as leaving it:
 * the release catalog's latest record (CATALOG_FILE, `.ai_mode`), which is
   what 230 and the teardown replay.
 
-A greenfield (empty state, no catalog record) passes. A state with resources
+A greenfield (empty state, no catalog record) passes; a state with no resources
+that still carries a readable `ai_mode` output is judged by that output. A state with resources
 but no readable `ai_mode` output, or a catalog record that is not JSON, fails
 closed. 230 passes the recorded mode through unchanged, so it never trips this.
 
@@ -76,11 +77,12 @@ def state_mode(raw: str):
         raise Refusal("the workload state is not JSON.") from None
     if not isinstance(state, dict) or not isinstance(state.get("resources", []), list):
         raise Refusal("the workload state is not a Terraform state document.")
-    if not state.get("resources"):
-        return None
     outputs = state.get("outputs")
     deployed = outputs.get("ai_mode") if isinstance(outputs, dict) else None
     mode = deployed.get("value") if isinstance(deployed, dict) else None
+    if not state.get("resources"):
+        # No resources is a greenfield, unless an ai_mode output survived: then it is the record.
+        return mode if mode in (SAAS, BYO) else None
     if mode not in (SAAS, BYO):
         raise Refusal("the workload state has no readable `ai_mode` output, so leaving byo-api cannot be ruled out.")
     return mode
