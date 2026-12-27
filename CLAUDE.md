@@ -115,6 +115,9 @@ core and is mirrored into both appliances by the core's own `CLAUDE.md` rule:
   carries the annotation — a human decision recorded on #125 — and the
   tag-prefix role check runs either way. Annotations need cosign ≥ v3.0.3,
   which `CosignPinInventoryTests` enforces as a floor.
+  `REQUIRE_SIGNED_IMAGE_COMMIT` (core #361, AWS #238), read the same way and
+  also off by default, requires the signed `commit=<sha>` annotation in `210`
+  and `220` and makes the migration floor order that signed commit.
   `COSIGN_VERSION` is pinned in **eight** workflow files that must
   be bumped together: `210-deploy.yml`, `220-fast-redeploy.yml` and
   `320-publish-portal.yml` here, the same three in the sibling appliance, and the

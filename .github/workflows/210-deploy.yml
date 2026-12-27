@@ -205,6 +205,10 @@ env:
   # is off; any other value fails the run. Leave it off until the oldest digest
   # a rollback can reach carries the annotation.
   REQUIRE_SIGNED_IMAGE_ROLE: ${{ vars.REQUIRE_SIGNED_IMAGE_ROLE }}
+  # Optional, read the same way: `true` also requires the signed
+  # `commit=<sha>` annotation (core #361, AWS #238) and makes the migration
+  # floor order that signed commit instead of the tag's.
+  REQUIRE_SIGNED_IMAGE_COMMIT: ${{ vars.REQUIRE_SIGNED_IMAGE_COMMIT }}
   # cosign >= v3.0.3 is the floor: earlier 3.x mishandles annotations in the
   # default (new) bundle format.
   COSIGN_VERSION: v3.1.6
@@ -470,10 +474,16 @@ jobs:
       # EFFECTIVE_* image's core commit from its tag, asks the core repository
       # whether that commit contains every floor, and exits 1 unless it does.
       # "Cannot verify" (no token, API failure, unresolvable commit) is a
-      # refusal. There is no override: roll forward. It judges the references
-      # the step above resolved, before Terraform or any AWS credential, and
-      # the plan job (`needs: policy-gates`) re-derives the same ones, so
-      # nothing downstream -- plan, apply_platform, apply -- runs past it.
+      # refusal. There is no override: roll forward. The source check and the
+      # token run here, before Terraform or any AWS credential; the floor step
+      # itself runs after BOTH signature-verification steps (Docker Hub and
+      # ECR) and before Terraform touches state, because with
+      # REQUIRE_SIGNED_IMAGE_COMMIT `true` (core #361, AWS #238) it orders the
+      # core commit each digest was verified as signed from -- recorded in
+      # $RUNNER_TEMP/verified-commits by verify_image_signature.sh -- not the
+      # tag. The plan job (`needs: policy-gates`) re-derives the same
+      # references, so nothing downstream -- plan, apply_platform, apply --
+      # runs past it.
       - name: Validate upstream source for the migration floor check
         working-directory: ${{ github.workspace }}
         env:
@@ -493,13 +503,6 @@ jobs:
           owner: ${{ vars.CORE_OWNER }}
           repositories: ${{ vars.CORE_REPO }}
           permission-contents: read
-
-      - name: Refuse images older than an irreversible migration floor
-        env:
-          GH_TOKEN: ${{ steps.core-token.outputs.token }}
-          CORE_OWNER: ${{ vars.CORE_OWNER }}
-          CORE_REPO: ${{ vars.CORE_REPO }}
-        run: python3 "$GITHUB_WORKSPACE/scripts/ci/check_rollback_schema_floor.py" "$EFFECTIVE_API_IMAGE" "$EFFECTIVE_WEB_IMAGE" "$EFFECTIVE_MIGRATOR_IMAGE"
 
       - name: Resolve web TLS mode and verify image compatibility
         id: web_tls_floor
@@ -773,6 +776,8 @@ jobs:
       # the pull-access step so cosign reuses its `docker login`.
       - name: Verify image signatures and provenance
         if: steps.image_registry.outputs.repository == ''
+        env:
+          VERIFIED_COMMIT_FILE: ${{ runner.temp }}/verified-commits
         run: |
           set -euo pipefail
           "$GITHUB_WORKSPACE"/scripts/ci/verify_image_signature.sh api      "$EFFECTIVE_API_IMAGE"
@@ -813,6 +818,7 @@ jobs:
         if: steps.image_registry.outputs.repository != ''
         env:
           IMAGE_REPOSITORY: ${{ steps.image_registry.outputs.repository }}
+          VERIFIED_COMMIT_FILE: ${{ runner.temp }}/verified-commits
         run: |
           set -euo pipefail
           REGISTRY="$GITHUB_WORKSPACE/scripts/ci/image_registry.sh"
@@ -820,6 +826,17 @@ jobs:
           "$REGISTRY" verify api      "$EFFECTIVE_API_IMAGE"      "$IMAGE_REPOSITORY"
           "$REGISTRY" verify web      "$EFFECTIVE_WEB_IMAGE"      "$IMAGE_REPOSITORY"
           "$REGISTRY" verify migrator "$EFFECTIVE_MIGRATOR_IMAGE" "$IMAGE_REPOSITORY"
+
+      # Migration floor (AWS #168; see the comment at "Validate upstream source
+      # for the migration floor check"). Placed after both verify steps so it
+      # can read the signed commits they recorded (AWS #238).
+      - name: Refuse images older than an irreversible migration floor
+        env:
+          GH_TOKEN: ${{ steps.core-token.outputs.token }}
+          CORE_OWNER: ${{ vars.CORE_OWNER }}
+          CORE_REPO: ${{ vars.CORE_REPO }}
+          SIGNED_COMMITS_FILE: ${{ runner.temp }}/verified-commits
+        run: python3 "$GITHUB_WORKSPACE/scripts/ci/check_rollback_schema_floor.py" "$EFFECTIVE_API_IMAGE" "$EFFECTIVE_WEB_IMAGE" "$EFFECTIVE_MIGRATOR_IMAGE"
 
       - name: Resolve Terraform backend targets
         env:
