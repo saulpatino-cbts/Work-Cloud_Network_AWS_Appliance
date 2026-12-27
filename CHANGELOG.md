@@ -19,7 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   state before the platform apply and refuses a `byo-api` → `saas` flip while
   the previous-keys list is non-empty or the api task definition still names
   `CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS`; greenfield, an unchanged mode and a flip
-  to `byo-api` pass, an unreadable state fails closed, and no key is printed.
+  to `byo-api` pass, an unreadable state (including a missing attribute on a
+  present resource) fails closed, and no key is printed. It also refuses any mode
+  change whose requested current key (the secret, or the generated key in state)
+  differs from the deployed one, before the platform apply.
   `refuse_credential_keyring_plan.py` enforces the same rule on the saved
   workload plan (the `ai_mode` output change) and also refuses a mode change in
   the same plan as a current-key change. The speculative `plan` job previews the
@@ -30,8 +33,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   execution-bound dry-run evidence and Azure-style detach markers are deferred
   past 1.0 pending a live dev rehearsal — the 1.0 control is the one-release
   staging rule, `CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION` and the
-  operator-recorded dry runs; the Core #165 image floor is satisfied by #229's
-  migration-floor row; legacy Base64 normalization is not done (Core decision
+  operator-recorded dry runs; the Core #165 image floor is to be satisfied by
+  #229's migration-floor row (still open when this merged; until then only the
+  older floor is enforced); legacy Base64 normalization is not done (Core decision
   `keep_blocked`); a live `AWSCURRENT` comparison in `350`/`360` is deferred, and
   the README records that their plans do not detect an out-of-band version
   (hashicorp/terraform-provider-aws#35042).

@@ -58,7 +58,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from credential_keyring_plan_reader import Change, Refusal, prior_state_resources  # noqa: E402
-from refuse_credential_keyring_mode_change import api_references_previous, mode_change_refusal  # noqa: E402
+from refuse_credential_keyring_mode_change import (  # noqa: E402
+    api_references_previous,
+    mode_change_info,
+    mode_change_refusal,
+)
 
 API_TASK = "module.compute.aws_ecs_task_definition.api"
 CURRENT = "module.runtime.aws_secretsmanager_secret_version.credential_encryption_key"
@@ -166,14 +170,18 @@ def _check_mode_change(plan: dict, prior: dict, before_key, after_key, before_pr
     if not isinstance(before_mode, str) or not isinstance(after_mode, str):
         raise Refusal("the plan's `ai_mode` output change is not readable.")
     api = Change(API_TASK, plan, prior)
-    definitions = api.before.get("container_definitions") if isinstance(api.before, dict) else None
+    definitions = None
+    if api.before is not None:
+        definitions = api.before.get("container_definitions") if isinstance(api.before, dict) else None
+        if definitions is None:
+            raise Refusal(f"{API_TASK}: the prior `container_definitions` is not readable from the plan.")
     mode_change_refusal(before_mode, after_mode, api_references_previous(definitions), len(before_prev))
     if before_key is not None and after_key != before_key:
         raise Refusal(
             f"ai_mode changes from {before_mode} to {after_mode} in the same plan that changes the current "
             "credential key. Deploy the key rotation and the mode change separately."
         )
-    return [f"ai_mode changes {before_mode} -> {after_mode} with the credential keyring already cleaned up."]
+    return [mode_change_info(before_mode, after_mode)]
 
 
 def check(plan, confirmed: str) -> list:

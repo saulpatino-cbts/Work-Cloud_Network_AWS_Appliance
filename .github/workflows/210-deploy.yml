@@ -1509,12 +1509,16 @@ jobs:
       # keys are still in use (non-empty list, or the api task definition still
       # names the secret), read from the committed workload state BEFORE the
       # platform apply so a refused flip changes nothing. The saved workload
-      # plan is checked again by the keyring guard below. A greenfield (empty)
+      # plan is checked again by the keyring guard below. Any mode change whose
+      # requested current key (the secret, or the generated key in state when
+      # it is empty) differs from the deployed one is refused here too, so a
+      # rotation and a mode change never share a deploy. A greenfield (empty)
       # state passes; an unreadable one fails closed. Prints no key.
       - name: Refuse an AI mode change before the previous credential keys are retired
         working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
         env:
           AI_MODE: ${{ inputs.ai_mode }}
+          REQUESTED_CREDENTIAL_KEY: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
           STATE_LABEL: ${{ inputs.environment }}/workload
         run: |
           set -euo pipefail

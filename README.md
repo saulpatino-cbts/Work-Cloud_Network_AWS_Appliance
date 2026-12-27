@@ -1098,7 +1098,9 @@ flipping a `byo-api` environment to `saas` mid-rotation would hide the previous 
 before its credentials are re-encrypted. Before the platform apply, `apply_platform` therefore
 also runs `scripts/ci/refuse_credential_keyring_mode_change.py` on the committed workload state
 (`terraform state pull`), so a refused flip changes nothing; an empty state (greenfield), an
-unchanged mode and a flip to `byo-api` pass, and an unreadable state fails the run. Finish the
+unchanged mode and a flip to `byo-api` pass, and an unreadable state fails the run. A mode
+change whose current key differs from the deployed one (the secret, or the generated key when the
+secret is empty) is refused too: rotate and change the mode in separate deploys. Finish the
 rotation through step 8 and deploy once more before changing the mode. The speculative `plan`
 job previews the keyring guard on its workload plan, non-fatally like that plan itself; the
 binding checks are the ones in `apply_platform` and `apply`. `100-validate-prereqs` lists
@@ -1177,8 +1179,10 @@ drained, a restored backup).
 confirmation and the dry-run evidence the operator records in steps 5 to 7 are the control:
 nothing binds the staging to a recorded rollout or the clean dry run to a task execution, and
 there are no two-stage detach markers; those wait for a live rehearsal in dev. The image floor
-is the Core #165 row in `scripts/ci/check_rollback_schema_floor.py` (#229), which every `210` and
-`220` deploy enforces. A key changed in Secrets Manager outside Terraform is not drift that
+is the Core #165 row that #229 adds to `scripts/ci/check_rollback_schema_floor.py`; until #229
+merges, only the older migration floor is enforced, so do not stage previous keys on an image
+older than the Core #165 reader (`9aab3d5`). Once merged, every `210` and `220` deploy enforces
+it. A key changed in Secrets Manager outside Terraform is not drift that
 `350`/`360` report: a new `AWSCURRENT` version leaves the version Terraform tracks in place
 (hashicorp/terraform-provider-aws#35042), so rotate only through the GitHub secrets and `210`.
 

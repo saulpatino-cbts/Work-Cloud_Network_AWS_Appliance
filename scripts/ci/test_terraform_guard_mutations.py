@@ -94,6 +94,9 @@ NON_TERRAFORM_GUARDS = (
     "test_origin_protection_contract.py",
     # Reads only mocked plan JSON; it never reads infra/terraform (AWS #181).
     "test_refuse_credential_keyring_plan.py",
+    # Reads only an in-memory state document; it never reads infra/terraform
+    # (AWS #181).
+    "test_refuse_credential_keyring_mode_change.py",
     "test_resolve_rollback_target.py",
     # Reads only the digests of the files shared with the Azure appliance
     # (AWS #159); none of them is Terraform, and a mutated copy of the tree

@@ -207,7 +207,8 @@ class ModeChangeTests(unittest.TestCase):
     def test_greenfield_unchanged_and_saas_to_byo_pass(self):
         guard.check(with_mode(update(A, A, B, B), None, "saas"), "")
         guard.check(with_mode(update(A, A, B, B), "byo-api", "byo-api", api_previous=True), "")
-        guard.check(with_mode(update(A, A, B, B), "saas", "byo-api"), "")
+        info = guard.check(with_mode(update(A, A, B, B), "saas", "byo-api"), "")
+        self.assertFalse(any("cleaned up" in line for line in info))
 
     def test_mode_change_with_a_key_change_is_refused(self):
         self.assertRefused(with_mode(update(A, B, B, A), "saas", "byo-api"), "Deploy the key rotation and the mode change separately")
@@ -217,6 +218,8 @@ class ModeChangeTests(unittest.TestCase):
         document = with_mode(update(A, A, "none", "none"), "byo-api", "saas", api_previous=False)
         document["resource_changes"][-1]["change"]["before"]["container_definitions"] = "{not json"
         self.assertRefused(document, "container_definitions is not readable")
+        del document["resource_changes"][-1]["change"]["before"]["container_definitions"]
+        self.assertRefused(document, "prior `container_definitions` is not readable")
 
 
 class CommandLineTests(unittest.TestCase):

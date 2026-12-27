@@ -21,7 +21,7 @@ def resource(module, rtype, name, attributes):
     return {"module": module, "mode": "managed", "type": rtype, "name": name, "instances": [{"attributes": attributes}]}
 
 
-def state(mode="byo-api", previous="none", api_previous=False, extra=()):
+def state(mode="byo-api", previous="none", api_previous=False, generated=A, extra=()):
     secrets = [{"name": "CREDENTIAL_ENCRYPTION_KEY", "valueFrom": "arn:aws:secretsmanager:r:1:secret:p/credential-encryption-key-x"}]
     if api_previous:
         secrets.append({"name": "OTHER", "valueFrom": "arn:aws:secretsmanager:r:1:secret:p/credential-encryption-keys-previous-x"})
@@ -30,6 +30,8 @@ def state(mode="byo-api", previous="none", api_previous=False, extra=()):
         resource("module.compute", "aws_ecs_task_definition", "api", {"container_definitions": json.dumps([{"name": "api", "secrets": secrets}])}),
         *extra,
     ]
+    if generated is not None:
+        resources.append(resource(None, "random_bytes", "credential_encryption_key", {"base64": generated}))
     if previous is not None:
         resources.append(
             resource("module.runtime", "aws_secretsmanager_secret_version", "credential_encryption_keys_previous", {"secret_string": previous})
@@ -41,9 +43,9 @@ def state(mode="byo-api", previous="none", api_previous=False, extra=()):
 
 
 class StateModeGuardTests(unittest.TestCase):
-    def assertRefused(self, raw, requested, fragment):
+    def assertRefused(self, raw, requested, fragment, key=""):
         with self.assertRaises(guard.Refusal) as raised:
-            guard.check_state(raw, requested)
+            guard.check_state(raw, requested, key)
         self.assertIn(fragment, str(raised.exception))
         for value in (A, B):
             self.assertNotIn(value, str(raised.exception))
@@ -77,15 +79,36 @@ class StateModeGuardTests(unittest.TestCase):
         self.assertRefused(json.dumps(broken), "saas", "container_definitions is not readable")
         self.assertRefused(state(), "", "neither")
 
+    def test_present_resource_with_a_missing_attribute_fails_closed(self):
+        for index, name in ((0, "secret_string"), (1, "container_definitions")):
+            broken = json.loads(state())
+            broken["resources"][index]["instances"][0]["attributes"][name] = None
+            self.assertRefused(json.dumps(broken), "saas", f"`{name}` is missing")
+        broken = json.loads(state())
+        del broken["resources"][-1]["instances"][0]["attributes"]["secret_string"]
+        self.assertRefused(json.dumps(broken), "saas", "`secret_string` is missing")
+
+    def test_mode_change_with_a_key_change_is_refused(self):
+        self.assertRefused(state(), "saas", "changes the current credential key", key=B)
+        self.assertRefused(state(generated=B), "saas", "changes the current credential key")
+        self.assertRefused(state(mode="saas"), "byo-api", "changes the current credential key", key=B)
+        self.assertRefused(state(generated=None), "saas", "no generated key")
+        guard.check_state(state(generated=None), "saas", A)
+
+    def test_saas_to_byo_does_not_claim_a_cleanup(self):
+        info = guard.check_state(state(mode="saas", previous=B), "byo-api")
+        self.assertIn("saas -> byo-api", info[0])
+        self.assertNotIn("cleaned up", info[0])
+
 
 class CommandLineTests(unittest.TestCase):
-    def run_guard(self, raw, mode):
+    def run_guard(self, raw, mode, key=""):
         return subprocess.run(
             [sys.executable, str(SCRIPT)],
             input=raw,
             capture_output=True,
             text=True,
-            env={**os.environ, "STATE_LABEL": "dev/workload", "AI_MODE": mode},
+            env={**os.environ, "STATE_LABEL": "dev/workload", "AI_MODE": mode, "REQUESTED_CREDENTIAL_KEY": key},
             check=False,
         )
 
@@ -93,6 +116,12 @@ class CommandLineTests(unittest.TestCase):
         result = self.run_guard(state(previous=f"{A},{B}"), "saas")
         self.assertEqual(result.returncode, 1)
         self.assertIn("::error::dev/workload:", result.stderr)
+        for value in (A, B):
+            self.assertNotIn(value, result.stdout + result.stderr)
+
+    def test_key_change_refusal_exits_one_without_printing_a_key(self):
+        result = self.run_guard(state(), "saas", key=B)
+        self.assertEqual(result.returncode, 1)
         for value in (A, B):
             self.assertNotIn(value, result.stdout + result.stderr)
 

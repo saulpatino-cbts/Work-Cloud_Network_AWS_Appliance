@@ -19,14 +19,24 @@ apply, so a refused mode change touches nothing:
 refuse_credential_keyring_plan.py applies the same rule again to each saved
 workload plan (and also refuses a mode change combined with a key change).
 
+It also refuses any mode change whose requested current credential key
+differs from the deployed one, so the saved-plan guard's "rotation and mode
+change in separate deploys" rule is enforced before the platform apply too.
+The requested key is REQUESTED_CREDENTIAL_KEY or, when that is empty, the
+generated key Terraform falls back to (random_bytes.credential_encryption_key
+in the state).
+
 Allows: a greenfield workload (empty state or no resources), an unchanged
-mode, a requested mode other than `saas`, and a completed cleanup (previous
-list empty and no api reference). Fails closed on a state it cannot read.
-Never prints a key: only counts, modes and addresses.
+mode, a flip to `byo-api` with an unchanged key, and a byo-api -> saas flip
+after a completed cleanup (previous list empty and no api reference). Fails
+closed on a state it cannot read, including a present resource whose
+attribute is missing or null. Never prints a key: only counts, modes and
+addresses.
 
 Environment:
-  AI_MODE      the requested ai_mode (required).
-  STATE_LABEL  optional name for messages.
+  AI_MODE                   the requested ai_mode (required).
+  REQUESTED_CREDENTIAL_KEY  the CNA_CREDENTIAL_ENCRYPTION_KEY secret; may be empty.
+  STATE_LABEL               optional name for messages.
 """
 
 from __future__ import annotations
@@ -47,6 +57,8 @@ SAAS = "saas"
 BYO = "byo-api"
 API_TASK = ("module.compute", "aws_ecs_task_definition", "api")
 PREVIOUS_VERSION = ("module.runtime", "aws_secretsmanager_secret_version", "credential_encryption_keys_previous")
+CURRENT_VERSION = ("module.runtime", "aws_secretsmanager_secret_version", "credential_encryption_key")
+GENERATED_KEY = (None, "random_bytes", "credential_encryption_key")
 
 
 def api_references_previous(container_definitions) -> bool:
@@ -85,6 +97,13 @@ def previous_list_size(value) -> int:
     return len(value.split(","))
 
 
+def mode_change_info(before_mode, after_mode) -> str:
+    """Informational line for an allowed mode change; claims a cleanup only for byo-api -> saas."""
+    if before_mode == BYO and after_mode == SAAS:
+        return f"ai_mode changes {before_mode} -> {after_mode}; the credential keyring is already cleaned up."
+    return f"ai_mode changes {before_mode} -> {after_mode}; the current credential key is unchanged."
+
+
 def mode_change_refusal(before_mode, after_mode, api_attached: bool, previous_count: int) -> None:
     """Raise Refusal for a byo-api -> saas flip while the keyring is still in use."""
     if before_mode != BYO or after_mode != SAAS:
@@ -104,6 +123,21 @@ def mode_change_refusal(before_mode, after_mode, api_attached: bool, previous_co
         )
 
 
+def _address(key: tuple) -> str:
+    module, rtype, name = key
+    return f"{module}.{rtype}.{name}" if module else f"{rtype}.{name}"
+
+
+def _required(attributes, key: tuple, name: str):
+    """The attribute of a present resource; refuse when it is missing or null."""
+    if attributes is None:
+        return None
+    value = attributes.get(name)
+    if value is None:
+        raise Refusal(f"{_address(key)}: `{name}` is missing from the state, so the credential keyring cannot be checked.")
+    return value
+
+
 def _state_attributes(state: dict, key: tuple):
     module, rtype, name = key
     for resource in state["resources"]:
@@ -117,15 +151,38 @@ def _state_attributes(state: dict, key: tuple):
         ):
             instances = resource.get("instances")
             if not isinstance(instances, list) or len(instances) != 1:
-                raise Refusal(f"{module}.{rtype}.{name}: the state does not hold exactly one instance.")
+                raise Refusal(f"{_address(key)}: the state does not hold exactly one instance.")
             attributes = instances[0].get("attributes") if isinstance(instances[0], dict) else None
             if not isinstance(attributes, dict):
-                raise Refusal(f"{module}.{rtype}.{name}: the state attributes are not readable.")
+                raise Refusal(f"{_address(key)}: the state attributes are not readable.")
             return attributes
     return None
 
 
-def check_state(raw: str, requested_mode: str) -> list:
+def _key_change_refusal(state: dict, before_mode: str, requested_mode: str, requested_key: str) -> None:
+    current = _state_attributes(state, CURRENT_VERSION)
+    if current is None:
+        raise Refusal(
+            "the workload state holds no current credential key version, so a key change alongside the "
+            "mode change cannot be ruled out."
+        )
+    deployed_key = _required(current, CURRENT_VERSION, "secret_string")
+    if not requested_key:
+        generated = _state_attributes(state, GENERATED_KEY)
+        if generated is None:
+            raise Refusal(
+                "CNA_CREDENTIAL_ENCRYPTION_KEY is empty and the state holds no generated key, so a key change "
+                "alongside the mode change cannot be ruled out."
+            )
+        requested_key = _required(generated, GENERATED_KEY, "base64")
+    if requested_key != deployed_key:
+        raise Refusal(
+            f"ai_mode would change from {before_mode} to {requested_mode} in the same deploy that changes the "
+            "current credential key. Deploy the key rotation and the mode change separately."
+        )
+
+
+def check_state(raw: str, requested_mode: str, requested_key: str = "") -> list:
     """Return informational lines; raise Refusal to refuse."""
     if requested_mode not in (SAAS, BYO):
         raise Refusal(f"the requested ai_mode `{requested_mode}` is neither `{SAAS}` nor `{BYO}`.")
@@ -139,9 +196,6 @@ def check_state(raw: str, requested_mode: str) -> list:
         raise Refusal("the workload state is not a Terraform state document.")
     if not state.get("resources"):
         return ["the workload state holds no resources (greenfield); nothing to check."]
-    if requested_mode != SAAS:
-        return [f"requested ai_mode is {requested_mode}; no saas mode change to check."]
-
     outputs = state.get("outputs")
     deployed = outputs.get("ai_mode") if isinstance(outputs, dict) else None
     before_mode = deployed.get("value") if isinstance(deployed, dict) else None
@@ -151,16 +205,18 @@ def check_state(raw: str, requested_mode: str) -> list:
         return [f"ai_mode stays {before_mode}."]
 
     previous = _state_attributes(state, PREVIOUS_VERSION)
-    count = previous_list_size(previous.get("secret_string") if previous is not None else None)
+    count = previous_list_size(_required(previous, PREVIOUS_VERSION, "secret_string"))
     api = _state_attributes(state, API_TASK)
-    attached = api_references_previous(api.get("container_definitions") if api is not None else None)
+    attached = api_references_previous(_required(api, API_TASK, "container_definitions"))
     mode_change_refusal(before_mode, requested_mode, attached, count)
-    return [f"ai_mode changes {before_mode} -> {requested_mode}; the credential keyring is already cleaned up."]
+    _key_change_refusal(state, before_mode, requested_mode, requested_key)
+    return [mode_change_info(before_mode, requested_mode)]
 
 
 def main() -> int:
     label = os.environ.get("STATE_LABEL", "state")
     requested = os.environ.get("AI_MODE", "").strip()
+    requested_key = os.environ.get("REQUESTED_CREDENTIAL_KEY", "")
     try:
         if len(sys.argv) > 1:
             raw = Path(sys.argv[1]).read_text(encoding="utf-8")
@@ -170,7 +226,7 @@ def main() -> int:
         print(f"::error::{label}: the workload state could not be read; refusing.", file=sys.stderr)
         return 1
     try:
-        info = check_state(raw, requested)
+        info = check_state(raw, requested, requested_key)
     except Refusal as refusal:
         print(f"::error::{label}: credential keyring mode guard refused: {refusal}", file=sys.stderr)
         return 1
