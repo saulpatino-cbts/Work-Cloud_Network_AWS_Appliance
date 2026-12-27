@@ -1665,24 +1665,6 @@ jobs:
           PLAN_LABEL: ${{ inputs.environment }}/platform
         run: terraform show -json tfplan | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_destructive_plan.py"
 
-      # AWS #243: refuse a release that leaves byo-api (state or release
-      # catalog says byo-api, ai_mode=saas requested) until a human confirms
-      # the stored BYO AI credentials were removed on Admin -> AI Engine while
-      # still in byo-api: CNA_BYO_EXIT_CONFIRMED is exactly `true`. Empty or
-      # `false` refuses; any other value fails the run. Read BEFORE the
-      # platform apply so a refused exit changes nothing. 230 replays the
-      # recorded mode, so it never trips this.
-      - name: Refuse leaving byo-api before the BYO credentials are confirmed removed
-        working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
-        env:
-          AI_MODE: ${{ inputs.ai_mode }}
-          CNA_BYO_EXIT_CONFIRMED: ${{ vars.CNA_BYO_EXIT_CONFIRMED }}
-          CATALOG_FILE: ${{ github.workspace }}/.deployment-catalog/${{ inputs.environment }}/latest.json
-          STATE_LABEL: ${{ inputs.environment }}/workload
-        run: |
-          set -euo pipefail
-          terraform state pull | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_byo_api_exit.py"
-
       # AWS #181: refuse a byo-api -> saas flip while the previous credential
       # keys are still in use (non-empty list, or the api task definition still
       # names the secret), read from the committed workload state BEFORE the
@@ -1701,6 +1683,32 @@ jobs:
         run: |
           set -euo pipefail
           terraform state pull | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_credential_keyring_mode_change.py"
+
+      # AWS #243: refuse a release that leaves byo-api (state or release
+      # catalog says byo-api, ai_mode=saas requested) until a human confirms
+      # the stored BYO AI credentials were removed on Admin -> AI Engine while
+      # still in byo-api: CNA_BYO_EXIT_CONFIRMED is exactly `true`. Empty or
+      # `false` refuses; any other value fails the run. Read BEFORE the
+      # platform apply so a refused exit changes nothing. 230 replays the
+      # recorded mode, so it never trips this.
+      # AWS #245: a saas request also reads live ECS (every web and api
+      # deployment and task that has not stopped, by its task definition's
+      # CNA_AI_MODE) and the SSM marker /$NAME_PREFIX/byo-api-active, which
+      # Terraform does not manage; any read error fails the run. A byo-api
+      # request writes that marker here, before any apply, so a failed apply
+      # cannot lose it. Only the verify job's post-drain step removes it. It
+      # runs after the read-only #181 guard, so a release that guard refuses
+      # writes no marker.
+      - name: Refuse leaving byo-api before the BYO credentials are confirmed removed
+        working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
+        env:
+          AI_MODE: ${{ inputs.ai_mode }}
+          CNA_BYO_EXIT_CONFIRMED: ${{ vars.CNA_BYO_EXIT_CONFIRMED }}
+          CATALOG_FILE: ${{ github.workspace }}/.deployment-catalog/${{ inputs.environment }}/latest.json
+          STATE_LABEL: ${{ inputs.environment }}/workload
+        run: |
+          set -euo pipefail
+          terraform state pull | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_byo_api_exit.py"
 
       - name: Terraform apply (platform)
         run: terraform apply -auto-approve tfplan
@@ -2230,7 +2238,8 @@ jobs:
       # The platform is already applied with saas inputs by then (BYO provider
       # egress removed); recovery is finishing the exit or rerunning 210 in
       # byo-api. The workload state still records byo-api here; vars are read
-      # when this job starts, after the gate.
+      # when this job starts, after the gate. It reads live ECS and the AWS
+      # #245 marker again too, and rewrites the marker on a byo-api request.
       - name: Refuse leaving byo-api unless the BYO exit is still confirmed
         working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
         env:
@@ -2523,7 +2532,7 @@ jobs:
   verify:
     if: inputs.environment != ''
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     needs: apply
     environment: ${{ inputs.environment == 'prod' && 'hub' || inputs.environment }}
     permissions:
@@ -2774,6 +2783,20 @@ jobs:
           PRIMARY_WEIGHT_PERCENT: ${{ env.PRIMARY_WEIGHT_PERCENT }}
         run: python3 scripts/ci/evaluate_deployment_evidence.py
 
+      # AWS #245: before a saas release is recorded, wait until no live web
+      # or api task or deployment runs a byo-api task definition (the reads
+      # the clear step below uses). Reads only, except that it writes a
+      # missing BYO marker the moment it sees a byo-api task. If old tasks
+      # never drain, the run fails here: nothing is recorded in the catalog,
+      # the marker stays, and the next saas release still needs
+      # CNA_BYO_EXIT_CONFIRMED=true.
+      - name: Wait until no web or api task runs byo-api
+        if: inputs.ai_mode == 'saas'
+        env:
+          AI_MODE: ${{ inputs.ai_mode }}
+          STATE_LABEL: ${{ inputs.environment }}/workload
+        run: python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_byo_api_exit.py" drain
+
       - name: Persist release catalog entry
         run: |
           cp ".deployment-catalog/${ENVIRONMENT}/deployment-manifest.json" \
@@ -2812,3 +2835,19 @@ jobs:
         with:
           name: deployment-provenance-${{ inputs.environment }}-${{ github.run_id }}
           path: .deployment-catalog/${{ inputs.environment }}/${{ github.run_id }}.json
+
+      # AWS #245: after a confirmed saas exit is recorded (catalog committed,
+      # provenance uploaded), remove the lasting BYO marker. It re-reads live
+      # ECS first (describe-services, list-tasks RUNNING and STOPPED,
+      # describe-tasks, as in the #246 runbook), with or without a marker; a
+      # web or api task back on byo-api fails the run and writes the marker.
+      # Without the confirmation it keeps the marker and warns. It runs last,
+      # so a failure here leaves a recorded release and a kept marker: the
+      # next saas release asks for CNA_BYO_EXIT_CONFIRMED=true once more.
+      - name: Clear the BYO marker once no web or api task runs byo-api
+        if: inputs.ai_mode == 'saas'
+        env:
+          AI_MODE: ${{ inputs.ai_mode }}
+          CNA_BYO_EXIT_CONFIRMED: ${{ vars.CNA_BYO_EXIT_CONFIRMED }}
+          STATE_LABEL: ${{ inputs.environment }}/workload
+        run: python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_byo_api_exit.py" clear

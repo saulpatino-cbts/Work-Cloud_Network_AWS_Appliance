@@ -12,6 +12,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **The byo-api exit guard reads the live services and a lasting BYO marker
+  ([AWS #245](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/245)).**
+  Workload state and the release catalog can both say `saas` while BYO credentials remain (a
+  failed `byo-api` apply, a lost catalog entry). `scripts/ci/refuse_byo_api_exit.py` now first
+  reads the `CNA_AI_MODE` of the task definition behind every web and api ECS deployment with
+  running or pending tasks and every task not yet `STOPPED`, then the SSM parameter
+  `/<name prefix>/byo-api-active`, which Terraform does not manage and which the guard step
+  writes on every `byo-api` run before any apply and on every `saas` run that finds `byo-api` in
+  any source. Either one saying `byo-api` refuses a `saas`
+  release unless `CNA_BYO_EXIT_CONFIRMED` is `true`; any ECS or SSM read error other than not
+  found fails the run. On a `saas` release a new `verify` step waits, before the catalog is
+  recorded, until no web or api task runs a `byo-api` task definition, and fails the run (keeping
+  the marker) if one is still live after eight minutes; the job's last step, after the catalog
+  commit and the provenance upload, rereads live ECS and clears the marker only when the exit is
+  confirmed; both fail closed when the cluster or a web or api service is missing or not
+  `ACTIVE` after the apply, since that means the derived names are wrong or the workload is not
+  fully deployed. A `saas` check that sees a live `byo-api` task writes the marker before it
+  reads SSM, so a failing read cannot lose that evidence; the read error still fails the run. Mirroring
+  [Azure #204](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/pull/204),
+  a read that finds only one of the web and api services fails the run (a greenfield needs both
+  absent), and so does a task definition that supplies `CNA_AI_MODE` through `secrets`.
+  Before restoring or importing an RDS snapshot that can hold BYO credentials, the README has the
+  owner recreate the marker with `aws ssm put-parameter`. The `verify` timeout rises from 20 to 45
+  minutes. `330` seeds the marker before the destroy, even when no destroy is planned, when any
+  readable source (state, catalog or live ECS, each read on its own) still says `byo-api`, then
+  reports it and keeps it, because a
+  final RDS snapshot can still hold BYO credentials. The deploy role gains `ByoApiMarker`
+  (`ssm:GetParameter`, `PutParameter`, `DeleteParameter` on that one parameter) in both
+  deploy-policy copies, and the bootstrap boundary allows those three actions only on that
+  parameter (`ByoApiMarkerCeiling`): re-run the bootstrap with every option its first run used
+  before the next `210`, and `-RemoveBootstrapPolicy` only after that `210` applied the identity
+  root.
 - **`210` refuses leaving `byo-api` until the BYO credentials are confirmed removed
   ([AWS #243](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/243)).**
   A `saas` environment cannot run the BYO cutover or `--verify` (AWS #231), so stored BYO
@@ -230,6 +262,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   statically and by unit tests only; nothing was run against ECR.
 
 ### Changed
+- **The byo-api exit guard takes Azure's review fixes
+  ([AWS #248](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/248),
+  mirroring [Azure #200](https://github.com/saulpatino-cbts/Work-Cloud_Network_Azure_Appliance/pull/200)).**
+  An empty workload state is greenfield only when it also has no `ai_mode` output; a present
+  output that is not `saas` or `byo-api` (`unknown`, `null`, `""`) now fails the run instead of
+  passing. The refusal's recovery text tells the owner to run `210` in `byo-api` first so the AI
+  Engine page shows the stored credentials before they are removed. The `apply` job's recheck
+  stays after its approval with no condition; a new regression test asserts that every step
+  ahead of it is read-only, because on AWS the database migration runs inside
+  `Terraform apply (workload)` (`modules/compute/migrations.tf`), not as a step before it.
 - **`220-fast-redeploy` is api-only (AWS #240).** With the migration floor at
   core `44003d0` (CORE #356) no web image can both pass the floor and predate
   the shared rate-limit migration (core `e635c3f`), which is all 220 used to
