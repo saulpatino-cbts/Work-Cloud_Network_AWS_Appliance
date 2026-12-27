@@ -472,6 +472,18 @@ MOCK_SIGNED_COMMIT=1234567 MOCK_SIGNATURES_JSON="$(signed_with optional 1234567)
 # The payload names the commit but cosign does not verify the pair.
 MOCK_SIGNED_COMMIT="" MOCK_SIGNATURES_JSON="$(signed_with optional "$COMMIT")" \
   expect_failure "commit pair that cosign refuses" "did not verify with the annotation commit=${COMMIT}" api "$PINNED_REF"
+# A tag that does not name a core commit (<role>-sha-<7-40 lowercase hex>) is
+# refused before cosign runs, so the signed commit is never compared to it.
+for bad_tag in api-sha-latest api-sha-123456 api-sha-ABCDEF1; do
+  rm -f "$MOCK_COSIGN_MARKER"
+  MOCK_SIGNED_COMMIT="$COMMIT" MOCK_SIGNATURES_JSON="$(signed_with optional "$COMMIT")" \
+    expect_failure "tag '${bad_tag}' with the commit requirement on" "tag '${bad_tag}'" api "docker.io/acme/cna:${bad_tag}@sha256:${DIGEST}"
+  grep -Fq "does not name a core commit" "$WORK/stderr" || {
+    echo "FAIL: tag '${bad_tag}' was not refused for its format" >&2; cat "$WORK/stderr" >&2; exit 1; }
+  if [[ -e "$MOCK_COSIGN_MARKER" ]]; then
+    echo "FAIL: cosign ran for the malformed tag '${bad_tag}'" >&2; exit 1
+  fi
+done
 if [[ -e "$COMMIT_FILE" ]]; then
   echo "FAIL: a refused verification recorded a commit" >&2; cat "$COMMIT_FILE" >&2; exit 1
 fi

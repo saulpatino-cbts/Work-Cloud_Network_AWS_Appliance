@@ -193,7 +193,7 @@ SHARED_WITH_SIBLING = {
         "The test of the shared documentation-model guard below.",
     ),
     "scripts/ci/test_verify_image_signature.sh": (
-        "1f08-07cc-db4c-bf9d-4b5e-1891-123c-0fea-fa22-26b4-b523-fcf6-7bfc-5616-cdd1-d569",
+        "36fa-4089-5ac4-9078-cc73-1f77-8449-cd7e-45af-4da0-8888-1721-e43e-3d24-fa74-320b",
         "CHANGELOG (T-114): the verifier and its test script are byte-identical.",
     ),
     "scripts/ci/update_apply_evidence.py": (
