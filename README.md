@@ -464,8 +464,8 @@ or files.
 
   **Older images.** While the mode is `self-signed`, every web image must be from CORE #251 or later.
   210 checks the selected web image for both releases and rollbacks before planning, and binds
-  the plan and apply to the checked mode. 220 checks the mode on the deployed ECS web task
-  definition, not the GitHub variable; it cannot change the mode. Both require the exact web tag
+  the plan and apply to the checked mode. 220 refuses every web image (AWS #240), so it cannot
+  change web or the mode. 210 requires the exact web tag
   and digest in Core `main`'s build catalog history and verify that the recorded source commit
   contains [Core PR #303](https://github.com/saulpatino-cbts/Work-Cloud_Network_Core/pull/303).
   Older or unverifiable images block the rollout. If an old build is no longer verifiable within
@@ -1571,7 +1571,7 @@ An environment that has never been deployed is never touched by `230`.
   migrator. A service with no target group or a target with no reported state
   is unreadable and refused at once. If a bad image leaves the web rollout
   stuck, every `210` (rollback included) stops here, and `220-fast-redeploy`
-  cannot help: it only takes web images older than the migration floor. Settle
+  cannot help: it refuses every web image (AWS #240). Settle
   the service in the AWS console or CLI instead — fix the cause and
   `aws ecs update-service --force-new-deployment`, or set `--task-definition` to
   a revision whose image passes the floor — then `aws ecs wait services-stable`
@@ -1608,8 +1608,7 @@ An environment that has never been deployed is never touched by `230`.
   rollback. Recovery to older images requires the existing human decision to switch
   to SaaS mode, which disables BYO. `220` copies the live configuration unchanged:
   it requires a valid deployed BYO epoch and an epoch-aware replacement in BYO mode.
-  Since `220` also refuses web images that may need the shared rate-limit migration,
-  BYO web updates use `210`. Start fresh runs from current `main`; do not re-run
+  Since `220` refuses every web image, BYO web updates use `210`. Start fresh runs from current `main`; do not re-run
   `220` runs created before these guards. Use `210` for rollback, not direct
   reactivation of an old ECS task definition. If workload state is restored outside
   the workflow, keep traffic off until a fresh `210` rollback using the intended
@@ -1651,11 +1650,14 @@ An environment that has never been deployed is never touched by `230`.
   `220` run from current `main`. When the core adds another irreversible migration, add a row to `MIGRATION_FLOORS` in
   both appliances (the file is meant to be the same bytes as the Azure appliance's copy).
 - **Emergency image swap:** `220` bypasses Terraform, migrations and the release catalog;
-  follow it with a real `210` release. API-only swaps still work. A web swap must use a
-  published image whose Core tag and digest resolve to `e635c3f` or an ancestor, before
-  the shared rate-limit migration. Use `210` with the matching migrator for a newer web
-  image or when `220` cannot verify the image predates the migration. The signature and
-  irreversible-migration floor checks still apply.
+  follow it with a real `210` release. **It is api-only (AWS #240):** a run with a
+  `web_image` is refused by its first step, before checkout or any credential, and changes
+  nothing. The migration floor is core `44003d0` (CORE #356) and `220` runs no migrator, so
+  no web image can both pass the floor and predate the shared rate-limit migration. Replace
+  web with `210`, which runs the matching migrator; to settle a stuck web rollout, use
+  `aws ecs update-service --force-new-deployment` (or `--task-definition` with a revision
+  whose image passes the floor), `aws ecs wait services-stable` and a fresh `210`. The
+  signature and irreversible-migration floor checks still apply to the api image.
 - **Drift:** `350` (dev, daily) and `360` (prod, manual) plan against the deployed images and
   `ai_mode` from the catalog and warn on differences. A check that *fails* — or finds that the
   environment no longer exists — opens (or updates) one issue assigned to the repository owner.
