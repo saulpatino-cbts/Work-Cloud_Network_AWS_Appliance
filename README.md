@@ -1391,7 +1391,15 @@ and the exit stays refused).
    satisfies the guard but confirms the exit for **every** environment.
 5. Run `210` with `ai_mode: saas`. Expected evidence: the step *Refuse leaving byo-api before
    the BYO credentials are confirmed removed* logs `ai_mode changes byo-api -> saas`, and the run
-   succeeds. Then lift the freeze.
+   succeeds. A green `210` does not prove the old web tasks are gone (its stability wait only
+   warns on timeout), so before lifting the freeze check that every web task runs the new task
+   definition: compare
+   `aws ecs describe-services --cluster "$CLUSTER" --services <web_service_name> --query 'services[0].[taskDefinition,length(deployments)]'`
+   (expect one deployment) with the `taskDefinitionArn` and `lastStatus` of every ARN from
+   `aws ecs list-tasks --cluster "$CLUSTER" --service-name <web_service_name> --desired-status RUNNING`
+   **and** `--desired-status STOPPED` (a task asked to stop can still serve while `STOPPING`),
+   passed to `aws ecs describe-tasks`. Stop or wait out any task on an older revision that is
+   not yet `STOPPED`. Then lift the freeze.
 6. Delete the confirmation at the scope you set it, once the release has succeeded:
    `gh variable delete CNA_BYO_EXIT_CONFIRMED --env GH_ENV`, or for a repository variable
    `gh variable delete CNA_BYO_EXIT_CONFIRMED`. A leftover `true` makes every later `210` log a
