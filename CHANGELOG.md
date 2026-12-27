@@ -21,7 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   output or the release catalog's `latest.json` records `byo-api`, unless the new variable
   `CNA_BYO_EXIT_CONFIRMED` is exactly `true` (the owner decision on #243, the #181
   confirm-then-proceed pattern). Empty or `false` refuses with the recovery steps; any other
-  value fails every run; an unused `true` logs a warning to delete it. `230` replays the
+  value fails every run; an unused `true` logs a warning to delete it. The `apply` job reruns the
+  check right before the workload apply, so a confirmation revoked during prod's approval wait
+  still stops the switch. `230` replays the
   recorded mode and is unchanged. Tests: `test_refuse_byo_api_exit.py` (run by `300`) and
   `ByoExitGuardWiringTests`.
 - **The migration floor can order the signed build commit (Core #361,

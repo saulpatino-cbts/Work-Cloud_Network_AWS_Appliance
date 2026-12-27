@@ -2224,6 +2224,22 @@ jobs:
           CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION: ${{ vars.CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION }}
         run: terraform show -json tfplan | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_credential_keyring_plan.py"
 
+      # AWS #243: the same BYO exit guard again, after this job's own approval
+      # and before the workload apply, so a confirmation the owner revoked
+      # during prod's approval wait (missed credentials found) still stops the
+      # mode switch. The workload state is not applied yet, so it still
+      # records byo-api; vars are read when this job starts, after the gate.
+      - name: Refuse leaving byo-api unless the BYO exit is still confirmed
+        working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
+        env:
+          AI_MODE: ${{ inputs.ai_mode }}
+          CNA_BYO_EXIT_CONFIRMED: ${{ vars.CNA_BYO_EXIT_CONFIRMED }}
+          CATALOG_FILE: ${{ github.workspace }}/.deployment-catalog/${{ inputs.environment }}/latest.json
+          STATE_LABEL: ${{ inputs.environment }}/workload
+        run: |
+          set -euo pipefail
+          terraform state pull | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_byo_api_exit.py"
+
       - name: Terraform apply (workload)
         # Terraform runs the pinned migrator and checks its exit code before
         # creating/updating either ECS service. A failed partial apply needs a

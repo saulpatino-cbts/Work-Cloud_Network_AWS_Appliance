@@ -9172,20 +9172,14 @@ class RegistryCatalogV2Tests(_ShellStepTestCase):
 
 BYO_EXIT_GUARD_SCRIPT = "scripts/ci/refuse_byo_api_exit.py"
 BYO_EXIT_GUARD_STEP = "Refuse leaving byo-api before the BYO credentials are confirmed removed"
+BYO_EXIT_RECHECK_STEP = "Refuse leaving byo-api unless the BYO exit is still confirmed"
 
 
 class ByoExitGuardWiringTests(unittest.TestCase):
     """AWS #243: 210 refuses byo-api -> saas before the platform apply until
     CNA_BYO_EXIT_CONFIRMED is `true`; 230 replays the recorded mode."""
 
-    def test_the_guard_reads_state_and_catalog_before_the_platform_apply(self):
-        steps = _steps(_deploy_workflow()["jobs"][PUBLISHING_JOB])
-        names = [step.get("name") for step in steps]
-        self.assertEqual(names.count(BYO_EXIT_GUARD_STEP), 1)
-        guard = names.index(BYO_EXIT_GUARD_STEP)
-        self.assertLess(guard, names.index("Terraform apply (platform)"))
-        self.assertGreater(guard, names.index("Terraform init"))
-        step = steps[guard]
+    def _assert_guard_step(self, step):
         self.assertEqual(
             step["working-directory"], "infra/terraform/environments/${{ inputs.environment }}/workload"
         )
@@ -9202,11 +9196,39 @@ class ByoExitGuardWiringTests(unittest.TestCase):
             "the confirmation is a repository or environment variable, never a dispatch input or a secret",
         )
         self.assertNotIn("if", step, "the guard runs in every mode so a malformed value always fails")
+        self.assertNotIn("continue-on-error", step, "a refusal must fail the run, not annotate it")
+
+    def test_the_guard_reads_state_and_catalog_before_the_platform_apply(self):
+        steps = _steps(_deploy_workflow()["jobs"][PUBLISHING_JOB])
+        names = [step.get("name") for step in steps]
+        self.assertEqual(names.count(BYO_EXIT_GUARD_STEP), 1)
+        guard = names.index(BYO_EXIT_GUARD_STEP)
+        self.assertGreater(guard, names.index("Terraform init"))
+        self.assertLess(
+            guard,
+            names.index("Refuse an AI mode change before the previous credential keys are retired"),
+            "the BYO exit guard runs before the #181 mode-change guard",
+        )
+        self.assertLess(guard, names.index("Terraform apply (platform)"))
+        self._assert_guard_step(steps[guard])
+
+    def test_the_apply_job_rechecks_the_confirmation_before_the_workload_apply(self):
+        steps = _steps(_deploy_workflow()["jobs"][APPLYING_JOB])
+        names = [step.get("name") for step in steps]
+        self.assertEqual(names.count(BYO_EXIT_RECHECK_STEP), 1)
+        recheck = names.index(BYO_EXIT_RECHECK_STEP)
+        self.assertGreater(recheck, names.index("Refuse a workload plan the approval did not cover"))
+        self.assertEqual(
+            recheck + 1,
+            names.index("Terraform apply (workload)"),
+            "a revoked confirmation must stop the mode switch right before the workload apply",
+        )
+        self._assert_guard_step(steps[recheck])
 
     def test_only_210_reads_the_confirmation(self):
         for path in sorted(WORKFLOWS.glob("*.yml")):
             text = path.read_text(encoding="utf-8")
-            expected = 1 if path.name == "210-deploy.yml" else 0
+            expected = 2 if path.name == "210-deploy.yml" else 0
             self.assertEqual(text.count("vars.CNA_BYO_EXIT_CONFIRMED"), expected, path.name)
 
     def test_230_replays_the_recorded_mode(self):

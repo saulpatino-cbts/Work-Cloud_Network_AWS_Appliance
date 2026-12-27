@@ -1358,7 +1358,9 @@ and `210` refuses it before the platform apply (AWS #243) whenever the workload 
 `ai_mode` output or the release catalog's `latest.json` says `byo-api` and the run asks for
 `saas`, unless the variable `CNA_BYO_EXIT_CONFIRMED` is exactly `true`. Empty or `false`
 refuses; any other value (`True`, `yes`, `1`) fails every `210` run. `230` replays the recorded
-mode, so it never asks for the exit. To leave:
+mode, so it never asks for the exit. The `apply` job runs the same check again right before
+the workload apply, after its own approval, so deleting the variable (or setting it to `false`)
+during prod's approval wait still stops the mode switch. To leave:
 
 `GH_ENV` below is the GitHub environment `210`'s `apply_platform` job runs in: `dev` for a dev
 release and **`hub`** for prod (never `prod`; a variable set on `prod` is invisible to the guard
