@@ -9347,7 +9347,9 @@ class ByoExitGuardWiringTests(unittest.TestCase):
         self.assertLess(seed, names.index("Mark the destroy as started"))
         self.assertLess(seed, names.index("Terraform apply the workload destroy plan"))
         step = steps[seed]
-        self.assertEqual(step["if"], "steps.plan_workload.outputs.planned == 'true'")
+        # Seeding must not depend on a planned destroy: an output-only byo-api
+        # state plans none, and its record is still cleaned up afterwards.
+        self.assertNotIn("if", step)
         self.assertIn(f'{BYO_EXIT_GUARD_SCRIPT}" seed || true', step["run"])
         self.assertIn("terraform state pull", step["run"])
         self.assertIn("CATALOG_FILE", step["env"])

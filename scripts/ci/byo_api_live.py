@@ -161,7 +161,9 @@ def _require_agreeing_reads(described: dict, services: tuple) -> None:
         absent = [name for name in services if name not in present]
         raise Refusal(
             f"ecs describe-services found {', '.join(found)} but not {', '.join(absent)}; a greenfield needs both "
-            "to be absent, so a live byo-api environment cannot be ruled out."
+            "to be absent, so a live byo-api environment cannot be ruled out. If a failed first apply left the "
+            "environment partly created and it holds no data to keep, fix the original failure, reset it with "
+            "330-teardown and run 210 again; an environment with data needs an owner-approved recovery plan."
         )
 
 

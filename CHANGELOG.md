@@ -35,8 +35,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   absent), and so does a task definition that supplies `CNA_AI_MODE` through `secrets`.
   Before restoring or importing an RDS snapshot that can hold BYO credentials, the README has the
   owner recreate the marker with `aws ssm put-parameter`. The `verify` timeout rises from 20 to 45
-  minutes. `330` seeds the marker before the destroy when any readable source (state, catalog or
-  live ECS, each read on its own) still says `byo-api`, then reports it and keeps it, because a
+  minutes. `330` seeds the marker before the destroy, even when no destroy is planned, when any
+  readable source (state, catalog or live ECS, each read on its own) still says `byo-api`, then
+  reports it and keeps it, because a
   final RDS snapshot can still hold BYO credentials. The deploy role gains `ByoApiMarker`
   (`ssm:GetParameter`, `PutParameter`, `DeleteParameter` on that one parameter) in both
   deploy-policy copies, and the bootstrap boundary allows those three actions only on that

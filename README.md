@@ -1369,7 +1369,9 @@ and `210` refuses it before the platform apply (AWS #243, #245) whenever any of 
   reference) fails the run, because the mode it runs cannot be read. A read that finds one of
   the two services and not the other also fails the run: no live evidence means a greenfield only
   when both are absent (an `INACTIVE`, deleted, service counts as absent, but its stopping tasks
-  are still read);
+  are still read). If a failed first apply left only one service, and the environment holds no
+  data to keep, fix the original failure, reset it with `330-teardown` and run `210` again; an
+  environment with data needs an owner-approved recovery plan;
 - **the lasting BYO marker**, the SSM parameter `/<name prefix>/byo-api-active`, for when ECS has
   no tasks. Terraform does not manage it, so no apply or destroy removes it. The guard step writes
   it on every `byo-api` run **before** any apply, so a failed `byo-api` apply still leaves it, and
