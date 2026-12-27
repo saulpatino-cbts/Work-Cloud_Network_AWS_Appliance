@@ -8571,6 +8571,16 @@ class ByoKeyringWiringTests(unittest.TestCase):
         (_, gate), = hcl_blocks(gate_tf, re.compile(r'resource "terraform_data" "byo_readiness"\s*\{'))
         self.assertRegex(gate, r"depends_on\s*=\s*\[terraform_data\.migration\]")
         self.assertIn('KEYRING_CHECK_LABEL           = "byo-readiness"', gate)
+        # The keyring check (which the migration, and so this gate, follows)
+        # waits for the new web and api revisions, so a refused apply leaves
+        # the cutover's web revision registered.
+        (_, check), = hcl_blocks(gate_tf, re.compile(r'resource "terraform_data" "keyring_check"\s*\{'))
+        self.assertRegex(
+            check,
+            r"depends_on\s*=\s*\[aws_ecs_task_definition\.web, aws_ecs_task_definition\.api\]",
+        )
+        migration = (directory / "migrations.tf").read_text(encoding="utf-8")
+        self.assertRegex(migration, r"depends_on\s*=\s*\[terraform_data\.keyring_check\]")
         self.assertNotIn("on_failure", gate)
         (_, triggers), = hcl_blocks(gate, re.compile(r"triggers_replace\s*=\s*\{"))
         for ref in ("var.migration_run_id", "var.web_image", "var.keyring_versions",

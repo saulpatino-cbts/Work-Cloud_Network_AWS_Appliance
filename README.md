@@ -1273,14 +1273,16 @@ aws ecs describe-tasks --cluster "$CLUSTER" --tasks "$TASK" \
 
 **Running a keyring command on the web task definition.** The cutover and `--verify` use the
 **latest registered** web task definition (family `<web_service_name>`), which a refused `210`
-leaves registered but not yet deployed; it carries `DATABASE_URL` and both rings, pinned:
+leaves registered but not yet deployed; it carries `DATABASE_URL` and both rings, pinned to the
+secret versions that `210` last applied. `run_web` resolves it on **every** call, so after a
+further `210` (a rotation step, say) it uses the new revision and its keys, never a stale one:
 
 ```bash
-TASKDEF=$(aws ecs describe-task-definition --task-definition "$SERVICE" \
-  --query 'taskDefinition.taskDefinitionArn' --output text)
 run_web() {  # $1 = JSON command array; prints the container's exit code
-  local task
-  task=$(aws ecs run-task --cluster "$CLUSTER" --task-definition "$TASKDEF" \
+  local task taskdef
+  taskdef=$(aws ecs describe-task-definition --task-definition "$SERVICE" \
+    --query 'taskDefinition.taskDefinitionArn' --output text)
+  task=$(aws ecs run-task --cluster "$CLUSTER" --task-definition "$taskdef" \
     --launch-type FARGATE --network-configuration "$NETWORK" --started-by cna-byo-cutover \
     --overrides "{\"containerOverrides\":[{\"name\":\"cna-web\",\"command\":$1}]}" \
     --query 'tasks[0].taskArn' --output text)
@@ -1304,17 +1306,26 @@ unreadable rows (counts only, in the web log group).
 **Cutover of an existing `byo-api` environment** (BYO keys stored before this change are under
 the cloud key). The first `byo-api` `210` with images carrying Core #357 registers the new task
 definitions, passes `--check-keyrings` and the migration, and is then refused by the BYO
-readiness gate: neither service has rolled, so the old images keep serving. Owner steps, per
-environment, with the variables above set:
+readiness gate: neither service has rolled, so the old images keep serving. If no BYO key is
+stored yet, the gate passes instead, but the old web image keeps serving until it is replaced and
+could store a new BYO key under the cloud key in that window. So for the **first** upgrade of an
+existing `byo-api` environment to Core #357, quiesce first whatever the gate would say: do steps
+1–3 below, then run `210`; if the readiness gate refuses, continue with step 4; otherwise, once both
+services have rolled, run step 5 and resume scaling as in step 6. Owner steps, per environment, with the variables above
+set:
 
 1. **Stop anything that could start a task.** Run no other workflow against the environment.
    With autoscaling enabled, suspend it on both services:
    `aws application-autoscaling register-scalable-target --service-namespace ecs --scalable-dimension ecs:service:DesiredCount --resource-id service/$CLUSTER/<service> --suspended-state DynamicScalingInSuspended=true,DynamicScalingOutSuspended=true,ScheduledScalingSuspended=true`
    for `<web_service_name>` and `<api_service_name>`.
-2. **Drain readers and writers.** `aws ecs update-service --cluster "$CLUSTER" --service <service> --desired-count 0`
-   for both services, then repeat `aws ecs list-tasks --cluster "$CLUSTER" --desired-status RUNNING`
-   and `aws ecs describe-tasks` on any listed task until no task is listed and every one that was
-   reports `lastStatus` `STOPPED` (a `STOPPING` task can still write).
+2. **Drain readers and writers.** First record every task of both services:
+   `aws ecs list-tasks --cluster "$CLUSTER" --service-name <service> --desired-status RUNNING` and the
+   same with `--desired-status STOPPED` (a task asked to stop that is still `STOPPING` is listed
+   only there). Then `aws ecs update-service --cluster "$CLUSTER" --service <service> --desired-count 0`
+   for both services, and repeat both `list-tasks` calls plus `aws ecs describe-tasks` on every
+   ARN recorded or listed until the `RUNNING` lists are empty and every task reports
+   `lastStatus` `STOPPED` (a `STOPPING` task can still write), as `scripts/ci/run_ecs_migrator.sh`
+   checks before a migration.
 3. **Protected recovery point.**
    `aws rds create-db-snapshot --db-instance-identifier <db instance> --db-snapshot-identifier <prefix>-byo-cutover-<date>`,
    then `aws rds wait db-snapshot-available` on it.
@@ -1327,6 +1338,12 @@ environment, with the variables above set:
    roll to the new task definitions. Then resume scaling with the same
    `register-scalable-target` command and every `--suspended-state` value `false` (the `210`
    apply has already restored the desired counts its plan manages), and check health.
+
+**Leaving `byo-api`.** A `byo-api` → `saas` apply (itself a board issue and a human decision)
+revokes both tiers' read grant on the BYO secrets in the same apply that rolls the services to
+revisions that no longer name them. If that apply fails part-way, an old `byo-api` task that ECS
+replaces cannot fetch its BYO key and stays down: finish with a fresh `210` in the new mode
+rather than restoring the old one.
 
 **Do not roll back the images alone after the migration.** An older image reads BYO keys under
 the cloud key and cannot read the migrated rows. Recover only by restoring the step 3 snapshot

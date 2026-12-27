@@ -85,6 +85,12 @@ resource "aws_ecs_task_definition" "keyring_check" {
 resource "terraform_data" "keyring_check" {
   count = local.keyring_check_enabled ? 1 : 0
 
+  # Register the new web and api revisions first: when a gate (or the
+  # migration and BYO readiness gate after it) refuses, the owner's cutover
+  # runs on the latest web revision, which must be the one carrying the BYO
+  # tools and keyring, not the outgoing one.
+  depends_on = [aws_ecs_task_definition.web, aws_ecs_task_definition.api]
+
   # Like terraform_data.migration: a fresh GitHub run replaces it, so its
   # presence is never trusted as a pass on a later release.
   triggers_replace = {
