@@ -121,14 +121,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   roots gain `enable_byo_api` (default `false`); the workload roots refuse
   `ai_mode = "byo-api"` without it. Drift (`350`/`360`) and teardown (`330`)
   derive the gate from the recorded catalog mode, so a deployed `byo-api` release
-  still plans.
+  still plans. `ByoDeployGateWiringTests` pins the gate ahead of any AWS session
+  and on every plan step.
 - **BYO egress is no longer allowed unconditionally.** The platform DNS Firewall
   allowlist drops `api.anthropic.com` and `api.openai.com` from its static list.
   The platform roots gain `byo_ai_providers` and add each configured provider's
   host, plus `learn.microsoft.com` for the core's Microsoft Learn citations, only
   when the gate is on and the list is non-empty; that case is refused unless
   `dns_firewall_mode` is `block` (core #179 owner decision). In `saas` none of the
-  three hosts resolves through the allowlist. New platform `terraform test` suites
+  three hosts resolves through the allowlist, and `dns_firewall_additional_domains`
+  refuses an entry that names or wildcard-covers any of them. A provider switch is
+  staged (both providers, then the new one; README). New platform `terraform test` suites
   (`tests/byo_egress.tftest.hcl`) prove each case, and `300-validate` runs every
   root's suite (`terraform_roots.py --with-tests`).
 - **Web and api share one AI mode contract.** `effective_byo_ai_providers` keeps
@@ -136,7 +139,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Azure #153 and the #52 audit recommended); the AI config epoch still sorts it, so
   reordering does not rotate the epoch. The new
   `scripts/ci/test_ai_mode_contract_parity.py` pins identical `CNA_AI_MODE` /
-  `CNA_BYO_AI_PROVIDERS` on web and api. After the first `byo-api` deploy of
+  `CNA_BYO_AI_PROVIDERS` on web and api: each tier merges the two contract locals
+  once, as bare arguments, and nothing else writes either key. After the first `byo-api` deploy of
   `sha-8b990c2` or later, re-acknowledge data egress once on Admin → AI Engine.
 - **`320` publishes only an attested engagement bundle ([#225](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/225),
   mirror of AZURE #167; core #351).** New `310 · Build Engagement Bundle` runs

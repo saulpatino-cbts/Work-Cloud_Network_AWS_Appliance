@@ -1242,7 +1242,12 @@ discovery hosts and VPC-private `*.internal` names. The BYO hosts are **not** in
 configured `CNA_BYO_AI_PROVIDERS` entry add its endpoint (`api.anthropic.com` for `anthropic`,
 `api.openai.com` for `openai`), together with `learn.microsoft.com` for the core's Microsoft Learn
 citations (Core #305), and that combination is refused unless `dns_firewall_mode` is `block`. In
-`saas` none of the three is allowed. The platform roots' `tests/byo_egress.tftest.hcl` proves
+`saas` none of the three is allowed, and `dns_firewall_additional_domains` refuses any entry that
+names one of them or wildcard-covers it (`*.openai.com`, `*.microsoft.com`), so that list cannot
+re-open BYO egress around the gate. Switching providers removes the old host in the platform apply,
+before the workload update (and, in prod, its separate approval) rolls the containers, so stage the
+switch: first deploy with both providers in `CNA_BYO_AI_PROVIDERS`, then deploy again with only the
+new one. The platform roots' `tests/byo_egress.tftest.hcl` proves
 each case, and `300` runs it. To review what alert mode saw, run this in
 CloudWatch Logs Insights against the query log group:
 

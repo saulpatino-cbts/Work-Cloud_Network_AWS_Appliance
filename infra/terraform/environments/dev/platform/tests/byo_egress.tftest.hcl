@@ -156,3 +156,39 @@ run "unknown_provider_refused" {
 
   expect_failures = [var.byo_ai_providers]
 }
+
+run "additional_domains_cannot_name_a_byo_host" {
+  command = plan
+
+  variables {
+    dns_firewall_mode               = "alert"
+    dns_firewall_additional_domains = ["mcp.example.com", "API.OpenAI.com"]
+  }
+
+  expect_failures = [var.dns_firewall_additional_domains]
+}
+
+run "additional_domains_cannot_wildcard_a_byo_host" {
+  command = plan
+
+  variables {
+    dns_firewall_mode               = "alert"
+    dns_firewall_additional_domains = ["*.microsoft.com"]
+  }
+
+  expect_failures = [var.dns_firewall_additional_domains]
+}
+
+run "additional_domains_unrelated_wildcard_allowed" {
+  command = plan
+
+  variables {
+    dns_firewall_mode               = "alert"
+    dns_firewall_additional_domains = ["*.example.com", "openai.example.com"]
+  }
+
+  assert {
+    condition     = !contains(local.dns_firewall_allowed_domains, "api.openai.com")
+    error_message = "An unrelated additional domain must not open BYO egress."
+  }
+}

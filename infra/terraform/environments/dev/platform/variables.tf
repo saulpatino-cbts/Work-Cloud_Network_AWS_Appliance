@@ -158,6 +158,19 @@ variable "dns_firewall_additional_domains" {
     ])
     error_message = "Each dns_firewall_additional_domains entry must be a bare domain name such as mcp.example.com or *.example.com (letters, digits, hyphens and dots, optional leading *. followed by at least two labels, so neither * nor *.com; no scheme, path or port; at most 255 characters)."
   }
+
+  # AWS #217: the BYO hosts reach the allowlist only through the deploy gate in
+  # dns_firewall.tf. An extra entry naming one of them, or a wildcard covering
+  # one (*.openai.com), would re-open that egress with the gate off or in saas.
+  validation {
+    condition = alltrue(flatten([
+      for d in var.dns_firewall_additional_domains : [
+        for h in ["api.anthropic.com", "api.openai.com", "learn.microsoft.com"] :
+        lower(d) != h && !(startswith(d, "*.") && endswith(h, substr(lower(d), 1, -1)))
+      ]
+    ]))
+    error_message = "dns_firewall_additional_domains must not name or wildcard-cover api.anthropic.com, api.openai.com or learn.microsoft.com: those hosts are allowed only by enable_byo_api with byo_ai_providers (CNA_ENABLE_BYO_API, AWS #217)."
+  }
 }
 
 variable "enable_byo_api" {
