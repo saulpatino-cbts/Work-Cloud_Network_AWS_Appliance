@@ -64,20 +64,23 @@ def _failures(document: dict, what: str) -> None:
         raise Refusal(f"{what} reported failures ({', '.join(str(f.get('reason')) for f in unexpected)}).")
 
 
+def _container_modes(container: dict, arn: str) -> set:
+    """The literal CNA_AI_MODE values of one container; refuse a mode supplied through `secrets`."""
+    if any(secret.get("name") == "CNA_AI_MODE" for secret in container.get("secrets") or []):
+        raise Refusal(
+            f"{arn} supplies CNA_AI_MODE through `secrets` (a valueFrom reference), so the mode it runs "
+            "cannot be verified; a live byo-api task cannot be ruled out."
+        )
+    return {v.get("value") for v in container.get("environment") or [] if v.get("name") == "CNA_AI_MODE"}
+
+
 def task_definition_mode(aws, arn: str, cache: dict):
     """CNA_AI_MODE of a task definition: byo-api if any container says so, None if none says."""
     if arn not in cache:
         document = _call(aws, ["ecs", "describe-task-definition", "--task-definition", arn], f"reading {arn}")
         modes = set()
         for container in (document or {}).get("taskDefinition", {}).get("containerDefinitions") or []:
-            if any(secret.get("name") == "CNA_AI_MODE" for secret in container.get("secrets") or []):
-                raise Refusal(
-                    f"{arn} supplies CNA_AI_MODE through `secrets` (a valueFrom reference), so the mode it runs "
-                    "cannot be verified; a live byo-api task cannot be ruled out."
-                )
-            for variable in container.get("environment") or []:
-                if variable.get("name") == "CNA_AI_MODE":
-                    modes.add(variable.get("value"))
+            modes |= _container_modes(container, arn)
         cache[arn] = BYO if BYO in modes else (SAAS if modes == {SAAS} else None)
     return cache[arn]
 

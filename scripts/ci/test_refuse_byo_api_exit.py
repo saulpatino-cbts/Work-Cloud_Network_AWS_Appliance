@@ -141,29 +141,29 @@ WEB, API = f"{PREFIX}-web", f"{PREFIX}-api"
 MARKER = f"/{PREFIX}/byo-api-active"
 
 
-def task_definition(mode):
-    if mode == "valuefrom":
-        app = {
-            "name": "app",
-            "environment": [{"name": "CNA_AI_MODE", "value": "saas"}],
-            "secrets": [{"name": "CNA_AI_MODE", "valueFrom": "arn:aws:ssm:us-east-1:111122223333:parameter/mode"}],
-        }
-    else:
-        app = {"name": "app", "environment": [] if mode is None else [{"name": "CNA_AI_MODE", "value": mode}]}
-    return {"taskDefinition": {"containerDefinitions": [app, {"name": "xray"}]}}
+def task_definition(mode, **extra):
+    environment = [] if mode is None else [{"name": "CNA_AI_MODE", "value": mode}]
+    return {"taskDefinition": {"containerDefinitions": [{"name": "app", "environment": environment, **extra}, {"name": "xray"}]}}
+
+
+DEFINITIONS = {
+    "td:saas": task_definition("saas"),
+    "td:byo": task_definition("byo-api"),
+    "td:none": task_definition(None),
+    # A literal saas beside a valueFrom reference: the mode the task runs cannot be read.
+    "td:valuefrom": task_definition(
+        "saas", secrets=[{"name": "CNA_AI_MODE", "valueFrom": "arn:aws:ssm:us-east-1:111122223333:parameter/mode"}]
+    ),
+}
 
 
 class FakeAws:
     """A scripted ECS and SSM: services, tasks, task definitions, the marker, and injected errors."""
 
-    def __init__(self, services=None, tasks=None, definitions=None, marker=False, errors=None, split=False):
-        self.services = {} if services is None else dict(services)
-        if not split and len(self.services) == 1:
-            # A deployed workload has both services; `split=True` keeps a one-sided read.
-            sibling = API if WEB in self.services else WEB
-            self.services[sibling] = service(sibling, ("PRIMARY", "td:saas", 0))
+    def __init__(self, services=None, tasks=None, marker=False, errors=None):
+        # A deployed workload has both services: one given alone gets a saas sibling (see one_sided).
+        self.services = {WEB: service(WEB), API: service(API), **services} if services else {}
         self.tasks = {} if tasks is None else tasks
-        self.definitions = {"td:saas": "saas", "td:byo": "byo-api", "td:none": None, "td:valuefrom": "valuefrom", **(definitions or {})}
         self.marker = marker
         self.errors = errors or {}
         self.calls = []
@@ -206,7 +206,7 @@ class FakeAws:
         return 0, json.dumps({"tasks": tasks, "failures": []}), ""
 
     def describe_task_definition(self, args):
-        return 0, json.dumps(task_definition(self.definitions[args[-1]])), ""
+        return 0, json.dumps(DEFINITIONS[args[-1]]), ""
 
     def get_parameter(self, args):
         if self.marker:
@@ -222,6 +222,12 @@ class FakeAws:
             return 254, "", "An error occurred (ParameterNotFound) when calling the DeleteParameter operation"
         self.marker = False
         return 0, "", ""
+
+
+def one_sided(aws, absent):
+    """Drop the sibling FakeAws added, for a read that finds only one service."""
+    del aws.services[absent]
+    return aws
 
 
 def service(name, *deployments, status="ACTIVE"):
@@ -408,7 +414,7 @@ class LastingSourceTests(unittest.TestCase):
         env = {"AI_MODE": "saas", "CNA_BYO_EXIT_CONFIRMED": "true"}
         cases = {
             "no service": FakeAws(marker=True),
-            "web only": FakeAws(services={WEB: service(WEB, ("PRIMARY", "td:saas", 1))}, marker=True, split=True),
+            "web only": one_sided(FakeAws(services={WEB: service(WEB, ("PRIMARY", "td:saas", 1))}, marker=True), API),
             "no cluster": FakeAws(errors={"ecs describe-services": "An error occurred (ClusterNotFoundException)"}, marker=True),
             "api INACTIVE": FakeAws(
                 services={WEB: service(WEB, ("PRIMARY", "td:saas", 1)), API: service(API, status="INACTIVE")}, marker=True
@@ -424,13 +430,19 @@ class LastingSourceTests(unittest.TestCase):
 
     def test_a_split_service_read_refuses_and_greenfield_needs_both_absent(self):
         """Azure #204 mirror: one service found and the other not-found is not a greenfield."""
-        for present, absent in ((WEB, API), (API, WEB)):
-            for other in ({}, {absent: service(absent, status="INACTIVE")}):
-                aws = FakeAws(services={present: service(present, ("PRIMARY", "td:saas", 1)), **other}, split=True)
-                with self.subTest(present=present, absent_inactive=bool(other)):
-                    code, _, err = self.run_main(aws, AI_MODE="saas", CNA_BYO_EXIT_CONFIRMED="true")
-                    self.assertEqual(code, 1)
-                    self.assertIn(f"found {present} but not {absent}", err)
+        splits = [
+            (present, absent, aws)
+            for present, absent in ((WEB, API), (API, WEB))
+            for aws in (
+                one_sided(FakeAws(services={present: service(present, ("PRIMARY", "td:saas", 1))}), absent),
+                FakeAws(services={present: service(present, ("PRIMARY", "td:saas", 1)), absent: service(absent, status="INACTIVE")}),
+            )
+        ]
+        for present, absent, aws in splits:
+            with self.subTest(present=present, absent=absent):
+                code, _, err = self.run_main(aws, AI_MODE="saas", CNA_BYO_EXIT_CONFIRMED="true")
+                self.assertEqual(code, 1)
+                self.assertIn(f"found {present} but not {absent}", err)
         greenfields = {
             "both missing": FakeAws(),
             "both INACTIVE": FakeAws(services={WEB: service(WEB, status="INACTIVE"), API: service(API, status="INACTIVE")}),
@@ -495,8 +507,8 @@ class LastingSourceTests(unittest.TestCase):
         aws = FakeAws(
             services={API: service(API, status="INACTIVE")},
             tasks={"old": {"service": API, "desired": "STOPPED", "last": "STOPPING", "td": "td:byo"}},
-            split=True,
         )
+        one_sided(aws, WEB)
         code, _, err = self.run_main(aws, AI_MODE="saas")
         self.assertEqual(code, 1)
         self.assertIn(f"{API} task STOPPING", err)
