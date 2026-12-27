@@ -98,7 +98,7 @@ wait_for_prior_tasks() {
 # previous release; what must be gone is anything older still rolling or
 # draining (a failed or unfinished 210/220 rollout). The previous release keeps
 # serving while the migrator runs: draining it too would need downtime, and on
-# AWS no break-glass local admin is ever seeded (no LOCAL_ADMIN_PASSWORD), so
+# AWS no break-glass local admin is ever seeded (README, AWS #213), so
 # there is no local-admin login for that older web to race against the
 # revocation. The web service must hold
 # exactly one deployment with no rollout in progress, and no target in any of
