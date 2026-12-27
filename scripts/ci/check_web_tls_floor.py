@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import sys
+from typing import NamedTuple
 
 from check_rollback_schema_floor import CONTAINS, FULL_SHA, CannotVerify, GitHubCoreHistory, annotation
 
@@ -94,62 +95,81 @@ def matching_source(node: dict, tagged: str, pinned: str, short: str, migrator: 
     return manifest
 
 
-def published_commit(reference: str, owner: str, repo: str, migrator_reference: str | None = None,
-                     *, role: str = "web") -> str:
-    """Use Core main's catalog history, never a dispatch claim or an appliance commit."""
-    return published_entry(reference, owner, repo, migrator_reference, role=role)["commit"]
+class CatalogTarget(NamedTuple):
+    """The exact tag and digest (and, for a release pair, migrator) to find in the catalog."""
+
+    role: str
+    tagged: str
+    pinned: str
+    short: str
+    migrator: tuple[str, str] | None
 
 
-def published_entry(reference: str, owner: str, repo: str, migrator_reference: str | None = None,
-                    *, role: str = "web") -> dict:
-    """The newest Core catalog entry on main that published this exact tag and digest."""
+def catalog_target(reference: str, migrator_reference: str | None = None, *, role: str = "web") -> CatalogTarget:
     match = ROLE_REFERENCES[role].fullmatch(reference)
     if not match:
         raise CannotVerify(f"expected a digest-pinned Core {role} reference")
     image, short, digest = match.groups()
     tagged = f"{image}:sha-{short}" if role == "cli" else f"{image}:{role}-sha-{short}"
-    pinned = f"{image}@{digest}"
     migrator = None
     if migrator_reference is not None:
         match = MIGRATOR_REFERENCE.fullmatch(migrator_reference)
         if not match or match.groups()[:2] != (image, short):
             raise CannotVerify("expected a digest-pinned migrator from the web image's Core build")
         migrator = (f"{image}:migrator-sha-{short}", f"{image}@{match[3]}")
+    return CatalogTarget(role, tagged, f"{image}@{digest}", short, migrator)
+
+
+def published_commit(reference: str, owner: str, repo: str, migrator_reference: str | None = None,
+                     *, role: str = "web") -> str:
+    """Use Core main's catalog history, never a dispatch claim or an appliance commit."""
+    return published_entry(catalog_target(reference, migrator_reference, role=role), owner, repo)["commit"]
+
+
+def next_cursor(cursor: dict, after: str | None) -> str | None:
+    """The next page's cursor, or None on the last page; anything else is refused."""
+    if cursor["hasNextPage"] is False:
+        return None
+    following = cursor["endCursor"]
+    if cursor["hasNextPage"] is not True or not isinstance(following, str) or not following or following == after:
+        raise CannotVerify("GitHub returned invalid Core catalog pagination")
+    return following
+
+
+def scan_page(page: dict, target: CatalogTarget, start: str, after: str | None) -> tuple[str, dict | None, str | None]:
+    """One catalog history page: its pinned head, the matching manifest if any, and the next cursor."""
+    try:
+        head = page["oid"]
+        if not isinstance(head, str) or not FULL_SHA.fullmatch(head):
+            raise CannotVerify("GitHub did not return a full Core catalog history commit")
+        if after is not None and head != start:
+            raise CannotVerify("Core catalog history changed during pagination")
+        history = page["history"]
+        for node in history["nodes"]:
+            manifest = matching_source(node, target.tagged, target.pinned, target.short, target.migrator, target.role)
+            if manifest is not None:
+                return head, manifest, None
+        return head, None, next_cursor(history["pageInfo"], after)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise CannotVerify("GitHub returned malformed Core catalog history") from None
+
+
+def published_entry(target: CatalogTarget, owner: str, repo: str) -> dict:
+    """The newest Core catalog entry on main that published this exact tag and digest."""
     start = "refs/heads/main"
     after = None
     for _ in range(MAX_PAGES):
-        page = catalog_page(owner, repo, start, after)
-        try:
-            head = page["oid"]
-            if not isinstance(head, str) or not FULL_SHA.fullmatch(head):
-                raise CannotVerify("GitHub did not return a full Core catalog history commit")
-            if after is not None and head != start:
-                raise CannotVerify("Core catalog history changed during pagination")
-            start = head  # Further pages must use the same immutable main snapshot.
-            history = page["history"]
-            for node in history["nodes"]:
-                manifest = matching_source(node, tagged, pinned, short, migrator, role)
-                if manifest is not None:
-                    return manifest
-            cursor = history["pageInfo"]
-            if cursor["hasNextPage"] is False:
-                break
-            next_cursor = cursor["endCursor"]
-            if (
-                cursor["hasNextPage"] is not True
-                or not isinstance(next_cursor, str)
-                or not next_cursor
-                or next_cursor == after
-            ):
-                raise CannotVerify("GitHub returned invalid Core catalog pagination")
-            after = next_cursor
-        except (AttributeError, KeyError, TypeError, ValueError):
-            raise CannotVerify("GitHub returned malformed Core catalog history") from None
+        # Further pages must use the same immutable main snapshot as the first.
+        start, manifest, after = scan_page(catalog_page(owner, repo, start, after), target, start, after)
+        if manifest is not None:
+            return manifest
+        if after is None:
+            break
     else:
-        raise CannotVerify(f"Core catalog history limit reached without a matching {role} image")
-    if migrator is not None:
+        raise CannotVerify(f"Core catalog history limit reached without a matching {target.role} image")
+    if target.migrator is not None:
         raise CannotVerify("Core main's catalog has no release with both exact web and migrator references")
-    raise CannotVerify(f"Core main's catalog has no matching published {role} tag and digest")
+    raise CannotVerify(f"Core main's catalog has no matching published {target.role} tag and digest")
 
 
 def verify_catalog_identity(history: GitHubCoreHistory) -> None:
@@ -249,7 +269,7 @@ def check_sbom_required(reference: str) -> int:
         role = next((name for name, pattern in ROLE_REFERENCES.items() if pattern.fullmatch(reference)), None)
         if role is None:
             raise CannotVerify("expected a digest-pinned Core api, web, migrator or cli reference")
-        manifest = published_entry(reference, history.owner, history.repo, role=role)
+        manifest = published_entry(catalog_target(reference, role=role), history.owner, history.repo)
         required = sbom_required(manifest)
     except CannotVerify as error:
         print(f"::error::SBOM requirement unknown: {annotation(error)}. "
