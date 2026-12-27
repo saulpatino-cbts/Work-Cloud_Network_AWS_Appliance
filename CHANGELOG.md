@@ -20,6 +20,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a break-glass admin. README records it, and the new `BreakGlassLocalAdminTests` fails if
   any Terraform, workflow or script file starts injecting the variable, so a later opt-in
   has to be deliberate and reach the migrator task, not only web.
+- **Migration floor raised to the CORE #165 keyring reader (CORE #304).** `MIGRATION_FLOORS` in
+  the byte-shared `scripts/ci/check_rollback_schema_floor.py` gains core `9aab3d5` (core pull
+  request #306), after `cf4d389`. Core #304 switches the core to writing the v2 keyring
+  credential ciphertext, which no earlier image can decrypt; until now `210` (release and
+  rollback) and `220` enforced only `cf4d389`, so the published `sha-cf4d389` release was
+  still an admissible rollback target. Every deploy path now refuses an image whose core
+  commit does not contain `9aab3d5`, with the same fail-closed ancestry check and no
+  override. New tests prove a `cf4d389` image is refused by the reader floor and a `9aab3d5`
+  image passes. The test file and the recorded digests in `sibling_shared_files.py` change
+  with it; the Azure appliance takes the same bytes.
 - **`230-image-update` reads registry catalog v2 (core #355,
   [#174](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/174)).**
   The compare step accepts the core's `latest-build.json` in either form: v1
