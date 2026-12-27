@@ -9173,6 +9173,7 @@ class RegistryCatalogV2Tests(_ShellStepTestCase):
 BYO_EXIT_GUARD_SCRIPT = "scripts/ci/refuse_byo_api_exit.py"
 BYO_EXIT_GUARD_STEP = "Refuse leaving byo-api before the BYO credentials are confirmed removed"
 BYO_EXIT_RECHECK_STEP = "Refuse leaving byo-api unless the BYO exit is still confirmed"
+BYO_MARKER_CLEAR_STEP = "Clear the BYO marker once no web or api task runs byo-api"
 
 
 class ByoExitGuardWiringTests(unittest.TestCase):
@@ -9228,7 +9229,7 @@ class ByoExitGuardWiringTests(unittest.TestCase):
     def test_only_210_reads_the_confirmation(self):
         for path in sorted(WORKFLOWS.glob("*.yml")):
             text = path.read_text(encoding="utf-8")
-            expected = 2 if path.name == "210-deploy.yml" else 0
+            expected = 3 if path.name == "210-deploy.yml" else 0
             self.assertEqual(text.count("vars.CNA_BYO_EXIT_CONFIRMED"), expected, path.name)
 
     def test_230_replays_the_recorded_mode(self):
@@ -9237,6 +9238,60 @@ class ByoExitGuardWiringTests(unittest.TestCase):
         self.assertIn("ai_mode: ${{ needs.detect.outputs.dev_ai_mode }}", update)
         for literal in ("ai_mode: saas", "ai_mode: byo-api", "ai_mode: 'saas'", 'ai_mode: "saas"'):
             self.assertNotIn(literal, update, "230 must never pin a mode of its own")
+
+    def test_210_clears_the_byo_marker_only_after_the_saas_release_is_verified(self):
+        """AWS #245: the marker is cleared in verify, after the services have
+        stabilised and the catalog is committed, and only on a saas release."""
+        steps = _steps(_deploy_workflow()["jobs"]["verify"])
+        names = [step.get("name") for step in steps]
+        self.assertEqual(names.count(BYO_MARKER_CLEAR_STEP), 1)
+        clear = names.index(BYO_MARKER_CLEAR_STEP)
+        self.assertGreater(clear, names.index("Wait for ECS services to stabilize"))
+        self.assertGreater(clear, names.index("Commit release catalog"))
+        self.assertGreater(clear, names.index("Derive workload names"))
+        step = steps[clear]
+        self.assertEqual(step["if"], "inputs.ai_mode == 'saas'")
+        self.assertEqual(step["run"].strip(), f'python3 "$GITHUB_WORKSPACE/{BYO_EXIT_GUARD_SCRIPT}" clear')
+        self.assertEqual(step["env"]["CNA_BYO_EXIT_CONFIRMED"], "${{ vars.CNA_BYO_EXIT_CONFIRMED }}")
+        self.assertNotIn("continue-on-error", step, "a clear that times out must fail the run")
+
+    def test_330_reports_and_keeps_the_byo_marker(self):
+        """AWS #245: teardown keeps the marker (a final snapshot can still hold
+        BYO credentials); it only reports it, after the workload destroy."""
+        text = (WORKFLOWS / "330-teardown.yml").read_text(encoding="utf-8")
+        steps = yaml.safe_load(text)["jobs"]["terraform-destroy"]["steps"]
+        names = [step.get("name") for step in steps]
+        report = names.index("Report the lasting BYO marker (kept on teardown)")
+        self.assertGreater(report, names.index("Terraform apply the workload destroy plan"))
+        self.assertTrue(steps[report]["run"].strip().endswith(f'{BYO_EXIT_GUARD_SCRIPT}" report'))
+        self.assertNotIn("delete-parameter", text)
+
+    def test_the_deploy_role_may_touch_only_the_marker_parameter(self):
+        """AWS #245: both deploy-policy copies grant the three SSM actions on
+        the one marker parameter, and the bootstrap boundary allows them."""
+        actions = '"ssm:GetParameter", "ssm:PutParameter", "ssm:DeleteParameter"'
+        module = (ROOT / "infra/terraform/modules/identity/main.tf").read_text(encoding="utf-8")
+        script = (ROOT / "scripts/Initialize-CnaAwsGitHubSecrets.ps1").read_text(encoding="utf-8")
+        self.assertIn(f"Action   = [{actions}]", module)
+        self.assertIn(":parameter/${var.name_prefix}/byo-api-active", module)
+        self.assertIn(f"Action   = @({actions})", script)
+        self.assertIn(":parameter/${namePrefix}/byo-api-active", script)
+        for text in (module, script):
+            self.assertEqual(text.count('Sid      = "ByoApiMarker"'), 1)
+            self.assertNotIn('"ssm:*"', text)
+        boundary = script.split("$boundaryPolicyDocument = ", 1)[1].split("\n}\n", 1)[0]
+        for action in ("ssm:GetParameter", "ssm:PutParameter", "ssm:DeleteParameter"):
+            self.assertIn(f'"{action}"', boundary)
+
+    def test_the_guard_names_match_the_compute_module(self):
+        """The live ECS read finds the cluster and services Terraform names."""
+        locals_tf = " ".join((ROOT / "infra/terraform/modules/compute/locals.tf").read_text(encoding="utf-8").split())
+        for name in ('cluster_name = "${var.name_prefix}-cluster"', 'api_service_name = "${var.name_prefix}-api"',
+                     'web_service_name = "${var.name_prefix}-web"'):
+            self.assertIn(name, locals_tf)
+        script = (ROOT / BYO_EXIT_GUARD_SCRIPT).read_text(encoding="utf-8")
+        for fragment in ('f"{prefix}-cluster"', 'f"{prefix}-web"', 'f"{prefix}-api"', 'f"/{prefix}/byo-api-active"'):
+            self.assertIn(fragment, script)
 
     def test_the_guard_regression_tests_run_in_300_validate(self):
         text = (WORKFLOWS / "300-validate.yml").read_text(encoding="utf-8")

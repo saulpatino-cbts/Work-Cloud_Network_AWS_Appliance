@@ -12,6 +12,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **The byo-api exit guard reads the live services and a lasting BYO marker
+  ([AWS #245](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/245)).**
+  Workload state and the release catalog can both say `saas` while BYO credentials remain (a
+  failed `byo-api` apply, a lost catalog entry). `scripts/ci/refuse_byo_api_exit.py` now first
+  reads the `CNA_AI_MODE` of the task definition behind every web and api ECS deployment with
+  running or pending tasks and every task not yet `STOPPED`, then the SSM parameter
+  `/<name prefix>/byo-api-active`, which Terraform does not manage and which the guard step
+  writes on every `byo-api` run before any apply. Either one saying `byo-api` refuses a `saas`
+  release unless `CNA_BYO_EXIT_CONFIRMED` is `true`; any ECS or SSM read error other than not
+  found fails the run. A new `verify` step clears the marker only after a confirmed `saas`
+  release once no web or api task runs a `byo-api` task definition, and fails the run (keeping
+  the marker) if one is still live after eight minutes; the `verify` timeout rises from 20 to 30
+  minutes. `330` reports the marker and keeps it, because a final RDS snapshot can still hold
+  BYO credentials. The deploy role gains `ByoApiMarker` (`ssm:GetParameter`, `PutParameter`,
+  `DeleteParameter` on that one parameter) in both deploy-policy copies and the bootstrap
+  boundary allows those three actions: re-run the bootstrap before the next `210`.
 - **`210` refuses leaving `byo-api` until the BYO credentials are confirmed removed
   ([AWS #243](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/243)).**
   A `saas` environment cannot run the BYO cutover or `--verify` (AWS #231), so stored BYO

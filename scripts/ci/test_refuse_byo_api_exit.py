@@ -1,5 +1,6 @@
-"""Tests for refuse_byo_api_exit.py (AWS #243), on mocked state and release catalog JSON."""
+"""Tests for refuse_byo_api_exit.py (AWS #243, #245), on mocked state, catalog, ECS and SSM."""
 
+import io
 import json
 import os
 import subprocess
@@ -101,7 +102,7 @@ class ByoExitGuardTests(unittest.TestCase):
             input=stdin,
             capture_output=True,
             text=True,
-            env={**os.environ, "STATE_LABEL": "dev/workload", "CATALOG_FILE": "", **env},
+            env={**os.environ, "STATE_LABEL": "dev/workload", "CATALOG_FILE": "", "NAME_PREFIX": "", **env},
             check=False,
         )
 
@@ -110,12 +111,269 @@ class ByoExitGuardTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("::error::dev/workload: BYO exit guard refused:", result.stderr)
 
-    def test_the_script_passes_and_warns_on_an_unused_true(self):
-        result = self.run_script({"AI_MODE": "saas", "CNA_BYO_EXIT_CONFIRMED": "true"}, state())
-        self.assertEqual(result.returncode, 0, result.stderr)
-        result = self.run_script({"AI_MODE": "byo-api", "CNA_BYO_EXIT_CONFIRMED": "true"}, state())
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("::warning::CNA_BYO_EXIT_CONFIRMED", result.stdout)
+    def test_a_saas_request_without_a_name_prefix_fails_closed(self):
+        result = self.run_script({"AI_MODE": "saas", "CNA_BYO_EXIT_CONFIRMED": "true"}, state("saas"))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("NAME_PREFIX is not set", result.stderr)
+
+
+PREFIX = "cna-dev-use1"
+CLUSTER = f"{PREFIX}-cluster"
+WEB, API = f"{PREFIX}-web", f"{PREFIX}-api"
+MARKER = f"/{PREFIX}/byo-api-active"
+
+
+def task_definition(mode):
+    environment = [] if mode is None else [{"name": "CNA_AI_MODE", "value": mode}]
+    return {"taskDefinition": {"containerDefinitions": [{"name": "app", "environment": environment}, {"name": "xray"}]}}
+
+
+class FakeAws:
+    """A scripted ECS and SSM: services, tasks, task definitions, the marker, and injected errors."""
+
+    def __init__(self, services=None, tasks=None, definitions=None, marker=False, errors=None):
+        self.services = {} if services is None else services
+        self.tasks = {} if tasks is None else tasks
+        self.definitions = {"td:saas": "saas", "td:byo": "byo-api", "td:none": None, **(definitions or {})}
+        self.marker = marker
+        self.errors = errors or {}
+        self.calls = []
+
+    def fail(self, key):
+        error = self.errors.get(key)
+        return (254, "", error) if error else None
+
+    def __call__(self, args):
+        self.calls.append(args)
+        key = " ".join(args[:2])
+        failed = self.fail(key)
+        if failed:
+            return failed
+        if key == "ecs describe-services":
+            names = args[args.index("--services") + 1 :]
+            found = [self.services[n] for n in names if n in self.services]
+            missing = [{"arn": n, "reason": "MISSING"} for n in names if n not in self.services]
+            return 0, json.dumps({"services": found, "failures": missing}), ""
+        if key == "ecs list-tasks":
+            service = args[args.index("--service-name") + 1]
+            desired = args[args.index("--desired-status") + 1]
+            arns = [arn for arn, t in self.tasks.items() if t["service"] == service and t["desired"] == desired]
+            return 0, json.dumps({"taskArns": arns}), ""
+        if key == "ecs describe-tasks":
+            arns = args[args.index("--tasks") + 1 :]
+            tasks = [
+                {"taskArn": a, "lastStatus": self.tasks[a]["last"], "taskDefinitionArn": self.tasks[a]["td"]} for a in arns
+            ]
+            return 0, json.dumps({"tasks": tasks, "failures": []}), ""
+        if key == "ecs describe-task-definition":
+            return 0, json.dumps(task_definition(self.definitions[args[-1]])), ""
+        if key == "ssm get-parameter":
+            if self.marker:
+                return 0, json.dumps({"Parameter": {"Name": MARKER, "Value": "byo-api"}}), ""
+            return 254, "", "An error occurred (ParameterNotFound) when calling the GetParameter operation"
+        if key == "ssm put-parameter":
+            self.marker = True
+            return 0, "{}", ""
+        if key == "ssm delete-parameter":
+            if not self.marker:
+                return 254, "", "An error occurred (ParameterNotFound) when calling the DeleteParameter operation"
+            self.marker = False
+            return 0, "", ""
+        raise AssertionError(f"unexpected call {args}")
+
+
+def service(name, *deployments, status="ACTIVE"):
+    return {
+        "serviceName": name,
+        "status": status,
+        "deployments": [
+            {"status": s, "taskDefinition": td, "runningCount": running, "pendingCount": 0} for s, td, running in deployments
+        ],
+    }
+
+
+class LastingSourceTests(unittest.TestCase):
+    """AWS #245: live ECS first, the SSM marker second, both read only for a saas request."""
+
+    def run_main(self, aws, argv=("check",), raw=None, **env):
+        environment = {"STATE_LABEL": "dev/workload", "CATALOG_FILE": "", "NAME_PREFIX": PREFIX, **env}
+        out, err = io.StringIO(), io.StringIO()
+        stdout, stderr = sys.stdout, sys.stderr
+        sys.stdout, sys.stderr = out, err
+        try:
+            code = guard.main(list(argv), environment, io.StringIO(state("saas") if raw is None else raw), aws)
+        finally:
+            sys.stdout, sys.stderr = stdout, stderr
+        return code, out.getvalue(), err.getvalue()
+
+    def saas_everywhere(self):
+        return FakeAws(
+            services={WEB: service(WEB, ("PRIMARY", "td:saas", 1)), API: service(API, ("PRIMARY", "td:saas", 1))},
+            tasks={"t1": {"service": WEB, "desired": "RUNNING", "last": "RUNNING", "td": "td:saas"}},
+        )
+
+    def test_live_byo_api_refuses_saas_even_when_state_and_catalog_say_saas(self):
+        aws = FakeAws(services={WEB: service(WEB, ("PRIMARY", "td:saas", 1), ("ACTIVE", "td:byo", 1))})
+        code, _, err = self.run_main(aws, AI_MODE="saas", CNA_BYO_EXIT_CONFIRMED="")
+        self.assertEqual(code, 1)
+        self.assertIn(f"live ECS ({WEB} deployment ACTIVE)", err)
+        code, out, _ = self.run_main(aws, AI_MODE="saas", CNA_BYO_EXIT_CONFIRMED="true")
+        self.assertEqual(code, 0, out)
+        self.assertIn("byo-api -> saas", out)
+
+    def test_draining_and_stopping_tasks_count(self):
+        for desired, last in (("STOPPED", "DEACTIVATING"), ("STOPPED", "STOPPING"), ("RUNNING", "PENDING")):
+            aws = FakeAws(
+                services={API: service(API, ("PRIMARY", "td:saas", 1))},
+                tasks={"old": {"service": API, "desired": desired, "last": last, "td": "td:byo"}},
+            )
+            with self.subTest(last=last):
+                code, _, err = self.run_main(aws, AI_MODE="saas")
+                self.assertEqual(code, 1)
+                self.assertIn(f"{API} task {last}", err)
+        stopped = FakeAws(tasks={"gone": {"service": API, "desired": "STOPPED", "last": "STOPPED", "td": "td:byo"}},
+                          services={API: service(API)})
+        self.assertEqual(self.run_main(stopped, AI_MODE="saas")[0], 0)
+
+    def test_a_task_definition_without_a_mode_counts_as_byo_api(self):
+        aws = FakeAws(services={WEB: service(WEB, ("PRIMARY", "td:none", 1))})
+        code, _, err = self.run_main(aws, AI_MODE="saas")
+        self.assertEqual(code, 1)
+        self.assertIn("live ECS", err)
+
+    def test_the_marker_refuses_when_ecs_has_no_tasks(self):
+        aws = FakeAws(services={WEB: service(WEB), API: service(API, status="INACTIVE")}, marker=True)
+        code, _, err = self.run_main(aws, AI_MODE="saas")
+        self.assertEqual(code, 1)
+        self.assertIn(f"SSM marker {MARKER}", err)
+        self.assertNotIn("live ECS", err)
+        self.assertIn("CNA_BYO_EXIT_CONFIRMED", err)
+
+    def test_a_saas_environment_with_no_lasting_record_passes(self):
+        code, out, _ = self.run_main(self.saas_everywhere(), AI_MODE="saas")
+        self.assertEqual(code, 0)
+        self.assertIn("does not leave byo-api", out)
+        missing = FakeAws(errors={"ecs describe-services": "An error occurred (ClusterNotFoundException)"})
+        self.assertEqual(self.run_main(missing, AI_MODE="saas")[0], 0)
+
+    def test_read_errors_fail_closed_even_when_confirmed(self):
+        for key, error in (
+            ("ecs describe-services", "An error occurred (AccessDeniedException)"),
+            ("ecs list-tasks", "An error occurred (ThrottlingException)"),
+            ("ecs describe-tasks", "Could not connect to the endpoint URL"),
+            ("ecs describe-task-definition", "An error occurred (ClientException)"),
+            ("ssm get-parameter", "An error occurred (AccessDeniedException)"),
+        ):
+            aws = self.saas_everywhere()
+            aws.errors = {key: error}
+            with self.subTest(key=key):
+                code, _, err = self.run_main(aws, AI_MODE="saas", CNA_BYO_EXIT_CONFIRMED="true")
+                self.assertEqual(code, 1)
+                self.assertIn("cannot be ruled out", err)
+                self.assertEqual("Re-run the bootstrap" in err, "AccessDenied" in error)
+
+    def test_failures_other_than_missing_fail_closed(self):
+        aws = FakeAws()
+        original = aws.__call__
+
+        def with_failure(args):
+            code, out, err = original(args)
+            if args[:2] == ["ecs", "describe-services"]:
+                document = json.loads(out)
+                document["failures"] = [{"arn": WEB, "reason": "INTERNAL"}]
+                out = json.dumps(document)
+            return code, out, err
+
+        code, _, err = self.run_main(with_failure, AI_MODE="saas")
+        self.assertEqual(code, 1)
+        self.assertIn("INTERNAL", err)
+
+    def test_a_byo_api_request_writes_the_marker_without_reading_ecs(self):
+        aws = FakeAws(errors={"ecs describe-services": "must not be read"})
+        code, out, _ = self.run_main(aws, raw=state("byo-api"), AI_MODE="byo-api")
+        self.assertEqual(code, 0, out)
+        self.assertTrue(aws.marker)
+        self.assertIn(f"wrote the BYO marker {MARKER}", out)
+        self.assertEqual([c[:2] for c in aws.calls], [["ssm", "put-parameter"]])
+        self.assertIn("--overwrite", aws.calls[0])
+        failing = FakeAws(errors={"ssm put-parameter": "An error occurred (AccessDeniedException)"})
+        code, _, err = self.run_main(failing, raw=state("byo-api"), AI_MODE="byo-api")
+        self.assertEqual(code, 1)
+        self.assertIn("Re-run the bootstrap", err)
+
+    def test_an_unused_true_still_warns(self):
+        code, out, _ = self.run_main(FakeAws(), raw=state("byo-api"), AI_MODE="byo-api", CNA_BYO_EXIT_CONFIRMED="true")
+        self.assertEqual(code, 0)
+        self.assertIn("::warning::CNA_BYO_EXIT_CONFIRMED", out)
+
+    def test_clear_removes_the_marker_only_when_every_live_task_is_saas(self):
+        aws = self.saas_everywhere()
+        aws.marker = True
+        code, out, _ = self.run_main(aws, ("clear",), AI_MODE="saas", CNA_BYO_EXIT_CONFIRMED="true")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(aws.marker)
+        self.assertIn(f"removed {MARKER}", out)
+
+    def test_clear_waits_for_old_tasks_then_gives_up_keeping_the_marker(self):
+        aws = FakeAws(
+            services={WEB: service(WEB, ("PRIMARY", "td:saas", 1))},
+            tasks={"old": {"service": WEB, "desired": "STOPPED", "last": "DEACTIVATING", "td": "td:byo"}},
+            marker=True,
+        )
+        ticks = iter(range(0, 10_000, 15))
+        sleeps = []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            if len(sleeps) == 2:
+                aws.tasks["old"]["last"] = "STOPPED"
+
+        code, _ = guard.clear(aws, {"AI_MODE": "saas", "CNA_BYO_EXIT_CONFIRMED": "true", "NAME_PREFIX": PREFIX,
+                                         "CLEAR_WAIT_SECONDS": "60"}, sleep, lambda: next(ticks))
+        self.assertEqual((code, len(sleeps)), (0, 2))
+        self.assertFalse(aws.marker)
+        aws.tasks["old"]["last"] = "RUNNING"
+        aws.marker = True
+        code, lines = guard.clear(aws, {"AI_MODE": "saas", "CNA_BYO_EXIT_CONFIRMED": "true", "NAME_PREFIX": PREFIX,
+                                        "CLEAR_WAIT_SECONDS": "30"}, lambda _: None, lambda: next(ticks))
+        self.assertEqual(code, 1)
+        self.assertTrue(aws.marker)
+        self.assertIn(f"aws ssm delete-parameter --name {MARKER}", lines[0])
+
+    def test_clear_keeps_the_marker_without_a_confirmation_or_outside_saas(self):
+        for env in ({"AI_MODE": "saas", "CNA_BYO_EXIT_CONFIRMED": ""}, {"AI_MODE": "byo-api", "CNA_BYO_EXIT_CONFIRMED": "true"}):
+            aws = self.saas_everywhere()
+            aws.marker = True
+            with self.subTest(env=env):
+                self.assertEqual(self.run_main(aws, ("clear",), **env)[0], 0)
+                self.assertTrue(aws.marker)
+        aws = FakeAws()
+        code, out, _ = self.run_main(aws, ("clear",), AI_MODE="saas", CNA_BYO_EXIT_CONFIRMED="true")
+        self.assertEqual(code, 0)
+        self.assertIn("nothing to clear", out)
+
+    def test_clear_fails_closed_on_read_errors(self):
+        aws = self.saas_everywhere()
+        aws.marker = True
+        aws.errors = {"ecs list-tasks": "An error occurred (ThrottlingException)"}
+        code, _, err = self.run_main(aws, ("clear",), AI_MODE="saas", CNA_BYO_EXIT_CONFIRMED="true")
+        self.assertEqual(code, 1)
+        self.assertTrue(aws.marker)
+        self.assertIn("BYO marker clear failed", err)
+
+    def test_report_never_fails(self):
+        for aws in (FakeAws(marker=True), FakeAws(), FakeAws(errors={"ssm get-parameter": "AccessDeniedException"})):
+            code, out, _ = self.run_main(aws, ("report",))
+            self.assertEqual(code, 0)
+        self.assertIn("is kept", self.run_main(FakeAws(marker=True), ("report",))[1])
+        self.assertEqual(self.run_main(FakeAws(), ("nope",))[0], 2)
+
+    def test_names_follow_the_compute_module(self):
+        self.assertEqual(
+            guard.names(PREFIX), {"cluster": CLUSTER, "services": (WEB, API), "marker": MARKER}
+        )
+        with self.assertRaises(guard.Refusal):
+            guard.names("")
 
 
 if __name__ == "__main__":

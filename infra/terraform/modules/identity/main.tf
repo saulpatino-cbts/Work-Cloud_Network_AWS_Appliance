@@ -744,6 +744,15 @@ resource "aws_iam_policy" "deploy_write" {
           }
         }
       },
+      {
+        # AWS #245: the lasting BYO marker the byo-api exit guard writes before
+        # any byo-api apply, reads on a saas request and removes after a
+        # confirmed exit. Outside Terraform, so only this one parameter.
+        Sid      = "ByoApiMarker"
+        Effect   = "Allow"
+        Action   = ["ssm:GetParameter", "ssm:PutParameter", "ssm:DeleteParameter"]
+        Resource = ["arn:${data.aws_partition.current.partition}:ssm:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:parameter/${var.name_prefix}/byo-api-active"]
+      },
       ], var.route53_zone_id == null ? [] : [
       {
         # The only Route 53 write the deploy role holds (AWS #51), and only

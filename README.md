@@ -1354,9 +1354,24 @@ set:
    apply has already restored the desired counts its plan manages), and check health.
 
 **Leaving `byo-api`.** A `byo-api` → `saas` release is itself a board issue and a human decision,
-and `210` refuses it before the platform apply (AWS #243) whenever the workload state's
-`ai_mode` output or the release catalog's `latest.json` says `byo-api` and the run asks for
-`saas`, unless the variable `CNA_BYO_EXIT_CONFIRMED` is exactly `true`. Empty or `false`
+and `210` refuses it before the platform apply (AWS #243, #245) whenever any of these says
+`byo-api` and the run asks for `saas`, unless the variable `CNA_BYO_EXIT_CONFIRMED` is exactly
+`true`:
+
+- **the live services, first**: the `CNA_AI_MODE` of the task definition behind every web and
+  api ECS deployment that still has running or pending tasks, and behind every web and api task
+  that is not yet `STOPPED` (draining ones included). A task definition that names no mode
+  counts as not `saas`;
+- **the lasting BYO marker**, the SSM parameter `/<name prefix>/byo-api-active`, for when ECS has
+  no tasks. Terraform does not manage it, so no apply or destroy removes it. The guard step writes
+  it on every `byo-api` run **before** any apply, so a failed `byo-api` apply still leaves it;
+- the workload state's `ai_mode` output and the release catalog's `latest.json`.
+
+Any ECS or SSM read error other than a missing cluster, service or parameter fails the run,
+confirmed or not. The deploy role reads and writes only that one parameter (`ByoApiMarker` in
+both deploy-policy copies, and the three `ssm:` parameter actions in the bootstrap boundary), so
+an environment bootstrapped before AWS #245 must **re-run the bootstrap** before its next `210`;
+until then the guard fails with `AccessDenied` and says so. Empty or `false`
 refuses; any other value (`True`, `yes`, `1`) fails every `210` run. `230` replays the recorded
 mode, so it never asks for the exit. The `apply` job runs the same check again right before
 the workload apply, after its own approval. To revoke a confirmation during prod's approval
@@ -1390,21 +1405,32 @@ and the exit stays refused).
    variable; a repository variable (`gh variable set CNA_BYO_EXIT_CONFIRMED --body true`) also
    satisfies the guard but confirms the exit for **every** environment.
 5. Run `210` with `ai_mode: saas`. Expected evidence: the step *Refuse leaving byo-api before
-   the BYO credentials are confirmed removed* logs `ai_mode changes byo-api -> saas`, and the run
-   succeeds. A green `210` does not prove the old web tasks are gone (its stability wait only
-   warns on timeout), so before lifting the freeze check that every web task runs the new task
-   definition: compare
+   the BYO credentials are confirmed removed* logs `ai_mode changes byo-api -> saas`, and the
+   `verify` step *Clear the BYO marker once no web or api task runs byo-api* waits (up to eight
+   minutes) until every web and api deployment and every task not yet `STOPPED` runs a `saas`
+   task definition, then deletes the marker and logs it. If a `byo-api` task is still live at the
+   deadline, the step fails the run and keeps the marker: stop or wait out that task, then rerun
+   `210` in `saas` with the confirmation still `true`. The clear step is the post-drain check; to
+   confirm it by hand before lifting the freeze, compare
    `aws ecs describe-services --cluster "$CLUSTER" --services <web_service_name> --query 'services[0].[taskDefinition,length(deployments)]'`
    (expect one deployment) with the `taskDefinitionArn` and `lastStatus` of every ARN from
    `aws ecs list-tasks --cluster "$CLUSTER" --service-name <web_service_name> --desired-status RUNNING`
    **and** `--desired-status STOPPED` (a task asked to stop can still serve while `STOPPING`),
-   passed to `aws ecs describe-tasks`. Stop or wait out any task on an older revision that is
-   not yet `STOPPED`. Then lift the freeze.
-6. Delete the confirmation at the scope you set it, once the release has succeeded:
+   passed to `aws ecs describe-tasks`, and the same for the api service. Then lift the freeze.
+6. Delete the confirmation at the scope you set it, once the release has succeeded and the
+   marker is gone (`aws ssm get-parameter --name /<name prefix>/byo-api-active` returns
+   `ParameterNotFound`):
    `gh variable delete CNA_BYO_EXIT_CONFIRMED --env GH_ENV`, or for a repository variable
    `gh variable delete CNA_BYO_EXIT_CONFIRMED`. A leftover `true` makes every later `210` log a
    warning and would approve a later exit unasked. Expected evidence:
    `gh variable list --env GH_ENV` and `gh variable list` no longer show it.
+
+**Teardown keeps the marker.** `330` reports the marker after the workload destroy and does not
+delete it: a final RDS snapshot (`db_skip_final_snapshot` false) can still hold BYO credentials,
+and a database restored from it would bring them back. The next `saas` `210` for that environment
+therefore needs `CNA_BYO_EXIT_CONFIRMED=true` once, and its clear step removes the marker. If no
+snapshot is kept and that is recorded on the board issue,
+`aws ssm delete-parameter --name /<name prefix>/byo-api-active` removes it at once.
 
 The `saas` apply removes the BYO secrets from both containers and revokes the **api** roles' read grant on them in
 the same apply that rolls the services to revisions that no longer name them; the web execution

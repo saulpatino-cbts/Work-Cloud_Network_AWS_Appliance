@@ -793,7 +793,12 @@ $boundaryPolicyDocument = [ordered]@{
                 "acm:RemoveTagsFromCertificate",
                 "route53:GetHostedZone",
                 "route53:GetChange",
-                "route53:ListResourceRecordSets"
+                "route53:ListResourceRecordSets",
+                # The lasting BYO marker (AWS #245): exactly the three
+                # parameter actions the deploy role's ByoApiMarker uses.
+                "ssm:GetParameter",
+                "ssm:PutParameter",
+                "ssm:DeleteParameter"
             )
             Resource = @("*")
         },
@@ -1175,6 +1180,15 @@ $bootstrapPolicy = [ordered]@{
                 # ForAllValues alone also matches when the context key is absent.
                 Null = @{ "dynamodb:LeadingKeys" = "false" }
             }
+        },
+        [ordered]@{
+            # AWS #245: the lasting BYO marker the byo-api exit guard writes
+            # before any byo-api apply, reads on a saas request and removes
+            # after a confirmed exit. Outside Terraform, so only this one parameter.
+            Sid      = "ByoApiMarker"
+            Effect   = "Allow"
+            Action   = @("ssm:GetParameter", "ssm:PutParameter", "ssm:DeleteParameter")
+            Resource = @("arn:${partition}:ssm:${Region}:${accountId}:parameter/${namePrefix}/byo-api-active")
         },
         [ordered]@{
             # The same two Deny statements as the module's deploy_iam (review
