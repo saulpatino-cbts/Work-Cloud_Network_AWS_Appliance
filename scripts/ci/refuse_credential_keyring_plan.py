@@ -32,6 +32,12 @@ Rules, each refusing the plan:
    outside this plan (lost or edited state would overwrite a live key), never
    deleted without replacement, and its values are never unknown when there
    is a live value to protect.
+5. A change of the `ai_mode` output from byo-api to saas is refused while the
+   previous-keys list before the apply is non-empty or the api task definition
+   still names the previous-keys secret, and any mode change is refused in the
+   same plan as a change of the current key. 210 also runs
+   refuse_credential_keyring_mode_change.py on the committed state before the
+   platform apply; this is the second check, on the saved plan.
 
 Fails closed on anything it cannot read. Never prints a key: only addresses,
 actions, counts and version IDs, which are identifiers, not values.
@@ -52,7 +58,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from credential_keyring_plan_reader import Change, Refusal, prior_state_resources  # noqa: E402
+from refuse_credential_keyring_mode_change import api_references_previous, mode_change_refusal  # noqa: E402
 
+API_TASK = "module.compute.aws_ecs_task_definition.api"
 CURRENT = "module.runtime.aws_secretsmanager_secret_version.credential_encryption_key"
 PREVIOUS = "module.runtime.aws_secretsmanager_secret_version.credential_encryption_keys_previous"
 SECRET_OF = {
@@ -145,6 +153,29 @@ def _check_retirement(dropped: list, version: str, confirmed: str) -> list:
     return [f"{len(dropped)} previous credential key(s) retired under confirmation `{version}`."]
 
 
+def _check_mode_change(plan: dict, prior: dict, before_key, after_key, before_prev: list) -> list:
+    outputs = plan.get("output_changes")
+    entry = outputs.get("ai_mode") if isinstance(outputs, dict) else None
+    if entry is None:
+        return []
+    if not isinstance(entry, dict):
+        raise Refusal("the plan's `ai_mode` output change is not readable.")
+    before_mode, after_mode = entry.get("before"), entry.get("after")
+    if before_mode is None or before_mode == after_mode:
+        return []
+    if not isinstance(before_mode, str) or not isinstance(after_mode, str):
+        raise Refusal("the plan's `ai_mode` output change is not readable.")
+    api = Change(API_TASK, plan, prior)
+    definitions = api.before.get("container_definitions") if isinstance(api.before, dict) else None
+    mode_change_refusal(before_mode, after_mode, api_references_previous(definitions), len(before_prev))
+    if before_key is not None and after_key != before_key:
+        raise Refusal(
+            f"ai_mode changes from {before_mode} to {after_mode} in the same plan that changes the current "
+            "credential key. Deploy the key rotation and the mode change separately."
+        )
+    return [f"ai_mode changes {before_mode} -> {after_mode} with the credential keyring already cleaned up."]
+
+
 def check(plan, confirmed: str) -> list:
     """Return informational lines; raise Refusal to refuse."""
     _require_plan(plan)
@@ -166,8 +197,10 @@ def check(plan, confirmed: str) -> list:
     if after_key in after_prev:
         raise Refusal("the planned previous-keys list contains the planned current key.")
 
+    mode_info = _check_mode_change(plan, prior, before_key, after_key, before_prev)
     info = _check_rotation(before_key, after_key, before_prev, after_prev)
     promoted = {after_key} if info else set()
+    info += mode_info
     dropped = [key for key in before_prev if key not in after_prev and key not in promoted]
     if dropped:
         version = f"{current.before_value('version_id')}+{previous.before_value('version_id')}"
