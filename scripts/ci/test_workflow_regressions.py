@@ -3308,7 +3308,7 @@ class AIConfigEpochWiringTests(unittest.TestCase):
         self.assertEqual(step["if"], "inputs.ai_mode == 'byo-api'")
         self.assertIn('--ai-epoch "$EFFECTIVE_API_IMAGE" "$EFFECTIVE_WEB_IMAGE"', step["run"])
         names = job_step_names("210-deploy.yml", "policy-gates")
-        self.assertLess(names.index(full), names.index("Resolve Terraform backend targets"))
+        self.assertLess(names.index(full), names.index("Set up Terraform"))
         fast = "Protect the deployed BYO AI configuration"
         names = job_step_names("220-fast-redeploy.yml", "refresh")
         self.assertLess(names.index("Verify the replacement web image against the deployed TLS mode"), names.index(fast))
@@ -3926,7 +3926,9 @@ class MigrationFloorWiringTests(unittest.TestCase):
     def test_210_checks_every_effective_image_in_both_modes_before_the_terraform_backend(self):
         # AWS #238: the floor runs after BOTH signature verifications, so it can
         # order the signed commit they record; it still precedes every
-        # Terraform backend, plan and apply.
+        # Terraform backend, plan and apply. The source check and the token
+        # stay before Terraform and any AWS credential, so the gates that use
+        # the token reject an incompatible image early.
         floor_step = self.assert_floor_gate(
             "210-deploy.yml",
             "policy-gates",
@@ -3934,6 +3936,9 @@ class MigrationFloorWiringTests(unittest.TestCase):
         )
         names = job_step_names("210-deploy.yml", "policy-gates")
         self.assertLess(names.index("Resolve Docker Hub image defaults"), names.index(FLOOR_STEP))
+        for early in ("Validate upstream source for the migration floor check", FLOOR_TOKEN_STEP):
+            self.assertLess(names.index(early), names.index("Set up Terraform"))
+            self.assertLess(names.index(early), names.index("Configure AWS credentials (OIDC)"))
         code = strip_yaml_comments(floor_step["run"])
         for variable in ("EFFECTIVE_API_IMAGE", "EFFECTIVE_WEB_IMAGE", "EFFECTIVE_MIGRATOR_IMAGE"):
             self.assertIn(f'"${variable}"', code)
@@ -4073,8 +4078,8 @@ class WebTLSFloorWiringTests(unittest.TestCase):
         name = "Resolve web TLS mode and verify image compatibility"
         jobs = yaml.safe_load((WORKFLOWS / workflow).read_text(encoding="utf-8"))["jobs"]
         names = job_step_names(workflow, "policy-gates")
-        self.assertLess(names.index(FLOOR_STEP), names.index(name))
-        self.assertLess(names.index(name), names.index("Resolve Terraform backend targets"))
+        self.assertLess(names.index(FLOOR_TOKEN_STEP), names.index(name))
+        self.assertLess(names.index(name), names.index("Set up Terraform"))
         self.assertNotIn("if", workflow_step(workflow, "policy-gates", name))
         self.assertEqual(jobs["policy-gates"]["outputs"]["web_tls_mode"], "${{ steps.web_tls_floor.outputs.mode }}")
         resolve = workflow_step(workflow, "plan", "Resolve and validate image references")
@@ -4108,8 +4113,8 @@ class WebMigrationGuardTests(unittest.TestCase):
         gate = "Verify web and migrator references were published together"
         names = job_step_names(workflow, "policy-gates")
         step = workflow_step(workflow, "policy-gates", gate)
-        self.assertLess(names.index(FLOOR_STEP), names.index(gate))
-        self.assertLess(names.index(gate), names.index("Resolve Terraform backend targets"))
+        self.assertLess(names.index(FLOOR_TOKEN_STEP), names.index(gate))
+        self.assertLess(names.index(gate), names.index("Set up Terraform"))
         self.assertNotIn("if", step)
         self.assertEqual(step["env"]["GH_TOKEN"], "${{ steps.core-token.outputs.token }}")
         self.assertEqual(
