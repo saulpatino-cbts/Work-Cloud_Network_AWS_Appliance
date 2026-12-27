@@ -1258,8 +1258,11 @@ the gates are first created; that first `saas` run fails if the web image predat
 (it has no `--check-keyrings`) or if stored BYO rows are still under the cloud key. The cutover
 below cannot run in `saas`: the `saas` web task definition carries no BYO ring, so `run_web` has
 no current BYO key, and this appliance ships no every-mode maintenance task with `DATABASE_URL`
-and both rings yet. Recovering such a `saas` environment is a board issue and a human decision
-(for example, a deliberate return to `byo-api` to run the cutover). Every task definition pins each keyring secret to the Secrets Manager
+and both rings. `210` therefore keeps BYO credentials from reaching `saas` at all: it refuses
+a `byo-api` → `saas` release until `CNA_BYO_EXIT_CONFIRMED` records that they were removed
+(AWS #243, see **Leaving `byo-api`** below). An environment that reached `saas` with BYO rows
+before that guard is still a board issue and a human decision (for example, a deliberate
+return to `byo-api` to run the cutover). Every task definition pins each keyring secret to the Secrets Manager
 **version** the gate checked (`arn:::version_id`), so a scale-out or task replacement never loads
 an unchecked key. `byo-api` also requires the api and web images from the **same Core build**
 (a plan-time precondition), because only an api built with Core #357 reads the BYO ring; and
@@ -1350,8 +1353,52 @@ set:
    `register-scalable-target` command and every `--suspended-state` value `false` (the `210`
    apply has already restored the desired counts its plan manages), and check health.
 
-**Leaving `byo-api`.** A `byo-api` → `saas` apply (itself a board issue and a human decision)
-removes the BYO secrets from both containers and revokes the **api** roles' read grant on them in
+**Leaving `byo-api`.** A `byo-api` → `saas` release is itself a board issue and a human decision,
+and `210` refuses it before the platform apply (AWS #243) whenever the workload state's
+`ai_mode` output or the release catalog's `latest.json` says `byo-api` and the run asks for
+`saas`, unless the variable `CNA_BYO_EXIT_CONFIRMED` is exactly `true`. Empty or `false`
+refuses; any other value (`True`, `yes`, `1`) fails every `210` run. `230` replays the recorded
+mode, so it never asks for the exit. The `apply` job runs the same check again right before
+the workload apply, after its own approval. To revoke a confirmation during prod's approval
+wait, set the environment variable to `false` (`gh variable set CNA_BYO_EXIT_CONFIRMED --env
+GH_ENV --body false`): deleting it would expose a repository-scoped `true`, if one exists, and
+the recheck would still allow the exit. The recheck then stops the workload apply only: the
+platform has already been applied with `saas` inputs, which removes the BYO provider hosts from
+the DNS Firewall allowlist, so the `byo-api` workload loses provider access until you either
+finish the exit or rerun `210` in `byo-api` to restore the egress. To leave:
+
+`GH_ENV` below is the GitHub environment `210`'s `apply_platform` job runs in: `dev` for a dev
+release and **`hub`** for prod (never `prod`; a variable set on `prod` is invisible to the guard
+and the exit stays refused).
+
+1. **Show every provider.** Core's AI Engine page lists only the providers in
+   `CNA_BYO_AI_PROVIDERS`, so a key saved for a provider since removed from it is hidden. If the
+   allowlist ever named a provider it no longer names, put every such provider back in the
+   `CNA_BYO_AI_PROVIDERS` variable of the `GH_ENV` GitHub environment (the one `210` reads) and
+   run `210` in `byo-api` (same images) first. Expected evidence: the page
+   shows every provider the environment ever allowed.
+2. **Freeze BYO credential saves.** Tell every admin of the environment that no BYO credential
+   may be saved from step 3 until the `saas` release in step 5 has finished and the old web tasks
+   are gone, including prod's wait for the `apply` approval. A key saved inside that window makes
+   the confirmation stale and is stranded. Expected evidence: the freeze is recorded on the board
+   issue for the exit.
+3. While the environment is still in `byo-api`, an admin removes every stored BYO AI credential
+   on **Admin → AI Engine** (or the owner records on the board issue that losing them is
+   accepted). Expected evidence: the AI Engine page, with every provider shown, lists no BYO
+   credential.
+4. `gh variable set CNA_BYO_EXIT_CONFIRMED --env GH_ENV --body true`. Prefer the environment
+   variable; a repository variable (`gh variable set CNA_BYO_EXIT_CONFIRMED --body true`) also
+   satisfies the guard but confirms the exit for **every** environment.
+5. Run `210` with `ai_mode: saas`. Expected evidence: the step *Refuse leaving byo-api before
+   the BYO credentials are confirmed removed* logs `ai_mode changes byo-api -> saas`, and the run
+   succeeds. Then lift the freeze.
+6. Delete the confirmation at the scope you set it, once the release has succeeded:
+   `gh variable delete CNA_BYO_EXIT_CONFIRMED --env GH_ENV`, or for a repository variable
+   `gh variable delete CNA_BYO_EXIT_CONFIRMED`. A leftover `true` makes every later `210` log a
+   warning and would approve a later exit unasked. Expected evidence:
+   `gh variable list --env GH_ENV` and `gh variable list` no longer show it.
+
+The `saas` apply removes the BYO secrets from both containers and revokes the **api** roles' read grant on them in
 the same apply that rolls the services to revisions that no longer name them; the web execution
 role keeps read access in every mode, because the gates run on it. If that apply fails part-way,
 an old `byo-api` api task that ECS replaces cannot fetch its BYO key and stays down (an old web
@@ -2435,6 +2482,7 @@ Configuration comes from three places, in this order of authority:
 | Secret | `CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` | Optional, environment-scoped, only during a [credential key rotation](#credential-encryption-key-rotation): comma-separated decrypt-only keys |
 | Secret | `CNA_BYO_KEY_ENCRYPTION_KEY` | Optional, environment-scoped override, `byo-api` only; unset, Terraform generates the BYO key. Must not be in the credential keyring. See [BYO key encryption keyring](#byo-key-encryption-keyring) |
 | Secret | `CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS` | Optional, environment-scoped, `byo-api` only, during a BYO key rotation: comma-separated decrypt-only keys, disjoint from the credential keyring |
+| Variable | `CNA_BYO_EXIT_CONFIRMED` | Optional, normally unset (AWS #243); set it on the `dev` environment for dev or `hub` for prod (not `prod`), since a repository variable confirms every environment. Only the literal `true` lets `210` change `ai_mode` from `byo-api` to `saas`, after an admin removed the stored BYO credentials on Admin → AI Engine while still in `byo-api`; empty or `false` refuses that exit, and any other value fails every `210` run. Delete it at the scope it was set after the exit. See [Leaving `byo-api`](#byo-key-encryption-keyring) |
 | Variable | `CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION` | Optional, environment-scoped: the keyring version a clean re-encryption dry run ran against; required by `210` to drop a previous key |
 | Variable | `CORE_OWNER`, `CORE_REPO` | Actual owner and repository of the upstream image publisher; not inferred from the client deployment repository |
 | Variable | `IMAGE_SIGNING_IDENTITY` | The upstream core signing identity, `https://github.com/<core-owner>/<core-repo>/.github/workflows/200-build-images.yml@refs/heads/main` — `210` and `220` verify against this trust anchor |

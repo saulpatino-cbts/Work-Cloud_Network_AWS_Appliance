@@ -98,6 +98,9 @@ NON_TERRAFORM_GUARDS = (
     # Reads only an in-memory state document; it never reads infra/terraform
     # (AWS #181).
     "test_refuse_credential_keyring_mode_change.py",
+    # Reads only an in-memory state document and a temporary catalog file; it
+    # never reads infra/terraform (AWS #243).
+    "test_refuse_byo_api_exit.py",
     "test_resolve_rollback_target.py",
     # Reads only the digests of the files shared with the Azure appliance
     # (AWS #159); none of them is Terraform, and a mutated copy of the tree

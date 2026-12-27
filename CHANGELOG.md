@@ -12,6 +12,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **`210` refuses leaving `byo-api` until the BYO credentials are confirmed removed
+  ([AWS #243](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/243)).**
+  A `saas` environment cannot run the BYO cutover or `--verify` (AWS #231), so stored BYO
+  credentials must be removed on Admin → AI Engine while still in `byo-api`. The new
+  `scripts/ci/refuse_byo_api_exit.py` runs in `apply_platform` before the platform apply and
+  refuses a release whose requested `ai_mode` is `saas` while the workload state's `ai_mode`
+  output or the release catalog's `latest.json` records `byo-api`, unless the new variable
+  `CNA_BYO_EXIT_CONFIRMED` is exactly `true` (the owner decision on #243, the #181
+  confirm-then-proceed pattern). Empty or `false` refuses with the recovery steps; any other
+  value fails every run; an unused `true` logs a warning to delete it. The `apply` job reruns the
+  check right before the workload apply, so a confirmation revoked (set to `false`) during prod's
+  approval wait still stops the workload switch; the platform is already applied with `saas`
+  inputs by then, so BYO provider egress is gone until the exit finishes or `210` reruns in
+  `byo-api`. `230` replays the
+  recorded mode and is unchanged. Tests: `test_refuse_byo_api_exit.py` (run by `300`) and
+  `ByoExitGuardWiringTests`.
 - **The migration floor can order the signed build commit (Core #361,
   [AWS #238](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/238)).**
   A new repository variable, `REQUIRE_SIGNED_IMAGE_COMMIT`, parsed like
