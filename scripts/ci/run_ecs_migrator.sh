@@ -7,6 +7,12 @@ set -euo pipefail
 : "${MIGRATION_TASK_FAMILY:?}" "${MIGRATION_RUN_ID:?}"
 : "${MIGRATION_DATABASE_ID:?}" "${MIGRATION_SUBNETS:?}" "${MIGRATION_SECURITY_GROUP:?}"
 : "${MIGRATION_PROJECT:?}" "${MIGRATION_LOG_GROUP:?}" "${MIGRATION_TOKEN:?}"
+: "${MIGRATION_WEB_SERVICE:?}" "${MIGRATION_DRAIN_TIMEOUT_SECONDS:?}"
+MIGRATION_DRAIN_POLL_SECONDS="${MIGRATION_DRAIN_POLL_SECONDS:-15}"
+if [[ ! "$MIGRATION_DRAIN_TIMEOUT_SECONDS" =~ ^[0-9]+$ || ! "$MIGRATION_DRAIN_POLL_SECONDS" =~ ^[0-9]+$ ]]; then
+  echo "::error::MIGRATION_DRAIN_TIMEOUT_SECONDS and MIGRATION_DRAIN_POLL_SECONDS must be whole seconds." >&2
+  exit 1
+fi
 
 if [[ ! "$MIGRATION_RUN_ID" =~ ^[1-9][0-9]*$ ||
       "$MIGRATION_RUN_ID" != "${GITHUB_RUN_ID:-}" || "${GITHUB_RUN_ATTEMPT:-}" != "1" ]]; then
@@ -46,9 +52,10 @@ wait_for_prior_tasks() {
   local desired listed lines observed offset
   local -a candidates batch active
   # ECS lists by desired status, not lastStatus. RUNNING includes tasks
-  # still starting; STOPPED can still be shutting down after StopTask.
+  # still starting, PENDING is listed too, and STOPPED can still be shutting
+  # down after StopTask. An older migrator is never killed here: it must stop.
   # Scan the family across revisions, including launches that lost their ARN.
-  for desired in RUNNING STOPPED; do
+  for desired in RUNNING PENDING STOPPED; do
     if ! listed=$(aws_here ecs list-tasks --cluster "$MIGRATION_CLUSTER" \
       --family "$MIGRATION_TASK_FAMILY" --desired-status "$desired" --output json); then
       echo "::error::Could not list prior migrators in $MIGRATION_TASK_FAMILY (desired=$desired)." >&2
@@ -84,6 +91,92 @@ wait_for_prior_tasks() {
   done
 }
 
+# CORE #341 drain gate. The Core migrator reconciles the break-glass local
+# admin on every run, and an older web build lacks the revocation lock, so no
+# web rollout may be in flight while it runs. Terraform runs this script before
+# either service is updated (migrations.tf), so the web serving now is the
+# previous release; what must be gone is anything older still rolling or
+# draining (a failed or unfinished 210/220 rollout). The web service must hold
+# exactly one deployment with no rollout in progress, and no target in any of
+# its target groups may be draining. Prints what is still pending and returns
+# 1; returns 2 when the state cannot be read. A missing or inactive service
+# (greenfield) passes.
+check_web_drained() {
+  local described target_groups target_group health draining pending
+  if ! described=$(aws_here ecs describe-services --cluster "$MIGRATION_CLUSTER" \
+    --services "$MIGRATION_WEB_SERVICE" --output json); then
+    echo "::error::Could not describe the web service $MIGRATION_WEB_SERVICE." >&2
+    return 2
+  fi
+  if jq -e '
+    ((.services // []) == [] and (.failures | type == "array" and length > 0) and
+      all(.failures[]; .reason == "MISSING")) or
+    ((.failures // []) == [] and (.services | length == 1) and .services[0].status == "INACTIVE")
+  ' <<< "$described" >/dev/null; then
+    echo "Web service $MIGRATION_WEB_SERVICE does not exist yet; nothing to drain."
+    return 0
+  fi
+  if ! jq -e '
+    ((.failures // []) == []) and (.services | length == 1) and
+    (.services[0].deployments | type == "array" and length > 0)
+  ' <<< "$described" >/dev/null; then
+    echo "::error::Could not confirm the deployments of the web service $MIGRATION_WEB_SERVICE." >&2
+    return 2
+  fi
+  if ! jq -e '
+    .services[0] | .status == "ACTIVE" and (.deployments | length == 1) and
+      ((.deployments[0].rolloutState // "COMPLETED") == "COMPLETED")
+  ' <<< "$described" >/dev/null; then
+    jq -r '.services[0] | "Web service \(.serviceName // "?") is \(.status // "?") with \(.deployments | length) deployment(s): " +
+      ([.deployments[] | "\(.id // "?") \(.status // "?") rollout=\(.rolloutState // "none") running=\(.runningCount // "?")/\(.desiredCount // "?") \(.taskDefinition // "?")"] | join("; "))
+    ' <<< "$described"
+    return 1
+  fi
+  if ! target_groups=$(jq -r '
+    if (.services[0].loadBalancers // [] | all(.[]; .targetGroupArn | type == "string" and startswith("arn:")))
+    then (.services[0].loadBalancers // [])[].targetGroupArn else error("Invalid web load balancer list") end
+  ' <<< "$described"); then
+    echo "::error::Could not read the web service target groups." >&2
+    return 2
+  fi
+  draining=""
+  while IFS= read -r target_group; do
+    [[ -n "$target_group" ]] || continue
+    if ! health=$(aws_here elbv2 describe-target-health --target-group-arn "$target_group" --output json) ||
+       ! jq -e '.TargetHealthDescriptions | type == "array"' <<< "$health" >/dev/null; then
+      echo "::error::Could not read target health for $target_group." >&2
+      return 2
+    fi
+    pending=$(jq -r --arg tg "$target_group" '
+      .TargetHealthDescriptions[] | select(.TargetHealth.State == "draining") |
+        "Draining web target \(.Target.Id):\(.Target.Port // "?") in \($tg)"
+    ' <<< "$health")
+    [[ -z "$pending" ]] || draining+="${pending}"$'\n'
+  done <<< "$target_groups"
+  if [[ -n "$draining" ]]; then
+    printf '%s' "$draining"
+    return 1
+  fi
+  echo "Web service $MIGRATION_WEB_SERVICE has one completed deployment and no draining targets."
+}
+
+wait_for_web_drained() {
+  local deadline=$((SECONDS + MIGRATION_DRAIN_TIMEOUT_SECONDS)) status
+  while :; do
+    status=0
+    check_web_drained || status=$?
+    case "$status" in
+      0) return 0 ;;
+      2) return 1 ;;
+    esac
+    if (( SECONDS >= deadline )); then
+      echo "::error::Older web traffic is still rolling or draining after ${MIGRATION_DRAIN_TIMEOUT_SECONDS}s (see above). Let the web rollout finish (or fix it) before a fresh 210; the migrator was not started." >&2
+      return 1
+    fi
+    sleep "$MIGRATION_DRAIN_POLL_SECONDS"
+  done
+}
+
 task_arn=""
 cleanup() {
   local status=$?
@@ -105,6 +198,7 @@ aws_here rds wait db-instance-available --db-instance-identifier "$MIGRATION_DAT
 # ECS reads are eventually consistent, not an atomic lock. The Core entrypoint
 # also uses Prisma migrate deploy with its PostgreSQL advisory lock enabled.
 wait_for_prior_tasks
+wait_for_web_drained
 
 echo "Starting database migration using $MIGRATION_TASK_DEFINITION."
 started=$(aws_here ecs run-task \

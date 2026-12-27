@@ -172,6 +172,17 @@ variable "migration_run_id" {
   type        = string
 }
 
+variable "migration_drain_timeout_seconds" {
+  description = "How long the migration runner waits for an older web rollout to finish and its targets to drain before it refuses to start the migrator (CORE #341)."
+  type        = number
+  default     = 600
+
+  validation {
+    condition     = var.migration_drain_timeout_seconds >= 0 && var.migration_drain_timeout_seconds <= 3600 && floor(var.migration_drain_timeout_seconds) == var.migration_drain_timeout_seconds
+    error_message = "migration_drain_timeout_seconds must be a whole number of seconds between 0 and 3600."
+  }
+}
+
 variable "migration_database" {
   description = "RDS instance identifier for the readiness waiter and physical resource ID for detecting a new database."
   type = object({

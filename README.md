@@ -1517,6 +1517,22 @@ An environment that has never been deployed is never touched by `230`.
   attempt to a new plan. An image rollback does not undo schema changes.
   After the first release with the shared rate-limit migration, exercise one
   rate-limited action such as chat; HTTP health alone does not verify the limiter.
+- **Migration drain gate (CORE #341):** the migrator also reconciles the local
+  admin on every run (CORE #356), so before it starts, `run_ecs_migrator.sh`
+  refuses while an older migrator or older web traffic is still around. No prior
+  migrator task in the family may be `RUNNING`, `PENDING` or still stopping (a
+  prior task is never killed: stop it yourself). The `<prefix>-web` ECS service
+  must hold exactly one deployment whose `rolloutState` is `COMPLETED`, with no
+  target `draining` in any of its target groups. Terraform runs the migrator
+  before either service changes, so the web serving then is the previous
+  release; the gate refuses anything older still rolling or draining (an
+  unfinished `210` or `220` rollout). It polls read-only (`ecs:List*`,
+  `ecs:Describe*`, `elasticloadbalancing:DescribeTargetHealth`, all already in
+  the deploy role) for `migration_drain_timeout_seconds` (compute module,
+  default 600, 0–3600), then fails with an `::error::` naming what is still
+  running and never starts the migrator. A web service that does not exist yet
+  passes. Once the core's rollback floor is raised to CORE #356, rollback to an
+  older web/migrator pair is refused (see *Migration floor*).
 - **Rollback:** `210` with `deploy_mode: rollback`. With every `previous_*` reference empty,
   `scripts/ci/resolve_rollback_target.py` picks the newest approved, healthy, promotion-ready
   record in `.deployment-catalog/<env>/` older than the release that is running — the release

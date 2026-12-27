@@ -12,6 +12,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Migration drain gate before every migrator run (CORE #341, CORE #356).**
+  `scripts/ci/run_ecs_migrator.sh` now refuses to start the migrator unless no
+  prior migrator task is `RUNNING`, `PENDING` or stopping, and the web ECS
+  service holds exactly one `COMPLETED` deployment with no `draining` target in
+  its target groups (read from the live service, so a replaced target group is
+  covered). It polls for the new compute-module variable
+  `migration_drain_timeout_seconds` (default 600, 0–3600), then fails closed
+  with an `::error::` naming what is still running; an unreadable state fails at
+  once, and a web service that does not exist yet passes. All calls are
+  read-only and already granted to the deploy role, so no deploy-policy change
+  is needed. The Azure appliance must mirror the behaviour structurally; no
+  shared file changed.
 - **Credential keyring follow-ups: AI mode guard, plan preview, 100/330 wiring
   ([#181](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/181)).**
   `210`'s `apply_platform` runs the new

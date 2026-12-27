@@ -87,6 +87,10 @@ resource "terraform_data" "migration" {
       MIGRATION_PROJECT         = var.tags["Project"]
       MIGRATION_LOG_GROUP       = var.api_log_group_name
       MIGRATION_TOKEN           = self.id
+      # CORE #341 drain gate: the web service must hold one completed
+      # deployment with no draining targets before the migrator starts.
+      MIGRATION_WEB_SERVICE           = local.web_service_name
+      MIGRATION_DRAIN_TIMEOUT_SECONDS = tostring(var.migration_drain_timeout_seconds)
     }
   }
 }
