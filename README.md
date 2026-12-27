@@ -1086,9 +1086,26 @@ padding bits), a repeated key, or the current key.
   workload output `credential_keyring_version` and printed by the refusal. Any change to either
   secret makes an old confirmation stale.
 - would create a key version over a secret that already exists outside the plan, delete one, or
-  cannot show the values (unknown until apply).
+  cannot show the values (unknown until apply);
+- changes `ai_mode` from `byo-api` to `saas` while the previous-keys list before the deploy is
+  non-empty or the api task definition still names `CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS`, or
+  changes `ai_mode` in the same deploy as the current key.
 
 It prints counts and version IDs only, never a key.
+
+**AI mode changes wait for the rotation.** In `saas` mode the api container gets neither key, so
+flipping a `byo-api` environment to `saas` mid-rotation would hide the previous keys from the api
+before its credentials are re-encrypted. Before the platform apply, `apply_platform` therefore
+also runs `scripts/ci/refuse_credential_keyring_mode_change.py` on the committed workload state
+(`terraform state pull`), so a refused flip changes nothing; an empty state (greenfield), an
+unchanged mode and a flip to `byo-api` pass, and an unreadable state fails the run. A mode
+change whose current key differs from the deployed one (the secret, or the generated key when the
+secret is empty) is refused too: rotate and change the mode in separate deploys. Finish the
+rotation through step 8 and deploy once more before changing the mode. The speculative `plan`
+job previews the keyring guard on its workload plan, non-fatally like that plan itself; the
+binding checks are the ones in `apply_platform` and `apply`. `100-validate-prereqs` lists
+`CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` as optional, and `330-teardown`'s destroy plan passes
+it like every other workload plan.
 
 **Use environment secrets.** For the duration of a rotation, set `CNA_CREDENTIAL_ENCRYPTION_KEY`
 and `CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` (and the confirmation variable) on the GitHub
@@ -1156,9 +1173,18 @@ Steps, per environment (`ENV` is `dev` or `hub`):
    delete the confirmation variable afterwards.
 
 Re-run steps 5 to 7 if anything wrote with the old key in between (a replica that had not
-drained, a restored backup). Not covered yet, and tracked on #181: binding the staging and the
-clean dry run to a recorded execution, a guard for switching `byo-api` to `saas` mid-rotation, and
-a verified image floor.
+drained, a restored backup).
+
+**What the 1.0 control does not cover** (owner decisions on #181). The staging rule, the retire
+confirmation and the dry-run evidence the operator records in steps 5 to 7 are the control:
+nothing binds the staging to a recorded rollout or the clean dry run to a task execution, and
+there are no two-stage detach markers; those wait for a live rehearsal in dev. The image floor
+is the Core #165 row that #229 adds to `scripts/ci/check_rollback_schema_floor.py`; until #229
+merges, only the older migration floor is enforced, so do not stage previous keys on an image
+older than the Core #165 reader (`9aab3d5`). Once merged, every `210` and `220` deploy enforces
+it. A key changed in Secrets Manager outside Terraform is not drift that
+`350`/`360` report: a new `AWSCURRENT` version leaves the version Terraform tracks in place
+(hashicorp/terraform-provider-aws#35042), so rotate only through the GitHub secrets and `210`.
 
 #### Egress DNS allowlist (AWS R-006)
 

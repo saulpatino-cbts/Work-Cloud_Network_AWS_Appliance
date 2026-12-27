@@ -171,6 +171,57 @@ class KeyringGuardTests(unittest.TestCase):
         guard.check(document, "")
 
 
+def api_definitions(with_previous: bool) -> str:
+    secrets = [{"name": "CREDENTIAL_ENCRYPTION_KEY", "valueFrom": "arn:aws:secretsmanager:r:1:secret:p/credential-encryption-key-x"}]
+    if with_previous:
+        secrets.append(
+            {"name": "CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS", "valueFrom": "arn:aws:secretsmanager:r:1:secret:p/credential-encryption-keys-previous-x"}
+        )
+    return json.dumps([{"name": "api", "secrets": secrets}])
+
+
+def with_mode(document, before, after, api_previous=None):
+    """Add the ai_mode output change and, optionally, the api task definition's prior value."""
+    document["output_changes"] = {"ai_mode": {"actions": ["update"], "before": before, "after": after}}
+    if api_previous is not None:
+        defs = api_definitions(api_previous)
+        document["resource_changes"].append(
+            change(guard.API_TASK, ["delete", "create"], {"container_definitions": defs}, {"container_definitions": "[]"})
+        )
+    return document
+
+
+class ModeChangeTests(unittest.TestCase):
+    assertRefused = KeyringGuardTests.assertRefused
+
+    def test_byo_to_saas_with_previous_keys_is_refused(self):
+        self.assertRefused(with_mode(update(A, A, B, B), "byo-api", "saas", api_previous=True), "previous-keys list still holds 1 key(s)")
+
+    def test_byo_to_saas_with_the_api_still_naming_the_secret_is_refused(self):
+        self.assertRefused(with_mode(update(A, A, "none", "none"), "byo-api", "saas", api_previous=True), "still names")
+
+    def test_byo_to_saas_after_cleanup_passes(self):
+        info = guard.check(with_mode(update(A, A, "none", "none"), "byo-api", "saas", api_previous=False), "")
+        self.assertTrue(any("already cleaned up" in line for line in info))
+
+    def test_greenfield_unchanged_and_saas_to_byo_pass(self):
+        guard.check(with_mode(update(A, A, B, B), None, "saas"), "")
+        guard.check(with_mode(update(A, A, B, B), "byo-api", "byo-api", api_previous=True), "")
+        info = guard.check(with_mode(update(A, A, B, B), "saas", "byo-api"), "")
+        self.assertFalse(any("cleaned up" in line for line in info))
+
+    def test_mode_change_with_a_key_change_is_refused(self):
+        self.assertRefused(with_mode(update(A, B, B, A), "saas", "byo-api"), "Deploy the key rotation and the mode change separately")
+
+    def test_unreadable_mode_or_api_definition_is_refused(self):
+        self.assertRefused(with_mode(update(A, A, "none", "none"), "byo-api", 3), "not readable")
+        document = with_mode(update(A, A, "none", "none"), "byo-api", "saas", api_previous=False)
+        document["resource_changes"][-1]["change"]["before"]["container_definitions"] = "{not json"
+        self.assertRefused(document, "container_definitions is not readable")
+        del document["resource_changes"][-1]["change"]["before"]["container_definitions"]
+        self.assertRefused(document, "prior `container_definitions` is not readable")
+
+
 class CommandLineTests(unittest.TestCase):
     def run_guard(self, document, **env):
         return subprocess.run(

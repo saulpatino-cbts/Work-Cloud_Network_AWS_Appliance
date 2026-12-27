@@ -7960,6 +7960,7 @@ class TeardownRecoverabilityTests(_ShellStepTestCase):
         self.assertIn("must both be configured", result.stdout)
         self.assertEqual(argv.read_text(encoding="utf-8"), "")
 KEYRING_GUARD_SCRIPT = "scripts/ci/refuse_credential_keyring_plan.py"
+MODE_GUARD_SCRIPT = "scripts/ci/refuse_credential_keyring_mode_change.py"
 DESTRUCTIVE_GUARD_SCRIPT = "scripts/ci/refuse_destructive_plan.py"
 
 
@@ -7968,7 +7969,7 @@ class CredentialKeyringWiringTests(unittest.TestCase):
     workload plan 210 can apply passes the keyring guard first."""
 
     def test_every_job_that_plans_the_workload_also_gets_the_previous_keys(self):
-        for name in ("210-deploy.yml", "350-drift-dev.yml", "360-drift-prod.yml"):
+        for name in ("210-deploy.yml", "330-teardown.yml", "350-drift-dev.yml", "360-drift-prod.yml"):
             text = (WORKFLOWS / name).read_text(encoding="utf-8")
             current = text.count("TF_VAR_credential_encryption_key:")
             previous = text.count(
@@ -8019,6 +8020,55 @@ class CredentialKeyringWiringTests(unittest.TestCase):
     def test_the_guard_regression_tests_run_in_300_validate(self):
         text = (WORKFLOWS / "300-validate.yml").read_text(encoding="utf-8")
         self.assertIn("python3 scripts/ci/test_refuse_credential_keyring_plan.py", text)
+        self.assertIn("python3 scripts/ci/test_refuse_credential_keyring_mode_change.py", text)
+
+    def test_the_teardown_plan_gets_the_previous_keys(self):
+        step = workflow_step("330-teardown.yml", "terraform-destroy", "Terraform plan -destroy (workload)")
+        self.assertEqual(
+            step["env"].get("TF_VAR_credential_encryption_keys_previous"),
+            "${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS }}",
+        )
+
+    def test_100_lists_the_previous_keys_secret_as_optional(self):
+        text = (WORKFLOWS / "100-validate-prereqs.yml").read_text(encoding="utf-8")
+        self.assertIn(
+            "V_CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS }}", text
+        )
+        line = next(row for row in text.splitlines() if 'check_secret "CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS"' in row)
+        self.assertNotIn("all workflows", line, "the previous-keys secret is optional")
+        self.assertRegex(line, r'"\$V_CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS"\s+"[^"]+"')
+
+    def test_the_mode_guard_reads_workload_state_before_the_platform_apply(self):
+        steps = _steps(_deploy_workflow()["jobs"][PUBLISHING_JOB])
+        guards = [i for i, s in enumerate(steps) if MODE_GUARD_SCRIPT in (s.get("run") or "")]
+        self.assertEqual(len(guards), 1)
+        guard = steps[guards[0]]
+        self.assertIn("terraform state pull |", guard["run"])
+        self.assertIn("pipefail", guard["run"], "a failed state pull must fail the step, not read as greenfield")
+        self.assertTrue(str(guard.get("working-directory")).endswith("/workload"))
+        self.assertEqual(guard["env"].get("AI_MODE"), "${{ inputs.ai_mode }}")
+        self.assertNotIn("continue-on-error", guard)
+        platform_apply = next(
+            i for i, s in enumerate(steps)
+            if "terraform apply" in (s.get("run") or "") and "/workload" not in str(s.get("working-directory"))
+        )
+        self.assertLess(guards[0], platform_apply, "the mode guard must run before anything is applied")
+
+    def test_the_speculative_plan_previews_the_keyring_guard(self):
+        steps = _steps(_deploy_workflow()["jobs"]["plan"])
+        plan_index = next(i for i, s in enumerate(steps) if s.get("name") == "Terraform plan (workload)")
+        self.assertEqual(steps[plan_index].get("id"), "workload_plan")
+        previews = [i for i, s in enumerate(steps) if KEYRING_GUARD_SCRIPT in (s.get("run") or "")]
+        self.assertEqual(len(previews), 1)
+        preview = steps[previews[0]]
+        self.assertGreater(previews[0], plan_index)
+        self.assertEqual(preview.get("if"), "steps.workload_plan.outcome == 'success'")
+        self.assertIs(preview.get("continue-on-error"), True, "the speculative plan is non-fatal; so is its preview")
+        self.assertEqual(preview.get("working-directory"), steps[plan_index].get("working-directory"))
+        self.assertEqual(
+            preview["env"].get("CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION"),
+            "${{ vars.CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION }}",
+        )
 
 
 class RegistryCatalogV2Tests(_ShellStepTestCase):

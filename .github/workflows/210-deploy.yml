@@ -1099,6 +1099,7 @@ jobs:
       # yet. The apply job re-plans workload after platform apply, so this artifact is
       # only useful for incremental (day-2) drift-preview; a failure here is non-fatal.
       - name: Terraform plan (workload)
+        id: workload_plan
         continue-on-error: true
         working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
         env:
@@ -1218,6 +1219,21 @@ jobs:
             -var="custom_domain_name=${CUSTOM_DOMAIN_NAME}" \
             -var="alarm_notification_email=${ALARM_NOTIFICATION_EMAIL}" \
             "${OPTIONAL_TERRAFORM_ARGS[@]}"
+
+      # AWS #181: preview the credential keyring guard on the speculative
+      # workload plan, so a plan that would lose a key or flip ai_mode before
+      # the keyring is cleaned up shows up before anyone approves anything.
+      # Non-fatal, like the speculative plan itself (greenfield has none): the
+      # binding check is the same guard in apply_platform and apply, which fails
+      # the release. Prints no key.
+      - name: Preview the credential keyring guard on the speculative workload plan
+        if: steps.workload_plan.outcome == 'success'
+        continue-on-error: true
+        working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
+        env:
+          PLAN_LABEL: ${{ inputs.environment }}/workload (speculative)
+          CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION: ${{ vars.CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION }}
+        run: terraform show -json tfplan | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_credential_keyring_plan.py"
 
       # Built with jq so every value is JSON-escaped: the images and the
       # source_* fields arrive from a dispatch payload, never from this repo.
@@ -1490,6 +1506,25 @@ jobs:
           PROTECTED_RESOURCE_TYPES: aws_cloudwatch_log_group,aws_db_instance,aws_s3_bucket
           PLAN_LABEL: ${{ inputs.environment }}/platform
         run: terraform show -json tfplan | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_destructive_plan.py"
+
+      # AWS #181: refuse a byo-api -> saas flip while the previous credential
+      # keys are still in use (non-empty list, or the api task definition still
+      # names the secret), read from the committed workload state BEFORE the
+      # platform apply so a refused flip changes nothing. The saved workload
+      # plan is checked again by the keyring guard below. Any mode change whose
+      # requested current key (the secret, or the generated key in state when
+      # it is empty) differs from the deployed one is refused here too, so a
+      # rotation and a mode change never share a deploy. A greenfield (empty)
+      # state passes; an unreadable one fails closed. Prints no key.
+      - name: Refuse an AI mode change before the previous credential keys are retired
+        working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
+        env:
+          AI_MODE: ${{ inputs.ai_mode }}
+          REQUESTED_CREDENTIAL_KEY: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
+          STATE_LABEL: ${{ inputs.environment }}/workload
+        run: |
+          set -euo pipefail
+          terraform state pull | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_credential_keyring_mode_change.py"
 
       - name: Terraform apply (platform)
         run: terraform apply -auto-approve tfplan

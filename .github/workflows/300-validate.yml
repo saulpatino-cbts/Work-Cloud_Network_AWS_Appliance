@@ -106,6 +106,9 @@ jobs:
       # plan, exercised on mocked plan JSON.
       - name: Credential keyring plan guard regression tests
         run: python3 scripts/ci/test_refuse_credential_keyring_plan.py
+      # AWS #181: the pre-platform ai_mode guard, on mocked workload state JSON.
+      - name: Credential keyring mode guard regression tests
+        run: python3 scripts/ci/test_refuse_credential_keyring_mode_change.py
       - name: Rollback target resolver regression tests
         run: python3 scripts/ci/test_resolve_rollback_target.py
       # AWS #168: the irreversible-migration floor that 210 and 220 call

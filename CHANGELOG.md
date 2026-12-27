@@ -12,6 +12,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Credential keyring follow-ups: AI mode guard, plan preview, 100/330 wiring
+  ([#181](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/181)).**
+  `210`'s `apply_platform` runs the new
+  `scripts/ci/refuse_credential_keyring_mode_change.py` on the committed workload
+  state before the platform apply and refuses a `byo-api` → `saas` flip while
+  the previous-keys list is non-empty or the api task definition still names
+  `CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS`; greenfield, an unchanged mode and a flip
+  to `byo-api` pass, an unreadable state (including a missing attribute on a
+  present resource) fails closed, and no key is printed. It also refuses any mode
+  change whose requested current key (the secret, or the generated key in state)
+  differs from the deployed one, before the platform apply.
+  `refuse_credential_keyring_plan.py` enforces the same rule on the saved
+  workload plan (the `ai_mode` output change) and also refuses a mode change in
+  the same plan as a current-key change. The speculative `plan` job previews the
+  keyring guard, non-fatally like that plan. `100-validate-prereqs` lists
+  `CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` as optional and `330-teardown`'s
+  workload destroy plan passes it. Owner decisions (recommended options) on the
+  rest of PR #219's deferred list: staging proof bound to a rollout identity,
+  execution-bound dry-run evidence and Azure-style detach markers are deferred
+  past 1.0 pending a live dev rehearsal — the 1.0 control is the one-release
+  staging rule, `CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION` and the
+  operator-recorded dry runs; the Core #165 image floor is to be satisfied by
+  #229's migration-floor row (still open when this merged; until then only the
+  older floor is enforced); legacy Base64 normalization is not done (Core decision
+  `keep_blocked`); a live `AWSCURRENT` comparison in `350`/`360` is deferred, and
+  the README records that their plans do not detect an out-of-band version
+  (hashicorp/terraform-provider-aws#35042).
 - **Break-glass revocation on deploy is a no-op here (AWS #213, core #322 / core PR #345).**
   Core #345 makes a migrator run with `LOCAL_ADMIN_PASSWORD` unset or blank clear every local
   admin's password and sessions. This appliance never injects that variable and seeds no
