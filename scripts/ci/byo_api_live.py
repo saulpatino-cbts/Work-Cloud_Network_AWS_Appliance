@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""The lasting byo-api sources for the byo-api exit guard (AWS #245).
+
+It reads the live ECS web and api task definitions; `byo_api_marker.py`
+holds the SSM marker. Any AWS error other than a missing cluster, service or
+parameter is a Refusal: a guard that cannot read a source must not pass.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+
+SAAS = "saas"
+BYO = "byo-api"
+CONFIRM_VARIABLE = "CNA_BYO_EXIT_CONFIRMED"
+DESCRIBE_TASKS_BATCH = 100
+NOT_FOUND = ("ClusterNotFoundException", "ServiceNotFoundException")
+
+
+class Refusal(Exception):
+    """A reason to refuse the release."""
+
+
+def names(prefix: str) -> dict:
+    """The ECS cluster, the web and api services, and the marker for one environment."""
+    if not prefix.strip():
+        raise Refusal("NAME_PREFIX is not set, so the live ECS services and the BYO marker cannot be read.")
+    return {
+        "cluster": f"{prefix}-cluster",
+        "services": (f"{prefix}-web", f"{prefix}-api"),
+        "marker": f"/{prefix}/byo-api-active",
+    }
+
+
+def run_aws(args: list) -> tuple:
+    """Run one AWS CLI call; return (exit code, stdout, stderr)."""
+    try:
+        done = subprocess.run(
+            ["aws", *args, "--output", "json"], capture_output=True, text=True, check=False, timeout=120
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return 255, "", str(error)
+    return done.returncode, done.stdout, done.stderr
+
+
+def _call(aws, args: list, what: str, tolerated=()) -> object:
+    """Parsed JSON of one call; None when the error is a tolerated not-found; Refusal otherwise."""
+    code, out, err = aws(args)
+    if code != 0:
+        if any(marker in err for marker in tolerated):
+            return None
+        hint = " Re-run the bootstrap so the deploy role holds the new grant." if "AccessDenied" in err else ""
+        raise Refusal(f"{what} failed (exit {code}), so a live byo-api environment cannot be ruled out.{hint}")
+    try:
+        return json.loads(out) if out.strip() else {}
+    except ValueError:
+        raise Refusal(f"{what} did not return JSON.") from None
+
+
+def _failures(document: dict, what: str) -> None:
+    unexpected = [f for f in document.get("failures") or [] if f.get("reason") != "MISSING"]
+    if unexpected:
+        raise Refusal(f"{what} reported failures ({', '.join(str(f.get('reason')) for f in unexpected)}).")
+
+
+def task_definition_mode(aws, arn: str, cache: dict):
+    """CNA_AI_MODE of a task definition: byo-api if any container says so, None if none says."""
+    if arn not in cache:
+        document = _call(aws, ["ecs", "describe-task-definition", "--task-definition", arn], f"reading {arn}")
+        modes = set()
+        for container in (document or {}).get("taskDefinition", {}).get("containerDefinitions") or []:
+            for variable in container.get("environment") or []:
+                if variable.get("name") == "CNA_AI_MODE":
+                    modes.add(variable.get("value"))
+        cache[arn] = BYO if BYO in modes else (SAAS if modes == {SAAS} else None)
+    return cache[arn]
+
+
+def _deployment_definitions(service: dict) -> list:
+    """(where, task definition) for every deployment that still has running or pending tasks."""
+    name = service.get("serviceName", "?")
+    return [
+        (f"{name} deployment {deployment.get('status', '?')}", deployment.get("taskDefinition"))
+        for deployment in service.get("deployments") or []
+        if (deployment.get("runningCount") or 0) + (deployment.get("pendingCount") or 0) > 0
+    ]
+
+
+def _task_arns(aws, cluster: str, name: str) -> list:
+    """Every task the service still lists, desired RUNNING or STOPPED (a stopping task can still serve)."""
+    arns = []
+    for desired in ("RUNNING", "STOPPED"):
+        listed = _call(
+            aws,
+            ["ecs", "list-tasks", "--cluster", cluster, "--service-name", name, "--desired-status", desired],
+            f"ecs list-tasks {name} {desired}",
+            NOT_FOUND,
+        )
+        arns.extend((listed or {}).get("taskArns") or [])
+    return arns
+
+
+def _task_definitions(aws, cluster: str, name: str, arns: list) -> list:
+    """(where, task definition) for every listed task that has not reached STOPPED."""
+    found = []
+    for start in range(0, len(arns), DESCRIBE_TASKS_BATCH):
+        batch = arns[start : start + DESCRIBE_TASKS_BATCH]
+        tasks = _call(aws, ["ecs", "describe-tasks", "--cluster", cluster, "--tasks", *batch], f"ecs describe-tasks {name}", NOT_FOUND)
+        if tasks is None:
+            continue
+        _failures(tasks, f"ecs describe-tasks {name}")
+        found.extend(
+            (f"{name} task {task.get('lastStatus', '?')}", task.get("taskDefinitionArn"))
+            for task in tasks.get("tasks") or []
+            if task.get("lastStatus") != "STOPPED"
+        )
+    return found
+
+
+def live_task_definitions(aws, cluster: str, services: tuple) -> list:
+    """(where, task definition ARN) for every live web and api deployment and task."""
+    described = _call(
+        aws,
+        ["ecs", "describe-services", "--cluster", cluster, "--services", *services],
+        "ecs describe-services",
+        NOT_FOUND,
+    )
+    if described is None:
+        return []
+    _failures(described, "ecs describe-services")
+    found = []
+    for service in described.get("services") or []:
+        if service.get("status") == "INACTIVE":
+            continue
+        name = service.get("serviceName", "?")
+        found.extend(_deployment_definitions(service))
+        found.extend(_task_definitions(aws, cluster, name, _task_arns(aws, cluster, name)))
+    return found
+
+
+def live_not_saas(aws, cluster: str, services: tuple, cache: dict) -> list:
+    """Where live ECS still runs a task definition that is byo-api or names no mode."""
+    return sorted(
+        {where for where, arn in live_task_definitions(aws, cluster, services) if task_definition_mode(aws, arn, cache) != SAAS}
+    )
+
+
+def parse_confirmation(value: str) -> bool:
+    """True only for the literal `true`; False for empty or `false`; refuse anything else."""
+    if value in ("", "false"):
+        return False
+    if value == "true":
+        return True
+    raise Refusal(
+        f"{CONFIRM_VARIABLE} must be empty, `false` or `true` (exactly, lower case); refusing to guess what it means."
+    )

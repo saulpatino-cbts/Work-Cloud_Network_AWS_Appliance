@@ -9289,7 +9289,7 @@ class ByoExitGuardWiringTests(unittest.TestCase):
         for name in ('cluster_name = "${var.name_prefix}-cluster"', 'api_service_name = "${var.name_prefix}-api"',
                      'web_service_name = "${var.name_prefix}-web"'):
             self.assertIn(name, locals_tf)
-        script = (ROOT / BYO_EXIT_GUARD_SCRIPT).read_text(encoding="utf-8")
+        script = (ROOT / "scripts/ci/byo_api_live.py").read_text(encoding="utf-8")
         for fragment in ('f"{prefix}-cluster"', 'f"{prefix}-web"', 'f"{prefix}-api"', 'f"/{prefix}/byo-api-active"'):
             self.assertIn(fragment, script)
 

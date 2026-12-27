@@ -146,40 +146,53 @@ class FakeAws:
     def __call__(self, args):
         self.calls.append(args)
         key = " ".join(args[:2])
-        failed = self.fail(key)
-        if failed:
-            return failed
-        if key == "ecs describe-services":
-            names = args[args.index("--services") + 1 :]
-            found = [self.services[n] for n in names if n in self.services]
-            missing = [{"arn": n, "reason": "MISSING"} for n in names if n not in self.services]
-            return 0, json.dumps({"services": found, "failures": missing}), ""
-        if key == "ecs list-tasks":
-            service = args[args.index("--service-name") + 1]
-            desired = args[args.index("--desired-status") + 1]
-            arns = [arn for arn, t in self.tasks.items() if t["service"] == service and t["desired"] == desired]
-            return 0, json.dumps({"taskArns": arns}), ""
-        if key == "ecs describe-tasks":
-            arns = args[args.index("--tasks") + 1 :]
-            tasks = [
-                {"taskArn": a, "lastStatus": self.tasks[a]["last"], "taskDefinitionArn": self.tasks[a]["td"]} for a in arns
-            ]
-            return 0, json.dumps({"tasks": tasks, "failures": []}), ""
-        if key == "ecs describe-task-definition":
-            return 0, json.dumps(task_definition(self.definitions[args[-1]])), ""
-        if key == "ssm get-parameter":
-            if self.marker:
-                return 0, json.dumps({"Parameter": {"Name": MARKER, "Value": "byo-api"}}), ""
-            return 254, "", "An error occurred (ParameterNotFound) when calling the GetParameter operation"
-        if key == "ssm put-parameter":
-            self.marker = True
-            return 0, "{}", ""
-        if key == "ssm delete-parameter":
-            if not self.marker:
-                return 254, "", "An error occurred (ParameterNotFound) when calling the DeleteParameter operation"
-            self.marker = False
-            return 0, "", ""
-        raise AssertionError(f"unexpected call {args}")
+        handler = {
+            "ecs describe-services": self.describe_services,
+            "ecs list-tasks": self.list_tasks,
+            "ecs describe-tasks": self.describe_tasks,
+            "ecs describe-task-definition": self.describe_task_definition,
+            "ssm get-parameter": self.get_parameter,
+            "ssm put-parameter": self.put_parameter,
+            "ssm delete-parameter": self.delete_parameter,
+        }.get(key)
+        if handler is None:
+            raise AssertionError(f"unexpected call {args}")
+        return self.fail(key) or handler(args)
+
+    def describe_services(self, args):
+        names = args[args.index("--services") + 1 :]
+        found = [self.services[n] for n in names if n in self.services]
+        missing = [{"arn": n, "reason": "MISSING"} for n in names if n not in self.services]
+        return 0, json.dumps({"services": found, "failures": missing}), ""
+
+    def list_tasks(self, args):
+        service = args[args.index("--service-name") + 1]
+        desired = args[args.index("--desired-status") + 1]
+        arns = [arn for arn, t in self.tasks.items() if t["service"] == service and t["desired"] == desired]
+        return 0, json.dumps({"taskArns": arns}), ""
+
+    def describe_tasks(self, args):
+        arns = args[args.index("--tasks") + 1 :]
+        tasks = [{"taskArn": a, "lastStatus": self.tasks[a]["last"], "taskDefinitionArn": self.tasks[a]["td"]} for a in arns]
+        return 0, json.dumps({"tasks": tasks, "failures": []}), ""
+
+    def describe_task_definition(self, args):
+        return 0, json.dumps(task_definition(self.definitions[args[-1]])), ""
+
+    def get_parameter(self, args):
+        if self.marker:
+            return 0, json.dumps({"Parameter": {"Name": MARKER, "Value": "byo-api"}}), ""
+        return 254, "", "An error occurred (ParameterNotFound) when calling the GetParameter operation"
+
+    def put_parameter(self, args):
+        self.marker = True
+        return 0, "{}", ""
+
+    def delete_parameter(self, args):
+        if not self.marker:
+            return 254, "", "An error occurred (ParameterNotFound) when calling the DeleteParameter operation"
+        self.marker = False
+        return 0, "", ""
 
 
 def service(name, *deployments, status="ACTIVE"):
