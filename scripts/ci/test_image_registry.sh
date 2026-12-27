@@ -74,7 +74,7 @@ chmod +x "$WORK/bin/"*
 
 export DOCKER_BIN="$WORK/bin/docker" AWS_BIN="$WORK/bin/aws" VERIFY_SIGNATURE_BIN="$WORK/bin/verify"
 export MOCK_REGISTRY="$WORK/registry" MOCK_LOG="$WORK/log"
-unset VENDOR_ECR_REPOSITORY IMAGE_REGISTRY_FALLBACK DEPLOY_MODE CATALOG_DIR EFFECTIVE_API_IMAGE EFFECTIVE_WEB_IMAGE MOCK_SERVE_AS MOCK_NEWLINE
+unset VENDOR_ECR_REPOSITORY IMAGE_REGISTRY_FALLBACK REGISTRY_FALLBACK_INPUT SBOM_POLICY_BIN DEPLOY_MODE CATALOG_DIR EFFECTIVE_API_IMAGE EFFECTIVE_WEB_IMAGE MOCK_SERVE_AS MOCK_NEWLINE
 
 canonical() { echo "docker.io/acme/cna:$1-sha-abc1234@$2"; }
 run() { : > "$MOCK_LOG"; bash "$SUT" "$@" 2> "$WORK/err"; }
@@ -84,6 +84,11 @@ run() { : > "$MOCK_LOG"; bash "$SUT" "$@" 2> "$WORK/err"; }
 [ "$(VENDOR_ECR_REPOSITORY="$REPO" run resolve-repository)" = "$REPO" ] && pass "configured ECR repository" || bad "configured ECR repository"
 [ "$(VENDOR_ECR_REPOSITORY="$REPO" IMAGE_REGISTRY_FALLBACK=dockerhub run resolve-repository)" = "" ] && pass "explicit fallback selects Docker Hub" || bad "explicit fallback"
 VENDOR_ECR_REPOSITORY="$REPO" IMAGE_REGISTRY_FALLBACK=true run resolve-repository > /dev/null && bad "unknown fallback value accepted" || pass "unknown fallback value refused"
+[ "$(VENDOR_ECR_REPOSITORY="$REPO" REGISTRY_FALLBACK_INPUT=dockerhub run resolve-repository)" = "" ] && pass "per-run fallback input selects Docker Hub" || bad "per-run fallback input"
+[ "$(VENDOR_ECR_REPOSITORY="$REPO" REGISTRY_FALLBACK_INPUT=none run resolve-repository)" = "$REPO" ] && pass "fallback input 'none' keeps ECR" || bad "fallback input none"
+VENDOR_ECR_REPOSITORY="$REPO" REGISTRY_FALLBACK_INPUT=ecr run resolve-repository > /dev/null && bad "unknown fallback input accepted" || pass "unknown fallback input refused"
+[ "$(VENDOR_ECR_REPOSITORY="$REPO" REGISTRY_FALLBACK_INPUT=none IMAGE_REGISTRY_FALLBACK=dockerhub run resolve-repository)" = "" ] && pass "fallback input 'none' defers to the standing variable" || bad "fallback input none defers"
+VENDOR_ECR_REPOSITORY="$REPO" REGISTRY_FALLBACK_INPUT=ecr IMAGE_REGISTRY_FALLBACK=dockerhub run resolve-repository > /dev/null && bad "unknown fallback input masked by the variable" || pass "unknown fallback input refused even with the variable set"
 VENDOR_ECR_REPOSITORY="docker.io/acme/cna" run resolve-repository > /dev/null && bad "non-ECR repository accepted" || pass "non-ECR repository refused"
 
 mkdir -p "$WORK/catalog"
@@ -114,6 +119,28 @@ run verify api "$(canonical api "sha256:$(printf '%064d' 7)")" "$REPO" > /dev/nu
 grep -q 'docker.io' "$MOCK_LOG" && bad "Docker Hub contacted in ECR mode" || pass "Docker Hub never contacted in ECR mode"
 run verify api "$API" "" > /dev/null && [ "$(cat "$MOCK_LOG")" = "verify api $API" ] \
   && pass "Docker Hub mode goes straight to the signature verifier" || bad "verify Docker Hub mode"
+
+# --- verify-sbom (any registry) ---
+run verify-sbom api "$API" > /dev/null && grep -qx "buildx imagetools inspect --raw docker.io/acme/cna@$ATT_SBOM" "$MOCK_LOG" \
+  && pass "Docker Hub SBOM read from the same repository" || bad "verify-sbom Docker Hub good"
+grep -q '^verify ' "$MOCK_LOG" && bad "verify-sbom ran the signature verifier" || pass "verify-sbom checks only the SBOM"
+run verify-sbom api "$(canonical api "$NOSBOM")" > /dev/null && bad "Docker Hub missing SBOM accepted" || pass "Docker Hub missing SBOM refused"
+run verify-sbom api "$(canonical api "$NOATT")" > /dev/null && bad "Docker Hub missing attestation accepted" || pass "Docker Hub missing attestation refused"
+run verify-sbom api "$REPO:api-sha-abc1234@$GOOD" > /dev/null && pass "ECR reference accepted by verify-sbom" || bad "verify-sbom ECR"
+run verify-sbom api "docker.io/acme/cna:api-sha-abc1234" > /dev/null && bad "unpinned reference accepted" || pass "unpinned reference refused"
+
+# --- sbom-check (Docker Hub mode, catalog policy) ---
+printf '#!/usr/bin/env bash\nprintf "policy %%s\\n" "$*" >> "$MOCK_LOG"\necho "$MOCK_POLICY"\n' > "$WORK/bin/policy"
+chmod +x "$WORK/bin/policy"
+[ "$(SBOM_POLICY_BIN="$WORK/bin/policy" MOCK_POLICY=true run sbom-check api "$API" | tail -n1)" = required ] \
+  && grep -qx "policy $API" "$MOCK_LOG" && grep -q "inspect --raw docker.io/acme/cna@$ATT_SBOM" "$MOCK_LOG" \
+  && pass "catalog v2 image: SBOM required and found" || bad "sbom-check v2 good"
+SBOM_POLICY_BIN="$WORK/bin/policy" MOCK_POLICY=true run sbom-check api "$(canonical api "$NOSBOM")" > /dev/null \
+  && bad "catalog v2 image without SBOM accepted" || pass "catalog v2 image without SBOM refused"
+[ "$(SBOM_POLICY_BIN="$WORK/bin/policy" MOCK_POLICY=false run sbom-check api "$(canonical api "$NOATT")")" = not-required ] \
+  && ! grep -q imagetools "$MOCK_LOG" && pass "catalog v1 (rollback) image: SBOM not required" || bad "sbom-check v1"
+SBOM_POLICY_BIN="$WORK/bin/policy" MOCK_POLICY=maybe run sbom-check api "$API" > /dev/null && bad "odd policy answer accepted" || pass "odd policy answer refused"
+SBOM_POLICY_BIN=false run sbom-check api "$API" > /dev/null && bad "policy failure accepted" || pass "policy failure refused"
 
 # --- login ---
 run login "$REPO" > /dev/null && grep -qx "aws ecr get-login-password --region us-east-1" "$MOCK_LOG" \

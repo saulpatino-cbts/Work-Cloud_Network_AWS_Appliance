@@ -42,6 +42,10 @@ permissions:
 
 env:
   TF_IN_AUTOMATION: true
+  # AWS #174: scopes the deploy role's ECR read to the vendor repository CI
+  # verifies images in. From the repository variable, never the release record,
+  # so a Docker Hub rollback or fallback run does not withdraw it.
+  TF_VAR_vendor_image_repository: ${{ vars.VENDOR_ECR_REPOSITORY }}
   DOCKERHUB_NAMESPACE: ${{ vars.DOCKERHUB_NAMESPACE }}
   # Inputs reach the shell only through env, never expanded into a script.
   ENVIRONMENT: ${{ github.event.inputs.environment }}
@@ -450,6 +454,10 @@ jobs:
           # gate on; derive it from the record so its teardown still plans.
           ENABLE_BYO_API_FLAG=false
           if [ "$AI_MODE" = "byo-api" ]; then ENABLE_BYO_API_FLAG=true; fi
+          # AWS #174: destroy with the registry the release was pulled from, as
+          # 350/360 plan with it. A record without it predates catalog v2
+          # (Docker Hub), so the Docker Hub pull credential is planned too.
+          export TF_VAR_image_repository="$(catalog_value '.image_repository' "")"
           source "$GITHUB_WORKSPACE/scripts/ci/resolve_byo_ai_config.sh"
           resolve_byo_ai_config "$AI_MODE" "$VAR_AI_ENGINE_DEFAULT" "$VAR_BYO_AI_PROVIDERS" "$ENABLE_BYO_API_FLAG"
           export TF_VAR_enable_byo_api="$ENABLE_BYO_API"

@@ -661,6 +661,42 @@ class WebTLSFloorTests(unittest.TestCase):
                 self.assertEqual(tls_floor.main(self.reference), expected)
                 get.assert_called_once_with(f"compare/{floor}...{commit}?per_page=1")
 
+    def test_sbom_is_required_only_for_a_catalog_v2_release(self):
+        environ = {
+            "CORE_OWNER": "owner",
+            "CORE_REPO": "core",
+            "GH_TOKEN": "synthetic-token",
+            "IMAGE_SIGNING_IDENTITY": "https://github.com/owner/core/.github/workflows/200-build-images.yml@refs/heads/main",
+        }
+
+        def entry(extra):
+            page = self.page()
+            node = page["history"]["nodes"][0]["file"]["object"]
+            node["text"] = json.dumps({**json.loads(node["text"]), **extra})
+            return page
+
+        cli = f"{self.image}:sha-{tls_floor.TLS_FLOOR[:7]}@{self.digest}"
+        cli_page = entry({"images": {"cli": cli.split("@")[0]}, "digests": {"cli": f"{self.image}@{self.digest}"}})
+        for reference, page, printed, status in (
+            (self.reference, self.page(), "false", 0),
+            (self.reference, entry({"schema_version": 2}), "true", 0),
+            (self.reference, entry({"evidence": {"sbom": "buildkit-spdx"}}), "true", 0),
+            (cli, cli_page, "false", 0),
+            (cli, self.page(), None, 1),
+            (f"{self.image}:web-sha-{tls_floor.TLS_FLOOR[:7]}", self.page(), None, 1),
+        ):
+            with (
+                self.subTest(reference=reference, printed=printed),
+                patch.dict(os.environ, environ, clear=True),
+                patch.object(tls_floor, "catalog_page", return_value=page),
+                patch("builtins.print") as output,
+            ):
+                self.assertEqual(tls_floor.check_sbom_required(reference), status)
+                if printed is not None:
+                    output.assert_called_once_with(printed)
+        with patch.dict(os.environ, {**environ, "IMAGE_SIGNING_IDENTITY": "foreign"}, clear=True), patch("builtins.print"):
+            self.assertEqual(tls_floor.check_sbom_required(self.reference), 1)
+
 
 class RepositoryTests(unittest.TestCase):
     def test_the_variable_is_declared_with_a_safe_default_everywhere(self):

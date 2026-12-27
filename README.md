@@ -2261,8 +2261,8 @@ Configuration comes from three places, in this order of authority:
 | Variable | `IMAGE_SIGNING_IDENTITY` | The upstream core signing identity, `https://github.com/<core-owner>/<core-repo>/.github/workflows/200-build-images.yml@refs/heads/main` — `210` and `220` verify against this trust anchor |
 | Variable | `REQUIRE_SIGNED_IMAGE_ROLE` | Optional, default `false` (unset). `true` makes `scripts/ci/verify_image_signature.sh` (in `210`, `220` and `320`) also require the core's signed `role=<role>` annotation (`cosign verify -a role=<role>`, core #207, [AWS #125](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/125)); unset, empty or `false` leaves it off and the tag-prefix role check alone applies. **Any other value (`True`, `yes`, `1`) fails every verification** before cosign runs. It is not treated as off. **Do not set it to `true` until the oldest digest this appliance can still roll back to carries the annotation** — every digest signed before core #207 has none, so it would no longer verify, deploy or roll back. Record how that was determined on AWS #125 before flipping. Needs `COSIGN_VERSION` ≥ v3.0.3 |
 | Variable | `DOCKERHUB_NAMESPACE` | Docker Hub namespace of the `cna` images |
-| Variable | `VENDOR_ECR_REPOSITORY` | Optional. The vendor ECR repository the core mirrors every digest into (catalog v2 `registries.ecr`, core #355, [AWS #174](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/174)), `<12-digit account>.dkr.ecr.<region>.amazonaws.com/<name>`. Set, `210` and `220` pull from it by digest and verify the copy there; unset, they keep pulling from Docker Hub. See [Image registry](#image-registry-catalog-v2) |
-| Variable | `IMAGE_REGISTRY_FALLBACK` | Optional. Only the literal `dockerhub` makes `210`, `220` and `320` use Docker Hub while `VENDOR_ECR_REPOSITORY` is set — the contract's bounded, explicit fallback. Unset is off; any other value fails the run |
+| Variable | `VENDOR_ECR_REPOSITORY` | Optional. The vendor ECR repository the core mirrors every digest into (catalog v2 `registries.ecr`, core #355, [AWS #174](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/174)), `<12-digit account>.dkr.ecr.<region>.amazonaws.com/<name>`. Set, `210` and `220` pull from it by digest and verify the copy there, and `320` runs the CLI from it; unset, they keep pulling from Docker Hub. Also feeds the deploy role's ECR read (Terraform `vendor_image_repository`). See [Image registry](#image-registry-catalog-v2) |
+| Variable | `IMAGE_REGISTRY_FALLBACK` | Optional. Only the literal `dockerhub` makes `210`, `220` and `320` use Docker Hub while `VENDOR_ECR_REPOSITORY` is set — the contract's bounded, explicit fallback, for every run until it is removed. Unset is off; any other value fails the run. Prefer the per-run input `registry_fallback`, which wins when it is `dockerhub` |
 | Variable | `AUTO_UPDATE_DEV` | `false` freezes dev; anything else lets `230` redeploy it |
 | Variable | `ALLOW_DIRECT_ALB_INGRESS` | Optional escape hatch. The literal `true` reopens 80 and 443 to `0.0.0.0/0` on the ALB; unset, empty or anything else keeps the CloudFront-only restriction. Resolved to `-var="restrict_alb_ingress_to_cloudfront=..."` on every platform plan and destroy (`210`, `330`, `350`, `360`) |
 | Repository variables | `CNA_AWS_TARGET_ACCOUNT_ID_DEV`, `CNA_AWS_TARGET_ACCOUNT_ID_PROD` | Required exact account IDs; all AWS workflows fail before credentials if either is missing, malformed, mismatched, or shared |
@@ -2317,9 +2317,30 @@ variable is set ([AWS #174](https://github.com/saulpatino-cbts/Work-Cloud_Networ
   role annotation, under `REQUIRE_SIGNED_IMAGE_ROLE` unset).
 - **`220`** swaps an image only within the registry the live task already pulls
   from; changing registries is a `210` release.
-- **`320`** reads v2 (and refuses malformed v2) but still pulls the CLI from Docker
-  Hub — its session is S3-only — so it requires `IMAGE_REGISTRY_FALLBACK=dockerhub`
-  while `VENDOR_ECR_REPOSITORY` is set.
+- **`320`** runs the CLI from the vendor repository when it is set: it maps the
+  CLI digest from the core manifest to the ECR reference, mints a separate
+  15-minute ECR-read session from `AWS_DEPLOY_ROLE_ARN` (narrowed by an inline
+  session policy to `ecr:GetAuthorizationToken` and read on that one repository;
+  its credentials are step outputs only and never reach a container), verifies
+  the copy (digest, SBOM, signer, provenance) and runs exactly that reference. The
+  publishing S3 session is still minted last. Without a repository, or with the
+  fallback chosen, it logs in to Docker Hub as before.
+- **Per-run fallback.** `210`, `220` and `320` take the dispatch input
+  `registry_fallback` (choice `none` | `dockerhub`, default `none`; the same
+  input as the Azure sibling). `dockerhub` forces Docker Hub for this run;
+  `none` defers to the standing repository variable
+  `IMAGE_REGISTRY_FALLBACK=dockerhub`; any other value fails the run, even with
+  the variable set. The input is preferred because it lasts one run. `210`'s
+  `workflow_call` declares it too (string, default `none`). Under
+  `workflow_call` (`230` → `210`) the input is absent, which is `none`, so `230`
+  is unchanged. A fallback run still verifies the Docker Hub image in full, and
+  is named in the step summary.
+- **SBOM in Docker Hub mode.** For a catalog-v2 image, a Docker Hub run also
+  requires the BuildKit SPDX SBOM in the signed index
+  (`image_registry.sh verify-sbom`). A v1 entry or a rollback target released
+  before v2 carries no SBOM promise and stays deployable.
+- **Teardown.** `330` passes the `image_repository` recorded in the catalog to
+  the workload destroy plan, as `350` and `360` pass it to their plans.
 
 **Owner actions before setting `VENDOR_ECR_REPOSITORY`** (none of them is made
 by this repository): the vendor repository policy must allow pull
@@ -2328,8 +2349,15 @@ by this repository): the vendor repository policy must allow pull
 environment's ECS task execution role (cross-account pulls need both sides); the
 deploy role needs ECR read for verification (`ecr:GetAuthorizationToken`,
 `ecr:BatchGetImage`, `ecr:GetDownloadUrlForLayer`, `ecr:DescribeImages`), which
-is not yet in its policy; and a repository encrypted with a customer-managed KMS
-key needs a grant for both roles. Until then the ECR path fails closed at login.
+is granted by `scripts/Initialize-CnaAwsGitHubSecrets.ps1 -VendorEcrRepository <repo>`
+and by the identity module's `vendor_image_repository` (fed from the variable),
+together with `ecr:ListImages` and `ecr:BatchCheckLayerAvailability`, scoped to
+that repository ARN and absent when none is configured — so re-run the bootstrap
+with the parameter, or run `210` once with `registry_fallback=dockerhub`
+after setting the variable so the identity apply adds it; `320` uses the same
+role, so `AWS_DEPLOY_ROLE_ARN` must be visible to its environment; and a
+repository encrypted with a customer-managed KMS key needs a grant for both
+roles. Until then the ECR path fails closed at login.
 
 ## Repository conventions
 - **Three documents, one wiki, one board.** `README.md`, `CHANGELOG.md` and `CLAUDE.md`;

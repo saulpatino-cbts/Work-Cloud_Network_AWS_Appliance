@@ -99,6 +99,14 @@ on:
         options:
           - saas
           - byo-api
+      registry_fallback:
+        description: "Image registry fallback for this run: none = the configured vendor registry (or Docker Hub when none is set); dockerhub = Docker Hub by explicit choice"
+        required: false
+        default: none
+        type: choice
+        options:
+          - none
+          - dockerhub
   # Same contract as the dispatch above so the appliance image-update workflow
   # (230) can call it; identical to the Azure sibling.
   workflow_call:
@@ -140,6 +148,10 @@ on:
         required: false
         default: saas
         type: string
+      registry_fallback:
+        required: false
+        default: none
+        type: string
       source_repo:
         description: Repository that published the build manifest (recorded in the deployment manifest)
         required: false
@@ -164,6 +176,10 @@ concurrency:
 
 env:
   TF_IN_AUTOMATION: true
+  # AWS #174: scopes the deploy role's ECR read to the vendor repository CI
+  # verifies images in. From the repository variable, never the release record,
+  # so a Docker Hub rollback or fallback run does not withdraw it.
+  TF_VAR_vendor_image_repository: ${{ vars.VENDOR_ECR_REPOSITORY }}
   # One OIDC role assumed by aws-actions/configure-aws-credentials — the AWS
   # equivalent of Azure's ARM_* triple. Target values are environment-scoped.
   DOCKERHUB_NAMESPACE: ${{ vars.DOCKERHUB_NAMESPACE }}
@@ -409,8 +425,11 @@ jobs:
       # which registry the tasks pull the same tag and digest from. The vendor
       # ECR repository (repository variable VENDOR_ECR_REPOSITORY, the core's
       # `registries.ecr`) wins when it is set; Docker Hub is used when it is
-      # unset or when IMAGE_REGISTRY_FALLBACK is the literal `dockerhub` -- the
-      # contract's explicit, bounded fallback; there is no automatic one. A
+      # unset, when this run's `registry_fallback` input is `dockerhub`
+      # (preferred: per run, recorded in the summary) or when the repository
+      # variable IMAGE_REGISTRY_FALLBACK is the literal `dockerhub` -- either
+      # one enables the contract's explicit, bounded fallback; there is no
+      # automatic one. 230 never passes the input, so a call gets its `none`. A
       # rollback deploys from the registry its release record names, and a
       # record from before catalog v2 names none, so it comes from Docker Hub.
       - name: Resolve the image registry (catalog v2)
@@ -419,12 +438,16 @@ jobs:
           DEPLOY_MODE: ${{ inputs.deploy_mode }}
           VENDOR_ECR_REPOSITORY: ${{ vars.VENDOR_ECR_REPOSITORY }}
           IMAGE_REGISTRY_FALLBACK: ${{ vars.IMAGE_REGISTRY_FALLBACK }}
+          REGISTRY_FALLBACK_INPUT: ${{ inputs.registry_fallback }}
           CATALOG_DIR: ${{ github.workspace }}/.deployment-catalog/${{ inputs.environment }}
         run: |
           set -euo pipefail
           REPOSITORY="$("$GITHUB_WORKSPACE"/scripts/ci/image_registry.sh resolve-repository)"
           echo "repository=${REPOSITORY}" >> "$GITHUB_OUTPUT"
-          echo "Image registry: ${REPOSITORY:-docker.io (Docker Hub)}" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "Image registry: ${REPOSITORY:-docker.io (Docker Hub)}"
+            echo "Per-run registry fallback (registry_fallback): ${REGISTRY_FALLBACK_INPUT:-none}"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       # Irreversible-migration floor (AWS #168, after CORE #166). Either deploy
       # mode can name an image built before a core migration that cannot be
@@ -755,6 +778,27 @@ jobs:
           "$GITHUB_WORKSPACE"/scripts/ci/verify_image_signature.sh api      "$EFFECTIVE_API_IMAGE"
           "$GITHUB_WORKSPACE"/scripts/ci/verify_image_signature.sh web      "$EFFECTIVE_WEB_IMAGE"
           "$GITHUB_WORKSPACE"/scripts/ci/verify_image_signature.sh migrator "$EFFECTIVE_MIGRATOR_IMAGE"
+
+      # Catalog v2 on Docker Hub (AWS #174): the shared step above checks the
+      # signature, identity and provenance; this adds the SBOM the contract
+      # requires from v2. Whether an image promised one is read from Core
+      # main's catalog entry that published it (check_web_tls_floor.py
+      # --sbom-required), never from an input: a v1 entry -- every rollback
+      # target from before v2 -- promised none and stays deployable. Reuses
+      # the `docker login` above; the fallback is verified as fully as ECR.
+      - name: Verify the Docker Hub SBOMs (catalog v2)
+        if: steps.image_registry.outputs.repository == ''
+        working-directory: ${{ github.workspace }}
+        env:
+          GH_TOKEN: ${{ steps.core-token.outputs.token }}
+          CORE_OWNER: ${{ vars.CORE_OWNER }}
+          CORE_REPO: ${{ vars.CORE_REPO }}
+        run: |
+          set -euo pipefail
+          REGISTRY="$GITHUB_WORKSPACE/scripts/ci/image_registry.sh"
+          "$REGISTRY" sbom-check api      "$EFFECTIVE_API_IMAGE"
+          "$REGISTRY" sbom-check web      "$EFFECTIVE_WEB_IMAGE"
+          "$REGISTRY" sbom-check migrator "$EFFECTIVE_MIGRATOR_IMAGE"
 
       # Catalog v2, ECR (AWS #174). The copy in the vendor repository is
       # checked where the tasks will pull it: each manifest's digest is

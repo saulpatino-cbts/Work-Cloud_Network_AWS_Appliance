@@ -16,6 +16,10 @@ concurrency:
 
 env:
   TF_IN_AUTOMATION: true
+  # AWS #174: scopes the deploy role's ECR read to the vendor repository CI
+  # verifies images in. From the repository variable, never the release record,
+  # so a Docker Hub rollback or fallback run does not withdraw it.
+  TF_VAR_vendor_image_repository: ${{ vars.VENDOR_ECR_REPOSITORY }}
   DOCKERHUB_NAMESPACE: ${{ vars.DOCKERHUB_NAMESPACE }}
 
 jobs:

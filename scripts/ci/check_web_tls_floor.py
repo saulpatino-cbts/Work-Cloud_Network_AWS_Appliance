@@ -16,6 +16,9 @@ CATALOG_PATH = ".deployment-catalog/latest-build.json"
 WEB_REFERENCE = re.compile(r"(docker\.io/[a-z0-9_-]+/cna):web-sha-([0-9a-f]{7})@(sha256:[0-9a-f]{64})")
 API_REFERENCE = re.compile(r"(docker\.io/[a-z0-9_-]+/cna):api-sha-([0-9a-f]{7})@(sha256:[0-9a-f]{64})")
 MIGRATOR_REFERENCE = re.compile(r"(docker\.io/[a-z0-9_-]+/cna):migrator-sha-([0-9a-f]{7})@(sha256:[0-9a-f]{64})")
+# The CLI carries the bare sha_tag (core 200-build-images); the others <role>-sha-<7>.
+CLI_REFERENCE = re.compile(r"(docker\.io/[a-z0-9_-]+/cna):sha-([0-9a-f]{7})@(sha256:[0-9a-f]{64})")
+ROLE_REFERENCES = {"web": WEB_REFERENCE, "api": API_REFERENCE, "migrator": MIGRATOR_REFERENCE, "cli": CLI_REFERENCE}
 MAX_PAGES = 20
 CATALOG_QUERY = """
 query($owner: String!, $repo: String!, $start: String!, $path: String!, $after: String) {
@@ -62,7 +65,7 @@ def catalog_page(owner: str, repo: str, start: str, after: str | None) -> dict:
 
 
 def matching_source(node: dict, tagged: str, pinned: str, short: str, migrator: tuple[str, str] | None,
-                    role: str = "web") -> str | None:
+                    role: str = "web") -> dict | None:
     blob = node["file"]["object"]
     if blob["isTruncated"] is not False:
         raise CannotVerify("GitHub returned a truncated Core catalog entry")
@@ -88,17 +91,23 @@ def matching_source(node: dict, tagged: str, pinned: str, short: str, migrator: 
     parents = node["parents"]
     if parents["totalCount"] != 1 or parents["nodes"] != [{"oid": commit}]:
         raise CannotVerify("the Core catalog entry was not published directly atop its source commit")
-    return commit
+    return manifest
 
 
 def published_commit(reference: str, owner: str, repo: str, migrator_reference: str | None = None,
                      *, role: str = "web") -> str:
     """Use Core main's catalog history, never a dispatch claim or an appliance commit."""
-    match = {"web": WEB_REFERENCE, "api": API_REFERENCE}[role].fullmatch(reference)
+    return published_entry(reference, owner, repo, migrator_reference, role=role)["commit"]
+
+
+def published_entry(reference: str, owner: str, repo: str, migrator_reference: str | None = None,
+                    *, role: str = "web") -> dict:
+    """The newest Core catalog entry on main that published this exact tag and digest."""
+    match = ROLE_REFERENCES[role].fullmatch(reference)
     if not match:
         raise CannotVerify(f"expected a digest-pinned Core {role} reference")
     image, short, digest = match.groups()
-    tagged = f"{image}:{role}-sha-{short}"
+    tagged = f"{image}:sha-{short}" if role == "cli" else f"{image}:{role}-sha-{short}"
     pinned = f"{image}@{digest}"
     migrator = None
     if migrator_reference is not None:
@@ -119,9 +128,9 @@ def published_commit(reference: str, owner: str, repo: str, migrator_reference: 
             start = head  # Further pages must use the same immutable main snapshot.
             history = page["history"]
             for node in history["nodes"]:
-                commit = matching_source(node, tagged, pinned, short, migrator, role)
-                if commit is not None:
-                    return commit
+                manifest = matching_source(node, tagged, pinned, short, migrator, role)
+                if manifest is not None:
+                    return manifest
             cursor = history["pageInfo"]
             if cursor["hasNextPage"] is False:
                 break
@@ -204,7 +213,32 @@ def check_ai_epoch(references: list[str]) -> int:
     return 0
 
 
+def sbom_required(manifest: dict) -> bool:
+    """Catalog v2 makes the SBOM part of the evidence; a v1 entry never promised one."""
+    evidence = manifest.get("evidence")
+    return manifest.get("schema_version") == 2 or (isinstance(evidence, dict) and "sbom" in evidence)
+
+
+def check_sbom_required(reference: str) -> int:
+    """Print `true` when the Core release that published <reference> requires an SBOM, else `false`."""
+    try:
+        history = GitHubCoreHistory(os.getenv("CORE_OWNER", ""), os.getenv("CORE_REPO", ""), os.getenv("GH_TOKEN", ""))
+        verify_catalog_identity(history)
+        role = next((name for name, pattern in ROLE_REFERENCES.items() if pattern.fullmatch(reference)), None)
+        if role is None:
+            raise CannotVerify("expected a digest-pinned Core api, web, migrator or cli reference")
+        manifest = published_entry(reference, history.owner, history.repo, role=role)
+    except CannotVerify as error:
+        print(f"::error::SBOM requirement unknown: {annotation(error)}. "
+              "Deploy references the Core catalog published.", file=sys.stderr)
+        return 1
+    print("true" if sbom_required(manifest) else "false")
+    return 0
+
+
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--sbom-required":
+        sys.exit(check_sbom_required(sys.argv[2]))
     if len(sys.argv) == 4 and sys.argv[1] == "--release-pair":
         sys.exit(check_release_pair(sys.argv[2], sys.argv[3]))
     if len(sys.argv) in (3, 4) and sys.argv[1] == "--ai-epoch":

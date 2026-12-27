@@ -54,6 +54,8 @@ module "identity" {
   custom_domain_name = var.custom_domain_name
   # Scopes the execution role's ECR pull to the vendor repository (AWS #174).
   image_repository = var.image_repository
+  # Scopes the deploy role's ECR read, for CI's verification (AWS #174).
+  vendor_image_repository = var.vendor_image_repository
 }
 
 # ─── Storage (S3 artifacts + edge access logs) ────────────────────────────────

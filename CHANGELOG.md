@@ -47,6 +47,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the real floor order. The test file and both recorded digests in
   `sibling_shared_files.py` change with it; the Azure appliance takes the same
   bytes.
+- **Registry catalog v2 follow-ups ([#174](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/174)).**
+  `320-publish-portal` runs the CLI from `VENDOR_ECR_REPOSITORY` when it is set:
+  the CLI digest from the core manifest is mapped to the ECR reference, read
+  through a separate 15-minute `AWS_DEPLOY_ROLE_ARN` session narrowed by an
+  inline session policy to that one repository (credentials kept in step
+  outputs), verified there (digest, SBOM, signer, provenance) and run by that
+  reference; the S3 publishing session is still minted last. `210`, `220` and
+  `320` gain the optional dispatch input `registry_fallback` (choice
+  `none` | `dockerhub`, default `none`; named and worded as the Azure
+  sibling's): `dockerhub` forces Docker Hub for the run, `none` defers to the
+  existing variable `IMAGE_REGISTRY_FALLBACK`, and any other value fails;
+  `210`'s `workflow_call` declares it with default `none`, so `230` needs no
+  change. Docker Hub runs now require the SBOM for catalog-v2 images
+  (`image_registry.sh verify-sbom` / `sbom-check`); v1 and pre-v2 rollback
+  targets stay deployable. `330` passes the catalog's `image_repository` to the
+  workload destroy plan. The deploy role gains ECR read
+  (`ecr:GetAuthorizationToken` on `*`; `BatchGetImage`, `DescribeImages`,
+  `ListImages`, `BatchCheckLayerAvailability`, `GetDownloadUrlForLayer` on the
+  vendor repository ARN) in both copies of its policy: the identity module's
+  new `vendor_image_repository` variable (fed from `VENDOR_ECR_REPOSITORY` by
+  `210`, `330`, `350` and `360`) and the bootstrap's `-VendorEcrRepository`
+  parameter; absent when no repository is configured.
 - **Credential keyring follow-ups: AI mode guard, plan preview, 100/330 wiring
   ([#181](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/181)).**
   `210`'s `apply_platform` runs the new

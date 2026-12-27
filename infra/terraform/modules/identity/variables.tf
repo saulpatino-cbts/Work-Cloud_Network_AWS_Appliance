@@ -147,3 +147,15 @@ variable "image_repository" {
     error_message = "image_repository must be \"\" (Docker Hub) or an ECR repository URL: <12-digit account>.dkr.ecr.<region>.amazonaws.com/<name>."
   }
 }
+
+variable "vendor_image_repository" {
+  description = "The vendor ECR repository CI verifies images in before a deploy (<12-digit account>.dkr.ecr.<region>.amazonaws.com/<name>), or \"\" when none is configured (AWS #174). Scopes the deploy role's ECR read. Set by every workload plan from the VENDOR_ECR_REPOSITORY variable, not from the release record, so a Docker Hub rollback or fallback run does not withdraw the read the next ECR deploy's verification needs."
+  type        = string
+  default     = ""
+  nullable    = false
+
+  validation {
+    condition     = var.vendor_image_repository == "" || can(regex("^[0-9]{12}\\.dkr\\.ecr\\.[a-z0-9-]+\\.amazonaws\\.com/[a-z0-9._/-]+$", var.vendor_image_repository))
+    error_message = "vendor_image_repository must be \"\" (none) or an ECR repository URL: <12-digit account>.dkr.ecr.<region>.amazonaws.com/<name>."
+  }
+}

@@ -731,6 +731,32 @@ resource "aws_iam_policy" "deploy_write" {
           "ForAllValues:StringLike"   = { "route53:ChangeResourceRecordSetsNormalizedRecordNames" = ["_*.${lower(var.custom_domain_name)}"] }
         }
       },
+      ], local.vendor_image_repository_arn == null ? [] : [
+      {
+        # AWS #174: 210, 220 and 320 log in to the vendor ECR repository and
+        # verify each copy (digest, cosign signature, provenance, SBOM) before
+        # any deploy. GetAuthorizationToken has no resource-level ARN; the
+        # token alone reads nothing, so the read is the statement below.
+        Sid      = "VendorImageRegistryAuth"
+        Effect   = "Allow"
+        Action   = ["ecr:GetAuthorizationToken"]
+        Resource = ["*"]
+      },
+      {
+        # Read-only, and only the one vendor repository: no push, no delete,
+        # no repository policy. Names read from the Service Authorization
+        # Reference for Amazon ECR (list_amazonelasticcontainerregistry.html).
+        Sid    = "VendorImageRepositoryRead"
+        Effect = "Allow"
+        Action = [
+          "ecr:BatchCheckLayerAvailability",
+          "ecr:BatchGetImage",
+          "ecr:DescribeImages",
+          "ecr:GetDownloadUrlForLayer",
+          "ecr:ListImages",
+        ]
+        Resource = [local.vendor_image_repository_arn]
+      },
     ])
   })
 }

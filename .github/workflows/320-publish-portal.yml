@@ -6,6 +6,10 @@
 #   CNA_AWS_ROLE_ARN     — IAM role ARN for CNA-Publish (OIDC)
 #   CNA_PUBLISH_BUCKET   — S3 bucket name
 #   DOCKERHUB_TOKEN      — read access to the private CNA image repository
+#                          (Docker Hub mode only)
+#   AWS_DEPLOY_ROLE_ARN  — ECR mode only: the environment's deploy role, assumed
+#                          with a session policy cut to reading the vendor
+#                          ECR repository (AWS #174)
 #   GH_APP_ID            — the App that reads the core's build manifest
 #   GH_APP_PRIVATE_KEY   — its private key
 #
@@ -14,7 +18,12 @@
 #   CNA_AWS_TARGET_ACCOUNT_ID_DEV, CNA_AWS_TARGET_ACCOUNT_ID_PROD,
 #   CORE_OWNER, CORE_REPO, IMAGE_SIGNING_IDENTITY
 #
-# Optional repository variable:
+# Optional repository variables:
+#   VENDOR_ECR_REPOSITORY, IMAGE_REGISTRY_FALLBACK — registry catalog v2
+#   (AWS #174): with VENDOR_ECR_REPOSITORY set the CLI is pulled from, and
+#   verified in, the vendor ECR repository; Docker Hub only when it is unset,
+#   or by the explicit fallback (this run's `registry_fallback` input,
+#   preferred, or IMAGE_REGISTRY_FALLBACK=dockerhub). Never automatically.
 #   CNA_PORTAL_LINK_TTL_HOURS — lifetime of the direct link, 1-12 hours,
 #   default 1. The role session is requested for the same length, so the
 #   client's publishing role needs a MaxSessionDuration at least that long
@@ -104,6 +113,15 @@ on:
         description: 'Run ID of the 310 · Build Engagement Bundle run for this engagement and environment'
         required: true
         type: string
+      # Same name, type and default as 210's and 220's (AWS #174).
+      registry_fallback:
+        description: "Image registry fallback for this run: none = the configured vendor registry (or Docker Hub when none is set); dockerhub = Docker Hub by explicit choice"
+        required: false
+        default: none
+        type: choice
+        options:
+          - none
+          - dockerhub
 
 # The exact Sigstore identity the core's 200-build-images signs with — from
 # the repository variable only, never from the manifest or a workflow input —
@@ -255,8 +273,6 @@ jobs:
         id: resolve
         env:
           REQUESTED_TAG: ${{ inputs.image_tag }}
-          VENDOR_ECR_REPOSITORY: ${{ vars.VENDOR_ECR_REPOSITORY }}
-          IMAGE_REGISTRY_FALLBACK: ${{ vars.IMAGE_REGISTRY_FALLBACK }}
         run: |
           set -euo pipefail
           M="$MANIFEST_PATH"
@@ -324,14 +340,6 @@ jobs:
               exit 1
               ;;
           esac
-          # 320's AWS session is scoped to the portal bucket and has no ECR
-          # read, so the CLI is pulled from Docker Hub. With a vendor ECR
-          # repository configured that is the contract's fallback, which must
-          # be chosen explicitly rather than taken silently (AWS #174).
-          if [ -n "${VENDOR_ECR_REPOSITORY:-}" ] && [ "${IMAGE_REGISTRY_FALLBACK:-}" != "dockerhub" ]; then
-            echo "::error::VENDOR_ECR_REPOSITORY is set, but 320 does not pull from ECR yet. Set IMAGE_REGISTRY_FALLBACK=dockerhub to publish with the Docker Hub copy."
-            exit 1
-          fi
           IMG=$(jq -r '.images.cli' "$M")
           DIG=$(jq -r '.digests.cli' "$M")
           if ! [[ "$IMG" =~ $IMG_RE ]]; then
@@ -347,6 +355,7 @@ jobs:
             exit 1
           fi
           echo "CLI_IMAGE=${IMG}@${DIG##*@}" >> "$GITHUB_ENV"
+          echo "schema_version=${SCHEMA_VERSION}" >> "$GITHUB_OUTPUT"
           echo "Publishing with ${IMG}@${DIG##*@} (manifest sha_tag ${SHA_TAG})."
 
       # AWS #225 (AZURE #167 / core #351, contract item 6). The engagement
@@ -536,7 +545,67 @@ jobs:
           printf 'ttl_hours=%s\nsession_seconds=%s\n' "$TTL_HOURS" "$(( TTL_HOURS * 3600 ))" >> "$GITHUB_OUTPUT"
           echo "Portal link lifetime: ${TTL_HOURS} hour(s); requesting a role session of the same length."
 
+      # Registry catalog v2 (core CORE #355, AWS #174): the same choice 210
+      # and 220 make. The CLI_IMAGE resolved above stays the canonical Docker
+      # Hub reference; in ECR mode it becomes the same tag and digest under the
+      # vendor repository once that copy is verified below.
+      - name: Resolve the image registry (catalog v2)
+        id: image_registry
+        env:
+          VENDOR_ECR_REPOSITORY: ${{ vars.VENDOR_ECR_REPOSITORY }}
+          IMAGE_REGISTRY_FALLBACK: ${{ vars.IMAGE_REGISTRY_FALLBACK }}
+          REGISTRY_FALLBACK_INPUT: ${{ inputs.registry_fallback }}
+        run: |
+          set -euo pipefail
+          repository="$("$GITHUB_WORKSPACE"/scripts/ci/image_registry.sh resolve-repository)"
+          echo "repository=${repository}" >> "$GITHUB_OUTPUT"
+          if [ -z "$repository" ]; then
+            echo "Pulling the CLI from Docker Hub."
+            exit 0
+          fi
+          # resolve-repository accepted only <12 digits>.dkr.ecr.<region>.amazonaws.com/<name>.
+          host="${repository%%/*}"
+          region="$(cut -d. -f4 <<< "$host")"
+          partition=aws
+          [[ "$region" == us-gov-* ]] && partition=aws-us-gov
+          arn="arn:${partition}:ecr:${region}:${host%%.*}:repository/${repository#*/}"
+          # The deploy role is assumed only to read this one repository: STS
+          # intersects the role's policy with this one.
+          policy="$(jq -cn --arg arn "$arn" '{Version: "2012-10-17", Statement: [
+            {Sid: "VendorImageRegistryAuth", Effect: "Allow", Action: "ecr:GetAuthorizationToken", Resource: "*"},
+            {Sid: "VendorImageRepositoryRead", Effect: "Allow", Action: ["ecr:BatchCheckLayerAvailability", "ecr:BatchGetImage", "ecr:DescribeImages", "ecr:GetDownloadUrlForLayer", "ecr:ListImages"], Resource: $arn}]}')"
+          printf 'region=%s\nsession_policy=%s\n' "$region" "$policy" >> "$GITHUB_OUTPUT"
+          echo "Pulling the CLI from the vendor ECR repository ${repository}."
+
+      # ECR mode only. A short ECR-read session on the environment's deploy
+      # role, which holds the read since AWS #174. Its credentials are step
+      # outputs, never job environment, so they reach only the login below; the
+      # publishing session (`aws`) is still minted only after everything is
+      # verified, and no container ever sees this one.
+      - name: Configure the ECR read session (OIDC)
+        id: ecr_session
+        if: steps.image_registry.outputs.repository != ''
+        uses: aws-actions/configure-aws-credentials@517a711dbcd0e402f90c77e7e2f81e849156e31d # v6
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ steps.image_registry.outputs.region }}
+          role-session-name: cna-publish-ecr-${{ github.run_id }}
+          inline-session-policy: ${{ steps.image_registry.outputs.session_policy }}
+          role-duration-seconds: 900
+          output-env-credentials: false
+          output-credentials: true
+
+      - name: Log in to the vendor ECR repository
+        if: steps.image_registry.outputs.repository != ''
+        env:
+          VENDOR_REPOSITORY: ${{ steps.image_registry.outputs.repository }}
+          AWS_ACCESS_KEY_ID: ${{ steps.ecr_session.outputs.aws-access-key-id }}
+          AWS_SECRET_ACCESS_KEY: ${{ steps.ecr_session.outputs.aws-secret-access-key }}
+          AWS_SESSION_TOKEN: ${{ steps.ecr_session.outputs.aws-session-token }}
+        run: '"$GITHUB_WORKSPACE"/scripts/ci/image_registry.sh login "$VENDOR_REPOSITORY"'
+
       - name: Log in to Docker Hub
+        if: steps.image_registry.outputs.repository == ''
         uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4.4.0
         with:
           registry: ${{ env.REGISTRY }}
@@ -547,6 +616,30 @@ jobs:
         uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6  # v4.1.2
         with:
           cosign-release: ${{ env.COSIGN_VERSION }}
+
+      # The registry's bytes must hash to the pinned digest, and the index must
+      # carry the BuildKit SPDX SBOM catalog v2 requires. ECR mode checks the
+      # vendor copy (always: copies exist only from v2) and switches CLI_IMAGE
+      # to it, so the signature check below and every `docker run` use that
+      # copy. Docker Hub mode requires the SBOM only when this manifest is v2:
+      # a v1 build promised none (AWS #174).
+      - name: Verify the CLI copy and its SBOM (catalog v2)
+        env:
+          VENDOR_REPOSITORY: ${{ steps.image_registry.outputs.repository }}
+          SCHEMA_VERSION: ${{ steps.resolve.outputs.schema_version }}
+        run: |
+          set -euo pipefail
+          registry_sh="$GITHUB_WORKSPACE/scripts/ci/image_registry.sh"
+          if [ -n "$VENDOR_REPOSITORY" ]; then
+            reference="$("$registry_sh" effective-ref "$CLI_IMAGE" "$VENDOR_REPOSITORY")"
+            "$registry_sh" verify-sbom cli "$reference"
+            echo "CLI_IMAGE=${reference}" >> "$GITHUB_ENV"
+            echo "Publishing with the vendor ECR copy ${reference}."
+          elif [ "$SCHEMA_VERSION" = 2 ]; then
+            "$registry_sh" verify-sbom cli "$CLI_IMAGE"
+          else
+            echo "::notice::The core manifest is catalog v1, which promised no SBOM; not required."
+          fi
 
       # Shared across both appliances (T-703) — keep byte-identical. The CLI
       # container receives this workflow's AWS session credentials, so it is
