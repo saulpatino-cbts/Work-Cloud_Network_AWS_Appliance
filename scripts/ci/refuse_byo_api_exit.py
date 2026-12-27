@@ -42,10 +42,12 @@ BYO = "byo-api"
 CONFIRM_VARIABLE = "CNA_BYO_EXIT_CONFIRMED"
 
 RECOVERY = (
-    "Recovery: while the environment is still in byo-api, an admin removes every stored BYO AI credential on "
-    f"Admin -> AI Engine (or the owner accepts losing them); then set the repository or environment variable "
-    f"{CONFIRM_VARIABLE} to `true`, run 210 with ai_mode=saas, and delete the variable once the release has "
-    "succeeded (README 'Leaving `byo-api`')."
+    "Recovery: while the environment is still in byo-api, put every provider it ever allowed back in "
+    "CNA_BYO_AI_PROVIDERS so none is hidden, freeze BYO credential saves until the saas release has finished, "
+    "and have an admin remove every stored BYO AI credential on Admin -> AI Engine (or the owner accepts losing "
+    f"them); then set {CONFIRM_VARIABLE} to `true` on the GitHub environment this job runs in (`dev`, or `hub` "
+    "for prod), run 210 with ai_mode=saas, and delete the variable once the release has succeeded "
+    "(README 'Leaving `byo-api`')."
 )
 
 
