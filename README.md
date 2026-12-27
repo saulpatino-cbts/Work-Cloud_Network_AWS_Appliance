@@ -1258,8 +1258,11 @@ the gates are first created; that first `saas` run fails if the web image predat
 (it has no `--check-keyrings`) or if stored BYO rows are still under the cloud key. The cutover
 below cannot run in `saas`: the `saas` web task definition carries no BYO ring, so `run_web` has
 no current BYO key, and this appliance ships no every-mode maintenance task with `DATABASE_URL`
-and both rings yet. Recovering such a `saas` environment is a board issue and a human decision
-(for example, a deliberate return to `byo-api` to run the cutover). Every task definition pins each keyring secret to the Secrets Manager
+and both rings. `210` therefore keeps BYO credentials from reaching `saas` at all: it refuses
+a `byo-api` → `saas` release until `CNA_BYO_EXIT_CONFIRMED` records that they were removed
+(AWS #243, see **Leaving `byo-api`** below). An environment that reached `saas` with BYO rows
+before that guard is still a board issue and a human decision (for example, a deliberate
+return to `byo-api` to run the cutover). Every task definition pins each keyring secret to the Secrets Manager
 **version** the gate checked (`arn:::version_id`), so a scale-out or task replacement never loads
 an unchecked key. `byo-api` also requires the api and web images from the **same Core build**
 (a plan-time precondition), because only an api built with Core #357 reads the BYO ring; and
@@ -1350,8 +1353,23 @@ set:
    `register-scalable-target` command and every `--suspended-state` value `false` (the `210`
    apply has already restored the desired counts its plan manages), and check health.
 
-**Leaving `byo-api`.** A `byo-api` → `saas` apply (itself a board issue and a human decision)
-removes the BYO secrets from both containers and revokes the **api** roles' read grant on them in
+**Leaving `byo-api`.** A `byo-api` → `saas` release is itself a board issue and a human decision,
+and `210` refuses it before the platform apply (AWS #243) whenever the workload state's
+`ai_mode` output or the release catalog's `latest.json` says `byo-api` and the run asks for
+`saas`, unless the variable `CNA_BYO_EXIT_CONFIRMED` is exactly `true`. Empty or `false`
+refuses; any other value (`True`, `yes`, `1`) fails every `210` run. `230` replays the recorded
+mode, so it never asks for the exit. To leave:
+
+1. While the environment is still in `byo-api`, an admin removes every stored BYO AI credential
+   on **Admin → AI Engine** (or the owner records on the board issue that losing them is
+   accepted). Expected evidence: the AI Engine page lists no BYO credential.
+2. `gh variable set CNA_BYO_EXIT_CONFIRMED --env ENV --body true` (or a repository variable).
+3. Run `210` with `ai_mode: saas`. Expected evidence: the step *Refuse leaving byo-api before
+   the BYO credentials are confirmed removed* logs `ai_mode changes byo-api -> saas`.
+4. `gh variable delete CNA_BYO_EXIT_CONFIRMED --env ENV` once the release has succeeded; a
+   leftover `true` makes every later `210` log a warning and would approve a later exit unasked.
+
+The `saas` apply removes the BYO secrets from both containers and revokes the **api** roles' read grant on them in
 the same apply that rolls the services to revisions that no longer name them; the web execution
 role keeps read access in every mode, because the gates run on it. If that apply fails part-way,
 an old `byo-api` api task that ECS replaces cannot fetch its BYO key and stays down (an old web
@@ -2435,6 +2453,7 @@ Configuration comes from three places, in this order of authority:
 | Secret | `CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` | Optional, environment-scoped, only during a [credential key rotation](#credential-encryption-key-rotation): comma-separated decrypt-only keys |
 | Secret | `CNA_BYO_KEY_ENCRYPTION_KEY` | Optional, environment-scoped override, `byo-api` only; unset, Terraform generates the BYO key. Must not be in the credential keyring. See [BYO key encryption keyring](#byo-key-encryption-keyring) |
 | Secret | `CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS` | Optional, environment-scoped, `byo-api` only, during a BYO key rotation: comma-separated decrypt-only keys, disjoint from the credential keyring |
+| Variable | `CNA_BYO_EXIT_CONFIRMED` | Optional, repository or environment-scoped, normally unset (AWS #243). Only the literal `true` lets `210` change `ai_mode` from `byo-api` to `saas`, after an admin removed the stored BYO credentials on Admin → AI Engine while still in `byo-api`; empty or `false` refuses that exit, and any other value fails every `210` run. Delete it after the exit. See [Leaving `byo-api`](#byo-key-encryption-keyring) |
 | Variable | `CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION` | Optional, environment-scoped: the keyring version a clean re-encryption dry run ran against; required by `210` to drop a previous key |
 | Variable | `CORE_OWNER`, `CORE_REPO` | Actual owner and repository of the upstream image publisher; not inferred from the client deployment repository |
 | Variable | `IMAGE_SIGNING_IDENTITY` | The upstream core signing identity, `https://github.com/<core-owner>/<core-repo>/.github/workflows/200-build-images.yml@refs/heads/main` — `210` and `220` verify against this trust anchor |

@@ -109,6 +109,10 @@ jobs:
       # AWS #181: the pre-platform ai_mode guard, on mocked workload state JSON.
       - name: Credential keyring mode guard regression tests
         run: python3 scripts/ci/test_refuse_credential_keyring_mode_change.py
+      # AWS #243: the pre-platform byo-api -> saas exit guard, on mocked
+      # workload state and release catalog JSON.
+      - name: BYO exit guard regression tests
+        run: python3 scripts/ci/test_refuse_byo_api_exit.py
       - name: Rollback target resolver regression tests
         run: python3 scripts/ci/test_resolve_rollback_target.py
       # AWS #168: the irreversible-migration floor that 210 and 220 call

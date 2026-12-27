@@ -1665,6 +1665,24 @@ jobs:
           PLAN_LABEL: ${{ inputs.environment }}/platform
         run: terraform show -json tfplan | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_destructive_plan.py"
 
+      # AWS #243: refuse a release that leaves byo-api (state or release
+      # catalog says byo-api, ai_mode=saas requested) until a human confirms
+      # the stored BYO AI credentials were removed on Admin -> AI Engine while
+      # still in byo-api: CNA_BYO_EXIT_CONFIRMED is exactly `true`. Empty or
+      # `false` refuses; any other value fails the run. Read BEFORE the
+      # platform apply so a refused exit changes nothing. 230 replays the
+      # recorded mode, so it never trips this.
+      - name: Refuse leaving byo-api before the BYO credentials are confirmed removed
+        working-directory: infra/terraform/environments/${{ inputs.environment }}/workload
+        env:
+          AI_MODE: ${{ inputs.ai_mode }}
+          CNA_BYO_EXIT_CONFIRMED: ${{ vars.CNA_BYO_EXIT_CONFIRMED }}
+          CATALOG_FILE: ${{ github.workspace }}/.deployment-catalog/${{ inputs.environment }}/latest.json
+          STATE_LABEL: ${{ inputs.environment }}/workload
+        run: |
+          set -euo pipefail
+          terraform state pull | python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_byo_api_exit.py"
+
       # AWS #181: refuse a byo-api -> saas flip while the previous credential
       # keys are still in use (non-empty list, or the api task definition still
       # names the secret), read from the committed workload state BEFORE the
