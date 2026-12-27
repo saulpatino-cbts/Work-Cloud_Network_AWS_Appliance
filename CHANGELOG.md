@@ -118,7 +118,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   migration and either service rolls, and fails closed. `--verify` and the quiesced cutover
   migration are owner runbook steps in README "BYO key encryption keyring"; do not roll back
   images alone after the migration. `100`, `210`, `330`, `350` and `360` carry the new secrets, and the #181 mode-change guard is kept as a conservative "no mode change mid-rotation" gate (its api check now only matters for pre-#231 state);
-  `enable_byo_api` (#217) is untouched, so `byo-api` stays off by default. Structural mirror for
+  `enable_byo_api` (#217, #236) is untouched: it stays `false` by default and `byo-api` requires it. Structural mirror for
   the Azure appliance; no sibling-shared file changed.
 - **Credential keyring follow-ups: AI mode guard, plan preview, 100/330 wiring
   ([#181](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/181)).**

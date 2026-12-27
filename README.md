@@ -1226,8 +1226,8 @@ credential keyring, so a compromised api cannot decrypt stored cloud credentials
 
 **The two rings must be disjoint.** `210`'s override check, the workload variable validation and
 `modules/runtime` refuse a BYO key or previous key that is also the credential key or in the
-credential previous list; none of them prints a key. `enable_byo_api` (#217) still decides
-whether `byo-api` is offered at all; this keyring changes nothing in `saas`.
+credential previous list; none of them prints a key. `enable_byo_api` (#217, `CNA_ENABLE_BYO_API`)
+stays `false` by default and `byo-api` requires it; this keyring changes nothing in `saas`.
 
 **Automatic `--check-keyrings` gate.** In a `byo-api` apply, `modules/compute` registers a
 one-off task definition (`<prefix>-keyring-check`: the web image, the web execution role, no task
