@@ -1523,21 +1523,30 @@ An environment that has never been deployed is never touched by `230`.
   migrator task in the family may be `RUNNING`, `PENDING` or still stopping (a
   prior task is never killed: stop it yourself). The `<prefix>-web` ECS service
   must hold exactly one deployment whose `rolloutState` is `COMPLETED`, with no
-  target `draining` in any of its target groups. Terraform runs the migrator
-  before either service changes, so the web serving then is the previous
-  release; the gate refuses anything older still rolling or draining (an
-  unfinished `210` or `220` rollout). The previous release keeps serving while
-  the migrator runs (draining it would need downtime); that is safe here because
-  AWS seeds no break-glass local admin, so no local-admin login can race the
-  revocation. It polls read-only (`ecs:List*`,
-  `ecs:Describe*`, `elasticloadbalancing:DescribeTargetHealth`, all already in
-  the deploy role) for `migration_drain_timeout_seconds` (a workload-root
-  variable, default 600, 0–3600; never sleeping past it), then fails with an
-  `::error::` naming what is still running and never starts the migrator. A
-  service with no target group or a target with no reported state is unreadable
-  and refused at once. If a bad image leaves the web rollout stuck, every `210`
-  (rollback included) stops here: run `220-fast-redeploy` to a healthy,
-  floor-compatible image, then a fresh `210`. A web service that does not exist yet
+  target `draining` in any web target group: the ones the service names, and
+  any other group in the VPC named as a web target group of this environment
+  (`<prefix>-web`, `<prefix>-tls`, `<prefix>-<hash>`), so the outgoing group of a
+  `web_tls_mode` flip is covered too. Terraform runs the migrator
+  before either service or the HTTPS listener rule changes, so the web serving
+  then is the previous release; the gate refuses anything older still rolling
+  or draining (an unfinished `210` or `220` rollout). The previous release keeps
+  serving while the migrator runs (draining it would need downtime); that is
+  safe here because AWS seeds no break-glass local admin, so no local-admin
+  login can race the revocation. It polls read-only (`ecs:List*`,
+  `ecs:Describe*`, `elasticloadbalancing:DescribeTargetGroups` and
+  `DescribeTargetHealth`, all already in the deploy role) for
+  `migration_drain_timeout_seconds` (a workload-root variable, default 600,
+  0–1800 so the wait fits `210`'s 60-minute apply job; it never sleeps past it,
+  and a clean answer that arrives after the deadline does not count), then
+  fails with an `::error::` naming what is still running and never starts the
+  migrator. A service with no target group or a target with no reported state
+  is unreadable and refused at once. If a bad image leaves the web rollout
+  stuck, every `210` (rollback included) stops here, and `220-fast-redeploy`
+  cannot help: it only takes web images older than the migration floor. Settle
+  the service in the AWS console or CLI instead — fix the cause and
+  `aws ecs update-service --force-new-deployment`, or set `--task-definition` to
+  a revision whose image passes the floor — then `aws ecs wait services-stable`
+  and run a fresh `210`. A web service that does not exist yet
   passes. Since the core's rollback floor includes CORE #356 (see *Migration
   floor*), rollback to an older web/migrator pair is refused.
 - **Rollback:** `210` with `deploy_mode: rollback`. With every `previous_*` reference empty,

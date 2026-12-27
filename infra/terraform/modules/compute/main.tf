@@ -333,6 +333,12 @@ resource "aws_lb_listener_rule" "origin_verify" {
   }
 
   tags = merge(var.tags, { Name = "${var.name_prefix}-alb-origin-verify" })
+
+  # CORE #341 drain gate: the rule only moves to a replacement target group
+  # after the migrator's preflight saw no web rollout and no draining target
+  # (scripts/ci/run_ecs_migrator.sh). Without this edge, a web_tls_mode flip
+  # could switch traffic to the new, empty group in parallel with the gate.
+  depends_on = [terraform_data.migration]
 }
 
 # ─── Service Connect (private web → api path) ─────────────────────────────────

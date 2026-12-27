@@ -16,14 +16,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `scripts/ci/run_ecs_migrator.sh` now refuses to start the migrator unless no
   prior migrator task is `RUNNING`, `PENDING` or stopping, and the web ECS
   service holds exactly one `COMPLETED` deployment with no `draining` target in
-  its target groups (read from the live service, so a replaced target group is
-  covered). It polls for `migration_drain_timeout_seconds` (a variable of both
-  workload roots, forwarded to the compute module; default 600, 0–3600; the
-  sleep is capped so it never waits past it), then fails closed
-  with an `::error::` naming what is still running and the recovery path
-  (`220-fast-redeploy` to a healthy, floor-compatible image, then a fresh
-  `210`); an unreadable state — including a service with no target group or a
-  target with no reported state — fails at
+  any web target group (those the live service names, plus any other group in
+  the VPC named as one of this environment's web target groups, so the
+  outgoing group of a `web_tls_mode` flip is covered; the HTTPS listener rule
+  now also `depends_on` the migration, so traffic cannot move to a new group
+  while the gate runs). It polls for `migration_drain_timeout_seconds` (a
+  variable of both workload roots, forwarded to the compute module; default
+  600, 0–1800 so it fits `210`'s 60-minute apply job; the sleep is capped so it
+  never waits past it, and a clean probe that returns after the deadline does
+  not count), then fails closed with an `::error::` naming what is still
+  running and the recovery path (settle the web service with
+  `aws ecs update-service`, `aws ecs wait services-stable`, then a fresh `210`;
+  `220-fast-redeploy` cannot replace web once the floor is at `44003d0`, because
+  it only takes web images older than `e635c3f`); an unreadable state —
+  including a service with no target group, a target with no reported state or
+  a target-group list that cannot be read — fails at
   once, and a web service that does not exist yet passes. All calls are
   read-only and already granted to the deploy role, so no deploy-policy change
   is needed. The Azure appliance must mirror the gate structurally (its

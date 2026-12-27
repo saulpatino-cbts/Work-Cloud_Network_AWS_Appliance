@@ -8,6 +8,7 @@ set -euo pipefail
 : "${MIGRATION_DATABASE_ID:?}" "${MIGRATION_SUBNETS:?}" "${MIGRATION_SECURITY_GROUP:?}"
 : "${MIGRATION_PROJECT:?}" "${MIGRATION_LOG_GROUP:?}" "${MIGRATION_TOKEN:?}"
 : "${MIGRATION_WEB_SERVICE:?}" "${MIGRATION_DRAIN_TIMEOUT_SECONDS:?}"
+: "${MIGRATION_NAME_PREFIX:?}" "${MIGRATION_VPC_ID:?}"
 MIGRATION_DRAIN_POLL_SECONDS="${MIGRATION_DRAIN_POLL_SECONDS:-15}"
 if [[ ! "$MIGRATION_DRAIN_TIMEOUT_SECONDS" =~ ^[0-9]+$ || ! "$MIGRATION_DRAIN_POLL_SECONDS" =~ ^[0-9]+$ ]]; then
   echo "::error::MIGRATION_DRAIN_TIMEOUT_SECONDS and MIGRATION_DRAIN_POLL_SECONDS must be whole seconds." >&2
@@ -101,12 +102,18 @@ wait_for_prior_tasks() {
 # AWS no break-glass local admin is ever seeded (README, AWS #213), so
 # there is no local-admin login for that older web to race against the
 # revocation. The web service must hold
-# exactly one deployment with no rollout in progress, and no target in any of
-# its target groups may be draining. Prints what is still pending and returns
-# 1; returns 2 when the state cannot be read. A missing or inactive service
-# (greenfield) passes.
+# exactly one deployment with no rollout in progress, and no target may be
+# draining in any web target group: the ones the service names now, and every
+# other group in the VPC named as a web target group of this environment
+# (compute locals.tf `web_target_group_name`: `-web`, `-tls` or `-<hash7>`).
+# The second set matters after a target-group replacement (a web_tls_mode
+# flip): the service then names only the new group, while the outgoing one,
+# kept by create_before_destroy until the end of the apply, can still hold
+# draining targets, including on a retry after a partial apply. Prints what is
+# still pending and returns 1; returns 2 when the state cannot be read. A
+# missing or inactive service (greenfield) passes.
 check_web_drained() {
-  local described target_groups target_group health draining pending
+  local described target_groups target_group health draining pending listed
   if ! described=$(aws_here ecs describe-services --cluster "$MIGRATION_CLUSTER" \
     --services "$MIGRATION_WEB_SERVICE" --output json); then
     echo "::error::Could not describe the web service $MIGRATION_WEB_SERVICE." >&2
@@ -146,6 +153,19 @@ check_web_drained() {
     echo "::error::Could not read the web service target groups." >&2
     return 2
   fi
+  if ! listed=$(aws_here elbv2 describe-target-groups --output json) ||
+     ! listed=$(jq -r --arg prefix "$MIGRATION_NAME_PREFIX-" --arg vpc "$MIGRATION_VPC_ID" '
+       if (.TargetGroups | type == "array" and
+           all(.[]; (.TargetGroupArn | type == "string" and startswith("arn:")) and
+             (.TargetGroupName | type == "string")))
+       then .TargetGroups[] | select(.VpcId == $vpc and (.TargetGroupName | startswith($prefix)) and
+         (.TargetGroupName | ltrimstr($prefix) | test("^(web|tls|[0-9a-f]{7})$"))) | .TargetGroupArn
+       else error("Invalid target group list") end
+     ' <<< "$listed"); then
+    echo "::error::Could not list the web target groups in $MIGRATION_VPC_ID." >&2
+    return 2
+  fi
+  target_groups=$(printf '%s\n%s\n' "$target_groups" "$listed" | sed '/^$/d' | sort -u)
   draining=""
   while IFS= read -r target_group; do
     [[ -n "$target_group" ]] || continue
@@ -171,24 +191,36 @@ check_web_drained() {
   echo "Web service $MIGRATION_WEB_SERVICE has one completed deployment and no draining targets."
 }
 
-# Probes once, then sleeps no further than the deadline before each retry, so
-# the last probe happens at the deadline and nothing is accepted after it. A
-# timeout of 0 probes once.
+# Probes once, then sleeps no further than the deadline before each retry. A
+# probe only counts as clean if it finished by the deadline (a slow AWS
+# response cannot carry a pass past it); the first probe always counts, so a
+# timeout of 0 probes once. Timed in microseconds: bash's SECONDS is too coarse.
+now_us() { local t="${EPOCHREALTIME:?bash 5 or later is required}"; echo "$((10#${t//[!0-9]/}))"; }
+
 wait_for_web_drained() {
-  local deadline=$((SECONDS + MIGRATION_DRAIN_TIMEOUT_SECONDS)) status remaining
+  local start deadline status remaining first=1
+  start=$(now_us)
+  deadline=$((start + MIGRATION_DRAIN_TIMEOUT_SECONDS * 1000000))
   while :; do
     status=0
     check_web_drained || status=$?
+    remaining=$((deadline - $(now_us)))
     case "$status" in
-      0) return 0 ;;
+      0)
+        if (( first || remaining >= 0 )); then return 0; fi
+        echo "The web service was confirmed drained only after the ${MIGRATION_DRAIN_TIMEOUT_SECONDS}s deadline." ;;
       2) return 1 ;;
     esac
-    remaining=$((deadline - SECONDS))
+    first=0
     if (( remaining <= 0 )); then
-      echo "::error::Older web traffic is still rolling or draining after ${MIGRATION_DRAIN_TIMEOUT_SECONDS}s (see above); the migrator was not started. Let the web rollout finish and retry 210. If a bad image keeps it rolling, every 210 (rollback included) stops here: run 220-fast-redeploy to a healthy, floor-compatible image, then a fresh 210." >&2
+      echo "::error::Older web traffic is still rolling or draining after ${MIGRATION_DRAIN_TIMEOUT_SECONDS}s (see above); the migrator was not started. Let the web rollout finish and retry 210. 220-fast-redeploy cannot help: it only takes web images older than the migration floor. If a bad image keeps the rollout from finishing, settle $MIGRATION_WEB_SERVICE yourself: aws ecs update-service --force-new-deployment once the cause is fixed, or --task-definition <revision> only for a revision whose image passes the migration floor; then aws ecs wait services-stable and run a fresh 210." >&2
       return 1
     fi
-    sleep $(( MIGRATION_DRAIN_POLL_SECONDS < remaining ? MIGRATION_DRAIN_POLL_SECONDS : remaining ))
+    if (( MIGRATION_DRAIN_POLL_SECONDS * 1000000 < remaining )); then
+      sleep "$MIGRATION_DRAIN_POLL_SECONDS"
+    else
+      sleep "$((remaining / 1000000)).$(printf '%06d' $((remaining % 1000000)))"
+    fi
   done
 }
 
