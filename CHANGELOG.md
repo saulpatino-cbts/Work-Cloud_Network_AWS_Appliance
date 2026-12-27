@@ -104,6 +104,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refuses a looping cursor), and guards pin the deploy role's
   `TF_VAR_vendor_image_repository` passthrough to the repository variable and
   `320`'s ECR session policy to the exact five repository reads.
+- **Independent BYO key encryption keyring; the api loses the cloud keyring (AWS #231,
+  core #346 / core PR #357).** Terraform now creates, in every AI mode so a mode change never
+  deletes it,
+  `CNA_BYO_KEY_ENCRYPTION_KEY` (generated with `random_bytes` unless the new optional GitHub
+  environment secret of that name overrides it) and the optional decrypt-only
+  `CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS` in Secrets Manager, and in `byo-api` only injects both
+  into web and api and grants the api read access (the web execution role may read them in
+  every mode, for the gates).
+  `CREDENTIAL_ENCRYPTION_KEY` and `CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` now reach the web
+  container only, in every mode: the api gets its own task execution role, and neither it nor
+  the api task role can read the cloud keyring secrets. `210`, the workload validations and
+  `modules/runtime` refuse a BYO ring that overlaps the cloud ring, without printing a key. A
+  `210` apply runs the web image's `--check-keyrings` as a one-off ECS task
+  (`terraform_data.keyring_check`, `scripts/ci/run_ecs_keyring_check.sh`) before the schema
+  migration and fails closed; after the migration a second one-off task, the BYO readiness check
+  (`terraform_data.byo_readiness`, `--byo` dry run with the BYO ring and `DATABASE_URL` only),
+  refuses to roll either service while any stored BYO value is unreadable with the BYO ring
+  alone. Both gates run in every AI mode (owner decision on #231: a `saas` environment can hold
+  BYO rows from an earlier `byo-api` period): every release in `byo-api`, and in `saas` only on a
+  keyring version change and once when first created, so a BYO key change is never unchecked.
+  Every task definition pins the keyring secrets to the Secrets Manager version the gates
+  checked; the keyring check waits for the new web and api task definitions, so a refused apply leaves the cutover's web revision registered; the web listener rule also waits for BYO readiness, so a refusal never moves traffic to an empty target group; `byo-api` requires the api and web images from the same Core build; the 210 BYO
+  override must be canonical Base64 and the overlap check compares canonical forms. `--verify` and the quiesced cutover
+  migration are owner runbook steps in README "BYO key encryption keyring"; do not roll back
+  images alone after the migration. `100`, `210`, `330`, `350` and `360` carry the new secrets, and the #181 mode-change guard is kept as a conservative "no mode change mid-rotation" gate (its api check now only matters for pre-#231 state);
+  `enable_byo_api` (#217, #236) is untouched: it stays `false` by default and `byo-api` requires it. Structural mirror for
+  the Azure appliance; no sibling-shared file changed.
 - **Credential keyring follow-ups: AI mode guard, plan preview, 100/330 wiring
   ([#181](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/181)).**
   `210`'s `apply_platform` runs the new

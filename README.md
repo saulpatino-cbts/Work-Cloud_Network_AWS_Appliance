@@ -957,6 +957,8 @@ only secrets issued by an outside system are entered, once, as GitHub environmen
 | `NEXTAUTH_SECRET` | `random_bytes.nextauth_secret` (32 bytes, base64) | Secrets Manager |
 | `CNA_CREDENTIAL_ENCRYPTION_KEY` | `random_bytes.credential_encryption_key` (32 bytes, base64, the core's key format) | Secrets Manager |
 | `CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` | Optional GitHub environment secret, only during a [key rotation](#credential-encryption-key-rotation); unset, the list is empty | Secrets Manager (`<prefix>/credential-encryption-keys-previous`, holding `none` while empty) |
+| `CNA_BYO_KEY_ENCRYPTION_KEY` (injected in `byo-api` only) | `random_bytes.byo_key_encryption_key` (32 bytes, base64), independent of the credential key; see [BYO key encryption keyring](#byo-key-encryption-keyring) | Secrets Manager (`<prefix>/byo-key-encryption-key`) |
+| `CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS` (injected in `byo-api` only) | Optional GitHub environment secret, only during a BYO key rotation; unset, the list is empty | Secrets Manager (`<prefix>/byo-key-encryption-keys-previous`, holding `none` while empty) |
 | Origin-verify header values | `random_password` in the runtime module | Secrets Manager |
 | Entra client secret | Issued by Entra; GitHub `CNA_ENTRA_CLIENT_SECRET` → `TF_VAR_entra_client_secret` | Secrets Manager |
 | Docker Hub token | Issued by Docker Hub; GitHub `DOCKERHUB_TOKEN` → `TF_VAR_*` | Secrets Manager |
@@ -1083,8 +1085,11 @@ script in this repository names a `diagrams.net` host (`*.diagrams.net` included
 The app encrypts stored credentials with `CREDENTIAL_ENCRYPTION_KEY` and decrypts with that key or
 any key in `CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS`, a comma-separated list of standard Base64 32-byte
 keys (Core saulpatino-cbts/Work-Cloud_Network_Core#165, AWS #181). Both come from Secrets Manager
-and are injected as ECS container secrets wherever the key is used: the web container always,
-the api container in `byo-api` mode. The previous list is injected only when it is non-empty.
+and are injected as ECS container secrets into the **web container only**, in every mode: since
+AWS #231 (Core saulpatino-cbts/Work-Cloud_Network_Core#346) the api container never receives
+either variable, and the api task execution role and task role cannot read either secret. The
+BYO AI keys have their own [keyring](#byo-key-encryption-keyring). The previous list is injected
+only when it is non-empty.
 It reaches Terraform only from the optional GitHub secret
 `CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` (`TF_VAR_credential_encryption_keys_previous`); never a
 dispatch input, a variable or a command line. `210`, the workload variable validation and
@@ -1109,9 +1114,13 @@ padding bits), a repeated key, or the current key.
 
 It prints counts and version IDs only, never a key.
 
-**AI mode changes wait for the rotation.** In `saas` mode the api container gets neither key, so
-flipping a `byo-api` environment to `saas` mid-rotation would hide the previous keys from the api
-before its credentials are re-encrypted. Before the platform apply, `apply_platform` therefore
+**AI mode changes wait for the rotation.** Before AWS #231 the api container got the cloud
+keyring in `byo-api` mode only, so flipping a `byo-api` environment to `saas` mid-rotation would
+have hidden the previous keys from the api before its credentials were re-encrypted. Since #231
+the cloud keyring reaches web only, in both modes, and the rule is kept as a conservative
+"never change the mode mid-rotation" gate; an environment deployed before #231 passes it once a
+same-mode deploy has dropped the reference from its api task definition and the previous list is
+empty. Before the platform apply, `apply_platform` therefore
 also runs `scripts/ci/refuse_credential_keyring_mode_change.py` on the committed workload state
 (`terraform state pull`), so a refused flip changes nothing; an empty state (greenfield), an
 unchanged mode and a flip to `byo-api` pass, and an unreadable state fails the run. A mode
@@ -1128,21 +1137,20 @@ and `CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` (and the confirmation variable) on
 environment, `dev` or `hub` for prod, never at repository level, where they would reach the other
 environment. Rotate one environment at a time.
 
-**Image floor.** The running web and api images must contain the Core #165 keyring support
+**Image floor.** The running web image must contain the Core #165 keyring support
 before step 2. **Never revert an environment that has used a previous key to an image digest
 from before the keyring:** that image ignores `CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` and cannot
 read anything the old key encrypted. An image rollback during a rotation is unsupported. If the
 new key is suspect but the old one is not compromised, the only safe revert is forward: withdraw
-published portal links, swap the two keys (old current, new previous), deploy web and api
-together, and run the re-encryption with `--apply` until clean.
+published portal links, swap the two keys (old current, new previous), deploy web, and run the re-encryption with `--apply` until clean.
 
 Steps, per environment (`ENV` is `dev` or `hub`):
 
 1. Generate the new key outside any log: `openssl rand -base64 32`.
 2. **Stage it decrypt-only.** Set `CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` to the new key,
-   keeping any key already listed, and run `210`. Wait until every web and api replica runs the
-   new task definition (`210` rolls both services; confirm with
-   `aws ecs wait services-stable --cluster <ecs_cluster_name> --services <web_service_name> <api service>`).
+   keeping any key already listed, and run `210`. Wait until every web replica runs the
+   new task definition (confirm with
+   `aws ecs wait services-stable --cluster <ecs_cluster_name> --services <web_service_name>`).
 3. **Make it current.** If `CNA_CREDENTIAL_ENCRYPTION_KEY` was never set, the outgoing key is the
    generated one: pipe it straight into the list without printing it, e.g.
    `OLD=$(aws secretsmanager get-secret-value --secret-id <credential_encryption_key_secret_name> --query SecretString --output text)`.
@@ -1201,6 +1209,169 @@ older than the Core #165 reader (`9aab3d5`). Once merged, every `210` and `220` 
 it. A key changed in Secrets Manager outside Terraform is not drift that
 `350`/`360` report: a new `AWSCURRENT` version leaves the version Terraform tracks in place
 (hashicorp/terraform-provider-aws#35042), so rotate only through the GitHub secrets and `210`.
+
+#### BYO key encryption keyring
+
+AWS #231 (Core saulpatino-cbts/Work-Cloud_Network_Core#346, implemented in
+saulpatino-cbts/Work-Cloud_Network_Core#357). In `byo-api` mode the BYO AI API keys entered on
+the AI Engine page are encrypted under a keyring of their own, `CNA_BYO_KEY_ENCRYPTION_KEY` plus
+the optional decrypt-only `CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS` (same format as the credential
+list: comma-separated canonical Base64 32-byte keys, unique, never the current key). Terraform
+generates the current key (`random_bytes`, AWS R-008) unless the optional GitHub environment
+secret `CNA_BYO_KEY_ENCRYPTION_KEY` overrides it; the previous list reaches Terraform only from
+the GitHub environment secret `CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS`. Both live in Secrets
+Manager under the platform KMS key and are injected as container secrets into **both** web and
+api, and only in `byo-api`. Both secrets exist in every AI mode, so moving an environment from
+`byo-api` to `saas` and back never deletes the BYO key. The web execution role may read them in
+every mode (the two gates below run on it); the api roles only in `byo-api`. The api never holds the cloud
+credential keyring, so a compromised api cannot decrypt stored cloud credentials.
+
+**The two rings must be disjoint.** `210`'s override check, the workload variable validation and
+`modules/runtime` refuse a BYO key or previous key that is also the credential key or in the
+credential previous list; none of them prints a key. `enable_byo_api` (#217, `CNA_ENABLE_BYO_API`)
+stays `false` by default and `byo-api` requires it; in `saas` no container receives the BYO
+keyring, but a BYO key change is still checked (below).
+
+**Two automatic gates, in every AI mode.** The apply runs two one-off ECS tasks on the web image
+(the web execution role, no task role) through `scripts/ci/run_ecs_keyring_check.sh`, and either
+one failing fails the `210` apply with both services still on their previous task definitions.
+They run in `saas` too (owner decision on
+[#231](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/231#issuecomment-8115288072)):
+the BYO secrets exist in every mode and a `saas` environment can still hold BYO rows from an
+earlier `byo-api` period, so a BYO key change made while in `saas` must never go unchecked:
+
+- **`--check-keyrings`** (`<prefix>-keyring-check`, both keyrings, no database): after the
+  secrets and task definitions exist and **before** the schema migration. Any exit other than `0`
+  (the image exits `2` when a ring is malformed or the rings overlap) fails. Log stream prefix
+  `keyring-check/`.
+- **BYO readiness** (`<prefix>-byo-readiness`, `DATABASE_URL` and the BYO keyring only, never the
+  cloud keyring): after the migration and **before** either service rolls, it runs
+  `reencrypt-credentials.mjs --byo` as a dry run, which reads and writes nothing but exits `1`
+  when a stored BYO value cannot be decrypted with the BYO ring alone. On an existing environment
+  whose BYO keys are still under the cloud key it therefore fails until the quiesced cutover
+  below has run; a new environment with no stored BYO key passes. Log stream prefix
+  `byo-readiness/`.
+
+In `byo-api` both run again on every fresh `210` run, image change, registry credential change
+or keyring version change. In `saas` they run only when a keyring version changes, and once when
+the gates are first created; that first `saas` run fails if the web image predates Core #357
+(it has no `--check-keyrings`) or if stored BYO rows are still under the cloud key. The cutover
+below cannot run in `saas`: the `saas` web task definition carries no BYO ring, so `run_web` has
+no current BYO key, and this appliance ships no every-mode maintenance task with `DATABASE_URL`
+and both rings yet. Recovering such a `saas` environment is a board issue and a human decision
+(for example, a deliberate return to `byo-api` to run the cutover). Every task definition pins each keyring secret to the Secrets Manager
+**version** the gate checked (`arn:::version_id`), so a scale-out or task replacement never loads
+an unchecked key. `byo-api` also requires the api and web images from the **same Core build**
+(a plan-time precondition), because only an api built with Core #357 reads the BYO ring; and
+with `VENDOR_ECR_REPOSITORY` set, the vendor repository policy must authorize the api's
+execution role (`<prefix>-ecs-api-execution`) as well as the web one, since the api now
+resolves its own secrets.
+
+To run the keyring check by hand, for example before staging a proposed BYO key, use the gate's
+task definition (it has no database access and needs none):
+
+```bash
+CLUSTER=<ecs_cluster_name>; SERVICE=<web_service_name>
+NETWORK=$(aws ecs describe-services --cluster "$CLUSTER" --services "$SERVICE" \
+  --query 'services[0].networkConfiguration' --output json)
+TASK=$(aws ecs run-task --cluster "$CLUSTER" --task-definition <prefix>-keyring-check \
+  --launch-type FARGATE --network-configuration "$NETWORK" --started-by cna-keyring-check \
+  --query 'tasks[0].taskArn' --output text)
+aws ecs wait tasks-stopped --cluster "$CLUSTER" --tasks "$TASK"
+aws ecs describe-tasks --cluster "$CLUSTER" --tasks "$TASK" \
+  --query "tasks[0].containers[0].exitCode" --output text   # expect 0
+```
+
+**Running a keyring command on the web task definition.** The cutover and `--verify` use the
+**latest registered** web task definition (family `<web_service_name>`), which a refused `210`
+leaves registered but not yet deployed; it carries `DATABASE_URL` and both rings, pinned to the
+secret versions that `210` last applied. `run_web` resolves it on **every** call, so after a
+further `210` (a rotation step, say) it uses the new revision and its keys, never a stale one:
+
+```bash
+run_web() {  # $1 = JSON command array; prints the container's exit code
+  local task taskdef
+  taskdef=$(aws ecs describe-task-definition --task-definition "$SERVICE" \
+    --query 'taskDefinition.taskDefinitionArn' --output text)
+  task=$(aws ecs run-task --cluster "$CLUSTER" --task-definition "$taskdef" \
+    --launch-type FARGATE --network-configuration "$NETWORK" --started-by cna-byo-cutover \
+    --overrides "{\"containerOverrides\":[{\"name\":\"cna-web\",\"command\":$1}]}" \
+    --query 'tasks[0].taskArn' --output text)
+  aws ecs wait tasks-stopped --cluster "$CLUSTER" --tasks "$task"
+  aws ecs describe-tasks --cluster "$CLUSTER" --tasks "$task" \
+    --query "tasks[0].containers[?name=='cna-web'].exitCode" --output text
+}
+TOOL='"node","credential-tools/scripts/reencrypt-credentials.mjs"'
+```
+
+**`--verify` (BYO ring only)** removes the cloud ring from the process, so only the BYO ring can
+decrypt (the web image is Alpine, so `env -u` is available):
+
+```bash
+run_web "[\"env\",\"-u\",\"CREDENTIAL_ENCRYPTION_KEY\",\"-u\",\"CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS\",$TOOL,\"--verify\"]"   # expect 0
+```
+
+Exit `0` means every BYO value decrypts with the BYO ring and none is stale; `1` means stale or
+unreadable rows (counts only, in the web log group).
+
+**Cutover of an existing `byo-api` environment** (BYO keys stored before this change are under
+the cloud key). The first `byo-api` `210` with images carrying Core #357 registers the new task
+definitions, passes `--check-keyrings` and the migration, and is then refused by the BYO
+readiness gate: neither service has rolled, so the old images keep serving. If no BYO key is
+stored yet, the gate passes instead, but the old web image keeps serving until it is replaced and
+could store a new BYO key under the cloud key in that window. So for the **first** upgrade of an
+existing `byo-api` environment to Core #357, quiesce first whatever the gate would say: do steps
+1–3 below, then run `210`; if the readiness gate refuses, continue with step 4; otherwise, once both
+services have rolled, run step 5 and resume scaling as in step 6. Owner steps, per environment, with the variables above
+set:
+
+1. **Stop anything that could start a task.** Run no other workflow against the environment.
+   With autoscaling enabled, suspend it on both services:
+   `aws application-autoscaling register-scalable-target --service-namespace ecs --scalable-dimension ecs:service:DesiredCount --resource-id service/$CLUSTER/<service> --suspended-state DynamicScalingInSuspended=true,DynamicScalingOutSuspended=true,ScheduledScalingSuspended=true`
+   for `<web_service_name>` and `<api_service_name>`.
+2. **Drain readers and writers.** First record every task of both services:
+   `aws ecs list-tasks --cluster "$CLUSTER" --service-name <service> --desired-status RUNNING` and the
+   same with `--desired-status STOPPED` (a task asked to stop that is still `STOPPING` is listed
+   only there). Then `aws ecs update-service --cluster "$CLUSTER" --service <service> --desired-count 0`
+   for both services, and repeat both `list-tasks` calls plus `aws ecs describe-tasks` on every
+   ARN recorded or listed until the `RUNNING` lists are empty and every task reports
+   `lastStatus` `STOPPED` (a `STOPPING` task can still write), as `scripts/ci/run_ecs_migrator.sh`
+   checks before a migration.
+3. **Protected recovery point.**
+   `aws rds create-db-snapshot --db-instance-identifier <db instance> --db-snapshot-identifier <prefix>-byo-cutover-<date>`,
+   then `aws rds wait db-snapshot-available` on it.
+4. **One quiesced migration job**, each step to exit `0` before the next, one task at a time:
+   `run_web "[$TOOL,\"--check-keyrings\"]"`, then `run_web "[$TOOL,\"--migrate-byo\"]"` (dry run),
+   then `run_web "[$TOOL,\"--migrate-byo\",\"--apply\",\"--quiesced\"]"`. Stop on any refusal,
+   conflict or decryption failure.
+5. **BYO-only `--verify`** as above; it must exit `0`.
+6. **Resume.** Run a fresh `210` (same images): the BYO readiness gate passes and both services
+   roll to the new task definitions. Then resume scaling with the same
+   `register-scalable-target` command and every `--suspended-state` value `false` (the `210`
+   apply has already restored the desired counts its plan manages), and check health.
+
+**Leaving `byo-api`.** A `byo-api` → `saas` apply (itself a board issue and a human decision)
+removes the BYO secrets from both containers and revokes the **api** roles' read grant on them in
+the same apply that rolls the services to revisions that no longer name them; the web execution
+role keeps read access in every mode, because the gates run on it. If that apply fails part-way,
+an old `byo-api` api task that ECS replaces cannot fetch its BYO key and stays down (an old web
+task can still start): finish with a fresh `210` in the new mode rather than restoring the old
+one.
+
+**Do not roll back the images alone after the migration.** An older image reads BYO keys under
+the cloud key and cannot read the migrated rows. Recover only by restoring the step 3 snapshot
+together with the matching images, or roll forward.
+
+**Rotation.** Like the [credential rotation](#credential-encryption-key-rotation), but for both
+tiers: stage the new key in `CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS`, run `210` and wait for web
+and api to be stable; make it `CNA_BYO_KEY_ENCRYPTION_KEY` with the old key in the previous list,
+run `210`; re-encrypt with `run_web "[$TOOL,\"--byo\",\"--apply\"]"` until a `--byo` dry run is
+clean; and remove the old key only after a BYO-only `--verify` exits `0`. The BYO key's
+Secrets Manager version follows Terraform's value, so setting, changing or unsetting
+`CNA_BYO_KEY_ENCRYPTION_KEY` is a rotation; `refuse_credential_keyring_plan.py` does not guard
+the BYO ring, so a change without the outgoing key in the previous list makes stored BYO keys
+unreadable until they are entered again. Use GitHub environment secrets (`dev` or `hub`), never
+repository-level ones.
 
 #### Egress DNS allowlist (AWS R-006)
 
@@ -2262,6 +2433,8 @@ Configuration comes from three places, in this order of authority:
 | Secret | `CNA_ENTRA_CLIENT_SECRET` | Entra client secret, issued outside AWS; Terraform writes it to Secrets Manager (`100` requires it) |
 | Secret | `CNA_POSTGRES_ADMIN_PASSWORD`, `CNA_NEXTAUTH_SECRET`, `CNA_CREDENTIAL_ENCRYPTION_KEY` | Optional overrides only; unset, Terraform generates each value and writes it to Secrets Manager. See [Where runtime secrets live](#where-runtime-secrets-live) |
 | Secret | `CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS` | Optional, environment-scoped, only during a [credential key rotation](#credential-encryption-key-rotation): comma-separated decrypt-only keys |
+| Secret | `CNA_BYO_KEY_ENCRYPTION_KEY` | Optional, environment-scoped override, `byo-api` only; unset, Terraform generates the BYO key. Must not be in the credential keyring. See [BYO key encryption keyring](#byo-key-encryption-keyring) |
+| Secret | `CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS` | Optional, environment-scoped, `byo-api` only, during a BYO key rotation: comma-separated decrypt-only keys, disjoint from the credential keyring |
 | Variable | `CNA_CREDENTIAL_KEYRING_RETIRE_CONFIRMED_VERSION` | Optional, environment-scoped: the keyring version a clean re-encryption dry run ran against; required by `210` to drop a previous key |
 | Variable | `CORE_OWNER`, `CORE_REPO` | Actual owner and repository of the upstream image publisher; not inferred from the client deployment repository |
 | Variable | `IMAGE_SIGNING_IDENTITY` | The upstream core signing identity, `https://github.com/<core-owner>/<core-repo>/.github/workflows/200-build-images.yml@refs/heads/main` — `210` and `220` verify against this trust anchor |

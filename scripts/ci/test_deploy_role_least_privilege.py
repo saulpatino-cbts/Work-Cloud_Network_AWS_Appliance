@@ -290,7 +290,7 @@ EXPECTED_SERVICE_LINKED_SERVICES = {
 }
 
 EXPECTED_PASS_ROLE_SERVICES = {
-    "ecs-tasks.amazonaws.com": "modules/identity aws_iam_role.ecs_task_execution, .ecs_task",
+    "ecs-tasks.amazonaws.com": "modules/identity aws_iam_role.ecs_task_execution, .ecs_task, .ecs_api_task_execution, .ecs_api_task",
     "monitoring.rds.amazonaws.com": "modules/database aws_iam_role.monitoring",
     "vpc-flow-logs.amazonaws.com": "environments/*/platform aws_iam_role.flow",
     # The ECS SERVICE principal, not the task principal. It is what

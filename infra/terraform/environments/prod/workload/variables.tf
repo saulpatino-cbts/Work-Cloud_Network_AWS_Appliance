@@ -235,7 +235,7 @@ variable "entra_client_secret" {
 }
 
 variable "credential_encryption_key" {
-  description = "Optional override for the Base64-encoded AES-256 key that encrypts stored credentials. Empty (the default) uses the key generated in secrets.tf (board AWS R-008)."
+  description = "Optional override for the canonical Base64-encoded AES-256 key that encrypts stored credentials. Empty (the default) uses the key generated in secrets.tf (board AWS R-008)."
   type        = string
   sensitive   = true
   default     = ""
@@ -273,6 +273,60 @@ variable "credential_encryption_keys_previous" {
   validation {
     condition     = var.credential_encryption_key == "" || !contains(split(",", var.credential_encryption_keys_previous), var.credential_encryption_key)
     error_message = "credential_encryption_keys_previous contains the current credential key (credential_encryption_key). The list holds only retired keys."
+  }
+}
+
+variable "byo_key_encryption_key" {
+  description = "Optional override for the canonical Base64-encoded AES-256 key that encrypts the admin-entered BYO AI keys (core #346, CNA_BYO_KEY_ENCRYPTION_KEY). Used only in byo-api mode. Empty (the default) uses the key generated in secrets.tf. Must not be any key of the credential keyring."
+  type        = string
+  sensitive   = true
+  default     = ""
+  nullable    = false
+
+  validation {
+    condition     = var.byo_key_encryption_key == "" || (can(regex("^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$", var.byo_key_encryption_key)) && !can(regex("placeholder|change[-_]me|replace[-_]me|^your-secret$", lower(var.byo_key_encryption_key))))
+    error_message = "byo_key_encryption_key, when supplied, must be canonical standard Base64 of exactly 32 bytes (the core rejects any other spelling) and not a placeholder. Leave it empty to use the generated key."
+  }
+
+  # Core #346: the two keyrings are disjoint. Compares the supplied values only
+  # (modules/runtime's precondition covers generated keys); never prints one.
+  # The cloud current key may be a legacy noncanonical spelling of the same 32
+  # bytes, so it is compared in canonical form (last character's two unused
+  # low bits cleared); every BYO key and previous-list entry is canonical.
+  validation {
+    condition     = var.byo_key_encryption_key == "" || !contains(concat(compact([try(format("%s%s=", substr(var.credential_encryption_key, 0, 42), split("", "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")[floor(index(split("", "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"), substr(var.credential_encryption_key, 42, 1)) / 4) * 4]), var.credential_encryption_key)]), compact(split(",", var.credential_encryption_keys_previous))), var.byo_key_encryption_key)
+    error_message = "Cloud and BYO keyrings must not overlap: byo_key_encryption_key repeats a credential keyring key."
+  }
+}
+
+variable "byo_key_encryption_keys_previous" {
+  description = "Retired, decrypt-only BYO key encryption keys (core #346, CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS): comma-separated canonical standard Base64 of exactly 32 bytes each, no spaces. Empty (the default) means none. Used only in byo-api mode; set from the optional CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS environment secret."
+  type        = string
+  sensitive   = true
+  default     = ""
+  nullable    = false
+
+  validation {
+    condition     = var.byo_key_encryption_keys_previous == "" || alltrue([for k in split(",", var.byo_key_encryption_keys_previous) : can(regex("^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$", k))])
+    error_message = "byo_key_encryption_keys_previous must be empty or a comma-separated list (no spaces, no empty entries) of canonical standard Base64 keys of exactly 32 bytes each."
+  }
+
+  validation {
+    condition     = length(distinct(split(",", var.byo_key_encryption_keys_previous))) == length(split(",", var.byo_key_encryption_keys_previous))
+    error_message = "byo_key_encryption_keys_previous lists the same key more than once."
+  }
+
+  validation {
+    condition     = var.byo_key_encryption_key == "" || !contains(split(",", var.byo_key_encryption_keys_previous), var.byo_key_encryption_key)
+    error_message = "byo_key_encryption_keys_previous contains the current BYO key (byo_key_encryption_key). The list holds only retired keys."
+  }
+
+  validation {
+    condition = length(setintersection(
+      toset(compact(split(",", var.byo_key_encryption_keys_previous))),
+      toset(concat(compact([try(format("%s%s=", substr(var.credential_encryption_key, 0, 42), split("", "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")[floor(index(split("", "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"), substr(var.credential_encryption_key, 42, 1)) / 4) * 4]), var.credential_encryption_key)]), compact(split(",", var.credential_encryption_keys_previous)))),
+    )) == 0
+    error_message = "Cloud and BYO keyrings must not overlap: byo_key_encryption_keys_previous repeats a credential keyring key."
   }
 }
 

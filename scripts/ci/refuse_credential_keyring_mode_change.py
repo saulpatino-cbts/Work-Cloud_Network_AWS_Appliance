@@ -1,15 +1,17 @@
 """
 Refuse a BYO -> SaaS AI mode change while previous credential keys remain (AWS #181).
 
-In `byo-api` mode the api container receives CREDENTIAL_ENCRYPTION_KEY and,
-while a rotation is in flight, CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS (CORE #165);
-in `saas` mode the workload root injects neither into the api. Flipping a live
-environment to `saas` while the previous-keys list is non-empty, or while the
-api task definition still names the previous-keys secret, would take the
-keyring away from the container that re-encrypts stored credentials before the
-rotation has been finished and confirmed. Finish the rotation first: re-encrypt,
-retire the previous keys under confirmation, deploy, then change the mode
-(README 'Credential encryption key rotation').
+Since AWS #231 the cloud credential keyring (CREDENTIAL_ENCRYPTION_KEY and,
+while a rotation is in flight, CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS, CORE #165)
+is injected into the web container only, in every AI mode; the api receives it
+in no mode. The rule is kept as a conservative "no mode change mid-rotation"
+gate: flipping a live environment to `saas` while the previous-keys list is
+non-empty would change the deployment shape before the rotation has been
+finished and confirmed. Finish the rotation first: re-encrypt, retire the
+previous keys under confirmation, deploy, then change the mode (README
+'Credential encryption key rotation'). The check that the api task definition
+still names the previous-keys secret only matters for state deployed before
+AWS #231, when byo-api still gave the api the cloud keyring.
 
 210-deploy runs this against the committed workload state BEFORE the platform
 apply, so a refused mode change touches nothing:

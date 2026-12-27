@@ -665,13 +665,23 @@ jobs:
       # CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS. That optional list is checked
       # here too, against the floor the workload variable validation enforces:
       # comma-separated canonical Base64 of exactly 32 bytes, no repeats, never
-      # the current override. No value is ever echoed.
+      # the current override. No value is ever echoed. The BYO keyring (AWS
+      # #231, core #346: CNA_BYO_KEY_ENCRYPTION_KEY and its optional _PREVIOUS
+      # list, present in every AI mode) gets the same checks, plus the core's rule
+      # that the two keyrings never share a key, and the core's stricter
+      # current-key form: the BYO key must be canonical Base64. The cross-ring
+      # comparison uses canonical forms, so a legacy noncanonical cloud key
+      # still collides with the canonical spelling of the same 32 bytes. Only
+      # supplied values can be compared here; the apply's --check-keyrings task
+      # covers generated ones.
       - name: Check the optional generated-secret overrides
         env:
           PG_PASSWORD: ${{ secrets.CNA_POSTGRES_ADMIN_PASSWORD }}
           NEXTAUTH_SECRET_OVERRIDE: ${{ secrets.CNA_NEXTAUTH_SECRET }}
           CREDENTIAL_KEY_OVERRIDE: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
           CREDENTIAL_KEYS_PREVIOUS: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS }}
+          BYO_KEY_OVERRIDE: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEY }}
+          BYO_KEYS_PREVIOUS: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS }}
         run: |
           FAILED=0
           is_placeholder() {
@@ -682,6 +692,9 @@ jobs:
             local name="$1" value="$2" min="$3" pattern="$4"
             if [[ -z "$value" && "$name" == CNA_CREDENTIAL_ENCRYPTION_KEY ]]; then
               echo "$name not set: Terraform generates the value and stores it in Secrets Manager. Setting it later rotates the key; follow README 'Credential encryption key rotation'."
+              return 0
+            elif [[ -z "$value" && "$name" == CNA_BYO_KEY_ENCRYPTION_KEY ]]; then
+              echo "$name not set: Terraform generates the value and stores it in Secrets Manager. Setting it later rotates the key; follow README 'BYO key encryption keyring'."
               return 0
             elif [[ -z "$value" ]]; then
               echo "$name not set: Terraform generates the value and stores it in Secrets Manager. Adding this override after the first apply is ignored; do not."
@@ -694,47 +707,83 @@ jobs:
               echo "::error::$name is set but shorter than $min characters. Fix it, or delete the secret to use the generated one (only on an environment that was first applied without it)."
               FAILED=1
             elif [[ -n "$pattern" && ! "$value" =~ $pattern ]]; then
-              echo "::error::$name is set but is not standard Base64 of exactly 32 bytes."
+              echo "::error::$name is set but is not ${5:-standard} Base64 of exactly 32 bytes."
               FAILED=1
+            elif [[ "$name" == CNA_BYO_KEY_ENCRYPTION_KEY ]]; then
+              echo "::notice::$name override: OK. The BYO key secret follows this value: changing or deleting it rotates the BYO key, so move the outgoing key to CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS first (README 'BYO key encryption keyring')."
             else
               echo "::notice::$name override: OK. Keep it set for this environment's lifetime; removing it later does not change the live value and makes Terraform's value diverge from it (README 'Where runtime secrets live')."
             fi
           }
           check_override CNA_POSTGRES_ADMIN_PASSWORD "$PG_PASSWORD" 8 ""
           check_override CNA_NEXTAUTH_SECRET "$NEXTAUTH_SECRET_OVERRIDE" 32 ""
-          check_override CNA_CREDENTIAL_ENCRYPTION_KEY "$CREDENTIAL_KEY_OVERRIDE" 44 '^[A-Za-z0-9+/]{43}=$'
-          if [[ -z "$CREDENTIAL_KEYS_PREVIOUS" ]]; then
-            echo "CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS not set: no previous credential key is decrypt-only."
-          else
-            KEYRING_ENTRIES=()
-            IFS=',' read -r -a KEYRING_ENTRIES <<< "$CREDENTIAL_KEYS_PREVIOUS"
-            if [[ "$CREDENTIAL_KEYS_PREVIOUS" == *, ]]; then KEYRING_ENTRIES+=(""); fi
-            declare -A KEYRING_SEEN=()
-            KEYRING_BAD=0
-            KEYRING_DUP=0
-            KEYRING_CURRENT=0
-            for entry in "${KEYRING_ENTRIES[@]}"; do
+          # check_previous NAME LIST CURRENT_NAME CURRENT: the decrypt-only list
+          # must be canonical, unique and never hold the current key. Accepted
+          # entries are appended to RING_KEYS for the cross-ring check.
+          check_previous() {
+            local name="$1" list="$2" current_name="$3" current="$4"
+            if [[ -z "$list" ]]; then
+              echo "$name not set: no previous key is decrypt-only."
+              return 0
+            fi
+            local -a entries=()
+            IFS=',' read -r -a entries <<< "$list"
+            if [[ "$list" == *, ]]; then entries+=(""); fi
+            local -A seen=()
+            local bad=0 dup=0 is_current=0 entry
+            for entry in "${entries[@]}"; do
               if [[ ! "$entry" =~ ^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$ ]]; then
-                KEYRING_BAD=$((KEYRING_BAD + 1))
+                bad=$((bad + 1))
                 continue
               fi
-              if [[ -n "${KEYRING_SEEN[$entry]:-}" ]]; then KEYRING_DUP=1; fi
-              KEYRING_SEEN[$entry]=1
-              if [[ -n "$CREDENTIAL_KEY_OVERRIDE" && "$entry" == "$CREDENTIAL_KEY_OVERRIDE" ]]; then KEYRING_CURRENT=1; fi
+              if [[ -n "${seen[$entry]:-}" ]]; then dup=1; fi
+              seen[$entry]=1
+              RING_KEYS+=("$entry")
+              if [[ -n "$current" && "$entry" == "$current" ]]; then is_current=1; fi
             done
-            if [[ "$KEYRING_BAD" -gt 0 ]]; then
-              echo "::error::CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS has $KEYRING_BAD entries that are not canonical standard Base64 of exactly 32 bytes (comma-separated, no spaces, no trailing comma)."
+            if [[ "$bad" -gt 0 ]]; then
+              echo "::error::$name has $bad entries that are not canonical standard Base64 of exactly 32 bytes (comma-separated, no spaces, no trailing comma)."
               FAILED=1
             fi
-            if [[ "$KEYRING_DUP" -eq 1 ]]; then
-              echo "::error::CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS lists a key more than once."
+            if [[ "$dup" -eq 1 ]]; then
+              echo "::error::$name lists a key more than once."
               FAILED=1
             fi
-            if [[ "$KEYRING_CURRENT" -eq 1 ]]; then
-              echo "::error::CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS contains CNA_CREDENTIAL_ENCRYPTION_KEY. A key is either current or previous, never both."
+            if [[ "$is_current" -eq 1 ]]; then
+              echo "::error::$name contains $current_name. A key is either current or previous, never both."
               FAILED=1
             fi
-            echo "CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS: ${#KEYRING_ENTRIES[@]} entries checked."
+            echo "$name: ${#entries[@]} entries checked."
+          }
+          check_override CNA_CREDENTIAL_ENCRYPTION_KEY "$CREDENTIAL_KEY_OVERRIDE" 44 '^[A-Za-z0-9+/]{43}=$'
+          RING_KEYS=()
+          check_previous CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS "${CREDENTIAL_KEYS_PREVIOUS:-}" CNA_CREDENTIAL_ENCRYPTION_KEY "$CREDENTIAL_KEY_OVERRIDE"
+          CLOUD_RING=("${RING_KEYS[@]}")
+          if [[ -n "$CREDENTIAL_KEY_OVERRIDE" ]]; then CLOUD_RING+=("$CREDENTIAL_KEY_OVERRIDE"); fi
+          check_override CNA_BYO_KEY_ENCRYPTION_KEY "${BYO_KEY_OVERRIDE:-}" 44 '^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$' canonical
+          RING_KEYS=()
+          check_previous CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS "${BYO_KEYS_PREVIOUS:-}" CNA_BYO_KEY_ENCRYPTION_KEY "${BYO_KEY_OVERRIDE:-}"
+          BYO_RING=("${RING_KEYS[@]}")
+          if [[ -n "${BYO_KEY_OVERRIDE:-}" ]]; then BYO_RING+=("$BYO_KEY_OVERRIDE"); fi
+          # Core #346: the two keyrings are disjoint. Compared by canonical form
+          # (the last character's two unused bits cleared), so the same 32
+          # bytes spelled two ways still count. Counted, never echoed.
+          B64=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/
+          canon() {
+            local key="$1" prefix
+            if [[ ! "$key" =~ ^[A-Za-z0-9+/]{43}=$ ]]; then printf '%s' "$key"; return; fi
+            prefix="${B64%%"${key:42:1}"*}"
+            printf '%s%s=' "${key:0:42}" "${B64:$(( ${#prefix} / 4 * 4 )):1}"
+          }
+          OVERLAP=0
+          for byo in "${BYO_RING[@]}"; do
+            for cloud in "${CLOUD_RING[@]}"; do
+              if [[ "$(canon "$byo")" == "$(canon "$cloud")" ]]; then OVERLAP=$((OVERLAP + 1)); fi
+            done
+          done
+          if [[ "$OVERLAP" -gt 0 ]]; then
+            echo "::error::Cloud and BYO keyrings must not overlap: $OVERLAP key(s) appear in both CNA_CREDENTIAL_ENCRYPTION_KEY[S_PREVIOUS] and CNA_BYO_KEY_ENCRYPTION_KEY[S_PREVIOUS]. Use a distinct key for each ring."
+            FAILED=1
           fi
           if [[ "$PG_PASSWORD" == *[@:/?#%\[\]]* ]]; then
             echo "::notice::CNA_POSTGRES_ADMIN_PASSWORD contains URL-special characters -- they will be percent-encoded by Terraform urlencode() in the connection string."
@@ -1201,6 +1250,8 @@ jobs:
           TF_VAR_dockerhub_token: ${{ secrets.DOCKERHUB_TOKEN }}
           TF_VAR_credential_encryption_key: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
           TF_VAR_credential_encryption_keys_previous: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS }}
+          TF_VAR_byo_key_encryption_key: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEY }}
+          TF_VAR_byo_key_encryption_keys_previous: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS }}
           TF_VAR_github_token: ${{ steps.app-token.outputs.token }}
           # Keep the policy-gated mode even if the variable changes during the run.
           VAR_WEB_TLS_MODE: ${{ needs.policy-gates.outputs.web_tls_mode }}
@@ -1650,6 +1701,8 @@ jobs:
           TF_VAR_dockerhub_token: ${{ secrets.DOCKERHUB_TOKEN }}
           TF_VAR_credential_encryption_key: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
           TF_VAR_credential_encryption_keys_previous: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS }}
+          TF_VAR_byo_key_encryption_key: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEY }}
+          TF_VAR_byo_key_encryption_keys_previous: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS }}
           TF_VAR_github_token: ${{ steps.app-token.outputs.token }}
           # Keep the policy-gated mode even if the variable changes during the run.
           VAR_WEB_TLS_MODE: ${{ needs.plan.outputs.web_tls_mode }}
@@ -1975,6 +2028,8 @@ jobs:
           TF_VAR_dockerhub_token: ${{ secrets.DOCKERHUB_TOKEN }}
           TF_VAR_credential_encryption_key: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEY }}
           TF_VAR_credential_encryption_keys_previous: ${{ secrets.CNA_CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS }}
+          TF_VAR_byo_key_encryption_key: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEY }}
+          TF_VAR_byo_key_encryption_keys_previous: ${{ secrets.CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS }}
           TF_VAR_github_token: ${{ steps.app-token.outputs.token }}
           # Keep the policy-gated mode even if the variable changes during the run.
           VAR_WEB_TLS_MODE: ${{ needs.plan.outputs.web_tls_mode }}

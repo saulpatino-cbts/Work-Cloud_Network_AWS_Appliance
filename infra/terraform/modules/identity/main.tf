@@ -46,9 +46,9 @@ resource "aws_kms_alias" "this" {
 # service principal, so what authorises a secret read is the reader's IAM policy
 # plus the EnableIamUserPermissions statement below that lets IAM delegate at
 # all. Every principal that touches these secrets already has it:
-#   * aws_iam_role.ecs_task_execution — kms:Decrypt (ReadNamespacedSecrets
-#     fetches the container secrets at task start);
-#   * aws_iam_role.ecs_task          — kms:Decrypt, kms:GenerateDataKey;
+#   * aws_iam_role.ecs_task_execution and .ecs_api_task_execution — kms:Decrypt
+#     (ReadNamespacedSecrets fetches the container secrets at task start);
+#   * aws_iam_role.ecs_task and .ecs_api_task — kms:Decrypt, kms:GenerateDataKey;
 #   * aws_iam_role.github_deploy     — kms:* in InfraManagement, which is what
 #     CreateSecret/UpdateSecret/PutSecretValue need to wrap the data key.
 # Adding a secretsmanager.amazonaws.com statement would grant nothing real and
@@ -214,12 +214,16 @@ resource "aws_iam_role_policy" "ecs_task_execution_pull" {
   policy = data.aws_iam_policy_document.ecs_task_execution_pull.json
 }
 
+# One document per tier (local.ecs_secret_arns): the api's execution role
+# reads every container secret but the cloud credential keyring (AWS #231).
 data "aws_iam_policy_document" "ecs_task_execution_secrets" {
+  for_each = local.ecs_secret_arns
+
   statement {
     sid       = "ReadNamespacedSecrets"
     effect    = "Allow"
     actions   = ["secretsmanager:GetSecretValue"]
-    resources = concat(local.app_secret_arns, [local.dockerhub_pull_secret_arn])
+    resources = concat(each.value, [local.dockerhub_pull_secret_arn])
   }
 
   statement {
@@ -274,7 +278,32 @@ data "aws_iam_policy_document" "ecs_task_execution_secrets" {
 resource "aws_iam_role_policy" "ecs_task_execution_secrets" {
   name   = "${var.name_prefix}-ecs-execution-secrets"
   role   = aws_iam_role.ecs_task_execution.id
-  policy = data.aws_iam_policy_document.ecs_task_execution_secrets.json
+  policy = data.aws_iam_policy_document.ecs_task_execution_secrets["web"].json
+}
+
+# ─── ECS task execution role for the api (AWS #231) ───────────────────────────
+# The api's own execution role, so the ECS agent starting an api task cannot
+# fetch the cloud credential keyring, which only the web tier holds (core
+# #346). Same image pull and log grants as the shared role above; web and the
+# migrator keep that one.
+resource "aws_iam_role" "ecs_api_task_execution" {
+  name                 = local.api_execution_role_name
+  assume_role_policy   = data.aws_iam_policy_document.ecs_assume.json
+  permissions_boundary = local.permissions_boundary_arn
+
+  tags = merge(var.tags, { Name = local.api_execution_role_name })
+}
+
+resource "aws_iam_role_policy" "ecs_api_task_execution_pull" {
+  name   = "${var.name_prefix}-ecs-execution-pull"
+  role   = aws_iam_role.ecs_api_task_execution.id
+  policy = data.aws_iam_policy_document.ecs_task_execution_pull.json
+}
+
+resource "aws_iam_role_policy" "ecs_api_task_execution_secrets" {
+  name   = "${var.name_prefix}-ecs-execution-secrets"
+  role   = aws_iam_role.ecs_api_task_execution.id
+  policy = data.aws_iam_policy_document.ecs_task_execution_secrets["api"].json
 }
 
 # ─── ECS task role (application identity) ─────────────────────────────────────
@@ -286,7 +315,11 @@ resource "aws_iam_role" "ecs_task" {
   tags = merge(var.tags, { Name = local.task_role_name })
 }
 
+# One document per tier (local.ecs_secret_arns); the api task role's copy
+# leaves out the cloud credential keyring (AWS #231).
 data "aws_iam_policy_document" "ecs_task_app" {
+  for_each = local.ecs_secret_arns
+
   statement {
     sid    = "ReadNamespacedSecrets"
     effect = "Allow"
@@ -294,7 +327,7 @@ data "aws_iam_policy_document" "ecs_task_app" {
       "secretsmanager:GetSecretValue",
       "secretsmanager:DescribeSecret",
     ]
-    resources = local.app_secret_arns
+    resources = each.value
   }
 
   statement {
@@ -326,7 +359,7 @@ data "aws_iam_policy_document" "ecs_task_app" {
 resource "aws_iam_role_policy" "ecs_task_app" {
   name   = "${var.name_prefix}-ecs-task-app"
   role   = aws_iam_role.ecs_task.id
-  policy = data.aws_iam_policy_document.ecs_task_app.json
+  policy = data.aws_iam_policy_document.ecs_task_app["web"].json
 }
 
 # Preserve the existing task role's grants for older task revisions.

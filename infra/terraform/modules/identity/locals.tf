@@ -1,7 +1,9 @@
 locals {
   execution_role_name = "${var.name_prefix}-ecs-execution"
-  task_role_name      = "${var.name_prefix}-ecs-task"
-  deploy_role_name    = "${var.name_prefix}-github-deploy"
+  # AWS #231: the api tier's own execution role, without the cloud keyring.
+  api_execution_role_name = "${var.name_prefix}-ecs-api-execution"
+  task_role_name          = "${var.name_prefix}-ecs-task"
+  deploy_role_name        = "${var.name_prefix}-github-deploy"
 
   # Match only the secret names declared for the containers in modules/runtime.
   # Secrets Manager appends six characters to the ARN. Matching just that
@@ -10,14 +12,37 @@ locals {
   runtime_arn_prefix = "arn:${data.aws_partition.current.partition}:secretsmanager:${data.aws_region.current.name}:${data.aws_caller_identity.current.account_id}:secret:${var.name_prefix}/"
   app_secret_names = [
     "api-token",
-    "credential-encryption-key",
-    "credential-encryption-keys-previous",
     "database-url",
     "entra-client-secret",
     "nextauth-secret",
   ]
+  # The BYO keyring (AWS #231, core #346): its secrets exist in every AI mode.
+  # The web tier reads them in every mode, because the 210 keyring gates run
+  # on its execution role in saas too (owner decision on #231); the api reads
+  # them only in byo-api, the one mode that injects them into it.
+  byo_keyring_secret_names = [
+    "byo-key-encryption-key",
+    "byo-key-encryption-keys-previous",
+  ]
+  # The cloud credential keyring is the web tier's alone (AWS #231, core
+  # #346): the api reaches stored cloud credentials only through the web
+  # service, so neither of its roles may read these two secrets.
+  cloud_keyring_secret_names = [
+    "credential-encryption-key",
+    "credential-encryption-keys-previous",
+  ]
   app_secret_arns           = [for name in local.app_secret_names : "${local.runtime_arn_prefix}${name}-??????"]
+  byo_keyring_secret_arns   = [for name in local.byo_keyring_secret_names : "${local.runtime_arn_prefix}${name}-??????"]
+  cloud_keyring_secret_arns = [for name in local.cloud_keyring_secret_names : "${local.runtime_arn_prefix}${name}-??????"]
   dockerhub_pull_secret_arn = "${local.runtime_arn_prefix}dockerhub-credentials-??????"
+  # The secrets each tier's roles may read: web (and the migrator and the
+  # keyring gates, which share its execution role) every application secret
+  # and both keyrings; the api never the cloud keyring, and the BYO keyring
+  # only in byo-api.
+  ecs_secret_arns = {
+    web = concat(local.app_secret_arns, local.cloud_keyring_secret_arns, local.byo_keyring_secret_arns)
+    api = concat(local.app_secret_arns, var.byo_keyring_enabled ? local.byo_keyring_secret_arns : [])
+  }
 
   artifacts_bucket_arn  = "arn:${data.aws_partition.current.partition}:s3:::${var.name_prefix}-artifacts-*"
   artifacts_objects_arn = "arn:${data.aws_partition.current.partition}:s3:::${var.name_prefix}-artifacts-*/*"
@@ -97,7 +122,8 @@ locals {
 
   # The only services this stack hands a role to. Derived from the four
   # service-assumed roles the Terraform declares:
-  #   ecs-tasks.amazonaws.com      modules/identity  ecs_task_execution, ecs_task
+  #   ecs-tasks.amazonaws.com      modules/identity  ecs_task_execution, ecs_task,
+  #                                                  ecs_api_task_execution, ecs_api_task
   #   monitoring.rds.amazonaws.com modules/database  monitoring
   #   vpc-flow-logs.amazonaws.com  environments/*/platform  flow
   #   ecs.amazonaws.com            modules/compute   service_connect_tls

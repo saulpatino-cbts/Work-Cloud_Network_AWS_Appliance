@@ -57,6 +57,49 @@ output "credential_keyring_version" {
   value       = "${aws_secretsmanager_secret_version.credential_encryption_key.version_id}+${aws_secretsmanager_secret_version.credential_encryption_keys_previous.version_id}"
 }
 
+# BYO keyring (AWS #231). Exists in every AI mode; only byo-api injects it.
+output "byo_key_encryption_key_secret_arn" {
+  description = "ARN of the BYO key encryption key secret."
+  value       = aws_secretsmanager_secret.byo_key_encryption_key.arn
+}
+
+output "byo_key_encryption_key_secret_name" {
+  description = "Name of the BYO key encryption key secret."
+  value       = aws_secretsmanager_secret.byo_key_encryption_key.name
+}
+
+output "byo_key_encryption_keys_previous_secret_arn" {
+  description = "ARN of the retired (decrypt-only) BYO keys secret."
+  value       = aws_secretsmanager_secret.byo_key_encryption_keys_previous.arn
+}
+
+output "byo_key_encryption_keys_previous_secret_name" {
+  description = "Name of the retired (decrypt-only) BYO keys secret."
+  value       = aws_secretsmanager_secret.byo_key_encryption_keys_previous.name
+}
+
+output "byo_keyring_version" {
+  description = "Secrets Manager version IDs of the current and previous BYO keys, as <current>+<previous> (identifiers, not values)."
+  value       = "${aws_secretsmanager_secret_version.byo_key_encryption_key.version_id}+${aws_secretsmanager_secret_version.byo_key_encryption_keys_previous.version_id}"
+}
+
+# Version-pinned ECS `valueFrom` references for both keyrings (AWS #231):
+# <secret ARN>:<json-key>:<version-stage>:<version-id> with the version ID
+# set. A task definition that names one of these keeps resolving the exact
+# version the 210 keyring gate checked, even after a later apply moves
+# AWSCURRENT, so a refused release, a scale-out or a task replacement never
+# loads an unchecked or mixed current/previous pair. A key change therefore
+# registers new task definition revisions.
+output "keyring_secret_value_from" {
+  description = "Version-pinned ECS secret references, keyed by container variable name, for both keyrings (identifiers, not values)."
+  value = {
+    CREDENTIAL_ENCRYPTION_KEY            = "${aws_secretsmanager_secret.credential_encryption_key.arn}:::${aws_secretsmanager_secret_version.credential_encryption_key.version_id}"
+    CREDENTIAL_ENCRYPTION_KEYS_PREVIOUS  = "${aws_secretsmanager_secret.credential_encryption_keys_previous.arn}:::${aws_secretsmanager_secret_version.credential_encryption_keys_previous.version_id}"
+    CNA_BYO_KEY_ENCRYPTION_KEY           = "${aws_secretsmanager_secret.byo_key_encryption_key.arn}:::${aws_secretsmanager_secret_version.byo_key_encryption_key.version_id}"
+    CNA_BYO_KEY_ENCRYPTION_KEYS_PREVIOUS = "${aws_secretsmanager_secret.byo_key_encryption_keys_previous.arn}:::${aws_secretsmanager_secret_version.byo_key_encryption_keys_previous.version_id}"
+  }
+}
+
 output "api_token_secret_arn" {
   description = "ARN of the api bearer-token secret (CNA_API_TOKEN for the api and web containers)."
   value       = aws_secretsmanager_secret.api_token.arn
