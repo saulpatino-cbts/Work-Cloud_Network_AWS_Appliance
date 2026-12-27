@@ -44,7 +44,8 @@ cp "$WORK/registry/att-sbom" "$WORK/registry/$ATT_SBOM"
 cp "$WORK/registry/att-nosbom" "$WORK/registry/$ATT_NOSBOM"
 # The decoded SBOM payload `imagetools inspect --format '{{json .SBOM}}'`
 # returns for the good index; MOCK_SBOM overrides it (`missing` = unreadable).
-printf '%s' '{"SPDX":{"spdxVersion":"SPDX-2.3","name":"cna"}}' > "$WORK/registry/$GOOD.sbom"
+SPDX_DOC='{"spdxVersion":"SPDX-2.3","dataLicense":"CC0-1.0","SPDXID":"SPDXRef-DOCUMENT","name":"cna","documentNamespace":"https://example.com/spdx/cna","creationInfo":{"created":"2026-01-01T00:00:00Z","creators":["Tool: buildkit"]}}'
+printf '{"SPDX":%s}' "$SPDX_DOC" > "$WORK/registry/$GOOD.sbom"
 
 # The mock registry serves by digest; MOCK_SERVE_AS swaps in other bytes (a
 # registry returning content that does not match the pinned digest) and
@@ -145,6 +146,10 @@ run verify-sbom api "$REPO:api-sha-abc1234@$GOOD" > /dev/null && pass "ECR refer
 run verify-sbom api "docker.io/acme/cna:api-sha-abc1234" > /dev/null && bad "unpinned reference accepted" || pass "unpinned reference refused"
 MOCK_SBOM=missing run verify-sbom api "$API" > /dev/null && bad "unreadable SBOM payload accepted" || pass "unreadable SBOM payload refused"
 MOCK_SBOM='{"SPDX":{"name":"not spdx"}}' run verify-sbom api "$API" > /dev/null && bad "non-SPDX SBOM payload accepted" || pass "non-SPDX SBOM payload refused"
+MOCK_SBOM='{"SPDX":{"spdxVersion":"SPDX-"}}' run verify-sbom api "$API" > /dev/null && bad "incomplete SPDX document accepted" || pass "incomplete SPDX document refused"
+MOCK_SBOM="{\"SPDX\":$(jq -c 'del(.creationInfo.creators)' <<< "$SPDX_DOC")}" run verify-sbom api "$API" > /dev/null && bad "SPDX document without creators accepted" || pass "SPDX document without creators refused"
+MOCK_SBOM="{\"linux/amd64\":{\"SPDX\":${SPDX_DOC}},\"linux/arm64\":{\"SPDX\":{\"spdxVersion\":\"SPDX-2.3\"}}}" run verify-sbom api "$API" > /dev/null && bad "one incomplete platform SBOM accepted" || pass "one incomplete platform SBOM refused"
+MOCK_SBOM="{\"linux/amd64\":{\"SPDX\":${SPDX_DOC}}}" run verify-sbom api "$API" > /dev/null && pass "per-platform SPDX document accepted" || bad "per-platform SPDX document refused"
 MOCK_SBOM='not json' run verify-sbom api "$API" > /dev/null && bad "corrupt SBOM payload accepted" || pass "corrupt SBOM payload refused"
 MOCK_SBOM=missing run verify api "$API" "$REPO" > /dev/null && bad "ECR copy with unreadable SBOM accepted" || pass "ECR copy with unreadable SBOM refused"
 grep -q '^verify ' "$MOCK_LOG" && bad "signature checked after an SBOM payload failure" || pass "nothing verified after an SBOM payload failure"

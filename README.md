@@ -1670,9 +1670,11 @@ An environment that has never been deployed is never touched by `230`.
   `actions/attest-build-provenance`. Then dispatch `320` with that `310` run's ID as
   `bundle_run_id`. Before any AWS login `320` refuses anything but a successful `310` run on the
   default branch, verifies the attestation with `gh attestation verify --signer-workflow …
-  --source-ref refs/heads/main --deny-self-hosted-runners`, verifies the CLI image signature and
-  extracts the bundle with `cna bundle extract --expected-sha256` (no network); any refusal
-  publishes nothing. The attestation proves what `310` packed and how, not where the source
+  --source-ref refs/heads/main --deny-self-hosted-runners`, and lists the archive offline,
+  refusing an absolute path, a `..` component, a link or a device. Only then does it open the
+  ECR read session (ECR mode; bound to the target account), verify the CLI image signature,
+  log out of the registry, and extract the bundle with `cna bundle extract --expected-sha256`
+  (no network); any refusal publishes nothing. The attestation proves what `310` packed and how, not where the source
   artifact's files were first produced. Artifact attestations in a private repository need
   GitHub Enterprise Cloud. The AWS session reaches only the publish container, and only as
   `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` passed by name: no host
@@ -2339,8 +2341,11 @@ variable is set ([AWS #174](https://github.com/saulpatino-cbts/Work-Cloud_Networ
   `IMAGE_REGISTRY_FALLBACK=dockerhub`. Both are validated before either is
   used: any other input value fails the run even with the variable set, and an
   invalid variable fails it even when the input is `dockerhub`. Either one
-  selecting `dockerhub` skips the repository check, so a forced fallback still
-  works while `VENDOR_ECR_REPOSITORY` is malformed. The input is preferred because it lasts one run. `210`'s
+  selecting `dockerhub` skips the repository check, so a forced fallback of
+  `220` or `320` still works while `VENDOR_ECR_REPOSITORY` is malformed. `210`
+  does not: it also passes the variable to Terraform as the deploy role's ECR
+  grant, whose validation refuses a malformed value, so correct or unset the
+  variable first. The input is preferred because it lasts one run. `210`'s
   `workflow_call` declares it too (string, default `none`). Under
   `workflow_call` (`230` → `210`) the input is absent, which is `none`, so `230`
   is unchanged. A fallback run still verifies the Docker Hub image in full, and

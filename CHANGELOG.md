@@ -70,10 +70,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `210`, `330`, `350` and `360`) and the bootstrap's `-VendorEcrRepository`
   parameter; absent when no repository is configured. Review follow-ups: the
   input and the variable are both validated before either is used, and either
-  choosing `dockerhub` skips the repository check; the SBOM check also reads
-  the attestation payload and requires an SPDX document; the catalog-v2 floor
-  and `320`'s manifest resolver refuse an entry that mixes v1 and v2 shapes or
-  carries a non-integer `schema_version`.
+  choosing `dockerhub` skips the repository check in `220` and `320` (`210`
+  still hands the variable to Terraform's grant validation, so a malformed one
+  must be corrected or unset); the SBOM check also reads the attestation
+  payload and requires a complete SPDX 2.x document (version, document id,
+  data licence, name, namespace and creation info); the catalog-v2 floor and
+  `320`'s manifest resolver refuse an entry that mixes v1 and v2 shapes or
+  carries a non-integer or null `schema_version`. `320` now lists the bundle
+  offline and refuses unsafe members before the ECR read session as well as
+  the publishing one, binds the ECR session to `AWS_TARGET_ACCOUNT_ID`, and
+  logs out of the registry before extracting.
 - **Credential keyring follow-ups: AI mode guard, plan preview, 100/330 wiring
   ([#181](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/181)).**
   `210`'s `apply_platform` runs the new

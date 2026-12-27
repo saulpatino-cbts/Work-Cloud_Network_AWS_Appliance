@@ -239,13 +239,14 @@ CATALOG_V2_KEYS = ("evidence", "registries")
 def sbom_required(manifest: dict) -> bool:
     """Catalog v2 makes the SBOM part of the evidence; a v1 entry never promised one.
 
-    No `schema_version` (or the integer 1) is v1, and a v1 entry carrying v2
+    No `schema_version` key (or the integer 1) is v1, and a v1 entry carrying v2
     keys is refused rather than read as v1, which would skip the SBOM. Only
     the integer 2 is v2; any other version is a schema this script does not
     know, and guessing it would be guessing the evidence it promises.
     """
     version = manifest.get("schema_version")
-    if version is None or (type(version) is int and version == 1):
+    # An absent key is v1; an explicit null is an unknown version, not v1.
+    if "schema_version" not in manifest or (type(version) is int and version == 1):
         mixed = [key for key in CATALOG_V2_KEYS if key in manifest]
         if mixed:
             raise CannotVerify(

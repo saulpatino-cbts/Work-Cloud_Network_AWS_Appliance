@@ -688,6 +688,7 @@ class WebTLSFloorTests(unittest.TestCase):
             (self.reference, entry({"schema_version": 3}), None, 1),
             (self.reference, entry({"schema_version": "2"}), None, 1),
             (self.reference, entry({"schema_version": True}), None, 1),
+            (self.reference, entry({"schema_version": None}), None, 1),
             (cli, cli_page, "false", 0),
             (cli, self.page(), None, 1),
             (f"{self.image}:web-sha-{tls_floor.TLS_FLOOR[:7]}", self.page(), None, 1),

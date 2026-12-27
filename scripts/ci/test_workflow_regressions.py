@@ -2,6 +2,7 @@
 
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -9,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import textwrap
 import time
@@ -4993,7 +4995,10 @@ class PortalBundleTrustTests(unittest.TestCase):
             self.index(lambda s: s.get("id") == "bundle_run"),
             self.index(lambda s: s.get("name") == "Download the engagement bundle"),
             self.index(lambda s: s.get("name") == "Verify the bundle attestation"),
+            self.index(lambda s: s.get("name") == "Refuse unsafe bundle members (offline)"),
+            self.index(lambda s: s.get("id") == "ecr_session"),
             self.index(lambda s: "verify_image_signature.sh cli" in str(s.get("run", ""))),
+            self.index(lambda s: s.get("name") == "End the ECR pull session"),
             self.index(lambda s: s.get("name") == "Extract the verified bundle"),
             self.index(lambda s: s.get("id") == "aws"),
             self.index(lambda s: s.get("name") == "Run cna publish"),
@@ -5009,6 +5014,46 @@ class PortalBundleTrustTests(unittest.TestCase):
         publish = self.step("Run cna publish")["run"]
         self.assertIn('-v "$ENGAGEMENTS_DIR:/app/engagements:ro"', publish)
         self.assertNotIn("GITHUB_WORKSPACE/engagements", publish)
+
+    def test_unsafe_members_are_refused_offline_before_any_session(self):
+        """Core #351 item 3 before either credential step (AWS #174 review):
+        the offline listing refuses links, devices, absolute paths and `..`."""
+        body = self.step("Refuse unsafe bundle members (offline)")["run"]
+        self.assertNotIn("AWS_", body)
+        program = body.split("<<'PY'\n", 1)[1].rsplit("PY", 1)[0]
+        def run(*members):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "bundle.tar.gz")
+                with tarfile.open(path, "w:gz") as archive:
+                    for info in members:
+                        archive.addfile(info, io.BytesIO(b"x" * info.size) if info.isfile() else None)
+                return subprocess.run([sys.executable, "-c", program], env={**os.environ, "BUNDLE_ARCHIVE": path},
+                                      capture_output=True, text=True)
+
+        def member(name, kind=tarfile.REGTYPE, link=""):
+            info = tarfile.TarInfo(name)
+            info.type, info.linkname, info.size = kind, link, 1 if kind == tarfile.REGTYPE else 0
+            return info
+
+        self.assertEqual(run(member("eng", tarfile.DIRTYPE), member("eng/manifest.json")).returncode, 0)
+        for label, bad in (
+            ("symlink", member("eng/link", tarfile.SYMTYPE, "/etc/passwd")),
+            ("hard link", member("eng/hard", tarfile.LNKTYPE, "eng/manifest.json")),
+            ("device", member("eng/dev", tarfile.CHRTYPE)),
+            ("absolute", member("/etc/cron.d/x")),
+            ("parent", member("eng/../../x")),
+        ):
+            with self.subTest(label):
+                self.assertNotEqual(run(member("eng/manifest.json"), bad).returncode, 0)
+        with self.subTest("empty"):
+            self.assertNotEqual(run().returncode, 0)
+
+    def test_the_ecr_session_is_bound_and_ended_before_extraction(self):
+        session = next(s for s in self.steps if s.get("id") == "ecr_session")
+        self.assertEqual(session["with"]["allowed-account-ids"], "${{ vars.AWS_TARGET_ACCOUNT_ID }}")
+        end = self.step("End the ECR pull session")
+        self.assertEqual(end["if"], "always() && steps.image_registry.outputs.repository != ''")
+        self.assertIn('docker logout "$host"', end["run"])
 
     def test_the_session_reaches_the_container_only_as_three_variables(self):
         """The AWS reading of the sibling's credential-handoff criteria (AWS #225).

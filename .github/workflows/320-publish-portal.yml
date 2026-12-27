@@ -441,6 +441,33 @@ jobs:
           read -r bundle_sha256 _ < <(sha256sum -- "$archive")
           printf 'BUNDLE_ARCHIVE=%s\nBUNDLE_SHA256=%s\n' "$archive" "$bundle_sha256" >> "$GITHUB_ENV"
 
+      # Core #351 item 3, offline and before ANY AWS login, including the ECR
+      # read session that ECR mode needs to fetch the CLI (AWS #174): list the
+      # attested archive without extracting it and refuse an absolute path, a
+      # `..` component or any member that is not a plain file or directory
+      # (symlink, hard link, device, FIFO). The signed CLI repeats these checks
+      # and validates the manifest's engagement and environment when it
+      # extracts, after the registry session has been ended.
+      - name: Refuse unsafe bundle members (offline)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, sys, tarfile
+          bad = []
+          try:
+              with tarfile.open(os.environ["BUNDLE_ARCHIVE"], "r:gz") as archive:
+                  members = archive.getmembers()
+          except (OSError, tarfile.TarError) as error:
+              sys.exit(f"::error::The bundle archive could not be listed ({type(error).__name__}); refusing it.")
+          for member in members:
+              parts = member.name.replace("\\", "/").split("/")
+              if member.name.startswith(("/", "\\")) or ".." in parts or not (member.isfile() or member.isdir()):
+                  bad.append(member.name)
+          if not members or bad:
+              sys.exit(f"::error::The bundle holds no members or unsafe members ({len(bad)}); refusing it before any AWS login.")
+          print(f"Bundle lists {len(members)} safe members.")
+          PY
+
       - name: Validate AWS target inputs
         env:
           EXPECTED_ACCOUNT_ID: ${{ vars.AWS_TARGET_ACCOUNT_ID }}
@@ -597,6 +624,8 @@ jobs:
           role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ steps.image_registry.outputs.region }}
           role-session-name: cna-publish-ecr-${{ github.run_id }}
+          # The session must be in the selected target account, like `aws` below.
+          allowed-account-ids: ${{ vars.AWS_TARGET_ACCOUNT_ID }}
           inline-session-policy: ${{ steps.image_registry.outputs.session_policy }}
           role-duration-seconds: 900
           output-env-credentials: false
@@ -662,6 +691,24 @@ jobs:
       - name: Pull CNA image
         run: |
           docker pull "$CLI_IMAGE"
+
+      # ECR mode: the pulled image is local now, so the registry credential
+      # `docker login` stored is removed before any bundle content is touched
+      # (as the Azure sibling ends its ACR session). The ECR session itself was
+      # never in the job environment and expires on its own.
+      - name: End the ECR pull session
+        if: always() && steps.image_registry.outputs.repository != ''
+        env:
+          VENDOR_REPOSITORY: ${{ steps.image_registry.outputs.repository }}
+        run: |
+          set -euo pipefail
+          host="${VENDOR_REPOSITORY%%/*}"
+          docker logout "$host"
+          config="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
+          if [ -f "$config" ] && jq -e --arg h "$host" '(.auths // {}) | has($h)' "$config" > /dev/null; then
+            echo "::error::A registry credential for ${host} survived docker logout; refusing to extract the bundle next to it."
+            exit 1
+          fi
 
       # The run below depends on two `cna publish run` options from core #333
       # (CORE #317): --expires-at caps the link at the session's real end and

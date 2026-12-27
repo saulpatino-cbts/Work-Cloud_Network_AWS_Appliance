@@ -14,7 +14,7 @@
 #   1. the manifest bytes the registry returns hash to the pinned digest
 #      (compared, not assumed);
 #   2. the index carries a BuildKit SPDX SBOM attestation whose decoded
-#      payload is an SPDX document (required from v2);
+#      payload is a complete SPDX 2.x document (required from v2);
 #   3. verify_image_signature.sh — signature from IMAGE_SIGNING_IDENTITY,
 #      SLSA provenance, and the role annotation when REQUIRE_SIGNED_IMAGE_ROLE
 #      is `true` — on the ECR reference itself, because signatures stored as
@@ -56,6 +56,18 @@ set -euo pipefail
 ECR_REPOSITORY_RE='^[0-9]{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com/[a-z0-9._/-]+$'
 CANONICAL_RE='^docker\.io/[a-z0-9][a-z0-9_-]*/cna(:[A-Za-z0-9_.-]+)(@sha256:[0-9a-f]{64})$'
 SBOM_PREDICATE='https://spdx.dev/Document'
+# True when the decoded SBOM holds at least one `SPDX` statement and every one
+# is a document with the SPDX 2.x required document-creation fields.
+SPDX_DOCUMENTS='def nonempty: type == "string" and length > 0;
+  [.. | objects | select(has("SPDX")) | .SPDX] as $docs
+  | ($docs | length) > 0 and all($docs[];
+      type == "object"
+      and (.spdxVersion | type == "string" and test("^SPDX-2\\.[0-9]+$"))
+      and .SPDXID == "SPDXRef-DOCUMENT"
+      and (.dataLicense | nonempty) and (.name | nonempty) and (.documentNamespace | nonempty)
+      and (.creationInfo | type == "object")
+      and (.creationInfo.created | nonempty)
+      and (.creationInfo.creators | type == "array" and length > 0 and all(.[]; nonempty)))'
 
 DOCKER_BIN="${DOCKER_BIN:-docker}"
 AWS_BIN="${AWS_BIN:-aws}"
@@ -181,11 +193,11 @@ verify_sbom() {
   [ -n "$found_sbom" ] || fail "${role}: ${reference} has no SPDX SBOM attestation (${SBOM_PREDICATE}); catalog v2 requires one."
   # The annotation alone proves nothing about the payload: buildx fetches the
   # SBOM blob itself (its content store refuses bytes that do not hash to the
-  # descriptor's digest) and the decoded statement must be an SPDX document.
+  # descriptor's digest) and every decoded `SPDX` statement (one per platform)
+  # must be an SPDX 2.x document carrying the fields that spec requires.
   "$DOCKER_BIN" buildx imagetools inspect "$reference" --format '{{json .SBOM}}' > "$work/sbom.json" \
     || fail "${role}: could not read the SBOM payload of ${reference}."
-  jq -e 'any(.. | objects | select(has("spdxVersion")); (.spdxVersion | type) == "string" and (.spdxVersion | startswith("SPDX-")))' \
-    "$work/sbom.json" > /dev/null 2>&1 \
+  jq -e "$SPDX_DOCUMENTS" "$work/sbom.json" > /dev/null 2>&1 \
     || fail "${role}: ${reference}'s SBOM attestation does not carry a readable SPDX document."
 }
 
