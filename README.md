@@ -1531,8 +1531,8 @@ An environment that has never been deployed is never touched by `230`.
   the deploy role) for `migration_drain_timeout_seconds` (compute module,
   default 600, 0–3600), then fails with an `::error::` naming what is still
   running and never starts the migrator. A web service that does not exist yet
-  passes. Once the core's rollback floor is raised to CORE #356, rollback to an
-  older web/migrator pair is refused (see *Migration floor*).
+  passes. Since the core's rollback floor includes CORE #356 (see *Migration
+  floor*), rollback to an older web/migrator pair is refused.
 - **Rollback:** `210` with `deploy_mode: rollback`. With every `previous_*` reference empty,
   `scripts/ci/resolve_rollback_target.py` picks the newest approved, healthy, promotion-ready
   record in `.deployment-catalog/<env>/` older than the release that is running — the release
@@ -1579,7 +1579,13 @@ An environment that has never been deployed is never touched by `230`.
   that can read the v2 credential ciphertext CORE #304 makes the core write, so an older image
   could not decrypt any stored cloud credential or BYO AI key written after that switch. No
   `210` rollback, release or `220` swap can reach an image from before it — including the
-  published `sha-cf4d389` release, which satisfied the first floor only.
+  published `sha-cf4d389` release, which satisfied the first floor only. The third is core
+  `44003d0` (CORE #341, core pull request #356): no migration either, but its migrator records
+  a durable, audited revocation of the break-glass local admin, and an older web/migrator pair
+  misses that marker and audit, so it could re-seed or accept a revoked local-admin login.
+  Rollback to an older web/migrator pair (including `sha-9aab3d5`) is therefore refused; the
+  *Migration drain gate* above keeps older web traffic and migrators out of the way when the
+  reconciler runs.
   `scripts/ci/check_rollback_schema_floor.py` holds the list
   of such floors. `210` (both release and rollback mode, so a pasted old reference, a stale
   update-available issue or a new `230` run that names old images is caught too; in the

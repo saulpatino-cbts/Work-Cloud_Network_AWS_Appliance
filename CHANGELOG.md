@@ -22,8 +22,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with an `::error::` naming what is still running; an unreadable state fails at
   once, and a web service that does not exist yet passes. All calls are
   read-only and already granted to the deploy role, so no deploy-policy change
-  is needed. The Azure appliance must mirror the behaviour structurally; no
-  shared file changed.
+  is needed. The Azure appliance must mirror the gate structurally (its
+  migrator runner is cloud-specific).
+- **Migration floor raised to the CORE #341 break-glass revocation (core
+  `44003d0`, core pull request #356).** `MIGRATION_FLOORS` in the byte-shared
+  `scripts/ci/check_rollback_schema_floor.py` gains a third row after
+  `9aab3d5`. Core #356 adds no schema migration, but its migrator records a
+  durable, audited break-glass revocation that an older web/migrator pair
+  neither honours nor keeps, so `210` (release and rollback) and `220` now
+  refuse any image whose core commit does not contain `44003d0` — including
+  `sha-9aab3d5`. New tests prove a `9aab3d5` image is refused by the new floor,
+  a `44003d0` image passes all three, and the CLI (`main()`) exits 1/0 against
+  the real floor order. The test file and both recorded digests in
+  `sibling_shared_files.py` change with it; the Azure appliance takes the same
+  bytes.
 - **Credential keyring follow-ups: AI mode guard, plan preview, 100/330 wiring
   ([#181](https://github.com/saulpatino-cbts/Work-Cloud_Network_AWS_Appliance/issues/181)).**
   `210`'s `apply_platform` runs the new
