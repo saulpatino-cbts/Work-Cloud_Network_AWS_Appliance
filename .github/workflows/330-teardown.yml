@@ -526,8 +526,8 @@ jobs:
       # whose marker write was lost) would otherwise leave no record once the
       # services and state are gone, while a final RDS snapshot can still hold
       # BYO AI credentials. It writes the marker when the workload state, the
-      # release catalog or live ECS says byo-api, and never fails the teardown
-      # (a read or write error is a warning). It runs with no `if:`: a state
+      # release catalog or live ECS says byo-api or cannot be read, and never
+      # fails the teardown (a read or write error is a warning). It runs with no `if:`: a state
       # with no resources but a readable `ai_mode=byo-api` output plans no
       # destroy, yet the cleanup below still removes that state record.
       - name: Seed the lasting BYO marker before the destroy

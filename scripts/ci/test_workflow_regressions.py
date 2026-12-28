@@ -8284,6 +8284,26 @@ class TeardownRecoverabilityTests(_ShellStepTestCase):
         self.assertIn("::warning::teardown: the BYO marker could not be seeded", result.stdout)
         self.assertIn("Re-run the bootstrap", result.stdout)
 
+    def test_failed_state_pull_seeds_conservatively(self):
+        self.stub("terraform", "exit 1\n")
+        self.stub("aws", 'printf "%s\\n" "$*" >> "$MOCK_AWS_ARGV"\n'
+                 'echo \'{"services": [], "failures": []}\'\n')
+        argv = self.bin / "aws-argv"
+        result = self.run_script(
+            workflow_step(self.FILE, "terraform-destroy", "Seed the lasting BYO marker before the destroy")["run"],
+            {
+                "MOCK_AWS_ARGV": str(argv),
+                "NAME_PREFIX": "cna-prod-use1",
+                "DEPLOYED_PREFIX": "",
+                "GITHUB_WORKSPACE": str(ROOT),
+                "CATALOG_FILE": "",
+                "STATE_LABEL": "teardown",
+            },
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("workload state could not be read", result.stdout)
+        self.assertIn("ssm put-parameter --name /cna-prod-use1/byo-api-active", argv.read_text(encoding="utf-8"))
+
     def test_the_report_checks_the_key_from_state_even_when_its_tag_lookup_finds_nothing(self):
         argv = self._aws_stub(
             {

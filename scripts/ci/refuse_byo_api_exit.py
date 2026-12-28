@@ -53,7 +53,7 @@ Subcommands (argv[1]):
   clear   after a confirmed saas release is recorded: remove the marker if
           nothing live is byo-api.
   seed    330, before a destroy: write the marker if the state (stdin), the
-          catalog or live ECS is byo-api; never fails.
+          catalog or live ECS is byo-api or cannot be read; never fails.
   report  print whether the marker exists; never fails (330 teardown).
 
 Environment:
@@ -252,7 +252,7 @@ def _seed_sources(aws, env, stdin) -> tuple:
 
 
 def _seed_command(aws, env, stdin, label: str) -> int:
-    """330, before a destroy: write the marker if any readable source is byo-api; never fails."""
+    """330, before a destroy: write the marker for byo-api or an unreadable source; never fails."""
     seen, unread = _seed_sources(aws, env, stdin)
     for line in unread:
         print(f"::warning::{label}: could not read {line}")
