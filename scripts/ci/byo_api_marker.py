@@ -40,10 +40,9 @@ def delete_marker(aws, marker: str) -> None:
 def lasting_sources(aws, prefix: str) -> dict:
     """The live ECS and marker sources, read only for a saas request."""
     target = names(prefix)
-    live = live_not_saas(aws, target["cluster"], target["services"], {})
-    if live:
-        # Persist the live byo-api evidence before the SSM read, which can still fail the run.
-        write_marker(aws, target["marker"])
+    live = live_not_saas(
+        aws, target["cluster"], target["services"], {}, on_non_saas=lambda: write_marker(aws, target["marker"])
+    )
     return {
         "live ECS (" + ", ".join(live) + ")" if live else "live ECS": BYO if live else None,
         f"SSM marker {target['marker']}": BYO if marker_present(aws, target["marker"]) else None,
@@ -52,7 +51,15 @@ def lasting_sources(aws, prefix: str) -> dict:
 
 def _seed(aws, marker: str) -> list:
     """Write the marker if it is missing; the lines to print."""
-    if marker_present(aws, marker):
+    try:
+        present = marker_present(aws, marker)
+    except Refusal as read_error:
+        try:
+            write_marker(aws, marker)
+        except Refusal as write_error:
+            raise Refusal(f"{read_error}; {write_error}") from None
+        raise
+    if present:
         return []
     write_marker(aws, marker)
     return [f"a web or api task still runs byo-api, so wrote the missing BYO marker {marker}."]
@@ -72,11 +79,15 @@ def drain(aws, env: dict, sleep=time.sleep, clock=time.monotonic) -> tuple:
     cache: dict = {}
     lines: list = []
     while True:
-        live = live_not_saas(aws, target["cluster"], target["services"], cache, deployed=True)
+        seeded = []
+        live = live_not_saas(
+            aws, target["cluster"], target["services"], cache, deployed=True,
+            on_non_saas=lambda: seeded.extend(_seed(aws, target["marker"])),
+        )
         if not live:
             return 0, [*lines, "no live web or api deployment or task runs a byo-api task definition."]
         if not lines:
-            lines = _seed(aws, target["marker"]) or ["waiting for old byo-api tasks to drain."]
+            lines = seeded or ["waiting for old byo-api tasks to drain."]
         if clock() >= deadline:
             return 1, [
                 *lines,
@@ -94,10 +105,14 @@ def clear(aws, env: dict) -> tuple:
         return 0, ["this release is not saas; the BYO marker stays."]
     target = names(env.get("NAME_PREFIX", ""))
     confirmed = parse_confirmation(env.get(CONFIRM_VARIABLE, ""))
-    live = live_not_saas(aws, target["cluster"], target["services"], {}, deployed=True)
+    seeded = []
+    live = live_not_saas(
+        aws, target["cluster"], target["services"], {}, deployed=True,
+        on_non_saas=lambda: seeded.extend(_seed(aws, target["marker"])),
+    )
     if live:
         return 1, [
-            *_seed(aws, target["marker"]),
+            *seeded,
             f"::error::these run a byo-api task definition again: {', '.join(live)}. The BYO marker "
             f"{target['marker']} stays.",
         ]

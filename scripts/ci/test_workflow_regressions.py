@@ -8209,7 +8209,7 @@ class TeardownRecoverabilityTests(_ShellStepTestCase):
                 "ENVIRONMENT": "prod",
                 "NAME_PREFIX": name_prefix,
                 "GITHUB_OUTPUT": str(out),
-                "MOCK_TF_OUTPUT": json.dumps(outputs),
+                "MOCK_TF_OUTPUT": json.dumps({"outputs": outputs, "resources": []}),
             },
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -8242,7 +8242,8 @@ class TeardownRecoverabilityTests(_ShellStepTestCase):
         self.assertLess(steps.index(self.RECORD), steps.index("Mark the destroy as started"))
         self.assertGreater(steps.index(self.RECORD), steps.index("Terraform plan -destroy (workload)"))
         record = workflow_step(self.FILE, "terraform-destroy", self.RECORD)
-        self.assertEqual(record.get("if"), "steps.plan_workload.outputs.planned == 'true'")
+        self.assertNotIn("if", record)
+        self.assertIn("terraform state pull", record["run"])
         outputs = self.jobs()["terraform-destroy"]["outputs"]
         self.assertEqual(outputs["deployed_prefix"], "${{ steps.deployed.outputs.prefix }}")
         self.assertEqual(outputs["kms_key_arn"], "${{ steps.deployed.outputs.kms_key_arn }}")
@@ -8256,6 +8257,32 @@ class TeardownRecoverabilityTests(_ShellStepTestCase):
             self.assertEqual(workflow_step(self.FILE, "purge-scheduled-secrets", name)["env"]["PREFIX"], prefix)
         report = workflow_step(self.FILE, "purge-scheduled-secrets", "Report secrets kept in their recovery window (prod)")
         self.assertEqual(report["env"]["KMS_KEY_ARN"], "${{ needs.terraform-destroy.outputs.kms_key_arn }}")
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is not installed (GitHub-hosted runners have it)")
+    def test_output_only_state_seeds_the_deployed_prefix_and_warns_on_denial(self):
+        outputs = {"ai_mode": {"value": "byo-api"}, "ecs_cluster_name": {"value": "cna-prod-use1-cluster"}}
+        _, values = self.record_deployed(outputs, "cna-prod-usw2")
+        self.assertEqual(values["prefix"], "cna-prod-use1")
+        self.stub("aws", 'printf "%s\\n" "$*" >> "$MOCK_AWS_ARGV"\n'
+                 'if [[ "$1 $2" == "ssm put-parameter" ]]; then echo AccessDeniedException >&2; exit 254; fi\n'
+                 'echo \'{"services": [], "failures": []}\'\n')
+        argv = self.bin / "aws-argv"
+        result = self.run_script(
+            workflow_step(self.FILE, "terraform-destroy", "Seed the lasting BYO marker before the destroy")["run"],
+            {
+                "MOCK_TF_OUTPUT": json.dumps({"outputs": outputs, "resources": []}),
+                "MOCK_AWS_ARGV": str(argv),
+                "NAME_PREFIX": "cna-prod-usw2",
+                "DEPLOYED_PREFIX": values["prefix"],
+                "GITHUB_WORKSPACE": str(ROOT),
+                "CATALOG_FILE": "",
+                "STATE_LABEL": "teardown",
+            },
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("--name /cna-prod-use1/byo-api-active", argv.read_text(encoding="utf-8"))
+        self.assertIn("::warning::teardown: the BYO marker could not be seeded", result.stdout)
+        self.assertIn("Re-run the bootstrap", result.stdout)
 
     def test_the_report_checks_the_key_from_state_even_when_its_tag_lookup_finds_nothing(self):
         argv = self._aws_stub(

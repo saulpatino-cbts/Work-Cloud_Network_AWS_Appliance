@@ -142,11 +142,33 @@ def check(requested: str, confirmation: str, raw_state: str, catalog_path: str, 
     confirmed = parse_confirmation(confirmation)
     if requested not in (SAAS, BYO):
         raise Refusal(f"the requested ai_mode `{requested}` is neither `{SAAS}` nor `{BYO}`.")
-    recorded = {"workload state": state_mode(raw_state), "release catalog": catalog_mode(catalog_path)}
+    recorded, errors, noted = {}, [], []
+    for source, read in (
+        ("workload state", lambda: state_mode(raw_state() if callable(raw_state) else raw_state)),
+        ("release catalog", lambda: catalog_mode(catalog_path)),
+    ):
+        try:
+            recorded[source] = read()
+        except Refusal as error:
+            errors.append(str(error))
+    if on_byo is not None and (requested == BYO or BYO in recorded.values()):
+        try:
+            noted.append(on_byo())
+        except Refusal as error:
+            errors.append(str(error))
     if requested == SAAS and lasting is not None:
-        recorded.update(lasting())
+        try:
+            recorded.update(lasting())
+        except Refusal as error:
+            errors.append(str(error))
     leaving = [source for source, mode in recorded.items() if mode == BYO] if requested == SAAS else []
-    noted = [on_byo()] if on_byo is not None and (requested == BYO or leaving) else []
+    if on_byo is not None and leaving and not noted:
+        try:
+            noted.append(on_byo())
+        except Refusal as error:
+            errors.append(str(error))
+    if errors:
+        raise Refusal("; ".join(errors))
     if not leaving:
         return [*noted, "this release does not leave byo-api."], confirmed
     if not confirmed:
@@ -201,7 +223,7 @@ def _guard(aws, env, stdin) -> tuple:
     return check(
         env.get("AI_MODE", "").strip(),
         env.get(CONFIRM_VARIABLE, ""),
-        _read_state(stdin),
+        lambda: _read_state(stdin),
         env.get("CATALOG_FILE", ""),
         (lambda: lasting_sources(aws, env.get("NAME_PREFIX", "")), _marker_writer(aws, env)),
     )
@@ -234,11 +256,12 @@ def _seed_command(aws, env, stdin, label: str) -> int:
     seen, unread = _seed_sources(aws, env, stdin)
     for line in unread:
         print(f"::warning::{label}: could not read {line}")
-    if not seen:
+    if not seen and not unread:
         print(f"{label}: no readable source says byo-api; the BYO marker is not seeded.")
         return 0
     try:
-        print(f"{label}: {', '.join(seen)} say byo-api; {_marker_writer(aws, env)()}")
+        reason = f"{', '.join(seen)} say byo-api" if seen else "a source could not be read"
+        print(f"{label}: {reason}; {_marker_writer(aws, env)()}")
     except Refusal as refusal:
         print(f"::warning::{label}: the BYO marker could not be seeded before the destroy: {refusal}")
     return 0

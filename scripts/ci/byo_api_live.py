@@ -99,35 +99,29 @@ def _deployment_definitions(service: dict) -> list:
     ]
 
 
-def _task_arns(aws, cluster: str, name: str) -> list:
-    """Every task the service still lists, desired RUNNING or STOPPED (a stopping task can still serve)."""
-    arns = []
-    for desired in ("RUNNING", "STOPPED"):
-        listed = _call(
-            aws,
-            ["ecs", "list-tasks", "--cluster", cluster, "--service-name", name, "--desired-status", desired],
-            f"ecs list-tasks {name} {desired}",
-            NOT_FOUND,
-        )
-        arns.extend((listed or {}).get("taskArns") or [])
-    return arns
-
-
-def _task_definitions(aws, cluster: str, name: str, arns: list) -> list:
-    """(where, task definition) for every listed task that has not reached STOPPED."""
-    found = []
+def _task_definitions(aws, cluster: str, name: str, arns: list):
+    """Yield (where, task definition) for every listed task that has not reached STOPPED."""
+    errors = []
     for start in range(0, len(arns), DESCRIBE_TASKS_BATCH):
         batch = arns[start : start + DESCRIBE_TASKS_BATCH]
-        tasks = _call(aws, ["ecs", "describe-tasks", "--cluster", cluster, "--tasks", *batch], f"ecs describe-tasks {name}", NOT_FOUND)
+        try:
+            tasks = _call(aws, ["ecs", "describe-tasks", "--cluster", cluster, "--tasks", *batch], f"ecs describe-tasks {name}", NOT_FOUND)
+        except Refusal as error:
+            errors.append(str(error))
+            continue
         if tasks is None:
             continue
-        _failures(tasks, f"ecs describe-tasks {name}")
-        found.extend(
+        yield from (
             (f"{name} task {task.get('lastStatus', '?')}", task.get("taskDefinitionArn"))
             for task in tasks.get("tasks") or []
             if task.get("lastStatus") != "STOPPED"
         )
-    return found
+        try:
+            _failures(tasks, f"ecs describe-tasks {name}")
+        except Refusal as error:
+            errors.append(str(error))
+    if errors:
+        raise Refusal("; ".join(errors))
 
 
 def _require_services(described, cluster: str, services: tuple) -> None:
@@ -167,8 +161,8 @@ def _require_agreeing_reads(described: dict, services: tuple) -> None:
         )
 
 
-def live_task_definitions(aws, cluster: str, services: tuple, deployed: bool = False) -> list:
-    """(where, task definition ARN) for every live web and api deployment and task.
+def live_task_definitions(aws, cluster: str, services: tuple, deployed: bool = False):
+    """Yield (where, task definition ARN) for every live web and api deployment and task.
 
     `deployed` (after this run applied the workload) makes a missing cluster or service a refusal."""
     described = _call(
@@ -177,25 +171,59 @@ def live_task_definitions(aws, cluster: str, services: tuple, deployed: bool = F
         "ecs describe-services",
         NOT_FOUND,
     )
+    errors = []
     if deployed:
-        _require_services(described, cluster, services)
+        try:
+            _require_services(described, cluster, services)
+        except Refusal as error:
+            errors.append(str(error))
     if described is None:
-        return []
-    _failures(described, "ecs describe-services")
-    _require_agreeing_reads(described, services)
-    found = []
+        if errors:
+            raise Refusal("; ".join(errors))
+        return
+    for validate in (lambda: _failures(described, "ecs describe-services"), lambda: _require_agreeing_reads(described, services)):
+        try:
+            validate()
+        except Refusal as error:
+            errors.append(str(error))
     # An INACTIVE (deleted) service is read too: its tasks can still be STOPPING.
     for service in described.get("services") or []:
         name = service.get("serviceName", "?")
-        found.extend(_deployment_definitions(service))
-        found.extend(_task_definitions(aws, cluster, name, _task_arns(aws, cluster, name)))
-    return found
+        yield from _deployment_definitions(service)
+        for desired in ("RUNNING", "STOPPED"):
+            try:
+                listed = _call(
+                    aws,
+                    ["ecs", "list-tasks", "--cluster", cluster, "--service-name", name, "--desired-status", desired],
+                    f"ecs list-tasks {name} {desired}",
+                    NOT_FOUND,
+                )
+                yield from _task_definitions(aws, cluster, name, (listed or {}).get("taskArns") or [])
+            except Refusal as error:
+                errors.append(str(error))
+    if errors:
+        raise Refusal("; ".join(errors))
 
 
-def live_not_saas(aws, cluster: str, services: tuple, cache: dict, deployed: bool = False) -> list:
+def live_not_saas(aws, cluster: str, services: tuple, cache: dict, deployed: bool = False, on_non_saas=None) -> list:
     """Where live ECS still runs a task definition that is byo-api or names no mode."""
-    live = live_task_definitions(aws, cluster, services, deployed)
-    return sorted({where for where, arn in live if task_definition_mode(aws, arn, cache) != SAAS})
+    found, errors = set(), []
+    saved = False
+    try:
+        for where, arn in live_task_definitions(aws, cluster, services, deployed):
+            try:
+                if task_definition_mode(aws, arn, cache) != SAAS:
+                    found.add(where)
+                    if on_non_saas is not None and not saved:
+                        on_non_saas()
+                        saved = True
+            except Refusal as error:
+                errors.append(str(error))
+    except Refusal as error:
+        errors.append(str(error))
+    if errors:
+        raise Refusal("; ".join(errors))
+    return sorted(found)
 
 
 def parse_confirmation(value: str) -> bool:
