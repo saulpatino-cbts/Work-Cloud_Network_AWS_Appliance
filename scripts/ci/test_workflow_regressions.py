@@ -8274,6 +8274,7 @@ class TeardownRecoverabilityTests(_ShellStepTestCase):
                 "MOCK_AWS_ARGV": str(argv),
                 "NAME_PREFIX": "cna-prod-usw2",
                 "DEPLOYED_PREFIX": values["prefix"],
+                "ENVIRONMENT": "prod",
                 "GITHUB_WORKSPACE": str(ROOT),
                 "CATALOG_FILE": "",
                 "STATE_LABEL": "teardown",
@@ -8295,6 +8296,7 @@ class TeardownRecoverabilityTests(_ShellStepTestCase):
                 "MOCK_AWS_ARGV": str(argv),
                 "NAME_PREFIX": "cna-prod-use1",
                 "DEPLOYED_PREFIX": "",
+                "ENVIRONMENT": "prod",
                 "GITHUB_WORKSPACE": str(ROOT),
                 "CATALOG_FILE": "",
                 "STATE_LABEL": "teardown",
@@ -8302,6 +8304,29 @@ class TeardownRecoverabilityTests(_ShellStepTestCase):
         )
         self.assertEqual(result.returncode, 0)
         self.assertIn("workload state could not be read", result.stdout)
+        self.assertIn("ssm put-parameter --name /cna-prod-use1/byo-api-active", argv.read_text(encoding="utf-8"))
+
+    def test_seed_uses_its_own_state_when_the_earlier_read_failed(self):
+        state = {"outputs": {"ai_mode": {"value": "byo-api"}, "ecs_cluster_name": {"value": "cna-prod-use1-cluster"}},
+                 "resources": []}
+        self.stub("terraform", 'printf "%s\\n" "$MOCK_TF_OUTPUT"\n')
+        self.stub("aws", 'printf "%s\\n" "$*" >> "$MOCK_AWS_ARGV"\n'
+                 'echo \'{"services": [], "failures": []}\'\n')
+        argv = self.bin / "aws-argv"
+        result = self.run_script(
+            workflow_step(self.FILE, "terraform-destroy", "Seed the lasting BYO marker before the destroy")["run"],
+            {
+                "MOCK_TF_OUTPUT": json.dumps(state),
+                "MOCK_AWS_ARGV": str(argv),
+                "NAME_PREFIX": "cna-prod-usw2",
+                "DEPLOYED_PREFIX": "",
+                "ENVIRONMENT": "prod",
+                "GITHUB_WORKSPACE": str(ROOT),
+                "CATALOG_FILE": "",
+                "STATE_LABEL": "teardown",
+            },
+        )
+        self.assertEqual(result.returncode, 0)
         self.assertIn("ssm put-parameter --name /cna-prod-use1/byo-api-active", argv.read_text(encoding="utf-8"))
 
     def test_the_report_checks_the_key_from_state_even_when_its_tag_lookup_finds_nothing(self):
