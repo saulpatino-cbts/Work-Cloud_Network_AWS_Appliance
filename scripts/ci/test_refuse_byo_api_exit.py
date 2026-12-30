@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -114,6 +115,20 @@ class ByoExitGuardTests(unittest.TestCase):
         self.assertRefused("not a JSON object", raw="", catalog=self.catalog([]))
         self.assertRefused("unknown ai_mode", raw="", catalog=self.catalog({"ai_mode": "byo"}))
         self.assertRefused("neither", requested="")
+
+    def test_catalog_status_oserror_is_refused_and_byo_evidence_is_saved(self):
+        callbacks = []
+        with patch.object(Path, "is_file", side_effect=OSError("permission denied")):
+            with self.assertRaises(guard.Refusal) as raised:
+                guard.check(
+                    "saas",
+                    "",
+                    state("byo-api"),
+                    "/catalog/latest.json",
+                    (None, lambda: callbacks.append("wrote marker") or "wrote marker"),
+                )
+        self.assertIn("release catalog's latest record is not readable JSON", str(raised.exception))
+        self.assertEqual(callbacks, ["wrote marker"])
 
     def run_script(self, env, stdin):
         return subprocess.run(
@@ -445,6 +460,57 @@ class LastingSourceTests(unittest.TestCase):
         self.assertIn("is not recorded in the catalog", lines[-1])
         self.assertEqual(guard.drain(FakeAws(errors={"ecs describe-services": "x"}), {"AI_MODE": "byo-api"})[0], 0)
 
+    def test_drain_seeds_only_on_the_first_poll(self):
+        aws = FakeAws(services={WEB: service(WEB, ("PRIMARY", "td:byo", 1))})
+        ticks = iter((0, 0, 15, 30))
+        code, _ = guard.drain(
+            aws, {"AI_MODE": "saas", "NAME_PREFIX": PREFIX, "CLEAR_WAIT_SECONDS": "30"},
+            lambda _: None, lambda: next(ticks),
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual([call[:2] for call in aws.calls].count(["ssm", "get-parameter"]), 1)
+        self.assertEqual([call[:2] for call in aws.calls].count(["ssm", "put-parameter"]), 1)
+
+    def test_marker_read_failure_does_not_repeat_with_multiple_live_definitions(self):
+        aws = FakeAws(
+            services={WEB: service(WEB, ("PRIMARY", "td:byo", 1), ("ACTIVE", "td:byo", 1)),
+                      API: service(API, ("PRIMARY", "td:byo", 1))},
+            errors={"ssm get-parameter": "ThrottlingException"},
+        )
+        code, _, err = self.run_main(aws, ("clear",), AI_MODE="saas")
+        self.assertEqual(code, 1)
+        self.assertIn("ssm get-parameter", err)
+        self.assertTrue(aws.marker)
+        self.assertEqual([call[:2] for call in aws.calls].count(["ssm", "get-parameter"]), 1)
+        self.assertEqual([call[:2] for call in aws.calls].count(["ssm", "put-parameter"]), 1)
+        self.assertIn(["ecs", "describe-task-definition", "--task-definition", "td:byo:api"], aws.calls)
+
+    def test_literal_application_byo_is_saved_before_sidecar_secret_refusal(self):
+        definition = task_definition("byo-api", "cna-web")
+        definition["taskDefinition"]["containerDefinitions"][1]["secrets"] = [{"name": "CNA_AI_MODE", "valueFrom": "arn:secret"}]
+        aws = FakeAws(services={WEB: service(WEB, ("PRIMARY", "td:case", 1))},
+                      definitions={"td:case:web": definition})
+        code, _, err = self.run_main(aws, AI_MODE="saas", CNA_BYO_EXIT_CONFIRMED="true")
+        self.assertEqual(code, 1)
+        self.assertTrue(aws.marker)
+        self.assertIn("supplies CNA_AI_MODE through `secrets`", err)
+
+    def test_failed_task_definition_is_read_once_per_scan(self):
+        aws = FakeAws(services={WEB: service(WEB, ("PRIMARY", "td:saas", 1), ("ACTIVE", "td:saas", 1)),
+                                API: service(API, ("PRIMARY", "td:byo", 1))})
+
+        def failing(args):
+            if args[:2] == ["ecs", "describe-task-definition"] and args[-1] == "td:saas:web":
+                aws.calls.append(args)
+                return 254, "", "ThrottlingException"
+            return aws(args)
+
+        code, _, err = self.run_main(failing, AI_MODE="saas")
+        self.assertEqual(code, 1)
+        self.assertEqual(err.count("reading td:saas:web failed"), 1)
+        self.assertEqual(aws.calls.count(["ecs", "describe-task-definition", "--task-definition", "td:saas:web"]), 1)
+        self.assertTrue(aws.marker)
+
     def test_clear_rereads_live_ecs_even_without_a_marker(self):
         """#245 review: a byo-api task with no marker (an older release) must not pass silently."""
         aws = FakeAws(services={WEB: service(WEB, ("PRIMARY", "td:saas", 1)), API: service(API, ("PRIMARY", "td:byo", 1))})
@@ -664,6 +730,20 @@ class LastingSourceTests(unittest.TestCase):
         self.assertIn("release catalog say byo-api", out)
         self.assertIn("::warning::dev/workload: could not read workload state", out)
         self.assertIn("could not read live ECS", out)
+
+    def test_seed_treats_catalog_status_oserror_as_unreadable_and_writes_marker(self):
+        aws = FakeAws()
+        with patch.object(Path, "is_file", side_effect=OSError("permission denied")):
+            code, out, _ = self.run_main(
+                aws,
+                ("seed",),
+                raw=state("saas"),
+                CATALOG_FILE="/catalog/latest.json",
+            )
+        self.assertEqual(code, 0)
+        self.assertTrue(aws.marker)
+        self.assertIn("::warning::", out)
+        self.assertIn("not readable JSON", out)
 
     def test_clear_fails_closed_on_read_errors(self):
         aws = self.saas_everywhere()

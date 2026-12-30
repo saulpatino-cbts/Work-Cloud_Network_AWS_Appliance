@@ -82,7 +82,7 @@ def drain(aws, env: dict, sleep=time.sleep, clock=time.monotonic) -> tuple:
         seeded = []
         live = live_not_saas(
             aws, target["cluster"], target["services"], cache, deployed=True,
-            on_non_saas=lambda: seeded.extend(_seed(aws, target["marker"])),
+            on_non_saas=(lambda: seeded.extend(_seed(aws, target["marker"]))) if not lines else None,
         )
         if not live:
             return 0, [*lines, "no live web or api deployment or task runs a byo-api task definition."]

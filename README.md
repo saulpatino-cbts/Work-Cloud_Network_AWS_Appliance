@@ -1370,8 +1370,10 @@ and `210` refuses it before the platform apply (AWS #243, #245) whenever any of 
   the two services and not the other also fails the run: no live evidence means a greenfield only
   when both are absent (an `INACTIVE`, deleted, service counts as absent, but its stopping tasks
   are still read). If a failed first apply left only one service, and the environment holds no
-  data to keep, fix the original failure, reset it with `330-teardown` and run `210` again; an
-  environment with data needs an owner-approved recovery plan;
+  data to keep, fix the original failure and reset it with `330-teardown`. Teardown may seed a
+  precautionary BYO marker for the split read: if it does, set `CNA_BYO_EXIT_CONFIRMED=true`
+  for the one-time `210` recovery, then remove the variable after the successful release and marker
+  clearance. An environment with data needs an owner-approved recovery plan;
 - **the lasting BYO marker**, the SSM parameter `/<name prefix>/byo-api-active`, for when ECS has
   no tasks. Terraform does not manage it, so no apply or destroy removes it. The guard step writes
   it on every `byo-api` run **before** any apply, so a failed `byo-api` apply still leaves it, and
@@ -1451,13 +1453,16 @@ and the exit stays refused).
    `gh variable list --env GH_ENV` and `gh variable list` no longer show it.
 
 **Teardown keeps the marker.** `330` first seeds the marker when the workload state, the
-catalog or live ECS still says `byo-api` (an environment whose `byo-api` release predates the
+catalog or live ECS still says `byo-api` or cannot be read (an environment whose `byo-api` release predates the
 marker gets one; a failure there is only a warning), reports it after the workload destroy, and
 does not delete it: a final RDS snapshot (`db_skip_final_snapshot` false) can still hold BYO credentials,
 and a database restored from it would bring them back. The next `saas` `210` for that environment
 therefore needs `CNA_BYO_EXIT_CONFIRMED=true` once, and its clear step removes the marker. If no
 snapshot is kept and that is recorded on the board issue,
 `aws ssm delete-parameter --name /<name prefix>/byo-api-active` removes it at once.
+When the deployed prefix cannot be established from workload state, teardown stops before clearing
+the state for operator recovery. If that prefix differs from the current `AWS_REGION_SHORT` deploy
+prefix, teardown first writes a precautionary marker at the latter and stops if that write fails.
 
 **Recreate the marker before any snapshot restore.** Once a confirmed `saas` release has cleared
 the marker, a retained RDS snapshot (a final snapshot or a manual one) taken while the

@@ -116,9 +116,9 @@ def catalog_mode(path: str):
     if not path:
         return None
     catalog = Path(path)
-    if not catalog.is_file():
-        return None
     try:
+        if not catalog.is_file():
+            return None
         record = json.loads(catalog.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         raise Refusal("the release catalog's latest record is not readable JSON.") from None

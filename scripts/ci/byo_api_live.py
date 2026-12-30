@@ -74,13 +74,31 @@ def _container_modes(container: dict, arn: str) -> list:
     return [v.get("value") for v in container.get("environment") or [] if v.get("name") == "CNA_AI_MODE"]
 
 
-def task_definition_mode(aws, arn: str, container_name: str, cache: dict):
+def task_definition_mode(aws, arn: str, container_name: str, cache: dict, on_byo=None):
     """CNA_AI_MODE of the named application container, or None when it cannot be read inline."""
     key = (arn, container_name)
     if key not in cache:
         document = _call(aws, ["ecs", "describe-task-definition", "--task-definition", arn], f"reading {arn}")
         containers = (document or {}).get("taskDefinition", {}).get("containerDefinitions") or []
-        apps = [(container, _container_modes(container, arn)) for container in containers]
+        errors = []
+        if on_byo is not None and any(
+            container.get("name") == container_name
+            and any(v.get("name") == "CNA_AI_MODE" and v.get("value") == BYO for v in container.get("environment") or [])
+            for container in containers
+        ) and any(
+            secret.get("name") == "CNA_AI_MODE"
+            for container in containers for secret in container.get("secrets") or []
+        ):
+            try:
+                on_byo()
+            except Refusal as error:
+                errors.append(str(error))
+        try:
+            apps = [(container, _container_modes(container, arn)) for container in containers]
+        except Refusal as error:
+            errors.append(str(error))
+        if errors:
+            raise Refusal("; ".join(errors))
         apps = [(container, modes) for container, modes in apps if container_name and container.get("name") == container_name]
         mode = None
         if len(apps) == 1 and not apps[0][0].get("environmentFiles"):
@@ -163,7 +181,9 @@ def _require_agreeing_reads(described: dict, services: tuple) -> None:
             f"ecs describe-services found {', '.join(found)} but not {', '.join(absent)}; a greenfield needs both "
             "to be absent, so a live byo-api environment cannot be ruled out. If a failed first apply left the "
             "environment partly created and it holds no data to keep, fix the original failure, reset it with "
-            "330-teardown and run 210 again; an environment with data needs an owner-approved recovery plan."
+            f"330-teardown and run 210 again with {CONFIRM_VARIABLE}=true if the precautionary BYO marker was "
+            "seeded; remove the confirmation after the release. An environment with data needs an owner-approved "
+            "recovery plan."
         )
 
 
@@ -219,15 +239,25 @@ def live_not_saas(aws, cluster: str, services: tuple, cache: dict, deployed: boo
     """Where live ECS still runs a task definition that is byo-api or names no mode."""
     found, errors = set(), []
     saved = False
+    failed = set()
+
+    def save_evidence():
+        nonlocal saved
+        if on_non_saas is not None and not saved:
+            saved = True
+            on_non_saas()
+
     try:
         for where, arn, container in live_task_definitions(aws, cluster, services, deployed):
+            key = (arn, container)
+            if key in failed:
+                continue
             try:
-                if task_definition_mode(aws, arn, container, cache) != SAAS:
+                if task_definition_mode(aws, arn, container, cache, save_evidence) != SAAS:
                     found.add(where)
-                    if on_non_saas is not None and not saved:
-                        on_non_saas()
-                        saved = True
+                    save_evidence()
             except Refusal as error:
+                failed.add(key)
                 errors.append(str(error))
     except Refusal as error:
         errors.append(str(error))

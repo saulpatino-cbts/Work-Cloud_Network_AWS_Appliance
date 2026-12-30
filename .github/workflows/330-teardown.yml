@@ -108,7 +108,7 @@ jobs:
     outputs:
       name_prefix: ${{ steps.names.outputs.name_prefix }}
       destroy_started: ${{ steps.destroy_started.outputs.started }}
-      deployed_prefix: ${{ steps.deployed.outputs.prefix }}
+      deployed_prefix: ${{ steps.seed_byo.outputs.prefix || steps.deployed.outputs.prefix }}
       kms_key_arn: ${{ steps.deployed.outputs.kms_key_arn }}
 
     steps:
@@ -527,20 +527,41 @@ jobs:
       # services and state are gone, while a final RDS snapshot can still hold
       # BYO AI credentials. It writes the marker when the workload state, the
       # release catalog or live ECS says byo-api or cannot be read, and never
-      # fails the teardown (a read or write error is a warning). It runs with no `if:`: a state
+      # normally fails the teardown (a read or write error is a warning). If
+      # the deployed prefix cannot be established, the current state is not
+      # cleared; if the next deploy uses a different prefix, its marker must be
+      # written first.
+      # It runs with no `if:`: a state
       # with no resources but a readable `ai_mode=byo-api` output plans no
       # destroy, yet the cleanup below still removes that state record.
       - name: Seed the lasting BYO marker before the destroy
+        id: seed_byo
         working-directory: infra/terraform/environments/${{ github.event.inputs.environment }}/workload
         env:
           DEPLOYED_PREFIX: ${{ steps.deployed.outputs.prefix }}
+          DEPLOY_REGION_SHORT: ${{ vars.AWS_REGION_SHORT }}
           CATALOG_FILE: ${{ github.workspace }}/.deployment-catalog/${{ github.event.inputs.environment }}/latest.json
           STATE_LABEL: teardown
         run: |
           STATE=$(terraform state pull) || { echo "::warning::workload state could not be read; seeding conservatively."; STATE="{"; }
           CLUSTER=$(jq -r '.outputs.ecs_cluster_name.value // empty' <<<"$STATE" 2>/dev/null) || CLUSTER=""
-          SEED_PREFIX="${DEPLOYED_PREFIX:-$NAME_PREFIX}"
-          if [[ "$CLUSTER" =~ ^(cna-${ENVIRONMENT}-[a-z0-9]{2,8})-cluster$ ]]; then SEED_PREFIX="${BASH_REMATCH[1]}"; fi
+          RECOVERED_PREFIX=""
+          if [[ "$CLUSTER" =~ ^(cna-${ENVIRONMENT}-[a-z0-9]{2,8})-cluster$ ]]; then RECOVERED_PREFIX="${BASH_REMATCH[1]}"; fi
+          SEED_PREFIX="${RECOVERED_PREFIX:-${DEPLOYED_PREFIX:-$NAME_PREFIX}}"
+          if [ -z "$DEPLOYED_PREFIX" ] && [ -z "$RECOVERED_PREFIX" ]; then
+            if ! jq -e 'type == "object" and (.resources == []) and (.outputs | type == "object" and (has("ai_mode") or has("ecs_cluster_name") | not))' <<<"$STATE" >/dev/null 2>&1; then
+              echo "::error::Cannot establish the deployed prefix from workload state; stopping before clearing it for operator recovery."
+              exit 1
+            fi
+          fi
+          NEXT_PREFIX="cna-${ENVIRONMENT}-${DEPLOY_REGION_SHORT}"
+          if [ "$SEED_PREFIX" != "$NEXT_PREFIX" ]; then
+            if ! aws ssm put-parameter --name "/${NEXT_PREFIX}/byo-api-active" --type String --value byo-api --overwrite >/dev/null; then
+              echo "::error::Cannot preserve the BYO marker at the next deployment prefix ${NEXT_PREFIX}; stopping before clearing state."
+              exit 1
+            fi
+          fi
+          echo "prefix=${SEED_PREFIX}" >> "$GITHUB_OUTPUT"
           printf '%s' "$STATE" | NAME_PREFIX="$SEED_PREFIX" python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_byo_api_exit.py" seed || true
 
       # The deploy identity must survive a teardown: the step above took it out
@@ -617,9 +638,16 @@ jobs:
       # This step only reports the marker and never fails the teardown.
       - name: Report the lasting BYO marker (kept on teardown)
         env:
-          DEPLOYED_PREFIX: ${{ steps.deployed.outputs.prefix }}
+          DEPLOYED_PREFIX: ${{ steps.seed_byo.outputs.prefix || steps.deployed.outputs.prefix }}
+          DEPLOY_REGION_SHORT: ${{ vars.AWS_REGION_SHORT }}
           STATE_LABEL: teardown
-        run: NAME_PREFIX="${DEPLOYED_PREFIX:-$NAME_PREFIX}" python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_byo_api_exit.py" report
+        run: |
+          REPORT_PREFIX="${DEPLOYED_PREFIX:-$NAME_PREFIX}"
+          NAME_PREFIX="$REPORT_PREFIX" python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_byo_api_exit.py" report
+          NEXT_PREFIX="cna-${ENVIRONMENT}-${DEPLOY_REGION_SHORT}"
+          if [ "$REPORT_PREFIX" != "$NEXT_PREFIX" ]; then
+            NAME_PREFIX="$NEXT_PREFIX" python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_byo_api_exit.py" report
+          fi
 
       # No destructive-plan guard here, deliberately, and this is the reasoning
       # so the next reader does not "fix" it with a placeholder.
