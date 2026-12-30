@@ -8354,6 +8354,52 @@ class TeardownRecoverabilityTests(_ShellStepTestCase):
         self.assertIn("prefix=cna-prod-use1", (self.bin / "github-output").read_text(encoding="utf-8"))
 
     @unittest.skipUnless(shutil.which("jq"), "jq is not installed (GitHub-hosted runners have it)")
+    def test_output_only_state_uses_web_service_prefix(self):
+        state = {"outputs": {"web_service_name": {"value": "cna-prod-use1-web"}}, "resources": []}
+        self.stub("terraform", 'printf "%s\\n" "$MOCK_TF_OUTPUT"\n')
+        self.stub("aws", 'printf "%s\\n" "$*" >> "$MOCK_AWS_ARGV"\n'
+                 'if [[ "$1 $2" == "ssm get-parameter" ]]; then echo ParameterNotFound >&2; exit 254; fi\n'
+                 'echo \'{"services": [], "failures": []}\'\n')
+        out = self.bin / "github-output"
+        argv = self.bin / "aws-argv"
+        result = self.run_script(
+            workflow_step(self.FILE, "terraform-destroy", "Seed the lasting BYO marker before the destroy")["run"],
+            {"MOCK_TF_OUTPUT": json.dumps(state), "MOCK_AWS_ARGV": str(argv), "NAME_PREFIX": "cna-prod-usw2",
+             "DEPLOYED_PREFIX": "", "DEPLOY_REGION_SHORT": "usw2", "ENVIRONMENT": "prod",
+             "GITHUB_WORKSPACE": str(ROOT), "CATALOG_FILE": "", "GITHUB_OUTPUT": str(out)},
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("prefix=cna-prod-use1", out.read_text(encoding="utf-8"))
+        self.assertIn("--cluster cna-prod-use1-cluster", argv.read_text(encoding="utf-8"))
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is not installed (GitHub-hosted runners have it)")
+    def test_unknown_output_only_state_is_not_greenfield(self):
+        self.stub("terraform", 'printf "%s\\n" "$MOCK_TF_OUTPUT"\n')
+        for outputs in ({"other": {"value": "x"}}, {"web_service_name": {"value": "invalid"}}):
+            with self.subTest(outputs=outputs):
+                result = self.run_script(
+                    workflow_step(self.FILE, "terraform-destroy", "Seed the lasting BYO marker before the destroy")["run"],
+                    {"MOCK_TF_OUTPUT": json.dumps({"outputs": outputs, "resources": []}),
+                     "NAME_PREFIX": "cna-prod-usw2", "DEPLOYED_PREFIX": "",
+                     "DEPLOY_REGION_SHORT": "usw2", "ENVIRONMENT": "prod"},
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("stopping before clearing it for operator recovery", result.stdout)
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is not installed (GitHub-hosted runners have it)")
+    def test_conflicting_output_prefixes_refuse_before_destroy(self):
+        self.stub("terraform", 'printf "%s\\n" "$MOCK_TF_OUTPUT"\n')
+        state = {"outputs": {"ecs_cluster_name": {"value": "cna-prod-usw2-cluster"},
+                             "web_service_name": {"value": "cna-prod-use1-web"}}, "resources": []}
+        result = self.run_script(
+            workflow_step(self.FILE, "terraform-destroy", "Seed the lasting BYO marker before the destroy")["run"],
+            {"MOCK_TF_OUTPUT": json.dumps(state), "NAME_PREFIX": "cna-prod-usw2", "DEPLOYED_PREFIX": "",
+             "DEPLOY_REGION_SHORT": "usw2", "ENVIRONMENT": "prod"},
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("conflicting deployed prefixes", result.stdout)
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is not installed (GitHub-hosted runners have it)")
     def test_seed_recovers_prefix_from_remaining_compute_resources(self):
         self.stub("terraform", 'printf "%s\\n" "$MOCK_TF_OUTPUT"\n')
         self.stub("aws", 'echo \'{"services": [], "failures": []}\'\n')
@@ -8447,6 +8493,8 @@ class TeardownRecoverabilityTests(_ShellStepTestCase):
                 "DEPLOY_REGION_SHORT": "usw2",
                 "GITHUB_OUTPUT": str(self.bin / "github-output"),
                 "ENVIRONMENT": "prod",
+                "GITHUB_WORKSPACE": str(ROOT),
+                "CATALOG_FILE": "",
             },
         )
         self.assertNotEqual(result.returncode, 0)

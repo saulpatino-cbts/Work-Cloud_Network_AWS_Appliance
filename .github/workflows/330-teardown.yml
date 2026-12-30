@@ -315,6 +315,7 @@ jobs:
           RECOVERED_PREFIX=""
           CANDIDATES=$(jq -r '
             (.outputs.ecs_cluster_name.value // empty),
+            (.outputs.web_service_name.value // empty),
             (.resources[]? | select(.module == "module.compute" and .mode == "managed") |
               select((.type == "aws_ecs_cluster" and .name == "this") or
                      (.type == "aws_ecs_service" and (.name == "web" or .name == "api")) or
@@ -337,7 +338,7 @@ jobs:
           fi
           SEED_PREFIX="${RECOVERED_PREFIX:-${DEPLOYED_PREFIX:-$NAME_PREFIX}}"
           if [ -z "$DEPLOYED_PREFIX" ] && [ -z "$RECOVERED_PREFIX" ]; then
-            if [ -n "$STATE" ] && ! jq -e 'type == "object" and (.resources == []) and (.outputs | type == "object" and (has("ai_mode") or has("ecs_cluster_name") | not))' <<<"$STATE" >/dev/null 2>&1; then
+            if [ -n "$STATE" ] && ! jq -e 'type == "object" and (.resources == []) and (.outputs == {})' <<<"$STATE" >/dev/null 2>&1; then
               echo "::error::Cannot establish the deployed prefix from workload state; stopping before clearing it for operator recovery."
               exit 1
             fi
