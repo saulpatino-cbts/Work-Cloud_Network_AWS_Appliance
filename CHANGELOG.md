@@ -36,9 +36,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Before restoring or importing an RDS snapshot that can hold BYO credentials, the README has the
   owner recreate the marker with `aws ssm put-parameter`. The `verify` timeout rises from 20 to 45
   minutes. `330` seeds the marker before the destroy, even when no destroy is planned, when any
-  readable source (state, catalog or live ECS, each read on its own) still says `byo-api`, then
+  source (state, catalog or live ECS, each read on its own) still says `byo-api` or cannot be read, then
   reports it and keeps it, because a
-  final RDS snapshot can still hold BYO credentials. The deploy role gains `ByoApiMarker`
+  final RDS snapshot can still hold BYO credentials. A data-free split-service reset can therefore
+  require a one-time `CNA_BYO_EXIT_CONFIRMED=true` on the next `210`. The deploy role gains `ByoApiMarker`
   (`ssm:GetParameter`, `PutParameter`, `DeleteParameter` on that one parameter) in both
   deploy-policy copies, and the bootstrap boundary allows those three actions only on that
   parameter (`ByoApiMarkerCeiling`): re-run the bootstrap with every option its first run used

@@ -53,7 +53,9 @@ Subcommands (argv[1]):
   clear   after a confirmed saas release is recorded: remove the marker if
           nothing live is byo-api.
   seed    330, before a destroy: write the marker if the state (stdin), the
-          catalog or live ECS is byo-api; never fails.
+          catalog or live ECS is byo-api or cannot be read. Normally never
+          fails; with a different NEXT_NAME_PREFIX, carry evidence to that
+          prefix and fail if the required write fails.
   report  print whether the marker exists; never fails (330 teardown).
 
 Environment:
@@ -63,6 +65,7 @@ Environment:
   CATALOG_FILE            path of the release catalog's latest.json; may be absent.
   NAME_PREFIX             `cna-<env>-<region short>`; names the ECS cluster and
                           services (compute module locals) and the marker.
+  NEXT_NAME_PREFIX        optional next deployment prefix for seed carryforward.
   CLEAR_WAIT_SECONDS      how long `drain` waits for old tasks to drain (480).
   STATE_LABEL             optional name for messages.
 """
@@ -76,7 +79,7 @@ from pathlib import Path
 
 # scripts/ci is on sys.path: Python puts the running script's directory first.
 from byo_api_live import BYO, CONFIRM_VARIABLE, SAAS, Refusal, live_not_saas, names, parse_confirmation, run_aws
-from byo_api_marker import clear, drain, lasting_sources, report, write_marker
+from byo_api_marker import clear, drain, lasting_sources, marker_present, report, write_marker
 
 RECOVERY = (
     "Recovery: while the environment is still in byo-api, run 210 with ai_mode=byo-api (with every provider "
@@ -116,11 +119,15 @@ def catalog_mode(path: str):
     if not path:
         return None
     catalog = Path(path)
-    if not catalog.is_file():
-        return None
     try:
-        record = json.loads(catalog.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        text = catalog.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError):
+        raise Refusal("the release catalog's latest record is not readable JSON.") from None
+    try:
+        record = json.loads(text)
+    except json.JSONDecodeError:
         raise Refusal("the release catalog's latest record is not readable JSON.") from None
     if not isinstance(record, dict):
         raise Refusal("the release catalog's latest record is not a JSON object.")
@@ -142,11 +149,33 @@ def check(requested: str, confirmation: str, raw_state: str, catalog_path: str, 
     confirmed = parse_confirmation(confirmation)
     if requested not in (SAAS, BYO):
         raise Refusal(f"the requested ai_mode `{requested}` is neither `{SAAS}` nor `{BYO}`.")
-    recorded = {"workload state": state_mode(raw_state), "release catalog": catalog_mode(catalog_path)}
+    recorded, errors, noted = {}, [], []
+    for source, read in (
+        ("workload state", lambda: state_mode(raw_state() if callable(raw_state) else raw_state)),
+        ("release catalog", lambda: catalog_mode(catalog_path)),
+    ):
+        try:
+            recorded[source] = read()
+        except Refusal as error:
+            errors.append(str(error))
+    if on_byo is not None and (requested == BYO or BYO in recorded.values()):
+        try:
+            noted.append(on_byo())
+        except Refusal as error:
+            errors.append(str(error))
     if requested == SAAS and lasting is not None:
-        recorded.update(lasting())
+        try:
+            recorded.update(lasting())
+        except Refusal as error:
+            errors.append(str(error))
     leaving = [source for source, mode in recorded.items() if mode == BYO] if requested == SAAS else []
-    noted = [on_byo()] if on_byo is not None and (requested == BYO or leaving) else []
+    if on_byo is not None and leaving and not noted:
+        try:
+            noted.append(on_byo())
+        except Refusal as error:
+            errors.append(str(error))
+    if errors:
+        raise Refusal("; ".join(errors))
     if not leaving:
         return [*noted, "this release does not leave byo-api."], confirmed
     if not confirmed:
@@ -201,7 +230,7 @@ def _guard(aws, env, stdin) -> tuple:
     return check(
         env.get("AI_MODE", "").strip(),
         env.get(CONFIRM_VARIABLE, ""),
-        _read_state(stdin),
+        lambda: _read_state(stdin),
         env.get("CATALOG_FILE", ""),
         (lambda: lasting_sources(aws, env.get("NAME_PREFIX", "")), _marker_writer(aws, env)),
     )
@@ -230,18 +259,44 @@ def _seed_sources(aws, env, stdin) -> tuple:
 
 
 def _seed_command(aws, env, stdin, label: str) -> int:
-    """330, before a destroy: write the marker if any readable source is byo-api; never fails."""
+    """Seed the deployed marker, and carry evidence to a different next prefix when requested."""
     seen, unread = _seed_sources(aws, env, stdin)
+    prefix = env.get("NAME_PREFIX", "")
+    next_prefix = env.get("NEXT_NAME_PREFIX", "")
+    carry = bool(next_prefix and next_prefix != prefix)
+    marker_evidence = False
+    marker_unreadable = False
+    result = 0
+    if carry:
+        try:
+            marker_evidence = marker_present(aws, names(prefix)["marker"])
+        except Refusal as refusal:
+            marker_evidence = True
+            marker_unreadable = True
+            print(f"::warning::{label}: could not read the deployed BYO marker: {refusal}")
+        if seen or unread or marker_evidence:
+            try:
+                write_marker(aws, names(next_prefix)["marker"])
+                print(f"{label}: carried BYO evidence to the next deployment prefix.")
+            except Refusal as refusal:
+                print(f"::error::{label}: could not preserve the BYO marker at the next deployment prefix: {refusal}", file=sys.stderr)
+                result = 1
     for line in unread:
         print(f"::warning::{label}: could not read {line}")
-    if not seen:
-        print(f"{label}: no readable source says byo-api; the BYO marker is not seeded.")
-        return 0
+    if not seen and not unread:
+        if marker_unreadable:
+            print(f"{label}: the deployed BYO marker could not be read; the original marker is not reseeded.")
+        elif marker_evidence:
+            print(f"{label}: the deployed BYO marker already exists; the original marker is not reseeded.")
+        else:
+            print(f"{label}: no readable source says byo-api; the BYO marker is not seeded.")
+        return result
     try:
-        print(f"{label}: {', '.join(seen)} say byo-api; {_marker_writer(aws, env)()}")
+        reason = f"{', '.join(seen)} say byo-api" if seen else "a source could not be read"
+        print(f"{label}: {reason}; {_marker_writer(aws, env)()}")
     except Refusal as refusal:
         print(f"::warning::{label}: the BYO marker could not be seeded before the destroy: {refusal}")
-    return 0
+    return result
 
 
 def _check_command(aws, env, stdin, label: str) -> int:

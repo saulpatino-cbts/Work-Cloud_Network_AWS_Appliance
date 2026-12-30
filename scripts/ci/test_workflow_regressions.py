@@ -8209,7 +8209,7 @@ class TeardownRecoverabilityTests(_ShellStepTestCase):
                 "ENVIRONMENT": "prod",
                 "NAME_PREFIX": name_prefix,
                 "GITHUB_OUTPUT": str(out),
-                "MOCK_TF_OUTPUT": json.dumps(outputs),
+                "MOCK_TF_OUTPUT": json.dumps({"outputs": outputs, "resources": []}),
             },
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -8240,11 +8240,16 @@ class TeardownRecoverabilityTests(_ShellStepTestCase):
     def test_the_deployed_names_are_read_before_the_destroy_and_used_by_the_report(self):
         steps = job_step_names(self.FILE, "terraform-destroy")
         self.assertLess(steps.index(self.RECORD), steps.index("Mark the destroy as started"))
-        self.assertGreater(steps.index(self.RECORD), steps.index("Terraform plan -destroy (workload)"))
+        self.assertGreater(steps.index(self.RECORD), steps.index("Terraform init (platform + workload)"))
+        seed = steps.index("Seed the lasting BYO marker before the destroy")
+        self.assertLess(steps.index(self.RECORD), seed)
+        self.assertLess(seed, steps.index("Lift deletion guards (bucket contents)"))
+        self.assertLess(seed, steps.index("Keep the deploy identity out of the destroy"))
         record = workflow_step(self.FILE, "terraform-destroy", self.RECORD)
-        self.assertEqual(record.get("if"), "steps.plan_workload.outputs.planned == 'true'")
+        self.assertNotIn("if", record)
+        self.assertIn("terraform state pull", record["run"])
         outputs = self.jobs()["terraform-destroy"]["outputs"]
-        self.assertEqual(outputs["deployed_prefix"], "${{ steps.deployed.outputs.prefix }}")
+        self.assertEqual(outputs["deployed_prefix"], "${{ steps.seed_byo.outputs.prefix || steps.deployed.outputs.prefix }}")
         self.assertEqual(outputs["kms_key_arn"], "${{ steps.deployed.outputs.kms_key_arn }}")
         prefix = (
             "${{ needs.terraform-destroy.outputs.deployed_prefix || needs.terraform-destroy.outputs.name_prefix }}"
@@ -8256,6 +8261,244 @@ class TeardownRecoverabilityTests(_ShellStepTestCase):
             self.assertEqual(workflow_step(self.FILE, "purge-scheduled-secrets", name)["env"]["PREFIX"], prefix)
         report = workflow_step(self.FILE, "purge-scheduled-secrets", "Report secrets kept in their recovery window (prod)")
         self.assertEqual(report["env"]["KMS_KEY_ARN"], "${{ needs.terraform-destroy.outputs.kms_key_arn }}")
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is not installed (GitHub-hosted runners have it)")
+    def test_output_only_state_seeds_the_deployed_prefix_and_warns_on_denial(self):
+        outputs = {"ai_mode": {"value": "byo-api"}, "ecs_cluster_name": {"value": "cna-prod-use1-cluster"}}
+        _, values = self.record_deployed(outputs, "cna-prod-usw2")
+        self.assertEqual(values["prefix"], "cna-prod-use1")
+        self.stub("aws", 'printf "%s\\n" "$*" >> "$MOCK_AWS_ARGV"\n'
+                 'if [[ "$1 $2" == "ssm put-parameter" ]]; then echo AccessDeniedException >&2; exit 254; fi\n'
+                 'echo \'{"services": [], "failures": []}\'\n')
+        argv = self.bin / "aws-argv"
+        result = self.run_script(
+            workflow_step(self.FILE, "terraform-destroy", "Seed the lasting BYO marker before the destroy")["run"],
+            {
+                "MOCK_TF_OUTPUT": json.dumps({"outputs": outputs, "resources": []}),
+                "MOCK_AWS_ARGV": str(argv),
+                "NAME_PREFIX": "cna-prod-usw2",
+                "DEPLOYED_PREFIX": values["prefix"],
+                "DEPLOY_REGION_SHORT": "use1",
+                "GITHUB_OUTPUT": str(self.bin / "github-output"),
+                "ENVIRONMENT": "prod",
+                "GITHUB_WORKSPACE": str(ROOT),
+                "CATALOG_FILE": "",
+                "STATE_LABEL": "teardown",
+            },
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("--name /cna-prod-use1/byo-api-active", argv.read_text(encoding="utf-8"))
+        self.assertIn("::warning::teardown: the BYO marker could not be seeded", result.stdout)
+        self.assertIn("Re-run the bootstrap", result.stdout)
+
+    def test_failed_state_pull_preserves_state_when_prefix_is_unknown(self):
+        self.stub("terraform", "exit 1\n")
+        self.stub("aws", 'printf "%s\\n" "$*" >> "$MOCK_AWS_ARGV"\n'
+                 'echo \'{"services": [], "failures": []}\'\n')
+        argv = self.bin / "aws-argv"
+        result = self.run_script(
+            workflow_step(self.FILE, "terraform-destroy", "Seed the lasting BYO marker before the destroy")["run"],
+            {
+                "MOCK_AWS_ARGV": str(argv),
+                "NAME_PREFIX": "cna-prod-use1",
+                "DEPLOYED_PREFIX": "",
+                "DEPLOY_REGION_SHORT": "usw2",
+                "GITHUB_OUTPUT": str(self.bin / "github-output"),
+                "ENVIRONMENT": "prod",
+                "GITHUB_WORKSPACE": str(ROOT),
+                "CATALOG_FILE": "",
+                "STATE_LABEL": "teardown",
+            },
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("workload state could not be read", result.stdout)
+        self.assertIn("stopping before clearing it for operator recovery", result.stdout)
+        self.assertFalse(argv.exists())
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is not installed (GitHub-hosted runners have it)")
+    def test_unknown_prefix_does_not_treat_malformed_state_as_greenfield(self):
+        self.stub("terraform", 'printf "%s\\n" "$MOCK_TF_OUTPUT"\n')
+        for state in ({}, {"outputs": {}, "resources": None}, {"outputs": {}, "resources": [{}]}):
+            with self.subTest(state=state):
+                result = self.run_script(
+                    workflow_step(self.FILE, "terraform-destroy", "Seed the lasting BYO marker before the destroy")["run"],
+                    {"MOCK_TF_OUTPUT": json.dumps(state), "NAME_PREFIX": "cna-prod-usw2",
+                     "DEPLOYED_PREFIX": "", "DEPLOY_REGION_SHORT": "usw2", "ENVIRONMENT": "prod"},
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("stopping before clearing it for operator recovery", result.stdout)
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is not installed (GitHub-hosted runners have it)")
+    def test_explicit_empty_state_can_use_the_deploy_prefix(self):
+        self.stub("terraform", 'echo \'{"outputs": {}, "resources": []}\'\n')
+        self.stub("aws", 'echo \'{"services": [], "failures": []}\'\n')
+        result = self.run_script(
+            workflow_step(self.FILE, "terraform-destroy", "Seed the lasting BYO marker before the destroy")["run"],
+            {"NAME_PREFIX": "cna-prod-use1", "DEPLOYED_PREFIX": "", "DEPLOY_REGION_SHORT": "use1",
+             "ENVIRONMENT": "prod", "GITHUB_WORKSPACE": str(ROOT), "CATALOG_FILE": "",
+             "GITHUB_OUTPUT": str(self.bin / "github-output")},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("prefix=cna-prod-use1", (self.bin / "github-output").read_text(encoding="utf-8"))
+
+    def test_successful_empty_state_pull_can_use_the_deploy_prefix(self):
+        self.stub("terraform", "exit 0\n")
+        self.stub("aws", 'echo \'{"services": [], "failures": []}\'\n')
+        result = self.run_script(
+            workflow_step(self.FILE, "terraform-destroy", "Seed the lasting BYO marker before the destroy")["run"],
+            {"NAME_PREFIX": "cna-prod-use1", "DEPLOYED_PREFIX": "", "DEPLOY_REGION_SHORT": "use1",
+             "ENVIRONMENT": "prod", "GITHUB_WORKSPACE": str(ROOT), "CATALOG_FILE": "",
+             "GITHUB_OUTPUT": str(self.bin / "github-output")},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("prefix=cna-prod-use1", (self.bin / "github-output").read_text(encoding="utf-8"))
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is not installed (GitHub-hosted runners have it)")
+    def test_output_only_state_uses_web_service_prefix(self):
+        state = {"outputs": {"web_service_name": {"value": "cna-prod-use1-web"}}, "resources": []}
+        self.stub("terraform", 'printf "%s\\n" "$MOCK_TF_OUTPUT"\n')
+        self.stub("aws", 'printf "%s\\n" "$*" >> "$MOCK_AWS_ARGV"\n'
+                 'if [[ "$1 $2" == "ssm get-parameter" ]]; then echo ParameterNotFound >&2; exit 254; fi\n'
+                 'echo \'{"services": [], "failures": []}\'\n')
+        out = self.bin / "github-output"
+        argv = self.bin / "aws-argv"
+        result = self.run_script(
+            workflow_step(self.FILE, "terraform-destroy", "Seed the lasting BYO marker before the destroy")["run"],
+            {"MOCK_TF_OUTPUT": json.dumps(state), "MOCK_AWS_ARGV": str(argv), "NAME_PREFIX": "cna-prod-usw2",
+             "DEPLOYED_PREFIX": "", "DEPLOY_REGION_SHORT": "usw2", "ENVIRONMENT": "prod",
+             "GITHUB_WORKSPACE": str(ROOT), "CATALOG_FILE": "", "GITHUB_OUTPUT": str(out)},
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("prefix=cna-prod-use1", out.read_text(encoding="utf-8"))
+        self.assertIn("--cluster cna-prod-use1-cluster", argv.read_text(encoding="utf-8"))
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is not installed (GitHub-hosted runners have it)")
+    def test_unknown_output_only_state_is_not_greenfield(self):
+        self.stub("terraform", 'printf "%s\\n" "$MOCK_TF_OUTPUT"\n')
+        for outputs in ({"other": {"value": "x"}}, {"web_service_name": {"value": "invalid"}}):
+            with self.subTest(outputs=outputs):
+                result = self.run_script(
+                    workflow_step(self.FILE, "terraform-destroy", "Seed the lasting BYO marker before the destroy")["run"],
+                    {"MOCK_TF_OUTPUT": json.dumps({"outputs": outputs, "resources": []}),
+                     "NAME_PREFIX": "cna-prod-usw2", "DEPLOYED_PREFIX": "",
+                     "DEPLOY_REGION_SHORT": "usw2", "ENVIRONMENT": "prod"},
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("stopping before clearing it for operator recovery", result.stdout)
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is not installed (GitHub-hosted runners have it)")
+    def test_conflicting_output_prefixes_refuse_before_destroy(self):
+        self.stub("terraform", 'printf "%s\\n" "$MOCK_TF_OUTPUT"\n')
+        state = {"outputs": {"ecs_cluster_name": {"value": "cna-prod-usw2-cluster"},
+                             "web_service_name": {"value": "cna-prod-use1-web"}}, "resources": []}
+        result = self.run_script(
+            workflow_step(self.FILE, "terraform-destroy", "Seed the lasting BYO marker before the destroy")["run"],
+            {"MOCK_TF_OUTPUT": json.dumps(state), "NAME_PREFIX": "cna-prod-usw2", "DEPLOYED_PREFIX": "",
+             "DEPLOY_REGION_SHORT": "usw2", "ENVIRONMENT": "prod"},
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("conflicting deployed prefixes", result.stdout)
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is not installed (GitHub-hosted runners have it)")
+    def test_seed_recovers_prefix_from_remaining_compute_resources(self):
+        self.stub("terraform", 'printf "%s\\n" "$MOCK_TF_OUTPUT"\n')
+        self.stub("aws", 'echo \'{"services": [], "failures": []}\'\n')
+        for resource_type, resource_name, attribute, value in (
+            ("aws_ecs_cluster", "this", "name", "cna-prod-use1-cluster"),
+            ("aws_ecs_service", "api", "name", "cna-prod-use1-api"),
+            ("aws_ecs_service", "web", "name", "cna-prod-use1-web"),
+            ("aws_ecs_task_definition", "api", "family", "cna-prod-use1-api"),
+        ):
+            with self.subTest(resource=resource_type, name=resource_name):
+                out = self.bin / "github-output"
+                out.write_text("", encoding="utf-8")
+                state = {"outputs": {}, "resources": [
+                    {"module": "module.compute", "mode": "managed", "type": resource_type, "name": resource_name,
+                     "instances": [{"attributes": {attribute: value}}]}
+                ]}
+                result = self.run_script(
+                    workflow_step(self.FILE, "terraform-destroy", "Seed the lasting BYO marker before the destroy")["run"],
+                    {"MOCK_TF_OUTPUT": json.dumps(state), "NAME_PREFIX": "cna-prod-use1", "DEPLOYED_PREFIX": "",
+                     "DEPLOY_REGION_SHORT": "use1", "ENVIRONMENT": "prod", "GITHUB_WORKSPACE": str(ROOT),
+                     "CATALOG_FILE": "", "GITHUB_OUTPUT": str(out)},
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("prefix=cna-prod-use1", out.read_text(encoding="utf-8"))
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is not installed (GitHub-hosted runners have it)")
+    def test_conflicting_state_resource_prefixes_refuse_before_destroy(self):
+        self.stub("terraform", 'printf "%s\\n" "$MOCK_TF_OUTPUT"\n')
+        state = {"outputs": {}, "resources": [
+            {"module": "module.compute", "mode": "managed", "type": "aws_ecs_service", "name": name,
+             "instances": [{"attributes": {"name": value}}]}
+            for name, value in (("web", "cna-prod-use1-web"), ("api", "cna-prod-usw2-api"))
+        ]}
+        result = self.run_script(
+            workflow_step(self.FILE, "terraform-destroy", "Seed the lasting BYO marker before the destroy")["run"],
+            {"MOCK_TF_OUTPUT": json.dumps(state), "NAME_PREFIX": "cna-prod-use1", "DEPLOYED_PREFIX": "",
+             "DEPLOY_REGION_SHORT": "use1", "ENVIRONMENT": "prod"},
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("conflicting deployed prefixes", result.stdout)
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is not installed (GitHub-hosted runners have it)")
+    def test_seed_uses_its_own_state_when_the_earlier_read_failed(self):
+        state = {"outputs": {"ai_mode": {"value": "byo-api"}, "ecs_cluster_name": {"value": "cna-prod-use1-cluster"}},
+                 "resources": []}
+        self.stub("terraform", 'printf "%s\\n" "$MOCK_TF_OUTPUT"\n')
+        self.stub("aws", 'printf "%s\\n" "$*" >> "$MOCK_AWS_ARGV"\n'
+                 'echo \'{"services": [], "failures": []}\'\n')
+        argv = self.bin / "aws-argv"
+        result = self.run_script(
+            workflow_step(self.FILE, "terraform-destroy", "Seed the lasting BYO marker before the destroy")["run"],
+            {
+                "MOCK_TF_OUTPUT": json.dumps(state),
+                "MOCK_AWS_ARGV": str(argv),
+                "NAME_PREFIX": "cna-prod-usw2",
+                "DEPLOYED_PREFIX": "",
+                "DEPLOY_REGION_SHORT": "usw2",
+                "GITHUB_OUTPUT": str(self.bin / "github-output"),
+                "ENVIRONMENT": "prod",
+                "GITHUB_WORKSPACE": str(ROOT),
+                "CATALOG_FILE": "",
+                "STATE_LABEL": "teardown",
+            },
+        )
+        self.assertEqual(result.returncode, 0)
+        calls = argv.read_text(encoding="utf-8")
+        self.assertIn("ssm put-parameter --name /cna-prod-use1/byo-api-active", calls)
+        self.assertIn("ssm put-parameter --name /cna-prod-usw2/byo-api-active", calls)
+        self.assertIn("prefix=cna-prod-use1", (self.bin / "github-output").read_text(encoding="utf-8"))
+        report = workflow_step(self.FILE, "terraform-destroy", "Report the lasting BYO marker (kept on teardown)")
+        self.assertEqual(report["env"]["DEPLOYED_PREFIX"], "${{ steps.seed_byo.outputs.prefix || steps.deployed.outputs.prefix }}")
+        reported = self.run_script(report["run"], {
+            "MOCK_AWS_ARGV": str(argv), "NAME_PREFIX": "cna-prod-usw2", "DEPLOYED_PREFIX": "cna-prod-use1",
+            "DEPLOY_REGION_SHORT": "usw2", "ENVIRONMENT": "prod", "GITHUB_WORKSPACE": str(ROOT),
+        })
+        self.assertEqual(reported.returncode, 0)
+        self.assertIn("/cna-prod-use1/byo-api-active", reported.stdout)
+        self.assertIn("/cna-prod-usw2/byo-api-active", reported.stdout)
+
+    @unittest.skipUnless(shutil.which("jq"), "jq is not installed (GitHub-hosted runners have it)")
+    def test_mismatched_deploy_prefix_refuses_when_new_marker_cannot_be_written(self):
+        state = {"outputs": {"ecs_cluster_name": {"value": "cna-prod-use1-cluster"}}, "resources": []}
+        self.stub("terraform", 'printf "%s\\n" "$MOCK_TF_OUTPUT"\n')
+        self.stub("aws", "exit 254\n")
+        result = self.run_script(
+            workflow_step(self.FILE, "terraform-destroy", "Seed the lasting BYO marker before the destroy")["run"],
+            {
+                "MOCK_TF_OUTPUT": json.dumps(state),
+                "NAME_PREFIX": "cna-prod-use1",
+                "DEPLOYED_PREFIX": "cna-prod-use1",
+                "DEPLOY_REGION_SHORT": "usw2",
+                "GITHUB_OUTPUT": str(self.bin / "github-output"),
+                "ENVIRONMENT": "prod",
+                "GITHUB_WORKSPACE": str(ROOT),
+                "CATALOG_FILE": "",
+            },
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("could not preserve the BYO marker at the next deployment prefix", result.stderr)
 
     def test_the_report_checks_the_key_from_state_even_when_its_tag_lookup_finds_nothing(self):
         argv = self._aws_stub(
@@ -9350,7 +9593,9 @@ class ByoExitGuardWiringTests(unittest.TestCase):
         # Seeding must not depend on a planned destroy: an output-only byo-api
         # state plans none, and its record is still cleaned up afterwards.
         self.assertNotIn("if", step)
-        self.assertIn(f'{BYO_EXIT_GUARD_SCRIPT}" seed || true', step["run"])
+        self.assertIn(f'{BYO_EXIT_GUARD_SCRIPT}" seed', step["run"])
+        self.assertNotIn(f'{BYO_EXIT_GUARD_SCRIPT}" seed || true', step["run"])
+        self.assertIn("NEXT_NAME_PREFIX=", step["run"])
         self.assertIn("terraform state pull", step["run"])
         self.assertIn("CATALOG_FILE", step["env"])
 
@@ -9362,7 +9607,10 @@ class ByoExitGuardWiringTests(unittest.TestCase):
         names = [step.get("name") for step in steps]
         report = names.index("Report the lasting BYO marker (kept on teardown)")
         self.assertGreater(report, names.index("Terraform apply the workload destroy plan"))
-        self.assertTrue(steps[report]["run"].strip().endswith(f'{BYO_EXIT_GUARD_SCRIPT}" report'))
+        run = steps[report]["run"]
+        self.assertEqual(run.count(f'{BYO_EXIT_GUARD_SCRIPT}" report'), 2)
+        self.assertIn('NAME_PREFIX="$REPORT_PREFIX"', run)
+        self.assertIn('NAME_PREFIX="$NEXT_PREFIX"', run)
         self.assertNotIn("delete-parameter", text)
 
     def test_the_deploy_role_may_touch_only_the_marker_parameter(self):
