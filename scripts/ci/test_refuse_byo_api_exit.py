@@ -12,6 +12,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import refuse_byo_api_exit as guard  # noqa: E402
+from byo_api_live import task_definition_mode  # noqa: E402
 
 SCRIPT = Path(__file__).resolve().parent / "refuse_byo_api_exit.py"
 
@@ -141,31 +142,33 @@ WEB, API = f"{PREFIX}-web", f"{PREFIX}-api"
 MARKER = f"/{PREFIX}/byo-api-active"
 
 
-def task_definition(mode, **extra):
+def task_definition(mode, container_name, **extra):
     environment = [] if mode is None else [{"name": "CNA_AI_MODE", "value": mode}]
-    return {"taskDefinition": {"containerDefinitions": [{"name": "app", "environment": environment, **extra}, {"name": "xray"}]}}
+    return {"taskDefinition": {"containerDefinitions": [{"name": container_name, "environment": environment, **extra}, {"name": "xray"}]}}
 
 
 DEFINITIONS = {
-    "td:saas": task_definition("saas"),
-    "td:byo": task_definition("byo-api"),
-    "td:none": task_definition(None),
-    # A literal saas beside a valueFrom reference: the mode the task runs cannot be read.
-    "td:valuefrom": task_definition(
-        "saas", secrets=[{"name": "CNA_AI_MODE", "valueFrom": "arn:aws:ssm:us-east-1:111122223333:parameter/mode"}]
-    ),
+    f"td:{mode}:{role}": task_definition(value, f"cna-{role}", **extra)
+    for role in ("web", "api")
+    for mode, value, extra in (
+        ("saas", "saas", {}),
+        ("byo", "byo-api", {}),
+        ("none", None, {}),
+        ("valuefrom", "saas", {"secrets": [{"name": "CNA_AI_MODE", "valueFrom": "arn:aws:ssm:us-east-1:111122223333:parameter/mode"}]}),
+    )
 }
 
 
 class FakeAws:
     """A scripted ECS and SSM: services, tasks, task definitions, the marker, and injected errors."""
 
-    def __init__(self, services=None, tasks=None, marker=False, errors=None):
+    def __init__(self, services=None, tasks=None, marker=False, errors=None, definitions=None):
         # A deployed workload has both services: one given alone gets a saas sibling (see one_sided).
         self.services = {WEB: service(WEB), API: service(API), **services} if services else {}
         self.tasks = {} if tasks is None else tasks
         self.marker = marker
         self.errors = errors or {}
+        self.definitions = DEFINITIONS if definitions is None else definitions
         self.calls = []
 
     def fail(self, key):
@@ -202,11 +205,15 @@ class FakeAws:
 
     def describe_tasks(self, args):
         arns = args[args.index("--tasks") + 1 :]
-        tasks = [{"taskArn": a, "lastStatus": self.tasks[a]["last"], "taskDefinitionArn": self.tasks[a]["td"]} for a in arns]
+        tasks = [
+            {"taskArn": a, "lastStatus": self.tasks[a]["last"],
+             "taskDefinitionArn": f"{self.tasks[a]['td']}:{self.tasks[a]['service'].rsplit('-', 1)[-1]}"}
+            for a in arns
+        ]
         return 0, json.dumps({"tasks": tasks, "failures": []}), ""
 
     def describe_task_definition(self, args):
-        return 0, json.dumps(DEFINITIONS[args[-1]]), ""
+        return 0, json.dumps(self.definitions[args[-1]]), ""
 
     def get_parameter(self, args):
         if self.marker:
@@ -235,7 +242,8 @@ def service(name, *deployments, status="ACTIVE"):
         "serviceName": name,
         "status": status,
         "deployments": [
-            {"status": s, "taskDefinition": td, "runningCount": running, "pendingCount": 0} for s, td, running in deployments
+            {"status": s, "taskDefinition": f"{td}:{name.rsplit('-', 1)[-1]}", "runningCount": running, "pendingCount": 0}
+            for s, td, running in deployments
         ],
     }
 
@@ -288,6 +296,55 @@ class LastingSourceTests(unittest.TestCase):
         code, _, err = self.run_main(aws, AI_MODE="saas")
         self.assertEqual(code, 1)
         self.assertIn("live ECS", err)
+
+    def test_only_the_service_application_container_can_establish_saas(self):
+        for role, name in (("web", WEB), ("api", API)):
+            saas = [{"name": "CNA_AI_MODE", "value": "saas"}]
+            for label, app, sidecar, expected in (
+                ("missing mode", {"name": f"cna-{role}"}, {"name": "sidecar", "environment": saas}, 1),
+                ("file backed", {"name": f"cna-{role}", "environment": saas,
+                                 "environmentFiles": [{"value": "arn:file", "type": "s3"}]}, {"name": "sidecar"}, 1),
+                ("missing app", {"name": "other-app"}, {"name": "sidecar", "environment": saas}, 1),
+                ("sidecar byo", {"name": f"cna-{role}", "environment": saas},
+                 {"name": "sidecar", "environment": [{"name": "CNA_AI_MODE", "value": "byo-api"}]}, 0),
+            ):
+                with self.subTest(role=role, case=label):
+                    definition = {"taskDefinition": {"containerDefinitions": [app, sidecar]}}
+                    aws = FakeAws(services={name: service(name, ("PRIMARY", "td:case", 1))},
+                                  definitions={f"td:case:{role}": definition})
+                    code, _, err = self.run_main(aws, AI_MODE="saas")
+                    self.assertEqual(code, expected, err)
+                    if expected:
+                        self.assertTrue(aws.marker)
+                        self.assertIn("live ECS", err)
+                        code, _, _ = self.run_main(aws, ("clear",), AI_MODE="saas", CNA_BYO_EXIT_CONFIRMED="true")
+                        self.assertEqual(code, 1)
+                        self.assertTrue(aws.marker)
+
+    def test_ambiguous_modes_and_wrong_container_never_establish_saas(self):
+        aws = FakeAws()
+        cache = {}
+        self.assertEqual(task_definition_mode(aws, "td:saas:web", "cna-web", cache), "saas")
+        self.assertIsNone(task_definition_mode(aws, "td:saas:web", "cna-api", cache))
+        self.assertIsNone(task_definition_mode(aws, "td:saas:web", None, cache))
+        for containers in (
+            [{"name": "cna-web", "environment": [{"name": "CNA_AI_MODE", "value": "saas"}] * 2}],
+            [{"name": "cna-web", "environment": [{"name": "CNA_AI_MODE", "value": "saas"}]}] * 2,
+        ):
+            with self.subTest(containers=containers):
+                aws = FakeAws(definitions={"td:ambiguous": {"taskDefinition": {"containerDefinitions": containers}}})
+                self.assertIsNone(task_definition_mode(aws, "td:ambiguous", "cna-web", {}))
+
+    def test_a_sidecar_secret_mode_still_refuses(self):
+        definition = task_definition("saas", "cna-web")
+        definition["taskDefinition"]["containerDefinitions"][1]["secrets"] = [
+            {"name": "CNA_AI_MODE", "valueFrom": "arn:secret"}
+        ]
+        aws = FakeAws(services={WEB: service(WEB, ("PRIMARY", "td:case", 1))},
+                      definitions={"td:case:web": definition})
+        code, _, err = self.run_main(aws, AI_MODE="saas", CNA_BYO_EXIT_CONFIRMED="true")
+        self.assertEqual(code, 1)
+        self.assertIn("supplies CNA_AI_MODE through `secrets`", err)
 
     def test_the_marker_refuses_when_ecs_has_no_tasks(self):
         aws = FakeAws(services={WEB: service(WEB), API: service(API)}, marker=True)
@@ -487,7 +544,7 @@ class LastingSourceTests(unittest.TestCase):
                     def failing(args):
                         if failure == "listing" and args[:2] == ["ecs", "list-tasks"] and API in args:
                             return 254, "", "ThrottlingException"
-                        if failure != "listing" and args[:2] == ["ecs", "describe-task-definition"] and args[-1] == "td:saas":
+                        if failure != "listing" and args[:2] == ["ecs", "describe-task-definition"] and args[-1] == "td:saas:web":
                             return 254, "", "ThrottlingException"
                         return aws(args)
 

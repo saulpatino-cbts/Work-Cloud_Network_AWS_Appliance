@@ -64,25 +64,31 @@ def _failures(document: dict, what: str) -> None:
         raise Refusal(f"{what} reported failures ({', '.join(str(f.get('reason')) for f in unexpected)}).")
 
 
-def _container_modes(container: dict, arn: str) -> set:
+def _container_modes(container: dict, arn: str) -> list:
     """The literal CNA_AI_MODE values of one container; refuse a mode supplied through `secrets`."""
     if any(secret.get("name") == "CNA_AI_MODE" for secret in container.get("secrets") or []):
         raise Refusal(
             f"{arn} supplies CNA_AI_MODE through `secrets` (a valueFrom reference), so the mode it runs "
             "cannot be verified; a live byo-api task cannot be ruled out."
         )
-    return {v.get("value") for v in container.get("environment") or [] if v.get("name") == "CNA_AI_MODE"}
+    return [v.get("value") for v in container.get("environment") or [] if v.get("name") == "CNA_AI_MODE"]
 
 
-def task_definition_mode(aws, arn: str, cache: dict):
-    """CNA_AI_MODE of a task definition: byo-api if any container says so, None if none says."""
-    if arn not in cache:
+def task_definition_mode(aws, arn: str, container_name: str, cache: dict):
+    """CNA_AI_MODE of the named application container, or None when it cannot be read inline."""
+    key = (arn, container_name)
+    if key not in cache:
         document = _call(aws, ["ecs", "describe-task-definition", "--task-definition", arn], f"reading {arn}")
-        modes = set()
-        for container in (document or {}).get("taskDefinition", {}).get("containerDefinitions") or []:
-            modes |= _container_modes(container, arn)
-        cache[arn] = BYO if BYO in modes else (SAAS if modes == {SAAS} else None)
-    return cache[arn]
+        containers = (document or {}).get("taskDefinition", {}).get("containerDefinitions") or []
+        apps = [(container, _container_modes(container, arn)) for container in containers]
+        apps = [(container, modes) for container, modes in apps if container_name and container.get("name") == container_name]
+        mode = None
+        if len(apps) == 1 and not apps[0][0].get("environmentFiles"):
+            modes = apps[0][1]
+            if modes in ([SAAS], [BYO]):
+                mode = modes[0]
+        cache[key] = mode
+    return cache[key]
 
 
 def _deployment_definitions(service: dict) -> list:
@@ -162,7 +168,7 @@ def _require_agreeing_reads(described: dict, services: tuple) -> None:
 
 
 def live_task_definitions(aws, cluster: str, services: tuple, deployed: bool = False):
-    """Yield (where, task definition ARN) for every live web and api deployment and task.
+    """Yield (where, task definition ARN, application container) for every live deployment and task.
 
     `deployed` (after this run applied the workload) makes a missing cluster or service a refusal."""
     described = _call(
@@ -187,9 +193,10 @@ def live_task_definitions(aws, cluster: str, services: tuple, deployed: bool = F
         except Refusal as error:
             errors.append(str(error))
     # An INACTIVE (deleted) service is read too: its tasks can still be STOPPING.
+    container_names = dict(zip(services, ("cna-web", "cna-api")))
     for service in described.get("services") or []:
         name = service.get("serviceName", "?")
-        yield from _deployment_definitions(service)
+        yield from ((where, arn, container_names.get(name)) for where, arn in _deployment_definitions(service))
         for desired in ("RUNNING", "STOPPED"):
             try:
                 listed = _call(
@@ -198,7 +205,10 @@ def live_task_definitions(aws, cluster: str, services: tuple, deployed: bool = F
                     f"ecs list-tasks {name} {desired}",
                     NOT_FOUND,
                 )
-                yield from _task_definitions(aws, cluster, name, (listed or {}).get("taskArns") or [])
+                yield from (
+                    (where, arn, container_names.get(name))
+                    for where, arn in _task_definitions(aws, cluster, name, (listed or {}).get("taskArns") or [])
+                )
             except Refusal as error:
                 errors.append(str(error))
     if errors:
@@ -210,9 +220,9 @@ def live_not_saas(aws, cluster: str, services: tuple, cache: dict, deployed: boo
     found, errors = set(), []
     saved = False
     try:
-        for where, arn in live_task_definitions(aws, cluster, services, deployed):
+        for where, arn, container in live_task_definitions(aws, cluster, services, deployed):
             try:
-                if task_definition_mode(aws, arn, cache) != SAAS:
+                if task_definition_mode(aws, arn, container, cache) != SAAS:
                     found.add(where)
                     if on_non_saas is not None and not saved:
                         on_non_saas()
