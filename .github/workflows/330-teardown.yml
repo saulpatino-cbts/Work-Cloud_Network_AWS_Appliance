@@ -264,6 +264,74 @@ jobs:
           fi
           echo "State bucket $TFSTATE_BUCKET is versioned with no expiring lifecycle rule."
 
+      # AWS #200: the prod recovery report must name what this destroy really
+      # schedules for deletion. NAME_PREFIX honours the dispatcher's
+      # region_short override, so a valid but wrong override would make the
+      # report search another prefix and omit the real key and secrets. Read
+      # the deployed prefix (from the cluster name, `<prefix>-cluster`) and the
+      # KMS key ARN from workload state while it still exists. A value that
+      # cannot be read is left empty and the report falls back to NAME_PREFIX.
+      - name: Record the deployed names from workload state
+        id: deployed
+        working-directory: infra/terraform/environments/${{ github.event.inputs.environment }}/workload
+        run: |
+          STATE=$(terraform state pull 2>/dev/null) || STATE='{}'
+          CLUSTER=$(jq -r '.outputs.ecs_cluster_name.value // empty' <<<"$STATE" 2>/dev/null) || CLUSTER=""
+          KEY=$(jq -r '.outputs.kms_key_arn.value // empty' <<<"$STATE" 2>/dev/null) || KEY=""
+          PREFIX=""
+          if [[ "$CLUSTER" =~ ^(cna-${ENVIRONMENT}-[a-z0-9]{2,8})-cluster$ ]]; then PREFIX="${BASH_REMATCH[1]}"; fi
+          if [[ ! "$KEY" =~ ^arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:key/[0-9a-f-]+$ ]]; then KEY=""; fi
+          if [ -z "$PREFIX" ]; then
+            echo "::warning::Could not read the deployed name prefix from workload state; the recovery report falls back to ${NAME_PREFIX}."
+          elif [ "$PREFIX" != "$NAME_PREFIX" ]; then
+            echo "::warning::Workload state was deployed as ${PREFIX}, not ${NAME_PREFIX} (region_short override); the recovery report uses ${PREFIX}."
+          fi
+          echo "prefix=${PREFIX}" >> "$GITHUB_OUTPUT"
+          echo "kms_key_arn=${KEY}" >> "$GITHUB_OUTPUT"
+
+      # AWS #245: seed the lasting BYO marker before anything is destroyed.
+      # An environment whose last byo-api release predates the marker (or
+      # whose marker write was lost) would otherwise leave no record once the
+      # services and state are gone, while a final RDS snapshot can still hold
+      # BYO AI credentials. It writes the marker when the workload state, the
+      # release catalog or live ECS says byo-api or cannot be read, and never
+      # normally fails the teardown (a read or write error is a warning). If
+      # the deployed prefix cannot be established, the current state is not
+      # cleared; if the next deploy uses a different prefix, its marker must be
+      # written first.
+      # It runs with no `if:`: a state
+      # with no resources but a readable `ai_mode=byo-api` output plans no
+      # destroy, yet the cleanup below still removes that state record.
+      - name: Seed the lasting BYO marker before the destroy
+        id: seed_byo
+        working-directory: infra/terraform/environments/${{ github.event.inputs.environment }}/workload
+        env:
+          DEPLOYED_PREFIX: ${{ steps.deployed.outputs.prefix }}
+          DEPLOY_REGION_SHORT: ${{ vars.AWS_REGION_SHORT }}
+          CATALOG_FILE: ${{ github.workspace }}/.deployment-catalog/${{ github.event.inputs.environment }}/latest.json
+          STATE_LABEL: teardown
+        run: |
+          STATE=$(terraform state pull) || { echo "::warning::workload state could not be read; seeding conservatively."; STATE="{"; }
+          CLUSTER=$(jq -r '.outputs.ecs_cluster_name.value // empty' <<<"$STATE" 2>/dev/null) || CLUSTER=""
+          RECOVERED_PREFIX=""
+          if [[ "$CLUSTER" =~ ^(cna-${ENVIRONMENT}-[a-z0-9]{2,8})-cluster$ ]]; then RECOVERED_PREFIX="${BASH_REMATCH[1]}"; fi
+          SEED_PREFIX="${RECOVERED_PREFIX:-${DEPLOYED_PREFIX:-$NAME_PREFIX}}"
+          if [ -z "$DEPLOYED_PREFIX" ] && [ -z "$RECOVERED_PREFIX" ]; then
+            if [ -n "$STATE" ] && ! jq -e 'type == "object" and (.resources == []) and (.outputs | type == "object" and (has("ai_mode") or has("ecs_cluster_name") | not))' <<<"$STATE" >/dev/null 2>&1; then
+              echo "::error::Cannot establish the deployed prefix from workload state; stopping before clearing it for operator recovery."
+              exit 1
+            fi
+          fi
+          NEXT_PREFIX="cna-${ENVIRONMENT}-${DEPLOY_REGION_SHORT}"
+          if [ "$SEED_PREFIX" != "$NEXT_PREFIX" ]; then
+            if ! aws ssm put-parameter --name "/${NEXT_PREFIX}/byo-api-active" --type String --value byo-api --overwrite >/dev/null; then
+              echo "::error::Cannot preserve the BYO marker at the next deployment prefix ${NEXT_PREFIX}; stopping before clearing state."
+              exit 1
+            fi
+          fi
+          echo "prefix=${SEED_PREFIX}" >> "$GITHUB_OUTPUT"
+          printf '%s' "$STATE" | NAME_PREFIX="$SEED_PREFIX" python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_byo_api_exit.py" seed || true
+
       # The guard Terraform cannot lift itself: the application buckets are
       # versioned with no force_destroy, so every object version must go
       # before the bucket can. Emptying them is the point of no return, so the
@@ -495,74 +563,6 @@ jobs:
             -var="github_repository=${GITHUB_REPOSITORY#*/}" \
             -var="db_deletion_protection=false" \
             -var="db_skip_final_snapshot=${SKIP_FINAL_SNAPSHOT}"
-
-      # AWS #200: the prod recovery report must name what this destroy really
-      # schedules for deletion. NAME_PREFIX honours the dispatcher's
-      # region_short override, so a valid but wrong override would make the
-      # report search another prefix and omit the real key and secrets. Read
-      # the deployed prefix (from the cluster name, `<prefix>-cluster`) and the
-      # KMS key ARN from workload state while it still exists. A value that
-      # cannot be read is left empty and the report falls back to NAME_PREFIX.
-      - name: Record the deployed names from workload state
-        id: deployed
-        working-directory: infra/terraform/environments/${{ github.event.inputs.environment }}/workload
-        run: |
-          STATE=$(terraform state pull 2>/dev/null) || STATE='{}'
-          CLUSTER=$(jq -r '.outputs.ecs_cluster_name.value // empty' <<<"$STATE" 2>/dev/null) || CLUSTER=""
-          KEY=$(jq -r '.outputs.kms_key_arn.value // empty' <<<"$STATE" 2>/dev/null) || KEY=""
-          PREFIX=""
-          if [[ "$CLUSTER" =~ ^(cna-${ENVIRONMENT}-[a-z0-9]{2,8})-cluster$ ]]; then PREFIX="${BASH_REMATCH[1]}"; fi
-          if [[ ! "$KEY" =~ ^arn:aws[a-z-]*:kms:[a-z0-9-]+:[0-9]{12}:key/[0-9a-f-]+$ ]]; then KEY=""; fi
-          if [ -z "$PREFIX" ]; then
-            echo "::warning::Could not read the deployed name prefix from workload state; the recovery report falls back to ${NAME_PREFIX}."
-          elif [ "$PREFIX" != "$NAME_PREFIX" ]; then
-            echo "::warning::Workload state was deployed as ${PREFIX}, not ${NAME_PREFIX} (region_short override); the recovery report uses ${PREFIX}."
-          fi
-          echo "prefix=${PREFIX}" >> "$GITHUB_OUTPUT"
-          echo "kms_key_arn=${KEY}" >> "$GITHUB_OUTPUT"
-
-      # AWS #245: seed the lasting BYO marker before anything is destroyed.
-      # An environment whose last byo-api release predates the marker (or
-      # whose marker write was lost) would otherwise leave no record once the
-      # services and state are gone, while a final RDS snapshot can still hold
-      # BYO AI credentials. It writes the marker when the workload state, the
-      # release catalog or live ECS says byo-api or cannot be read, and never
-      # normally fails the teardown (a read or write error is a warning). If
-      # the deployed prefix cannot be established, the current state is not
-      # cleared; if the next deploy uses a different prefix, its marker must be
-      # written first.
-      # It runs with no `if:`: a state
-      # with no resources but a readable `ai_mode=byo-api` output plans no
-      # destroy, yet the cleanup below still removes that state record.
-      - name: Seed the lasting BYO marker before the destroy
-        id: seed_byo
-        working-directory: infra/terraform/environments/${{ github.event.inputs.environment }}/workload
-        env:
-          DEPLOYED_PREFIX: ${{ steps.deployed.outputs.prefix }}
-          DEPLOY_REGION_SHORT: ${{ vars.AWS_REGION_SHORT }}
-          CATALOG_FILE: ${{ github.workspace }}/.deployment-catalog/${{ github.event.inputs.environment }}/latest.json
-          STATE_LABEL: teardown
-        run: |
-          STATE=$(terraform state pull) || { echo "::warning::workload state could not be read; seeding conservatively."; STATE="{"; }
-          CLUSTER=$(jq -r '.outputs.ecs_cluster_name.value // empty' <<<"$STATE" 2>/dev/null) || CLUSTER=""
-          RECOVERED_PREFIX=""
-          if [[ "$CLUSTER" =~ ^(cna-${ENVIRONMENT}-[a-z0-9]{2,8})-cluster$ ]]; then RECOVERED_PREFIX="${BASH_REMATCH[1]}"; fi
-          SEED_PREFIX="${RECOVERED_PREFIX:-${DEPLOYED_PREFIX:-$NAME_PREFIX}}"
-          if [ -z "$DEPLOYED_PREFIX" ] && [ -z "$RECOVERED_PREFIX" ]; then
-            if ! jq -e 'type == "object" and (.resources == []) and (.outputs | type == "object" and (has("ai_mode") or has("ecs_cluster_name") | not))' <<<"$STATE" >/dev/null 2>&1; then
-              echo "::error::Cannot establish the deployed prefix from workload state; stopping before clearing it for operator recovery."
-              exit 1
-            fi
-          fi
-          NEXT_PREFIX="cna-${ENVIRONMENT}-${DEPLOY_REGION_SHORT}"
-          if [ "$SEED_PREFIX" != "$NEXT_PREFIX" ]; then
-            if ! aws ssm put-parameter --name "/${NEXT_PREFIX}/byo-api-active" --type String --value byo-api --overwrite >/dev/null; then
-              echo "::error::Cannot preserve the BYO marker at the next deployment prefix ${NEXT_PREFIX}; stopping before clearing state."
-              exit 1
-            fi
-          fi
-          echo "prefix=${SEED_PREFIX}" >> "$GITHUB_OUTPUT"
-          printf '%s' "$STATE" | NAME_PREFIX="$SEED_PREFIX" python3 "$GITHUB_WORKSPACE/scripts/ci/refuse_byo_api_exit.py" seed || true
 
       # The deploy identity must survive a teardown: the step above took it out
       # of state precisely so the destroy cannot reach it. This proves it did.

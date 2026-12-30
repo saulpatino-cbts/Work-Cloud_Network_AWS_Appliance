@@ -8240,7 +8240,11 @@ class TeardownRecoverabilityTests(_ShellStepTestCase):
     def test_the_deployed_names_are_read_before_the_destroy_and_used_by_the_report(self):
         steps = job_step_names(self.FILE, "terraform-destroy")
         self.assertLess(steps.index(self.RECORD), steps.index("Mark the destroy as started"))
-        self.assertGreater(steps.index(self.RECORD), steps.index("Terraform plan -destroy (workload)"))
+        self.assertGreater(steps.index(self.RECORD), steps.index("Terraform init (platform + workload)"))
+        seed = steps.index("Seed the lasting BYO marker before the destroy")
+        self.assertLess(steps.index(self.RECORD), seed)
+        self.assertLess(seed, steps.index("Lift deletion guards (bucket contents)"))
+        self.assertLess(seed, steps.index("Keep the deploy identity out of the destroy"))
         record = workflow_step(self.FILE, "terraform-destroy", self.RECORD)
         self.assertNotIn("if", record)
         self.assertIn("terraform state pull", record["run"])
@@ -8327,6 +8331,18 @@ class TeardownRecoverabilityTests(_ShellStepTestCase):
     @unittest.skipUnless(shutil.which("jq"), "jq is not installed (GitHub-hosted runners have it)")
     def test_explicit_empty_state_can_use_the_deploy_prefix(self):
         self.stub("terraform", 'echo \'{"outputs": {}, "resources": []}\'\n')
+        self.stub("aws", 'echo \'{"services": [], "failures": []}\'\n')
+        result = self.run_script(
+            workflow_step(self.FILE, "terraform-destroy", "Seed the lasting BYO marker before the destroy")["run"],
+            {"NAME_PREFIX": "cna-prod-use1", "DEPLOYED_PREFIX": "", "DEPLOY_REGION_SHORT": "use1",
+             "ENVIRONMENT": "prod", "GITHUB_WORKSPACE": str(ROOT), "CATALOG_FILE": "",
+             "GITHUB_OUTPUT": str(self.bin / "github-output")},
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("prefix=cna-prod-use1", (self.bin / "github-output").read_text(encoding="utf-8"))
+
+    def test_successful_empty_state_pull_can_use_the_deploy_prefix(self):
+        self.stub("terraform", "exit 0\n")
         self.stub("aws", 'echo \'{"services": [], "failures": []}\'\n')
         result = self.run_script(
             workflow_step(self.FILE, "terraform-destroy", "Seed the lasting BYO marker before the destroy")["run"],

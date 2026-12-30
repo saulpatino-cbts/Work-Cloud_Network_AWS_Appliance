@@ -116,9 +116,9 @@ class ByoExitGuardTests(unittest.TestCase):
         self.assertRefused("unknown ai_mode", raw="", catalog=self.catalog({"ai_mode": "byo"}))
         self.assertRefused("neither", requested="")
 
-    def test_catalog_status_oserror_is_refused_and_byo_evidence_is_saved(self):
+    def test_catalog_read_oserror_is_refused_and_byo_evidence_is_saved(self):
         callbacks = []
-        with patch.object(Path, "is_file", side_effect=OSError("permission denied")):
+        with patch.object(Path, "read_text", side_effect=OSError("permission denied")):
             with self.assertRaises(guard.Refusal) as raised:
                 guard.check(
                     "saas",
@@ -129,6 +129,11 @@ class ByoExitGuardTests(unittest.TestCase):
                 )
         self.assertIn("release catalog's latest record is not readable JSON", str(raised.exception))
         self.assertEqual(callbacks, ["wrote marker"])
+
+    def test_missing_catalog_is_an_absent_record(self):
+        info, unused = guard.check("saas", "", state("saas"), str(Path(self.tmp.name) / "missing.json"))
+        self.assertIn("does not leave byo-api", info[0])
+        self.assertFalse(unused)
 
     def run_script(self, env, stdin):
         return subprocess.run(
@@ -731,9 +736,9 @@ class LastingSourceTests(unittest.TestCase):
         self.assertIn("::warning::dev/workload: could not read workload state", out)
         self.assertIn("could not read live ECS", out)
 
-    def test_seed_treats_catalog_status_oserror_as_unreadable_and_writes_marker(self):
+    def test_seed_treats_catalog_read_oserror_as_unreadable_and_writes_marker(self):
         aws = FakeAws()
-        with patch.object(Path, "is_file", side_effect=OSError("permission denied")):
+        with patch.object(Path, "read_text", side_effect=OSError("permission denied")):
             code, out, _ = self.run_main(
                 aws,
                 ("seed",),
