@@ -53,7 +53,9 @@ Subcommands (argv[1]):
   clear   after a confirmed saas release is recorded: remove the marker if
           nothing live is byo-api.
   seed    330, before a destroy: write the marker if the state (stdin), the
-          catalog or live ECS is byo-api or cannot be read; never fails.
+          catalog or live ECS is byo-api or cannot be read. Normally never
+          fails; with a different NEXT_NAME_PREFIX, carry evidence to that
+          prefix and fail if the required write fails.
   report  print whether the marker exists; never fails (330 teardown).
 
 Environment:
@@ -63,6 +65,7 @@ Environment:
   CATALOG_FILE            path of the release catalog's latest.json; may be absent.
   NAME_PREFIX             `cna-<env>-<region short>`; names the ECS cluster and
                           services (compute module locals) and the marker.
+  NEXT_NAME_PREFIX        optional next deployment prefix for seed carryforward.
   CLEAR_WAIT_SECONDS      how long `drain` waits for old tasks to drain (480).
   STATE_LABEL             optional name for messages.
 """
@@ -76,7 +79,7 @@ from pathlib import Path
 
 # scripts/ci is on sys.path: Python puts the running script's directory first.
 from byo_api_live import BYO, CONFIRM_VARIABLE, SAAS, Refusal, live_not_saas, names, parse_confirmation, run_aws
-from byo_api_marker import clear, drain, lasting_sources, report, write_marker
+from byo_api_marker import clear, drain, lasting_sources, marker_present, report, write_marker
 
 RECOVERY = (
     "Recovery: while the environment is still in byo-api, run 210 with ai_mode=byo-api (with every provider "
@@ -256,19 +259,44 @@ def _seed_sources(aws, env, stdin) -> tuple:
 
 
 def _seed_command(aws, env, stdin, label: str) -> int:
-    """330, before a destroy: write the marker for byo-api or an unreadable source; never fails."""
+    """Seed the deployed marker, and carry evidence to a different next prefix when requested."""
     seen, unread = _seed_sources(aws, env, stdin)
+    prefix = env.get("NAME_PREFIX", "")
+    next_prefix = env.get("NEXT_NAME_PREFIX", "")
+    carry = bool(next_prefix and next_prefix != prefix)
+    marker_evidence = False
+    marker_unreadable = False
+    result = 0
+    if carry:
+        try:
+            marker_evidence = marker_present(aws, names(prefix)["marker"])
+        except Refusal as refusal:
+            marker_evidence = True
+            marker_unreadable = True
+            print(f"::warning::{label}: could not read the deployed BYO marker: {refusal}")
+        if seen or unread or marker_evidence:
+            try:
+                write_marker(aws, names(next_prefix)["marker"])
+                print(f"{label}: carried BYO evidence to the next deployment prefix.")
+            except Refusal as refusal:
+                print(f"::error::{label}: could not preserve the BYO marker at the next deployment prefix: {refusal}", file=sys.stderr)
+                result = 1
     for line in unread:
         print(f"::warning::{label}: could not read {line}")
     if not seen and not unread:
-        print(f"{label}: no readable source says byo-api; the BYO marker is not seeded.")
-        return 0
+        if marker_unreadable:
+            print(f"{label}: the deployed BYO marker could not be read; the original marker is not reseeded.")
+        elif marker_evidence:
+            print(f"{label}: the deployed BYO marker already exists; the original marker is not reseeded.")
+        else:
+            print(f"{label}: no readable source says byo-api; the BYO marker is not seeded.")
+        return result
     try:
         reason = f"{', '.join(seen)} say byo-api" if seen else "a source could not be read"
         print(f"{label}: {reason}; {_marker_writer(aws, env)()}")
     except Refusal as refusal:
         print(f"::warning::{label}: the BYO marker could not be seeded before the destroy: {refusal}")
-    return 0
+    return result
 
 
 def _check_command(aws, env, stdin, label: str) -> int:

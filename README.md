@@ -1461,8 +1461,18 @@ therefore needs `CNA_BYO_EXIT_CONFIRMED=true` once, and its clear step removes t
 snapshot is kept and that is recorded on the board issue,
 `aws ssm delete-parameter --name /<name prefix>/byo-api-active` removes it at once.
 When the deployed prefix cannot be established from workload state, teardown stops before clearing
-the state for operator recovery. If that prefix differs from the current `AWS_REGION_SHORT` deploy
-prefix, teardown first writes a precautionary marker at the latter and stops if that write fails.
+the state. For recovery, the owner should:
+
+1. In the initialized workload root, run `umask 077; terraform state pull > workload-state.json`.
+   State contains secrets: keep the file in a restricted location and never attach it to issues or logs.
+2. Inspect that state, the remaining ECS names, and the versions of `<environment>/workload.tfstate`
+   listed by `aws s3api list-object-versions --bucket "$TFSTATE_BUCKET" --prefix "<environment>/workload.tfstate"`
+   to establish the deployed prefix and whether BYO credentials may remain.
+3. If evidence is incomplete or conflicting, agree an owner-approved recovery plan before restoring
+   state or rerunning teardown. Delete the local state file securely after the investigation.
+
+If the deployed prefix differs from the current `AWS_REGION_SHORT` deploy prefix, teardown preserves
+BYO evidence at the latter as needed and stops if a required marker write fails.
 
 **Recreate the marker before any snapshot restore.** Once a confirmed `saas` release has cleared
 the marker, a retained RDS snapshot (a final snapshot or a manual one) taken while the

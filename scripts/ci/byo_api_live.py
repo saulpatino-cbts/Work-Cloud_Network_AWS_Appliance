@@ -81,13 +81,21 @@ def task_definition_mode(aws, arn: str, container_name: str, cache: dict, on_byo
         document = _call(aws, ["ecs", "describe-task-definition", "--task-definition", arn], f"reading {arn}")
         containers = (document or {}).get("taskDefinition", {}).get("containerDefinitions") or []
         errors = []
-        if on_byo is not None and any(
-            container.get("name") == container_name
-            and any(v.get("name") == "CNA_AI_MODE" and v.get("value") == BYO for v in container.get("environment") or [])
-            for container in containers
-        ) and any(
-            secret.get("name") == "CNA_AI_MODE"
-            for container in containers for secret in container.get("secrets") or []
+        app_containers = [container for container in containers if container_name and container.get("name") == container_name]
+        app_modes = [
+            value.get("value")
+            for container in app_containers
+            for value in container.get("environment") or []
+            if value.get("name") == "CNA_AI_MODE"
+        ]
+        app_proves_saas = (
+            len(app_containers) == 1
+            and not app_containers[0].get("environmentFiles")
+            and not any(secret.get("name") == "CNA_AI_MODE" for secret in app_containers[0].get("secrets") or [])
+            and app_modes == [SAAS]
+        )
+        if on_byo is not None and not app_proves_saas and any(
+            secret.get("name") == "CNA_AI_MODE" for container in containers for secret in container.get("secrets") or []
         ):
             try:
                 on_byo()

@@ -365,6 +365,24 @@ class LastingSourceTests(unittest.TestCase):
         code, _, err = self.run_main(aws, AI_MODE="saas", CNA_BYO_EXIT_CONFIRMED="true")
         self.assertEqual(code, 1)
         self.assertIn("supplies CNA_AI_MODE through `secrets`", err)
+        self.assertFalse(aws.marker)
+
+    def test_a_sidecar_secret_refusal_saves_ambiguous_application_mode(self):
+        definition = task_definition("saas", "cna-web")
+        definition["taskDefinition"]["containerDefinitions"][0]["environment"].append(
+            {"name": "CNA_AI_MODE", "value": "saas"}
+        )
+        definition["taskDefinition"]["containerDefinitions"][1]["secrets"] = [
+            {"name": "CNA_AI_MODE", "valueFrom": "arn:secret"}
+        ]
+        aws = FakeAws(
+            services={WEB: service(WEB, ("PRIMARY", "td:case", 1))},
+            definitions={"td:case:web": definition},
+        )
+        code, _, err = self.run_main(aws, AI_MODE="saas", CNA_BYO_EXIT_CONFIRMED="true")
+        self.assertEqual(code, 1)
+        self.assertIn("supplies CNA_AI_MODE through `secrets`", err)
+        self.assertTrue(aws.marker)
 
     def test_the_marker_refuses_when_ecs_has_no_tasks(self):
         aws = FakeAws(services={WEB: service(WEB), API: service(API)}, marker=True)
@@ -812,6 +830,74 @@ class LastingSourceTests(unittest.TestCase):
         code, out, _ = self.run_main(failing, ("seed",), raw=state("byo-api"))
         self.assertEqual(code, 0)
         self.assertIn("::warning::", out)
+
+    def test_seed_carryforward_only_writes_for_evidence(self):
+        next_prefix = "cna-dev-next"
+        next_marker = f"/{next_prefix}/byo-api-active"
+        cases = (
+            ("clean saas", FakeAws(), state("saas"), False),
+            ("marker only", FakeAws(marker=True), state("saas"), True),
+            ("byo state", FakeAws(), state("byo-api"), True),
+            ("byo live", FakeAws(services={WEB: service(WEB, ("PRIMARY", "td:byo", 1))}), state("saas"), True),
+            ("unreadable state", FakeAws(), "{", True),
+            ("unreadable ECS", FakeAws(errors={"ecs describe-services": "AccessDeniedException"}), state("saas"), True),
+            ("unreadable marker", FakeAws(errors={"ssm get-parameter": "AccessDeniedException"}), state("saas"), True),
+        )
+        for case, aws, raw, expected in cases:
+            with self.subTest(case=case):
+                code, out, _ = self.run_main(aws, ("seed",), raw=raw, NEXT_NAME_PREFIX=next_prefix)
+                writes = [call[call.index("--name") + 1] for call in aws.calls if call[:2] == ["ssm", "put-parameter"]]
+                self.assertEqual(code, 0)
+                self.assertIn(["ssm", "get-parameter", "--name", MARKER], aws.calls)
+                self.assertEqual(next_marker in writes, expected)
+                if case == "marker only":
+                    self.assertIn("deployed BYO marker already exists", out)
+                if case in ("unreadable ECS", "unreadable marker"):
+                    self.assertIn("Re-run the bootstrap", out)
+
+        aws = FakeAws()
+        with patch.object(Path, "read_text", return_value=json.dumps({"ai_mode": "byo-api"})):
+            code, _, _ = self.run_main(
+                aws, ("seed",), CATALOG_FILE="latest.json", NEXT_NAME_PREFIX=next_prefix
+            )
+        self.assertEqual(code, 0)
+        self.assertIn(
+            next_marker,
+            [call[call.index("--name") + 1] for call in aws.calls if call[:2] == ["ssm", "put-parameter"]],
+        )
+
+    def test_seed_carryforward_write_failure_fails_but_still_seeds_original(self):
+        next_prefix = "cna-dev-next"
+        next_marker = f"/{next_prefix}/byo-api-active"
+
+        class FailNextWrite(FakeAws):
+            def put_parameter(self, args):
+                if args[args.index("--name") + 1] == next_marker:
+                    return 254, "", "AccessDeniedException sensitive AWS error"
+                return super().put_parameter(args)
+
+        aws = FailNextWrite()
+        code, out, err = self.run_main(aws, ("seed",), raw=state("byo-api"), NEXT_NAME_PREFIX=next_prefix)
+        self.assertEqual(code, 1)
+        self.assertTrue(aws.marker)
+        self.assertIn("could not preserve", err)
+        self.assertIn("Re-run the bootstrap", err)
+        self.assertNotIn("sensitive AWS error", out + err)
+        self.assertEqual(
+            [call[call.index("--name") + 1] for call in aws.calls if call[:2] == ["ssm", "put-parameter"]],
+            [next_marker, MARKER],
+        )
+
+    def test_seed_without_distinct_next_prefix_retains_best_effort_behavior(self):
+        for next_prefix in ("", PREFIX):
+            with self.subTest(next_prefix=next_prefix):
+                aws = FakeAws(errors={"ssm put-parameter": "AccessDeniedException"})
+                code, out, _ = self.run_main(
+                    aws, ("seed",), raw=state("byo-api"), NEXT_NAME_PREFIX=next_prefix
+                )
+                self.assertEqual(code, 0)
+                self.assertIn("::warning::", out)
+                self.assertFalse(any(call[:2] == ["ssm", "get-parameter"] for call in aws.calls))
 
     def test_report_never_fails(self):
         for aws in (FakeAws(marker=True), FakeAws(), FakeAws(errors={"ssm get-parameter": "AccessDeniedException"})):
